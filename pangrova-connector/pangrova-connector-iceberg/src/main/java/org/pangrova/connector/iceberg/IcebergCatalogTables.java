@@ -13,8 +13,10 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
@@ -90,7 +92,8 @@ final class IcebergCatalogTables {
             throw new IllegalStateException("Table declaration requires actual Iceberg metadata");
         }
         var current = operations.operations().current();
-        return Optional.of(declaration(name, current.schema(), current.properties()));
+        return Optional.of(declaration(name, current.schema(), current.properties(),
+                Optional.of(IcebergReadSchema.identity(current, SchemaParser.toJson(current.schema())))));
     }
 
     /** Builds the connector table metadata for the given handle. */
@@ -104,7 +107,7 @@ final class IcebergCatalogTables {
         var properties = evidence.declarationProperties().orElseThrow(() ->
                 new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                         "Historical FILE declaration evidence is unavailable for " + name));
-        return declaration(name, evidence.schema(), properties).fileColumns();
+        return declaration(name, evidence.schema(), properties, Optional.of(evidence.tableIdentity())).fileColumns();
     }
 
     ConnectorTableReadMetadata getTableReadMetadata(IcebergTableHandle handle) {
@@ -119,15 +122,19 @@ final class IcebergCatalogTables {
     static ConnectorTableReadMetadata readDeclaration(IcebergTableHandle handle, IcebergReadSchema evidence) {
         var properties = evidence.declarationProperties();
         var name = new SchemaTableName(handle.schemaName(), handle.tableName());
-        return new ConnectorTableReadMetadata(declaration(name, evidence.schema(), properties.orElse(Map.of())),
+        return new ConnectorTableReadMetadata(
+                declaration(name, evidence.schema(), properties.orElse(Map.of()),
+                        Optional.of(evidence.tableIdentity())),
                 properties.isPresent() ? TableDeclarationEvidence.EXACT : TableDeclarationEvidence.UNAVAILABLE);
     }
 
     static ConnectorTableMetadata declaration(
-            SchemaTableName name, Schema schema, Map<String, String> properties) {
+            SchemaTableName name, Schema schema, Map<String, String> properties,
+            Optional<TableIdentity> identity) {
         var typedColumns = IcebergTypeMapper.toPangrovaColumns(schema, properties);
         return new ConnectorTableMetadata(name,
-                typedColumns.stream().map(ConnectorTableMetadata.Column::name).toList(), typedColumns, properties);
+                typedColumns.stream().map(ConnectorTableMetadata.Column::name).toList(), typedColumns, properties,
+                identity);
     }
 
     /** Builds column handles from the table schema for the given handle. */
@@ -149,10 +156,16 @@ final class IcebergCatalogTables {
         if (!(catalog instanceof SupportsNamespaces nsCatalog)) {
             return List.of();
         }
-        return nsCatalog.listNamespaces().stream()
-                .map(ns -> ns.level(0))
-                .distinct()
-                .toList();
+        try {
+            return nsCatalog.listNamespaces().stream()
+                    .map(ns -> ns.level(0))
+                    .distinct()
+                    .toList();
+        } catch (org.apache.iceberg.exceptions.NoSuchNamespaceException absent) {
+            // A catalog whose root namespace has not been created yet simply has no schemas.
+            LOG.debug("Catalog root namespace not found");
+            return List.of();
+        }
     }
 
     /** Lists tables in one schema, or across all schemas when absent. */

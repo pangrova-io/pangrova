@@ -74,20 +74,31 @@ public final class CatalogRestResponse {
         }
     }
 
-    /** GET /v1/namespaces/{ns}/tables/{table} response (simplified metadata). */
+    /**
+     * GET /v1/namespaces/{ns}/tables/{table} response.
+     *
+     * @param metadataLocation the connector-published metadata file, or null when the format does
+     *                         not publish one
+     * @param metadata         the connector's own table projection
+     */
     public record LoadTableResponse(
             String metadataLocation,
             TableMetadataPayload metadata) {}
 
-    /** Simplified table metadata payload for REST catalog responses. */
+    /**
+     * Table metadata projected from the connector declaration. Every optional value stays null
+     * when the connector owner does not publish it; no identity, location, format version,
+     * schema identifier or partition spec identifier is invented for a format that does not
+     * declare one.
+     */
     public record TableMetadataPayload(
-            int formatVersion,
+            Integer formatVersion,
             String tableUuid,
             String location,
             List<SchemaPayload> schemas,
-            int currentSchemaId,
+            Integer currentSchemaId,
             List<PartitionSpecPayload> partitionSpecs,
-            int defaultSpecId,
+            Integer defaultSpecId,
             Map<String, String> properties) {
         public TableMetadataPayload {
             schemas = List.copyOf(schemas);
@@ -96,25 +107,38 @@ public final class CatalogRestResponse {
         }
     }
 
-    /** Schema representation in REST catalog responses. */
+    /**
+     * Schema representation in REST catalog responses.
+     *
+     * @param schemaId the format-assigned schema identifier, or null when the connector does not publish one
+     */
     public record SchemaPayload(
-            int schemaId,
+            Integer schemaId,
             List<FieldPayload> fields) {
         public SchemaPayload {
             fields = List.copyOf(fields);
         }
     }
 
-    /** Field representation in REST catalog responses. */
+    /**
+     * Field representation in REST catalog responses.
+     *
+     * @param id       source field identifier, or null when the format does not assign one
+     * @param required declared nullability, or null when the connector does not publish it
+     */
     public record FieldPayload(
-            int id,
+            Integer id,
             String name,
             String type,
-            boolean required) {}
+            Boolean required) {}
 
-    /** Partition spec representation. */
+    /**
+     * Partition spec representation.
+     *
+     * @param specId the format-assigned spec identifier, or null when the connector does not publish one
+     */
     public record PartitionSpecPayload(
-            int specId,
+            Integer specId,
             List<PartitionFieldPayload> fields) {
         public PartitionSpecPayload {
             fields = List.copyOf(fields);

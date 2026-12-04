@@ -24,6 +24,13 @@ public interface MetadataService {
 
     List<String> listCatalogs(MetadataSessionContext session);
 
+    /**
+     * Lists serving catalogs from the durable deployment authority, so a coordinator reports a
+     * catalog another coordinator registered even before it has loaded that deployment locally.
+     * Query planning keeps the coordinator-local view of {@link #listCatalogs(MetadataSessionContext)}.
+     */
+    List<String> listDurableCatalogs(MetadataSessionContext session);
+
     /** Reads current deployment authority. Empty means the catalog is absent. */
     Optional<CatalogDescriptor> getCatalogDescriptor(String catalogName);
 
@@ -35,6 +42,25 @@ public interface MetadataService {
             String catalogName, String incarnationId, long revision);
 
     List<String> listSchemas(MetadataSessionContext session, String catalogName);
+
+    /**
+     * Lists the tables of exactly one schema. A catalog-wide or schema-less listing is
+     * intentionally unavailable so callers cannot substitute a single-table resolution
+     * or an unbounded scan for an authoritative schema inventory.
+     */
+    List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
+            MetadataSessionContext session, String catalogName, String schemaName);
+
+    /** Creates one schema through the catalog's connector. */
+    void createSchema(MetadataSessionContext session, String catalogName, String schemaName);
+
+    /**
+     * Mutates connector properties of the caller's tenant-visible catalog deployment.
+     * Removals are applied by the same owner as updates; the result reports which
+     * requested removals actually existed.
+     */
+    CatalogPropertyMutation alterCatalogProperties(MetadataSessionContext session, String catalogName,
+            Map<String, String> updates, List<String> removals);
 
     ResolvedTable resolveTable(MetadataSessionContext session, QualifiedTableRef tableRef);
 

@@ -283,6 +283,7 @@ class IcebergDdlOperationsPartitionEvolutionTest {
                 2,
                 icebergTable.properties(),
                 IcebergTableHandle.READ_MODE_FULL,
-                0L, 0L, IcebergTableHandle.NO_LIMIT);
+                0L, 0L, IcebergTableHandle.NO_LIMIT,
+                ((org.apache.iceberg.HasTableOperations) icebergTable).operations().current().metadataFileLocation());
     }
 }

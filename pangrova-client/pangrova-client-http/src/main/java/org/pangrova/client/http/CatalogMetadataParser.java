@@ -45,21 +45,27 @@ final class CatalogMetadataParser {
     static List<MetadataColumnInfo> parseColumns(JsonNode root) {
         JsonNode metadata = object(root).get("metadata");
         if (metadata == null || !metadata.isObject()) throw invalid("Missing table metadata");
-        int current = integer(metadata, "currentSchemaId");
+        Integer current = optionalInteger(metadata, "currentSchemaId");
+        var schemas = array(metadata, "schemas");
         JsonNode selected = null;
-        for (var schema : array(metadata, "schemas")) {
-            if (integer(schema, "schemaId") == current) {
-                require(selected == null, "Duplicate current schema");
-                selected = schema;
+        if (current == null) {
+            require(schemas.size() == 1, "Schema selection requires published schema identifiers");
+            selected = schemas.get(0);
+        } else {
+            for (var schema : schemas) {
+                Integer schemaId = optionalInteger(schema, "schemaId");
+                require(schemaId != null, "Schema identifier is absent while a current schema is published");
+                if (schemaId.equals(current)) {
+                    require(selected == null, "Duplicate current schema");
+                    selected = schema;
+                }
             }
         }
         if (selected == null) throw invalid("Current schema is absent");
         var columns = new ArrayList<MetadataColumnInfo>();
         for (var field : array(selected, "fields")) {
-            JsonNode required = field.get("required");
-            if (required == null || !required.isBoolean()) throw invalid("Column required must be boolean");
-            columns.add(new MetadataColumnInfo(integer(field, "id"), text(field, "name"),
-                    text(field, "type"), required.booleanValue()));
+            columns.add(new MetadataColumnInfo(optionalInteger(field, "id"), text(field, "name"),
+                    text(field, "type"), optionalBoolean(field, "required")));
         }
         return List.copyOf(columns);
     }
@@ -95,6 +101,22 @@ final class CatalogMetadataParser {
             throw invalid("Expected metadata integer: " + field);
         }
         return value.intValue();
+    }
+
+    /** An explicitly null value means the connector does not publish it; an absent field is invalid. */
+    private static Integer optionalInteger(JsonNode node, String field) {
+        JsonNode value = object(node).get(field);
+        if (value == null) throw invalid("Expected metadata field: " + field);
+        return value.isNull() ? null : integer(node, field);
+    }
+
+    /** An explicitly null value means the connector does not publish it; an absent field is invalid. */
+    private static Boolean optionalBoolean(JsonNode node, String field) {
+        JsonNode value = object(node).get(field);
+        if (value == null) throw invalid("Expected metadata field: " + field);
+        if (value.isNull()) return null;
+        if (!value.isBoolean()) throw invalid("Expected metadata boolean: " + field);
+        return value.booleanValue();
     }
 
     private static void require(boolean valid, String message) {

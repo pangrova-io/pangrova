@@ -319,7 +319,8 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         if (table.table().indexOf('$') >= 0) return ConnectorMetadata.super.describeNamedTable(session, table);
         var head = acceptedReads.lookup(session, table, OptionalLong.empty());
         if (head.isPresent()) return Optional.of(acceptedReads.withTable(head.get(), sdk ->
-                IcebergCatalogTables.declaration(table, sdk.schema(), sdk.properties())));
+                IcebergCatalogTables.declaration(table, sdk.schema(), sdk.properties(),
+                        Optional.of(IcebergReadBinder.liveIdentity(sdk.operations().current())))));
         return catalogTables.describeNamedTable(table);
     }
 

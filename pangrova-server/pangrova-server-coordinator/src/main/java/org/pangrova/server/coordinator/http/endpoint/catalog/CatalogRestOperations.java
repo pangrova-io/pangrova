@@ -2,6 +2,26 @@ package org.pangrova.server.coordinator.http.endpoint.catalog;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
+import jakarta.ws.rs.WebApplicationException;
+
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metadata.api.exception.CatalogNotFoundException;
+import org.pangrova.metadata.api.exception.MetadataException;
+import org.pangrova.metadata.api.exception.TableNotFoundException;
+import org.pangrova.metadata.api.object.ColumnMetadata;
+import org.pangrova.metadata.api.object.ColumnType;
+import org.pangrova.metadata.api.object.QualifiedTableRef;
+import org.pangrova.metadata.api.object.TableMetadata;
+import org.pangrova.metadata.api.resolution.MetadataService;
+import org.pangrova.metadata.api.resolution.ResolvedTable;
+import org.pangrova.metadata.api.session.MetadataSessionContext;
+import org.pangrova.security.api.authorization.AccessControl;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.CreateNamespaceResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.FieldPayload;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.GetNamespaceResponse;
@@ -12,210 +32,283 @@ import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.TableIdentifier;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.TableMetadataPayload;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.UpdatePropertiesResponse;
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.metadata.api.exception.CatalogNotFoundException;
-import org.pangrova.metadata.api.exception.MetadataException;
-import org.pangrova.metadata.api.exception.TableNotFoundException;
-import org.pangrova.metadata.api.object.ColumnMetadata;
-import org.pangrova.metadata.api.object.ColumnType;
-import org.pangrova.metadata.api.object.QualifiedTableRef;
-import org.pangrova.metadata.api.object.TableMetadata;
-import org.pangrova.metadata.api.resolution.MetadataService;
-import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * Maps REST catalog API operations to Pangrova's internal {@link MetadataService}.
  *
- * <p>The REST catalog specification uses a two-level namespace model (catalog + schema),
- * while Pangrova uses a three-part qualified reference (catalog.schema.table). This class
- * bridges the two models by treating the first namespace level as the catalog name and
- * the second level (if present) as the schema name.</p>
+ * <p>The REST catalog specification uses a multi-level namespace model while Pangrova uses a
+ * three-part qualified reference (catalog.schema.table). A single-level namespace identifies a
+ * catalog; a two-level namespace identifies one schema inside a catalog. Table operations always
+ * resolve the namespace to exactly one (catalog, schema) pair, so listing, loading, creating and
+ * dropping cannot disagree about which schema they address.</p>
  *
- * <p>For single-level namespaces, the namespace maps to a catalog. For two-level
- * namespaces, the first level is the catalog and the second is the schema.</p>
+ * <p>Every operation runs under the authenticated caller and its resolved tenant, and every
+ * mutation and lookup passes the existing access-control decisions before touching metadata.
+ * Nothing here invents a table identity, location or metadata file: values that the connector
+ * owner does not publish are reported as absent.</p>
  */
 public final class CatalogRestOperations {
 
     private static final Logger LOG = LoggerFactory.getLogger(CatalogRestOperations.class);
-    private static final String DEFAULT_SCHEMA = "default";
+
+    /** Separator used by the REST catalog specification for multi-level namespace path segments. */
+    public static final String NAMESPACE_SEPARATOR = "\u001F";
+
+    /** Schema used when a single-level namespace addresses tables of a catalog. */
+    public static final String DEFAULT_SCHEMA = "default";
+
+    private static final int HTTP_STATUS_NOT_IMPLEMENTED = 501;
+    private static final int HTTP_STATUS_CONFLICT = 409;
 
     private final MetadataService metadataService;
+    private final AccessControl accessControl;
 
-    public CatalogRestOperations(MetadataService metadataService) {
+    public CatalogRestOperations(MetadataService metadataService, AccessControl accessControl) {
         this.metadataService = checkNotNull(metadataService, "metadataService must not be null");
+        this.accessControl = checkNotNull(accessControl, "accessControl must not be null");
+    }
+
+    /** The authenticated caller and the tenant its catalog visibility is resolved against. */
+    public record Actor(UserIdentity user, String tenantId) {
+        public Actor {
+            checkNotNull(user, "user must not be null");
+            checkNotNull(tenantId, "tenantId must not be null");
+        }
+    }
+
+    /** A namespace resolved to the catalog and schema it addresses. */
+    public record NamespaceRef(String catalog, String schema, List<String> levels) {
+        public NamespaceRef {
+            levels = List.copyOf(levels);
+        }
+
+        /** True when the namespace names a catalog rather than one schema inside it. */
+        public boolean catalogLevel() {
+            return levels.size() == 1;
+        }
+    }
+
+    /** Splits a namespace path segment into its levels and validates each one. */
+    public static List<String> namespaceLevels(String namespace) {
+        if (namespace == null || namespace.isBlank()) {
+            throw new IllegalArgumentException("namespace must not be null or blank");
+        }
+        List<String> levels = List.of(namespace.split(NAMESPACE_SEPARATOR, -1));
+        if (levels.isEmpty() || levels.size() > 2) {
+            throw new IllegalArgumentException(
+                    "namespace must have one or two levels: " + namespace.replace(NAMESPACE_SEPARATOR, "|"));
+        }
+        for (String level : levels) {
+            CatalogRestResource.validateIdentifier(level, "namespace level");
+        }
+        return levels;
+    }
+
+    /** Resolves a namespace to the single (catalog, schema) pair every table operation uses. */
+    public static NamespaceRef namespace(String namespace) {
+        List<String> levels = namespaceLevels(namespace);
+        return levels.size() == 1
+                ? new NamespaceRef(levels.get(0), DEFAULT_SCHEMA, levels)
+                : new NamespaceRef(levels.get(0), levels.get(1), levels);
     }
 
     // ─── Namespace Operations ────────────────────────────────────────────────────
 
     /**
-     * Lists namespaces. In Pangrova, catalogs are top-level namespaces and schemas
-     * are second-level namespaces within a catalog.
+     * Lists namespaces. Root listing returns the catalogs this caller may access; a catalog parent
+     * returns its schemas. A schema parent has no deeper level and therefore lists nothing.
      */
-    public List<List<String>> listNamespaces(String parent) {
-        MetadataSessionContext session = createSession();
+    public List<List<String>> listNamespaces(Actor actor, String parent) {
         if (parent == null || parent.isEmpty()) {
-            List<String> catalogs = metadataService.listCatalogs(session);
-            return catalogs.stream()
+            return metadataService.listDurableCatalogs(session(actor, null, null)).stream()
+                    .filter(catalog -> canAccessCatalog(actor, catalog))
                     .map(List::of)
                     .toList();
         }
-        List<String> schemas = metadataService.listSchemas(session, parent);
-        return schemas.stream()
-                .map(s -> List.of(parent, s))
+        List<String> levels = namespaceLevels(parent);
+        if (levels.size() == 2) {
+            return List.of();
+        }
+        String catalog = levels.get(0);
+        accessControl.checkCanShowSchemas(actor.user(), catalog);
+        return metadataService.listSchemas(session(actor, catalog, null), catalog).stream()
+                .map(schema -> List.of(catalog, schema))
                 .toList();
     }
 
     /**
-     * Creates a namespace. Single-level creates a catalog; two-level is acknowledged
-     * (schemas are implicitly created with tables in Pangrova).
+     * Creates a namespace. A single-level namespace registers a catalog and therefore requires an
+     * explicit provider property; a two-level namespace creates a schema in an existing catalog.
      */
     public CreateNamespaceResponse createNamespace(
-            List<String> namespace, Map<String, String> properties) {
-        LOG.info("event=create_namespace namespace={}", namespace);
-        return new CreateNamespaceResponse(namespace, properties);
-    }
-
-    /**
-     * Gets namespace metadata. Returns null if the namespace does not exist.
-     */
-    public GetNamespaceResponse getNamespace(String namespace) {
-        MetadataSessionContext session = createSession();
-        List<String> catalogs = metadataService.listCatalogs(session);
-        if (!catalogs.contains(namespace)) {
-            return null;
+            Actor actor, List<String> namespace, Map<String, String> properties) {
+        if (namespace == null || namespace.isEmpty() || namespace.size() > 2) {
+            throw new IllegalArgumentException("namespace must have one or two levels");
         }
-        return new GetNamespaceResponse(List.of(namespace), Map.of());
+        namespace.forEach(level -> CatalogRestResource.validateIdentifier(level, "namespace level"));
+        Map<String, String> declared = properties == null ? Map.of() : Map.copyOf(properties);
+        if (namespace.size() == 1) {
+            String catalog = namespace.get(0);
+            accessControl.checkCanCreateCatalog(actor.user(), catalog);
+            String provider = declared.get("connector");
+            if (provider == null || provider.isBlank()) {
+                throw new IllegalArgumentException(
+                        "Creating a catalog namespace requires an explicit 'connector' provider property");
+            }
+            metadataService.createCatalog(session(actor, catalog, null), new CatalogDescriptor(
+                    catalog, CatalogType.CONNECTOR, provider, CatalogState.ACTIVE, declared, "", java.util.Set.of()));
+            if (metadataService.getCatalogDescriptor(catalog).isEmpty()) {
+                throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
+                        "Catalog registration could not be confirmed: " + catalog);
+            }
+            LOG.info("event=rest_catalog_created catalog={} provider={}", catalog, provider);
+            return new CreateNamespaceResponse(namespace, declared);
+        }
+        String catalog = namespace.get(0);
+        String schema = namespace.get(1);
+        requireCatalogAccess(actor, catalog);
+        accessControl.checkCanCreateSchema(actor.user(), catalog, schema);
+        if (listSchemas(actor, catalog).contains(schema)) {
+            throw new WebApplicationException("Namespace already exists: " + catalog + "." + schema,
+                    HTTP_STATUS_CONFLICT);
+        }
+        metadataService.createSchema(session(actor, catalog, schema), catalog, schema);
+        LOG.info("event=rest_schema_created catalog={} schema={}", catalog, schema);
+        return new CreateNamespaceResponse(namespace, declared);
+    }
+
+    /** Gets namespace metadata. Returns null when the namespace does not exist. */
+    public GetNamespaceResponse getNamespace(Actor actor, String namespace) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        if (ref.catalogLevel()) {
+            return metadataService.getCatalogDescriptor(ref.catalog())
+                    .map(descriptor -> new GetNamespaceResponse(ref.levels(), descriptor.properties()))
+                    .orElse(null);
+        }
+        accessControl.checkCanAccessSchema(actor.user(), ref.catalog(), ref.schema());
+        return listSchemas(actor, ref.catalog()).contains(ref.schema())
+                ? new GetNamespaceResponse(ref.levels(), Map.of())
+                : null;
+    }
+
+    /** Checks if a namespace exists. */
+    public boolean namespaceExists(Actor actor, String namespace) {
+        return getNamespace(actor, namespace) != null;
     }
 
     /**
-     * Checks if a namespace exists.
+     * Drops a namespace. A single-level namespace drops the catalog; a schema namespace cannot be
+     * dropped because no connector SPI owns schema removal.
      */
-    public boolean namespaceExists(String namespace) {
-        MetadataSessionContext session = createSession();
-        List<String> catalogs = metadataService.listCatalogs(session);
-        return catalogs.contains(namespace);
-    }
-
-    /**
-     * Drops a namespace. Returns false if the namespace does not exist.
-     */
-    public boolean dropNamespace(String namespace) {
-        MetadataSessionContext session = createSession();
-        List<String> catalogs = metadataService.listCatalogs(session);
-        if (!catalogs.contains(namespace)) {
+    public boolean dropNamespace(Actor actor, String namespace) {
+        NamespaceRef ref = namespace(namespace);
+        if (!ref.catalogLevel()) {
+            accessControl.checkCanAlterCatalog(actor.user(), ref.catalog());
+            throw unsupported("Dropping a schema namespace is not supported; drop its tables first");
+        }
+        requireCatalogAccess(actor, ref.catalog());
+        accessControl.checkCanDropCatalog(actor.user(), ref.catalog());
+        try {
+            metadataService.dropCatalog(session(actor, ref.catalog(), null), ref.catalog(), true);
+            LOG.info("event=rest_catalog_dropped catalog={}", ref.catalog());
+            return true;
+        } catch (CatalogNotFoundException absent) {
             return false;
         }
-        metadataService.dropCatalog(session, namespace, true);
-        LOG.info("event=drop_namespace namespace={}", namespace);
-        return true;
     }
 
-    /**
-     * Updates namespace properties. Returns null if the namespace does not exist.
-     */
+    /** Updates namespace properties. Returns null if the namespace does not exist. */
     public UpdatePropertiesResponse updateNamespaceProperties(
-            String namespace, List<String> removals, Map<String, String> updates) {
-        MetadataSessionContext session = createSession();
-        List<String> catalogs = metadataService.listCatalogs(session);
-        if (!catalogs.contains(namespace)) {
+            Actor actor, String namespace, List<String> removals, Map<String, String> updates) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        if (!ref.catalogLevel()) {
+            throw unsupported("Schema namespace properties are not supported by the connector metadata SPI");
+        }
+        accessControl.checkCanAlterCatalog(actor.user(), ref.catalog());
+        if (metadataService.getCatalogDescriptor(ref.catalog()).isEmpty()) {
             return null;
         }
-        List<String> updated = updates != null ? List.copyOf(updates.keySet()) : List.of();
-        List<String> removed = removals != null ? List.copyOf(removals) : List.of();
-        return new UpdatePropertiesResponse(updated, removed, List.of());
+        var mutation = metadataService.alterCatalogProperties(session(actor, ref.catalog(), null), ref.catalog(),
+                updates == null ? Map.of() : updates, removals == null ? List.of() : removals);
+        LOG.info("event=rest_catalog_properties_updated catalog={} updated={} removed={} missing={}",
+                ref.catalog(), mutation.updated().size(), mutation.removed().size(), mutation.missing().size());
+        return new UpdatePropertiesResponse(mutation.updated(), mutation.removed(), mutation.missing());
     }
 
     // ─── Table Operations ────────────────────────────────────────────────────────
 
-    /**
-     * Lists tables in a namespace. The namespace is treated as a catalog name,
-     * and all schemas within that catalog are searched. Returns null if namespace
-     * does not exist.
-     */
-    public List<TableIdentifier> listTables(String namespace) {
-        MetadataSessionContext session = createSession();
-        List<String> catalogs = metadataService.listCatalogs(session);
-        if (!catalogs.contains(namespace)) {
+    /** Lists the tables of exactly the schema this namespace addresses. */
+    public List<TableIdentifier> listTables(Actor actor, String namespace) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        accessControl.checkCanShowTables(actor.user(), ref.catalog(), ref.schema());
+        if (!catalogExists(ref.catalog())) {
             return null;
         }
-        List<String> schemas = metadataService.listSchemas(session, namespace);
-        return schemas.stream()
-                .flatMap(schema -> listTablesInSchema(namespace, schema).stream())
+        return metadataService.listTables(session(actor, ref.catalog(), ref.schema()), ref.catalog(), ref.schema())
+                .stream()
+                .map(table -> new TableIdentifier(ref.levels(), table.table()))
                 .toList();
     }
 
-    /**
-     * Creates a table in the given namespace. Returns null if namespace does not exist.
-     */
-    public LoadTableResponse createTable(String namespace, CreateTableRequest request) {
-        MetadataSessionContext session = createSession();
-        List<String> catalogs = metadataService.listCatalogs(session);
-        if (!catalogs.contains(namespace)) {
+    /** Creates a table in the namespace's schema and returns its real connector projection. */
+    public LoadTableResponse createTable(Actor actor, String namespace, CreateTableRequest request) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        accessControl.checkCanCreateTable(actor.user(), ref.catalog(), ref.schema(), request.name());
+        if (!catalogExists(ref.catalog())) {
             return null;
         }
-        List<ColumnMetadata> columns = convertFields(request.schema());
         TableMetadata tableMetadata = new TableMetadata(
-                namespace, DEFAULT_SCHEMA, request.name(),
-                columns, Map.of(), List.of(), request.properties(), null, null);
-        QualifiedTableRef tableRef = new QualifiedTableRef(namespace, DEFAULT_SCHEMA, request.name());
-        metadataService.createTable(session, tableRef, tableMetadata);
-        LOG.info("event=create_table namespace={} table={}", namespace, request.name());
-        return buildLoadTableResponse(tableMetadata);
+                ref.catalog(), ref.schema(), request.name(),
+                convertFields(request.schema()), Map.of(), List.of(), request.properties(), null, null);
+        metadataService.createTable(session(actor, ref.catalog(), ref.schema()),
+                new QualifiedTableRef(ref.catalog(), ref.schema(), request.name()), tableMetadata);
+        LOG.info("event=rest_table_created catalog={} schema={} table={}",
+                ref.catalog(), ref.schema(), request.name());
+        return loadTable(actor, namespace, request.name());
     }
 
-    /**
-     * Loads table metadata. Returns null if the table does not exist.
-     */
-    public LoadTableResponse loadTable(String namespace, String table) {
-        MetadataSessionContext session = createSession();
-        QualifiedTableRef tableRef = resolveTableRef(namespace, table);
-        try {
-            metadataService.resolveTable(session, tableRef);
-            TableMetadata metadata = new TableMetadata(
-                    namespace, tableRef.schema(), table,
-                    List.of(), Map.of(), List.of(), Map.of(), null, null);
-            return buildLoadTableResponse(metadata);
-        } catch (RuntimeException e) {
-            LOG.debug("event=load_table_not_found namespace={} table={} error={}",
-                    namespace, table, e.getMessage());
-            return null;
-        }
+    /** Loads the real connector projection of a table. Returns null when it does not exist. */
+    public LoadTableResponse loadTable(Actor actor, String namespace, String table) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        accessControl.checkCanShowColumns(actor.user(), ref.catalog(), ref.schema(), table);
+        ResolvedTable resolved = resolve(actor, ref, table);
+        return resolved == null ? null : projection(resolved);
     }
 
-    /**
-     * Checks if a table exists.
-     */
-    public boolean tableExists(String namespace, String table) {
-        MetadataSessionContext session = createSession();
-        QualifiedTableRef tableRef = resolveTableRef(namespace, table);
+    /** Checks if a table exists. */
+    public boolean tableExists(Actor actor, String namespace, String table) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        accessControl.checkCanShowColumns(actor.user(), ref.catalog(), ref.schema(), table);
+        return resolve(actor, ref, table) != null;
+    }
+
+    /** Drops a table. Returns false if the table does not exist. */
+    public boolean dropTable(Actor actor, String namespace, String table) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        accessControl.checkCanDropTable(actor.user(), ref.catalog(), ref.schema(), table);
         try {
-            metadataService.resolveTable(session, tableRef);
+            metadataService.dropTable(session(actor, ref.catalog(), ref.schema()),
+                    new QualifiedTableRef(ref.catalog(), ref.schema(), table));
+            LOG.info("event=rest_table_dropped catalog={} schema={} table={}",
+                    ref.catalog(), ref.schema(), table);
             return true;
-        } catch (RuntimeException e) {
-            return false;
-        }
-    }
-
-    /**
-     * Drops a table. Returns false if the table does not exist.
-     */
-    public boolean dropTable(String namespace, String table) {
-        MetadataSessionContext session = createSession();
-        QualifiedTableRef tableRef = resolveTableRef(namespace, table);
-        try {
-            metadataService.dropTable(session, tableRef);
-            LOG.info("event=drop_table namespace={} table={}", namespace, table);
-            return true;
-        } catch (org.pangrova.security.api.exception.AccessDeniedException denied) {
+        } catch (AccessDeniedException denied) {
             throw denied;
         } catch (TableNotFoundException | CatalogNotFoundException absent) {
-            LOG.debug("event=drop_table_not_found namespace={} table={}", namespace, table);
+            LOG.debug("event=rest_table_drop_absent catalog={} schema={} table={}",
+                    ref.catalog(), ref.schema(), table);
             return false;
         } catch (RuntimeException failure) {
             // Do not turn connector, control-store, or other uncertain outcomes
@@ -225,43 +318,58 @@ public final class CatalogRestOperations {
         }
     }
 
-    // ─── View Operations ─────────────────────────────────────────────────────────
-
-    /**
-     * Lists views in a namespace. Returns null if namespace does not exist.
-     * Pangrova does not currently manage views through the REST catalog API;
-     * an empty list is the correct response per the specification.
-     */
-    public List<TableIdentifier> listViews(String namespace) {
-        MetadataSessionContext session = createSession();
-        List<String> catalogs = metadataService.listCatalogs(session);
-        if (!catalogs.contains(namespace)) {
-            return null;
-        }
-        return List.of();
+    /** Lists views in a namespace. Pangrova does not manage views through this API. */
+    public List<TableIdentifier> listViews(Actor actor, String namespace) {
+        NamespaceRef ref = namespace(namespace);
+        requireCatalogAccess(actor, ref.catalog());
+        return catalogExists(ref.catalog()) ? List.of() : null;
     }
 
     // ─── Internal Helpers ────────────────────────────────────────────────────────
 
-    private static MetadataSessionContext createSession() {
-        return new MetadataSessionContext(
-                "rest-catalog-service", null, null, "UTC", "en",
-                Map.of(), null, null, null);
-    }
-
-    private static QualifiedTableRef resolveTableRef(String namespace, String table) {
-        return new QualifiedTableRef(namespace, DEFAULT_SCHEMA, table);
-    }
-
-    private List<TableIdentifier> listTablesInSchema(String catalog, String schema) {
-        MetadataSessionContext session = createSession();
-        QualifiedTableRef searchRef = new QualifiedTableRef(catalog, schema, "%");
+    private ResolvedTable resolve(Actor actor, NamespaceRef ref, String table) {
         try {
-            metadataService.resolveTable(session, searchRef);
-            return List.of(new TableIdentifier(List.of(catalog, schema), searchRef.table()));
-        } catch (RuntimeException e) {
-            return List.of();
+            return metadataService.resolveTable(session(actor, ref.catalog(), ref.schema()),
+                    new QualifiedTableRef(ref.catalog(), ref.schema(), table));
+        } catch (AccessDeniedException
+                | org.pangrova.metadata.api.exception.CatalogAccessDeniedException denied) {
+            throw denied;
+        } catch (TableNotFoundException | CatalogNotFoundException absent) {
+            return null;
+        } catch (RuntimeException failure) {
+            throw new MetadataException(PangrovaErrorCode.METADATA_METASTORE_ERROR,
+                    "Table lookup could not be confirmed", failure);
         }
+    }
+
+    private List<String> listSchemas(Actor actor, String catalog) {
+        return metadataService.listSchemas(session(actor, catalog, null), catalog);
+    }
+
+    private boolean catalogExists(String catalog) {
+        return metadataService.getCatalogDescriptor(catalog).isPresent();
+    }
+
+    private void requireCatalogAccess(Actor actor, String catalog) {
+        accessControl.checkCanAccessCatalog(actor.user(), catalog);
+    }
+
+    private boolean canAccessCatalog(Actor actor, String catalog) {
+        try {
+            accessControl.checkCanAccessCatalog(actor.user(), catalog);
+            return true;
+        } catch (AccessDeniedException denied) {
+            return false;
+        }
+    }
+
+    private static MetadataSessionContext session(Actor actor, String catalog, String schema) {
+        return new MetadataSessionContext(actor.user().principal(), catalog, schema, "UTC", "en",
+                Map.of(), actor.tenantId(), null, null);
+    }
+
+    private static WebApplicationException unsupported(String message) {
+        return new WebApplicationException(message, HTTP_STATUS_NOT_IMPLEMENTED);
     }
 
     private static List<ColumnMetadata> convertFields(CreateTableRequest.SchemaDefinition schema) {
@@ -278,30 +386,43 @@ public final class CatalogRestOperations {
                 .toList();
     }
 
-    private static LoadTableResponse buildLoadTableResponse(TableMetadata metadata) {
-        List<FieldPayload> fields = metadata.columns().stream()
-                .map(col -> new FieldPayload(
-                        metadata.columns().indexOf(col) + 1,
-                        col.name(),
-                        col.type().baseType(),
-                        !col.nullable()))
+    /**
+     * Projects the connector's own declaration. Field identifiers, format version, table identity
+     * and location are emitted only when the connector publishes them; a missing value stays null
+     * instead of being replaced by an invented one.
+     */
+    private static LoadTableResponse projection(ResolvedTable resolved) {
+        var declared = resolved.tableMetadata();
+        List<FieldPayload> fields = declared.typedColumns().stream()
+                .map(column -> new FieldPayload(
+                        column.fieldId().isPresent() ? column.fieldId().getAsInt() : null,
+                        column.name(),
+                        column.type().name(),
+                        null))
                 .toList();
-        SchemaPayload schemaPayload = new SchemaPayload(0, fields);
-        List<PartitionFieldPayload> partFields = metadata.partitionSpec().entrySet().stream()
-                .map(e -> new PartitionFieldPayload(e.getKey(), e.getValue(), 0, 0))
+        Map<String, String> properties = declared.properties();
+        var identity = declared.identity();
+        var handle = resolved.tableHandle();
+        Integer schemaId = handle.declaredSchemaId().isPresent() ? handle.declaredSchemaId().getAsInt() : null;
+        Integer specId = handle.declaredPartitionSpecId().isPresent()
+                ? handle.declaredPartitionSpecId().getAsInt() : null;
+        List<PartitionFieldPayload> specFields = handle.declaredPartitionFields().stream()
+                .map(field -> new PartitionFieldPayload(
+                        field.name(), field.transform(), field.sourceId(), field.fieldId()))
                 .toList();
-        PartitionSpecPayload partSpec = new PartitionSpecPayload(0, partFields);
-        String location = metadata.properties().getOrDefault("location",
-                "s3://warehouse/" + metadata.catalog() + "/" + metadata.schema() + "/" + metadata.table());
+        SchemaPayload schema = new SchemaPayload(schemaId, fields);
+        List<PartitionSpecPayload> partitionSpecs = specId == null && specFields.isEmpty()
+                ? List.of() : List.of(new PartitionSpecPayload(specId, specFields));
+        var handleVersion = handle.declaredFormatVersion();
         TableMetadataPayload payload = new TableMetadataPayload(
-                2,
-                UUID.randomUUID().toString(),
-                location,
-                List.of(schemaPayload),
-                0,
-                List.of(partSpec),
-                0,
-                metadata.properties());
-        return new LoadTableResponse(location + "/metadata/v1.metadata.json", payload);
+                handleVersion.isPresent() ? handleVersion.getAsInt() : null,
+                identity.filter(TableIdentity::hasFormatUuid).map(TableIdentity::formatTableUuid).orElse(null),
+                identity.map(TableIdentity::location).filter(location -> !location.isBlank()).orElse(null),
+                List.of(schema),
+                schemaId,
+                partitionSpecs,
+                specId,
+                properties);
+        return new LoadTableResponse(handle.declaredMetadataLocation().orElse(null), payload);
     }
 }

@@ -731,6 +731,12 @@ final class QueryBootstrap {
         return sqlSessions == null ? null : new SqlSessionResource(sqlSessions, moduleBootstrap.getTenantResolver());
     }
 
+    AccessControl accessControl() { return accessControl; }
+
+    org.pangrova.security.tenant.TenantResolver tenantResolver() {
+        return moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver();
+    }
+
     org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
         return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(

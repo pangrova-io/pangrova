@@ -1,258 +1,814 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog;
 
-
-
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.connector.api.exception.ConnectorException;
-import org.pangrova.metadata.api.exception.CatalogNotFoundException;
-import org.pangrova.metadata.api.exception.MetadataException;
-import org.pangrova.metadata.api.exception.TableNotFoundException;
-import org.pangrova.security.api.exception.AccessDeniedException;
-import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
-import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
-import org.pangrova.coordinator.query.task.TaskStatusReceiver;
-import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
-import org.pangrova.coordinator.task.CoordinatorTaskTracker;
-import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.metadata.api.object.QualifiedTableRef;
-import org.pangrova.metadata.api.object.TableMetadata;
-import org.pangrova.metadata.api.schema.SchemaChange;
-import org.pangrova.metadata.api.resolution.MetadataService;
-import org.pangrova.metadata.api.session.MetadataSessionContext;
-import org.pangrova.metadata.api.resolution.ResolvedTable;
-import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
+import org.pangrova.connector.api.metadata.table.DeclaredPartitionField;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.coordinator.query.task.TaskStatusReceiver;
+import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.testinfra.SignedOidcIssuer;
+import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metadata.api.exception.CatalogAccessDeniedException;
+import org.pangrova.metadata.api.exception.CatalogNotFoundException;
+import org.pangrova.metadata.api.exception.MetadataException;
+import org.pangrova.metadata.api.exception.TableNotFoundException;
+import org.pangrova.metadata.api.object.QualifiedTableRef;
+import org.pangrova.metadata.api.object.TableMetadata;
+import org.pangrova.metadata.api.resolution.CatalogPropertyMutation;
+import org.pangrova.metadata.api.resolution.MetadataService;
+import org.pangrova.metadata.api.resolution.ResolvedTable;
+import org.pangrova.metadata.api.schema.SchemaChange;
+import org.pangrova.metadata.api.session.MetadataSessionContext;
+import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
+import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
+import org.pangrova.persistence.security.memory.tenant.InMemoryTenantStore;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.enums.TenantRole;
+import org.pangrova.security.api.enums.TenantStatus;
+import org.pangrova.security.api.exception.AccessDeniedException;
+import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.security.api.policy.Role;
+import org.pangrova.security.api.policy.UserRoleAssignment;
+import org.pangrova.security.api.tenant.ResourceQuota;
+import org.pangrova.security.api.tenant.Tenant;
+import org.pangrova.security.auth.oauth2.OAuth2Authenticator;
+import org.pangrova.security.authentication.AuthenticationManager;
+import org.pangrova.security.mask.ColumnMaskingProcessor;
+import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
+import org.pangrova.security.tenant.TenantResolver;
+import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
+import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
+import org.pangrova.table.api.enums.OwnershipMode;
+import org.pangrova.testing.testkit.security.mask.EmptyColumnMaskStore;
+import org.pangrova.testing.testkit.security.policy.InMemoryRoleStore;
+import org.pangrova.testing.testkit.security.policy.StaticGrantStore;
+import org.pangrova.testing.testkit.security.rowfilter.EmptyRowPolicyStore;
+import org.pangrova.types.enums.PangrovaType;
 
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Integration test for the Catalog REST API endpoints.
- *
- * <p>Starts a minimal {@link CoordinatorHttpServer} with a stub
- * {@link MetadataService} and validates the HTTP contract for
- * namespace and table operations.</p>
+ * REST catalog contract over a real Coordinator HTTP server with real OAuth2 authentication,
+ * real tenant resolution and real RBAC decisions.
  */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class CatalogRestResourceTest {
 
+    private static final String AUDIENCE = "rest-catalog-tests";
+    private static final String TENANT_ID = "rest-catalog-tenant";
+    private static final String ROLE = "rest_catalog_admin";
+    private static final String ALICE = "alice";
+    private static final String BOB = "bob";
+    private static final String CAROL = "carol";
+    private static final String RATE_LIMIT_PROPERTY = "pangrova.http.max-requests-per-minute";
+    private static final String UNIT_SEPARATOR = "%1F";
+
+    private static final String ORDERS_UUID = "6f1b0f2a-0c1e-4f2b-9f7a-2b1c3d4e5f60";
+    private static final String ORDERS_LOCATION = "s3://bucket/warehouse/test_catalog/default/orders";
+    private static final String ORDERS_METADATA =
+            "s3://bucket/warehouse/test_catalog/default/orders/metadata/00001-a.metadata.json";
+    private static final int ORDERS_SCHEMA_ID = 3;
+    private static final int ORDERS_SPEC_ID = 1;
+
+    private final ObjectMapper mapper = JsonMapperFactory.create();
+    private final RecordingMetadataService metadata = new RecordingMetadataService();
+
+    private SignedOidcIssuer issuer;
+    private OAuth2Authenticator authenticator;
+    private AuthenticationManager authenticationManager;
     private CoordinatorHttpServer httpServer;
     private HttpClient httpClient;
     private String baseUrl;
-    private final ObjectMapper mapper = JsonMapperFactory.create();
+    private String aliceToken;
+    private String bobToken;
+    private String carolToken;
+    private String priorRateLimit;
 
     @BeforeAll
     void setUp() throws Exception {
-        MetadataService stubService = new StubMetadataService();
+        priorRateLimit = System.getProperty(RATE_LIMIT_PROPERTY);
+        System.setProperty(RATE_LIMIT_PROPERTY, "100000");
+        try {
+            issuer = new SignedOidcIssuer();
+            authenticator = new OAuth2Authenticator();
+            authenticator.init(Map.of("issuerUri", issuer.uri(), "audience", AUDIENCE));
+            authenticationManager = new AuthenticationManager(List.of(authenticator));
+            aliceToken = issuer.token(AUDIENCE, true, ALICE);
+            bobToken = issuer.token(AUDIENCE, true, BOB);
+            carolToken = issuer.token(AUDIENCE, true, CAROL);
 
-        var taskTracker = new CoordinatorTaskTracker();
-        var workerManager = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
-        var queryManager = org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture.create(
-                workerManager, taskTracker);
+            seedMetadata();
+            var taskTracker = new CoordinatorTaskTracker();
+            var workerManager = new WorkerManager(20_000, 60_000, new InMemoryWorkerRegistry());
+            var queryManager = org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture.create(
+                    workerManager, taskTracker);
+            var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
+                    queryManager, taskTracker, workerManager, new InMemoryWriteCommitJournal()));
 
-        var receiverContext = TaskStatusReceiverContext.withoutSpeculation(
-                queryManager, taskTracker, workerManager, new org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal());
-        var receiver = new TaskStatusReceiver(receiverContext);
-
-        var serverContext = new CoordinatorHttpServerContext(
-                receiver, null, null, null, null, null, null, null, null, stubService);
-
-        httpServer = new CoordinatorHttpServer(0, serverContext);
-        httpServer.start();
-
-        baseUrl = "http://localhost:" + httpServer.getPort();
-        httpClient = HttpClient.newHttpClient();
+            var context = new CoordinatorHttpServerContext(receiver, null, null, authenticationManager,
+                    null, null, null, null, null, metadata, null, () -> 1L, null, null, null, null, null,
+                    null, null, new TenantResolver(tenantStore()), accessControl());
+            httpServer = new CoordinatorHttpServer(0, context);
+            httpServer.start();
+            baseUrl = "http://127.0.0.1:" + httpServer.getPort();
+            httpClient = HttpClient.newHttpClient();
+        } catch (Exception | Error failure) {
+            try {
+                tearDown();
+            } catch (Exception cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
     }
 
     @AfterAll
     void tearDown() throws Exception {
-        if (httpServer != null) {
-            httpServer.stop();
+        Exception failure = null;
+        for (AutoCloseable owner : new AutoCloseable[]{httpServer == null ? null : httpServer::stop,
+                authenticationManager == null ? authenticator : authenticationManager, issuer}) {
+            if (owner == null) {
+                continue;
+            }
+            try {
+                owner.close();
+            } catch (Exception cleanup) {
+                if (failure == null) {
+                    failure = cleanup;
+                } else {
+                    failure.addSuppressed(cleanup);
+                }
+            }
+        }
+        if (priorRateLimit == null) {
+            System.clearProperty(RATE_LIMIT_PROPERTY);
+        } else {
+            System.setProperty(RATE_LIMIT_PROPERTY, priorRateLimit);
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    // ── Identity, tenant and authorization ──────────────────────────────────────
+
+    @Test
+    void unauthenticatedRequestsAreRejected() throws Exception {
+        assertThat(get("/v1/namespaces", null).statusCode()).isEqualTo(401);
+        assertThat(get("/v1/namespaces/test_catalog/tables", null).statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void authenticatedIdentityWithoutActiveTenantIsRejected() throws Exception {
+        var response = get("/v1/namespaces/test_catalog", bobToken);
+        assertThat(response.statusCode()).isEqualTo(403);
+        assertThat(metadata.observations()).noneMatch(observation -> observation.principal().equals(BOB));
+    }
+
+    @Test
+    void tenantMemberWithoutGrantsIsDenied() throws Exception {
+        assertThat(get("/v1/namespaces/test_catalog", carolToken).statusCode()).isEqualTo(403);
+        assertThat(get("/v1/namespaces/test_catalog/tables", carolToken).statusCode()).isEqualTo(403);
+        assertThat(post("/v1/namespaces", """
+                {"namespace":["carol_catalog"],"properties":{"connector":"iceberg"}}""", carolToken).statusCode())
+                .isEqualTo(403);
+    }
+
+    @Test
+    void everyOperationRunsUnderTheAuthenticatedTenant() throws Exception {
+        int mark = metadata.observations().size();
+        assertThat(get("/v1/namespaces", aliceToken).statusCode()).isEqualTo(200);
+        assertThat(get("/v1/namespaces/test_catalog", aliceToken).statusCode()).isEqualTo(200);
+        assertThat(get("/v1/namespaces/test_catalog/tables", aliceToken).statusCode()).isEqualTo(200);
+        assertThat(get("/v1/namespaces/test_catalog/tables/orders", aliceToken).statusCode()).isEqualTo(200);
+        assertThat(metadata.observationsSince(mark)).isNotEmpty()
+                .allSatisfy(observation -> {
+                    assertThat(observation.tenantId()).isEqualTo(TENANT_ID);
+                    assertThat(observation.principal()).isEqualTo(ALICE);
+                });
+    }
+
+    // ── Namespace contract ──────────────────────────────────────────────────────
+
+    @Test
+    void configRemainsAvailableToAuthenticatedCallers() throws Exception {
+        assertThat(get("/v1/config", aliceToken).statusCode()).isEqualTo(200);
+    }
+
+    @Test
+    void rootListingReturnsCatalogsAndParentListingReturnsSchemas() throws Exception {
+        var root = mapper.readTree(get("/v1/namespaces", aliceToken).body());
+        assertThat(names(root.get("namespaces"))).contains(List.of("test_catalog"));
+
+        var schemas = mapper.readTree(get("/v1/namespaces?parent=test_catalog", aliceToken).body());
+        assertThat(names(schemas.get("namespaces")))
+                .contains(List.of("test_catalog", "default"), List.of("test_catalog", "analytics"));
+
+        var below = mapper.readTree(
+                get("/v1/namespaces?parent=test_catalog" + UNIT_SEPARATOR + "default", aliceToken).body());
+        assertThat(names(below.get("namespaces"))).isEmpty();
+    }
+
+    @Test
+    void catalogNamespaceCreationRequiresAnExplicitProvider() throws Exception {
+        var missing = post("/v1/namespaces", """
+                {"namespace":["providerless_catalog"],"properties":{}}""", aliceToken);
+        assertThat(missing.statusCode()).isEqualTo(400);
+        assertThat(metadata.catalogNames()).doesNotContain("providerless_catalog");
+
+        var absent = post("/v1/namespaces", """
+                {"namespace":[],"properties":{}}""", aliceToken);
+        assertThat(absent.statusCode()).isEqualTo(400);
+    }
+
+    @Test
+    void catalogNamespaceCreationIsPersistedAndReadable() throws Exception {
+        var created = post("/v1/namespaces", """
+                {"namespace":["created_catalog"],"properties":{"connector":"iceberg","warehouse":"s3://bucket/created"}}""",
+                aliceToken);
+        assertThat(created.statusCode()).isEqualTo(200);
+        assertThat(mapper.readTree(created.body()).get("namespace").get(0).asText()).isEqualTo("created_catalog");
+
+        var loaded = get("/v1/namespaces/created_catalog", aliceToken);
+        assertThat(loaded.statusCode()).isEqualTo(200);
+        var properties = mapper.readTree(loaded.body()).get("properties");
+        assertThat(properties.get("connector").asText()).isEqualTo("iceberg");
+        assertThat(properties.get("warehouse").asText()).isEqualTo("s3://bucket/created");
+
+        assertThat(head("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(204);
+        assertThat(delete("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(204);
+        assertThat(get("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(404);
+        assertThat(delete("/v1/namespaces/created_catalog", aliceToken).statusCode()).isEqualTo(404);
+    }
+
+    @Test
+    void schemaNamespaceCreationIsPersistedAndDuplicatesConflict() throws Exception {
+        var created = post("/v1/namespaces", """
+                {"namespace":["test_catalog","created_schema"],"properties":{}}""", aliceToken);
+        assertThat(created.statusCode()).isEqualTo(200);
+        assertThat(metadata.schemaNames("test_catalog")).contains("created_schema");
+
+        var duplicate = post("/v1/namespaces", """
+                {"namespace":["test_catalog","created_schema"],"properties":{}}""", aliceToken);
+        assertThat(duplicate.statusCode()).isEqualTo(409);
+
+        assertThat(get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "created_schema", aliceToken).statusCode())
+                .isEqualTo(200);
+        assertThat(head("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "created_schema", aliceToken).statusCode())
+                .isEqualTo(204);
+    }
+
+    @Test
+    void unconfirmedCatalogRegistrationIsNotReportedAsSuccess() throws Exception {
+        var created = post("/v1/namespaces", """
+                {"namespace":["unconfirmed_catalog"],"properties":{"connector":"iceberg"}}""", aliceToken);
+        assertThat(created.statusCode()).isEqualTo(500);
+        assertThat(created.body()).contains("Catalog registration could not be confirmed");
+        assertThat(metadata.catalogNames()).doesNotContain("unconfirmed_catalog");
+    }
+
+    @Test
+    void schemaNamespaceDropAndPropertiesAreExplicitlyUnsupported() throws Exception {
+        var dropped = delete("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default", aliceToken);
+        assertThat(dropped.statusCode()).isEqualTo(501);
+        assertThat(metadata.schemaNames("test_catalog")).contains("default");
+
+        var properties = post("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "default/properties", """
+                {"updates":{"owner":"analytics"},"removals":[]}""", aliceToken);
+        assertThat(properties.statusCode()).isEqualTo(501);
+    }
+
+    @Test
+    void catalogPropertyUpdatesAndRemovalsAreAppliedByTheOwner() throws Exception {
+        var updated = post("/v1/namespaces/test_catalog/properties", """
+                {"updates":{"owner":"analytics"},"removals":["warehouse","never_present"]}""", aliceToken);
+        assertThat(updated.statusCode()).isEqualTo(200);
+        var body = mapper.readTree(updated.body());
+        assertThat(texts(body.get("updated"))).containsExactly("owner");
+        assertThat(texts(body.get("removed"))).containsExactly("warehouse");
+        assertThat(texts(body.get("missing"))).containsExactly("never_present");
+
+        var properties = mapper.readTree(get("/v1/namespaces/test_catalog", aliceToken).body()).get("properties");
+        assertThat(properties.get("owner").asText()).isEqualTo("analytics");
+        assertThat(properties.hasNonNull("warehouse")).isFalse();
+    }
+
+    @Test
+    void absentNamespaceIsReportedOnlyForTypedAbsence() throws Exception {
+        assertThat(get("/v1/namespaces/no_such_catalog", aliceToken).statusCode()).isEqualTo(404);
+        assertThat(head("/v1/namespaces/no_such_catalog", aliceToken).statusCode()).isEqualTo(404);
+        assertThat(delete("/v1/namespaces/no_such_catalog", aliceToken).statusCode()).isEqualTo(404);
+        assertThat(post("/v1/namespaces/no_such_catalog/properties", """
+                {"updates":{"owner":"analytics"},"removals":[]}""", aliceToken).statusCode()).isEqualTo(404);
+    }
+
+    @Test
+    void namespaceIdentifiersAreValidatedAtTheBoundary() throws Exception {
+        assertThat(get("/v1/namespaces/bad$name", aliceToken).statusCode()).isEqualTo(400);
+        assertThat(get("/v1/namespaces/a" + UNIT_SEPARATOR + "b" + UNIT_SEPARATOR + "c", aliceToken).statusCode())
+                .isEqualTo(400);
+        assertThat(post("/v1/namespaces", """
+                {"namespace":["a","b","c"],"properties":{}}""", aliceToken).statusCode()).isEqualTo(400);
+    }
+
+    // ── Table contract ──────────────────────────────────────────────────────────
+
+    @Test
+    void tableListingAddressesExactlyOneSchema() throws Exception {
+        var defaults = mapper.readTree(get("/v1/namespaces/test_catalog/tables", aliceToken).body());
+        assertThat(tableNames(defaults)).contains("orders").doesNotContain("events", "created_events");
+
+        var analytics = mapper.readTree(
+                get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "analytics/tables", aliceToken).body());
+        assertThat(tableNames(analytics)).contains("events").doesNotContain("orders", "droppable");
+    }
+
+    @Test
+    void loadTableReturnsTheConnectorProjectionWithoutInventedIdentity() throws Exception {
+        var response = get("/v1/namespaces/test_catalog/tables/orders", aliceToken);
+        assertThat(response.statusCode()).isEqualTo(200);
+        var body = mapper.readTree(response.body());
+        // No connector capability publishes the metadata file, so the projection reports none
+        // even though the connector's own properties carry a metadata-location key.
+        assertThat(body.hasNonNull("metadataLocation")).isFalse();
+
+        var declared = body.get("metadata");
+        assertThat(declared.get("formatVersion").asInt()).isEqualTo(2);
+        assertThat(declared.get("tableUuid").asText()).isEqualTo(ORDERS_UUID);
+        assertThat(declared.get("location").asText()).isEqualTo(ORDERS_LOCATION);
+
+        var fields = declared.get("schemas").get(0).get("fields");
+        assertThat(fields).hasSize(2);
+        assertThat(fields.get(0).get("id").asInt()).isEqualTo(1);
+        assertThat(fields.get(0).get("name").asText()).isEqualTo("id");
+        assertThat(fields.get(0).get("type").asText()).isEqualTo("BIGINT");
+        assertThat(fields.get(1).get("id").asInt()).isEqualTo(2);
+        assertThat(fields.get(1).get("name").asText()).isEqualTo("name");
+
+        // The connector declares these identifiers; the projection reports them instead of regenerating them.
+        assertThat(declared.get("schemas").get(0).get("schemaId").asInt()).isEqualTo(ORDERS_SCHEMA_ID);
+        assertThat(declared.get("currentSchemaId").asInt()).isEqualTo(ORDERS_SCHEMA_ID);
+        assertThat(declared.get("defaultSpecId").asInt()).isEqualTo(ORDERS_SPEC_ID);
+
+        var specs = declared.get("partitionSpecs");
+        assertThat(specs).hasSize(1);
+        assertThat(specs.get(0).get("specId").asInt()).isEqualTo(ORDERS_SPEC_ID);
+        var partitionFields = specs.get(0).get("fields");
+        assertThat(partitionFields).hasSize(1);
+        assertThat(partitionFields.get(0).get("name").asText()).isEqualTo("name_bucket");
+        assertThat(partitionFields.get(0).get("transform").asText()).isEqualTo("bucket[4]");
+        assertThat(partitionFields.get(0).get("sourceId").asInt()).isEqualTo(2);
+        assertThat(partitionFields.get(0).get("fieldId").asInt()).isEqualTo(1000);
+    }
+
+    @Test
+    void createdTableIsStoredInTheAddressedSchemaAndReportsOnlyPublishedValues() throws Exception {
+        var created = post("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "analytics/tables", """
+                {"name":"created_events","schema":{"type":"struct","fields":[
+                  {"id":0,"name":"c1","type":"VARCHAR","required":true}]},
+                 "properties":{"owner":"analytics"}}""", aliceToken);
+        assertThat(created.statusCode()).isEqualTo(200);
+
+        var body = mapper.readTree(created.body());
+        assertThat(body.hasNonNull("metadataLocation")).isFalse();
+        var declared = body.get("metadata");
+        assertThat(declared.hasNonNull("formatVersion")).isFalse();
+        assertThat(declared.hasNonNull("tableUuid")).isFalse();
+        assertThat(declared.hasNonNull("location")).isFalse();
+        assertThat(declared.get("properties").get("owner").asText()).isEqualTo("analytics");
+
+        var field = declared.get("schemas").get(0).get("fields").get(0);
+        assertThat(field.hasNonNull("id")).isFalse();
+        assertThat(field.hasNonNull("required")).isFalse();
+        assertThat(field.get("name").asText()).isEqualTo("c1");
+        assertThat(field.get("type").asText()).isEqualTo("VARCHAR");
+
+        // The created handle publishes no schema or partition spec identity, so none is invented.
+        assertThat(declared.get("schemas").get(0).hasNonNull("schemaId")).isFalse();
+        assertThat(declared.hasNonNull("currentSchemaId")).isFalse();
+        assertThat(declared.hasNonNull("defaultSpecId")).isFalse();
+        assertThat(declared.get("partitionSpecs")).isEmpty();
+
+        var analytics = mapper.readTree(
+                get("/v1/namespaces/test_catalog" + UNIT_SEPARATOR + "analytics/tables", aliceToken).body());
+        assertThat(tableNames(analytics)).contains("events", "created_events");
+        var defaults = mapper.readTree(get("/v1/namespaces/test_catalog/tables", aliceToken).body());
+        assertThat(tableNames(defaults)).doesNotContain("created_events");
+    }
+
+    @Test
+    void tableLookupsOnlyReportTypedAbsence() throws Exception {
+        for (String method : List.of("GET", "HEAD")) {
+            assertThat(lookupTable(method, "test_catalog", "missing").statusCode()).isEqualTo(404);
+            assertThat(lookupTable(method, "missing_catalog", "present").statusCode()).isEqualTo(404);
         }
     }
 
     @Test
-    void getConfigReturnsOk() throws Exception {
-        HttpResponse<String> response = get("/v1/config");
-
-        assertThat(response.statusCode()).isEqualTo(200);
-        JsonNode body = mapper.readTree(response.body());
-        assertThat(body.has("defaults")).isTrue();
+    void tableLookupsPreserveAuthorizationFailures() throws Exception {
+        for (String method : List.of("GET", "HEAD")) {
+            assertThat(lookupTable(method, "test_catalog", "denied").statusCode()).isEqualTo(403);
+            assertThat(lookupTable(method, "test_catalog", "catalog_denied").statusCode()).isEqualTo(403);
+        }
     }
 
     @Test
-    void listNamespacesReturnsSchemas() throws Exception {
-        HttpResponse<String> response = get("/v1/namespaces");
-
-        assertThat(response.statusCode()).isEqualTo(200);
-        JsonNode body = mapper.readTree(response.body());
-        assertThat(body.has("namespaces")).isTrue();
-        assertThat(body.get("namespaces").isArray()).isTrue();
+    void tableLookupsDoNotHideUnconfirmedMetadata() throws Exception {
+        for (String method : List.of("GET", "HEAD")) {
+            assertThat(lookupTable(method, "test_catalog", "unconfirmed").statusCode()).isEqualTo(500);
+            assertThat(lookupTable(method, "test_catalog", "unclassified").statusCode()).isEqualTo(500);
+        }
     }
 
     @Test
-    void createNamespaceReturns200() throws Exception {
-        String requestBody = mapper.writeValueAsString(Map.of(
-                "namespace", List.of("new_schema"),
-                "properties", Map.of()));
-
-        HttpResponse<String> response = post("/v1/namespaces", requestBody);
-
-        assertThat(response.statusCode()).isEqualTo(200);
-        JsonNode body = mapper.readTree(response.body());
-        assertThat(body.has("namespace")).isTrue();
+    void existingTableIsDroppedAndAbsentTableIsNotFound() throws Exception {
+        assertThat(head("/v1/namespaces/test_catalog/tables/droppable", aliceToken).statusCode()).isEqualTo(204);
+        assertThat(delete("/v1/namespaces/test_catalog/tables/droppable", aliceToken).statusCode()).isEqualTo(204);
+        assertThat(head("/v1/namespaces/test_catalog/tables/droppable", aliceToken).statusCode()).isEqualTo(404);
+        assertThat(delete("/v1/namespaces/test_catalog/tables/droppable", aliceToken).statusCode()).isEqualTo(404);
+        assertThat(delete("/v1/namespaces/missing_catalog/tables/present", aliceToken).statusCode()).isEqualTo(404);
     }
 
     @Test
-    void getNamespaceReturnsDetails() throws Exception {
-        HttpResponse<String> response = get("/v1/namespaces/test_catalog");
-
-        assertThat(response.statusCode()).isEqualTo(200);
-        JsonNode body = mapper.readTree(response.body());
-        assertThat(body.has("namespace")).isTrue();
+    void unconfirmedOrDeniedTableDropIsNotReportedAsSuccess() throws Exception {
+        var unconfirmed = delete("/v1/namespaces/test_catalog/tables/unconfirmed", aliceToken);
+        assertThat(unconfirmed.statusCode()).isEqualTo(500);
+        assertThat(unconfirmed.body()).contains("DROP TABLE could not be confirmed");
+        assertThat(delete("/v1/namespaces/test_catalog/tables/unclassified", aliceToken).statusCode())
+                .isEqualTo(500);
+        assertThat(delete("/v1/namespaces/test_catalog/tables/denied", aliceToken).statusCode()).isEqualTo(403);
     }
 
     @Test
-    void namespaceExistsReturns204() throws Exception {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + "/v1/namespaces/test_catalog"))
-                .method("HEAD", HttpRequest.BodyPublishers.noBody())
-                .build();
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-
-        assertThat(response.statusCode()).isEqualTo(204);
+    void viewListingIsEmptyForAnExistingNamespaceAndAbsentForAMissingOne() throws Exception {
+        var existing = mapper.readTree(get("/v1/namespaces/test_catalog/views", aliceToken).body());
+        assertThat(existing.get("identifiers")).isEmpty();
+        assertThat(get("/v1/namespaces/no_such_catalog/views", aliceToken).statusCode()).isEqualTo(404);
     }
 
-    @Test
-    void nonExistentNamespaceReturns404() throws Exception {
-        HttpResponse<String> response = get("/v1/namespaces/no_such_catalog");
+    // ── Fixtures ────────────────────────────────────────────────────────────────
 
-        assertThat(response.statusCode()).isEqualTo(404);
+    private void seedMetadata() {
+        metadata.seedCatalog("test_catalog", Map.of(
+                "connector", "iceberg",
+                "warehouse", "s3://bucket/warehouse",
+                "format-version", "2"));
+        metadata.seedSchema("test_catalog", "default");
+        metadata.seedSchema("test_catalog", "analytics");
+        metadata.seedTable("test_catalog", "default", "orders",
+                List.of(new Column("id", PangrovaType.BIGINT, OptionalInt.of(1)),
+                        new Column("name", PangrovaType.VARCHAR, OptionalInt.of(2))),
+                Map.of("metadata-location", ORDERS_METADATA),
+                Optional.of(new TableIdentity("ICEBERG", ORDERS_UUID, ORDERS_LOCATION, "schema-fingerprint")),
+                OptionalInt.of(2),
+                OptionalInt.of(ORDERS_SCHEMA_ID),
+                OptionalInt.of(ORDERS_SPEC_ID),
+                List.of(new DeclaredPartitionField(2, 1000, "name_bucket", "bucket[4]")));
+        metadata.seedTable("test_catalog", "default", "droppable",
+                List.of(new Column("id", PangrovaType.BIGINT, OptionalInt.of(1))), Map.of());
+        metadata.seedTable("test_catalog", "analytics", "events",
+                List.of(new Column("id", PangrovaType.BIGINT, OptionalInt.of(1))), Map.of());
     }
 
-    @Test
-    void listTablesReturnsArray() throws Exception {
-        HttpResponse<String> response = get("/v1/namespaces/test_catalog/tables");
-
-        assertThat(response.statusCode()).isEqualTo(200);
-        JsonNode body = mapper.readTree(response.body());
-        assertThat(body.has("identifiers")).isTrue();
-        assertThat(body.get("identifiers").isArray()).isTrue();
+    private static InMemoryTenantStore tenantStore() {
+        var store = new InMemoryTenantStore();
+        var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
+        store.createTenant(new Tenant(TENANT_ID, "REST catalog fixture", TenantStatus.ACTIVE, quota,
+                List.of(), List.of(), null, Map.of(), Instant.EPOCH, "test"));
+        store.addUserToTenant(TENANT_ID, ALICE, TenantRole.ADMIN);
+        store.addUserToTenant(TENANT_ID, CAROL, TenantRole.MEMBER);
+        return store;
     }
 
-    @Test
-    void dropExistingTableReturns204() throws Exception {
-        assertThat(deleteTable("test_catalog", "present").statusCode()).isEqualTo(204);
+    private static DynamicRbacAccessControl accessControl() {
+        var roles = new InMemoryRoleStore();
+        roles.createRole(Role.of(ROLE));
+        roles.grantRoleToUser(UserRoleAssignment.of(ALICE, ROLE));
+        var grants = new StaticGrantStore(List.of(
+                PrivilegeGrant.of(ROLE, Privilege.ALL, "CATALOG", "*", null, null, null)));
+        return new DynamicRbacAccessControl(grants, roles,
+                new RowLevelSecurityFilter(new EmptyRowPolicyStore()),
+                new ColumnMaskingProcessor(new EmptyColumnMaskStore()));
     }
 
-    @Test
-    void dropInitiallyAbsentTableReturns404() throws Exception {
-        assertThat(deleteTable("test_catalog", "missing").statusCode()).isEqualTo(404);
-        assertThat(deleteTable("missing_catalog", "present").statusCode()).isEqualTo(404);
+    // ── HTTP helpers ────────────────────────────────────────────────────────────
+
+    private HttpResponse<String> lookupTable(String method, String catalog, String table) throws Exception {
+        return send(method, "/v1/namespaces/" + catalog + "/tables/" + table, null, aliceToken);
     }
 
-    @Test
-    void dropUnconfirmedTableMutationReturns500() throws Exception {
-        var response = deleteTable("test_catalog", "unconfirmed");
-        assertThat(response.statusCode()).isEqualTo(500);
-        assertThat(response.body()).contains("DROP TABLE could not be confirmed");
-        assertThat(deleteTable("test_catalog", "unclassified").statusCode()).isEqualTo(500);
+    private HttpResponse<String> get(String path, String token) throws Exception {
+        return send("GET", path, null, token);
     }
 
-    @Test
-    void dropDeniedTableReturns403() throws Exception {
-        assertThat(deleteTable("test_catalog", "denied").statusCode()).isEqualTo(403);
+    private HttpResponse<String> head(String path, String token) throws Exception {
+        return send("HEAD", path, null, token);
     }
 
-    private HttpResponse<String> deleteTable(String catalog, String table) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + "/v1/namespaces/" + catalog + "/tables/" + table))
-                .DELETE()
-                .header("Accept", "application/json")
-                .build();
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    private HttpResponse<String> delete(String path, String token) throws Exception {
+        return send("DELETE", path, null, token);
     }
 
-    // ── HTTP helpers ──
-
-    private HttpResponse<String> get(String path) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + path))
-                .GET()
-                .header("Accept", "application/json")
-                .build();
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    private HttpResponse<String> post(String path, String body, String token) throws Exception {
+        return send("POST", path, body, token);
     }
 
-    private HttpResponse<String> post(String path, String jsonBody) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(baseUrl + path))
-                .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .build();
-        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    private HttpResponse<String> send(String method, String path, String body, String token) throws Exception {
+        var builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+                .method(method, body == null
+                        ? HttpRequest.BodyPublishers.noBody()
+                        : HttpRequest.BodyPublishers.ofString(body))
+                .header("Accept", "application/json");
+        if (body != null) {
+            builder.header("Content-Type", "application/json");
+        }
+        if (token != null) {
+            builder.header("Authorization", "Bearer " + token);
+        }
+        return httpClient.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
-    // ── Stub MetadataService ──
+    private static List<List<String>> names(JsonNode array) {
+        List<List<String>> values = new ArrayList<>();
+        array.forEach(element -> {
+            List<String> levels = new ArrayList<>();
+            element.forEach(level -> levels.add(level.asText()));
+            values.add(List.copyOf(levels));
+        });
+        return values;
+    }
 
-    private static final class StubMetadataService implements MetadataService {
+    private static List<String> texts(JsonNode array) {
+        List<String> values = new ArrayList<>();
+        array.forEach(element -> values.add(element.asText()));
+        return values;
+    }
+
+    private static List<String> tableNames(JsonNode body) {
+        List<String> values = new ArrayList<>();
+        body.get("identifiers").forEach(identifier -> values.add(identifier.get("name").asText()));
+        return values;
+    }
+
+    // ── Stateful metadata owner ─────────────────────────────────────────────────
+
+    private record Observation(String principal, String tenantId, String catalog, String schema) {}
+
+    private record StubTableHandle(String catalog, String schema, String table, OptionalInt formatVersion,
+            OptionalInt schemaId, OptionalInt partitionSpecId, List<DeclaredPartitionField> partitionFields)
+            implements ConnectorTableHandle {
         @Override
-        public java.util.Optional<CatalogDescriptor> getCatalogDescriptor(String name) {
-            throw new UnsupportedOperationException("Fixture does not provide catalog deployments");
+        public OptionalInt declaredFormatVersion() {
+            return formatVersion;
         }
 
         @Override
-        public java.util.Optional<CatalogDescriptor> findCatalogDescriptorRevision(
-                String name, String incarnation, long revision) {
-            throw new UnsupportedOperationException("Fixture does not provide deployment history");
+        public OptionalInt declaredSchemaId() {
+            return schemaId;
         }
 
+        @Override
+        public OptionalInt declaredPartitionSpecId() {
+            return partitionSpecId;
+        }
+
+        @Override
+        public List<DeclaredPartitionField> declaredPartitionFields() {
+            return partitionFields;
+        }
+    }
+
+    private static final class RecordingMetadataService implements MetadataService {
+        private final Map<String, CatalogDescriptor> catalogs = new LinkedHashMap<>();
+        private final Map<String, LinkedHashSet<String>> schemas = new LinkedHashMap<>();
+        private final Map<String, ResolvedTable> tables = new LinkedHashMap<>();
+        private final List<Observation> observations = Collections.synchronizedList(new ArrayList<>());
+
+        void seedCatalog(String name, Map<String, String> properties) {
+            catalogs.put(name, new CatalogDescriptor(name, CatalogType.CONNECTOR,
+                    properties.getOrDefault("connector", "iceberg"), CatalogState.ACTIVE, properties, "", Set.of()));
+            schemas.put(name, new LinkedHashSet<>());
+        }
+
+        void seedSchema(String catalog, String schema) {
+            schemas.get(catalog).add(schema);
+        }
+
+        void seedTable(String catalog, String schema, String table, List<Column> columns,
+                Map<String, String> properties) {
+            seedTable(catalog, schema, table, columns, properties, Optional.empty(), OptionalInt.empty());
+        }
+
+        void seedTable(String catalog, String schema, String table, List<Column> columns,
+                Map<String, String> properties, Optional<TableIdentity> identity, OptionalInt formatVersion) {
+            seedTable(catalog, schema, table, columns, properties, identity, formatVersion,
+                    OptionalInt.empty(), OptionalInt.empty(), List.of());
+        }
+
+        void seedTable(String catalog, String schema, String table, List<Column> columns,
+                Map<String, String> properties, Optional<TableIdentity> identity, OptionalInt formatVersion,
+                OptionalInt schemaId, OptionalInt partitionSpecId, List<DeclaredPartitionField> partitionFields) {
+            tables.put(key(catalog, schema, table), new ResolvedTable(
+                    new QualifiedTableRef(catalog, schema, table),
+                    new StubTableHandle(catalog, schema, table, formatVersion, schemaId, partitionSpecId,
+                            partitionFields),
+                    new ConnectorTableMetadata(new SchemaTableName(schema, table),
+                            columns.stream().map(Column::name).toList(), columns, properties, identity),
+                    TableStatistics.UNKNOWN, OwnershipMode.MANAGED,
+                    Optional.of(UUID.randomUUID()), Optional.of("v1"), 1L));
+        }
+
+        List<String> catalogNames() {
+            return List.copyOf(catalogs.keySet());
+        }
+
+        List<String> schemaNames(String catalog) {
+            return List.copyOf(schemas.get(catalog));
+        }
+
+        List<Observation> observations() {
+            synchronized (observations) {
+                return List.copyOf(observations);
+            }
+        }
+
+        List<Observation> observationsSince(int mark) {
+            return observations().subList(Math.min(mark, observations().size()), observations().size());
+        }
+
+        @Override
+        public void createCatalog(MetadataSessionContext session, CatalogDescriptor descriptor) {
+            observe(session, descriptor.name(), null);
+            if (catalogs.containsKey(descriptor.name())) {
+                throw new IllegalStateException("Catalog already registered: " + descriptor.name());
+            }
+            if ("unconfirmed_catalog".equals(descriptor.name())) {
+                return;
+            }
+            catalogs.put(descriptor.name(), descriptor);
+            schemas.put(descriptor.name(), new LinkedHashSet<>());
+        }
+
+        @Override
+        public void dropCatalog(MetadataSessionContext session, String catalogName, boolean cascade) {
+            observe(session, catalogName, null);
+            if (catalogs.remove(catalogName) == null) {
+                throw new CatalogNotFoundException("Catalog not found: " + catalogName);
+            }
+            schemas.remove(catalogName);
+            tables.keySet().removeIf(key -> key.startsWith(catalogName + "\u0000"));
+        }
 
         @Override
         public List<String> listCatalogs(MetadataSessionContext session) {
-            return List.of("test_catalog");
+            observe(session, null, null);
+            return List.copyOf(catalogs.keySet());
+        }
+
+        @Override
+        public List<String> listDurableCatalogs(MetadataSessionContext session) {
+            observe(session, null, null);
+            return List.copyOf(catalogs.keySet());
+        }
+
+        @Override
+        public Optional<CatalogDescriptor> getCatalogDescriptor(String catalogName) {
+            return Optional.ofNullable(catalogs.get(catalogName));
+        }
+
+        @Override
+        public Optional<CatalogDescriptor> findCatalogDescriptorRevision(
+                String catalogName, String incarnationId, long revision) {
+            throw new UnsupportedOperationException("Fixture does not provide deployment history");
         }
 
         @Override
         public List<String> listSchemas(MetadataSessionContext session, String catalogName) {
-            return List.of("default", "information_schema");
+            observe(session, catalogName, null);
+            requireCatalog(catalogName);
+            return List.copyOf(schemas.get(catalogName));
         }
 
         @Override
-        public void createCatalog(MetadataSessionContext session, CatalogDescriptor descriptor) {}
+        public List<SchemaTableName> listTables(
+                MetadataSessionContext session, String catalogName, String schemaName) {
+            observe(session, catalogName, schemaName);
+            requireCatalog(catalogName);
+            return tables.entrySet().stream()
+                    .filter(entry -> entry.getValue().tableRef().catalog().equals(catalogName)
+                            && entry.getValue().tableRef().schema().equals(schemaName))
+                    .map(entry -> new SchemaTableName(schemaName, entry.getValue().tableRef().table()))
+                    .toList();
+        }
 
         @Override
-        public void dropCatalog(MetadataSessionContext session, String catalogName, boolean cascade) {}
+        public void createSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+            observe(session, catalogName, schemaName);
+            requireCatalog(catalogName);
+            schemas.get(catalogName).add(schemaName);
+        }
+
+        @Override
+        public CatalogPropertyMutation alterCatalogProperties(MetadataSessionContext session, String catalogName,
+                Map<String, String> updates, List<String> removals) {
+            observe(session, catalogName, null);
+            var existing = catalogs.get(catalogName);
+            if (existing == null) {
+                throw new CatalogNotFoundException("Catalog not found: " + catalogName);
+            }
+            Map<String, String> properties = new LinkedHashMap<>(existing.properties());
+            List<String> updated = new ArrayList<>();
+            updates.forEach((key, value) -> {
+                properties.put(key, value);
+                updated.add(key);
+            });
+            List<String> removed = new ArrayList<>();
+            List<String> missing = new ArrayList<>();
+            removals.forEach(key -> {
+                if (properties.remove(key) == null) {
+                    missing.add(key);
+                } else {
+                    removed.add(key);
+                }
+            });
+            catalogs.put(catalogName, new CatalogDescriptor(existing.name(), existing.type(), existing.provider(),
+                    existing.state(), properties, existing.comment(), existing.allowedTenants(),
+                    existing.incarnationId(), existing.revision() + 1, existing.deploymentUse()));
+            return new CatalogPropertyMutation(updated, removed, missing);
+        }
 
         @Override
         public ResolvedTable resolveTable(MetadataSessionContext session, QualifiedTableRef tableRef) {
-            return null;
+            observe(session, tableRef.catalog(), tableRef.schema());
+            requireCatalog(tableRef.catalog());
+            switch (tableRef.table()) {
+                case "unconfirmed" -> throw new ConnectorException(
+                        PangrovaErrorCode.CONNECTOR_DDL_FAILED, "Connector outcome unavailable");
+                case "unclassified" -> throw new MetadataException(
+                        PangrovaErrorCode.METADATA_TABLE_NOT_FOUND, "Unclassified metadata failure");
+                case "denied" -> throw new AccessDeniedException("Table lookup denied");
+                case "catalog_denied" -> throw new CatalogAccessDeniedException("Catalog is not accessible");
+                default -> { }
+            }
+            ResolvedTable resolved = tables.get(key(tableRef.catalog(), tableRef.schema(), tableRef.table()));
+            if (resolved == null) {
+                throw new TableNotFoundException("Table not found: " + tableRef);
+            }
+            return resolved;
         }
 
         @Override
-        public void createTable(MetadataSessionContext session, QualifiedTableRef tableRef, TableMetadata metadata) {}
+        public void createTable(MetadataSessionContext session, QualifiedTableRef tableRef, TableMetadata declared) {
+            observe(session, tableRef.catalog(), tableRef.schema());
+            requireCatalog(tableRef.catalog());
+            if (tables.containsKey(key(tableRef.catalog(), tableRef.schema(), tableRef.table()))) {
+                throw new IllegalStateException("Table already exists: " + tableRef);
+            }
+            List<Column> columns = declared.columns().stream()
+                    .map(column -> new Column(column.name(), toPangrovaType(column.type().baseType())))
+                    .toList();
+            seedTable(tableRef.catalog(), tableRef.schema(), tableRef.table(), columns, declared.properties());
+        }
 
         @Override
         public void dropTable(MetadataSessionContext session, QualifiedTableRef tableRef) {
-            if (tableRef.catalog().equals("missing_catalog")) {
-                throw new CatalogNotFoundException("Catalog not found");
-            }
+            observe(session, tableRef.catalog(), tableRef.schema());
+            requireCatalog(tableRef.catalog());
             switch (tableRef.table()) {
-                case "missing" -> throw new TableNotFoundException("Table not found");
                 case "unconfirmed" -> throw new ConnectorException(
                         PangrovaErrorCode.CONNECTOR_DDL_FAILED, "Connector outcome unavailable");
                 case "unclassified" -> throw new MetadataException(
@@ -260,15 +816,46 @@ class CatalogRestResourceTest {
                 case "denied" -> throw new AccessDeniedException("Table drop denied");
                 default -> { }
             }
+            if (tables.remove(key(tableRef.catalog(), tableRef.schema(), tableRef.table())) == null) {
+                throw new TableNotFoundException("Table not found: " + tableRef);
+            }
         }
 
         @Override
-        public void alterTable(MetadataSessionContext session, QualifiedTableRef tableRef, List<SchemaChange> changes) {}
+        public void alterTable(MetadataSessionContext session, QualifiedTableRef tableRef, List<SchemaChange> changes) {
+            throw new UnsupportedOperationException("Fixture does not alter tables");
+        }
 
         @Override
-        public void beginQuery(org.pangrova.metadata.api.session.MetadataSessionContext context) {}
+        public void beginQuery(MetadataSessionContext session) {
+            throw new UnsupportedOperationException("REST catalog must not open a metadata transaction");
+        }
 
         @Override
-        public void cleanupQuery(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {}
+        public void cleanupQuery(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
+            throw new UnsupportedOperationException("REST catalog must not close a metadata transaction");
+        }
+
+        private void requireCatalog(String catalogName) {
+            if (!catalogs.containsKey(catalogName)) {
+                throw new CatalogNotFoundException("Catalog not found: " + catalogName);
+            }
+        }
+
+        private void observe(MetadataSessionContext session, String catalog, String schema) {
+            observations.add(new Observation(session.user(), session.tenantId(), catalog, schema));
+        }
+
+        private static String key(String catalog, String schema, String table) {
+            return catalog + "\u0000" + schema + "\u0000" + table;
+        }
+
+        private static PangrovaType toPangrovaType(String baseType) {
+            try {
+                return PangrovaType.valueOf(baseType.toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException unknown) {
+                return PangrovaType.UNKNOWN;
+            }
+        }
     }
 }

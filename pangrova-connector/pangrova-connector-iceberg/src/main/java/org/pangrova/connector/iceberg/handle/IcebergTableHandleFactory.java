@@ -72,7 +72,8 @@ public final class IcebergTableHandleFactory {
                 IcebergTableHandle.READ_MODE_FULL,
                 0L,
                 0L,
-                IcebergTableHandle.NO_LIMIT);
+                IcebergTableHandle.NO_LIMIT,
+                extractMetadataFileLocation(table));
     }
 
     /**
@@ -214,5 +215,17 @@ public final class IcebergTableHandleFactory {
         }
         // Default to v1 for older tables
         return 1;
+    }
+
+    /**
+     * Extracts the metadata file location of the exact metadata this handle captures.
+     * Blank means the table exposes no operations; a caller must never substitute the table root.
+     */
+    private static String extractMetadataFileLocation(Table table) {
+        if (table instanceof HasTableOperations sdkTable) {
+            String location = sdkTable.operations().current().metadataFileLocation();
+            return location == null ? "" : location;
+        }
+        return "";
     }
 }

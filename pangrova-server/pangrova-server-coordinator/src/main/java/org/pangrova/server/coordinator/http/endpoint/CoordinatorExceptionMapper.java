@@ -110,6 +110,7 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         if (exception instanceof PangrovaException failure) {
             Integer domainStatus = switch (failure.getErrorCode()) {
                 case METADATA_FILE_SPACE_NOT_FOUND, FILE_OBJECT_NOT_FOUND -> HTTP_STATUS_NOT_FOUND;
+                case METADATA_CATALOG_ACCESS_DENIED -> HTTP_STATUS_FORBIDDEN;
                 case FILE_PATH_INVALID, PARSER_SYNTAX_ERROR, PARSER_UNSUPPORTED_FEATURE -> HTTP_STATUS_BAD_REQUEST;
                 case FILE_STORAGE_UNAVAILABLE, FILE_STORAGE_NOT_CONFIGURED, COORDINATOR_QUERY_REJECTED ->
                     HTTP_STATUS_SERVICE_UNAVAILABLE;

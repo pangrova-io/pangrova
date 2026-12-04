@@ -443,6 +443,36 @@ public final class TableControlService implements TableReadAuthority {
         return record;
     }
 
+    /**
+     * Re-pins every live record of one catalog to the current revision of the same incarnation.
+     *
+     * <p>Only the owner that advanced the catalog revision may call this, because a record pinned to
+     * an older revision is deliberately refused until it is reconciled. A record bound to another
+     * incarnation, or one that never captured a deployment, is left untouched: a recreated catalog
+     * must never inherit authority. The operation is idempotent, so a repeated call is safe.</p>
+     *
+     * @return the number of records rebound to the supplied revision
+     */
+    public int reconcileCatalogRevision(String catalog, CatalogDeploymentIdentity deployment) {
+        int rebound = 0;
+        for (TableControlRecord listed : store.listByCatalog(catalog)) {
+            TableControlRecord current = store.findById(listed.tableId()).orElse(null);
+            if (current == null || current.state() == TableControlState.DROPPED
+                    || !deployment.incarnationId().equals(current.catalogIncarnationId())
+                    || current.catalogRevision() == null
+                    || current.catalogRevision() == deployment.revision()) {
+                continue;
+            }
+            store.save(current.toBuilder()
+                    .catalogRevision(deployment.revision())
+                    .metadataRevision(current.metadataRevision() + 1)
+                    .updatedAt(clock.instant())
+                    .build());
+            rebound++;
+        }
+        return rebound;
+    }
+
     /** Rejects authority captured for another deployment, even if the format UUID is unchanged. */
     public void requireCurrentCatalog(TableControlRecord record, String operation) {
         catalogAuthority.requireCurrent(record, operation);

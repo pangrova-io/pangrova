@@ -54,8 +54,31 @@ class MetadataSchemaBuilderCatalogUnavailableTest {
         }
 
         @Override
+        public List<String> listDurableCatalogs(MetadataSessionContext session) {
+            return List.of("broken_catalog");
+        }
+
+        @Override
         public List<String> listSchemas(MetadataSessionContext session, String catalogName) {
             throw new RuntimeException("Connection refused to catalog backend");
+        }
+
+        @Override
+        public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
+                MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new UnsupportedOperationException("Fixture does not list tables");
+        }
+
+        @Override
+        public void createSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new UnsupportedOperationException("Fixture does not create schemas");
+        }
+
+        @Override
+        public org.pangrova.metadata.api.resolution.CatalogPropertyMutation alterCatalogProperties(
+                MetadataSessionContext session, String catalogName,
+                java.util.Map<String, String> updates, List<String> removals) {
+            throw new UnsupportedOperationException("Fixture does not alter catalog properties");
         }
 
         /** Intentional no-op: test only exercises listCatalogs/listSchemas. */

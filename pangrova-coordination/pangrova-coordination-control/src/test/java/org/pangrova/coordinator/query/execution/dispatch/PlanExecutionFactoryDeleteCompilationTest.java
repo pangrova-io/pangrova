@@ -95,9 +95,32 @@ class PlanExecutionFactoryDeleteCompilationTest {
         }
 
         @Override
+        public List<String> listDurableCatalogs(MetadataSessionContext session) {
+            return List.of(CATALOG);
+        }
+
+        @Override
         public List<String> listSchemas(MetadataSessionContext session, String catalogName) {
             assertThat(catalogName).isEqualTo(CATALOG);
             return List.of(SCHEMA);
+        }
+
+        @Override
+        public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
+                MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new AssertionError("DELETE compilation must not list tables");
+        }
+
+        @Override
+        public void createSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new AssertionError("DELETE compilation must not create schemas");
+        }
+
+        @Override
+        public org.pangrova.metadata.api.resolution.CatalogPropertyMutation alterCatalogProperties(
+                MetadataSessionContext session, String catalogName,
+                java.util.Map<String, String> updates, List<String> removals) {
+            throw new AssertionError("DELETE compilation must not alter catalog properties");
         }
 
         @Override

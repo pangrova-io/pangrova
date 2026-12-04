@@ -115,9 +115,32 @@ class MetadataSchemaBuilderTest {
         }
 
         @Override
+        public List<String> listDurableCatalogs(MetadataSessionContext session) {
+            return catalogs;
+        }
+
+        @Override
         public List<String> listSchemas(MetadataSessionContext session, String catalogName) {
             schemaListings++;
             return schemas.getOrDefault(catalogName, List.of());
+        }
+
+        @Override
+        public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
+                MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new UnsupportedOperationException("Fixture does not list tables");
+        }
+
+        @Override
+        public void createSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new UnsupportedOperationException("Fixture does not create schemas");
+        }
+
+        @Override
+        public org.pangrova.metadata.api.resolution.CatalogPropertyMutation alterCatalogProperties(
+                MetadataSessionContext session, String catalogName,
+                java.util.Map<String, String> updates, List<String> removals) {
+            throw new UnsupportedOperationException("Fixture does not alter catalog properties");
         }
 
         /** Intentional no-op: test only exercises listCatalogs/listSchemas. */

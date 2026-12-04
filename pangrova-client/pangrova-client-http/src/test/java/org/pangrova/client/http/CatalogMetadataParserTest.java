@@ -34,6 +34,56 @@ class CatalogMetadataParserTest {
     }
 
     @Test
+    void unpublishedFieldIdentityAndNullabilityStayAbsent() throws Exception {
+        var response = json("""
+                {"metadata":{"currentSchemaId":0,"schemas":[
+                  {"schemaId":0,"fields":[{"id":null,"name":"payload","type":"BLOB","required":null}]}
+                ]}}
+                """);
+        assertThat(CatalogMetadataParser.parseColumns(response))
+                .containsExactly(new MetadataColumnInfo(null, "payload", "BLOB", null));
+    }
+
+    @Test
+    void wronglyTypedFieldIdentityAndNullabilityAreProtocolFailures() throws Exception {
+        for (String field : List.of(
+                "{\"id\":\"2\",\"name\":\"x\",\"type\":\"BIGINT\",\"required\":true}",
+                "{\"id\":2,\"name\":\"x\",\"type\":\"BIGINT\",\"required\":\"yes\"}",
+                "{\"name\":\"x\",\"type\":\"BIGINT\",\"required\":true}",
+                "{\"id\":2,\"name\":\"x\",\"type\":\"BIGINT\"}")) {
+            var response = json("{\"metadata\":{\"currentSchemaId\":0,\"schemas\":[{\"schemaId\":0,\"fields\":["
+                    + field + "]}]}}");
+            assertThatThrownBy(() -> CatalogMetadataParser.parseColumns(response))
+                    .as(field).isInstanceOf(PangrovaProtocolException.class);
+        }
+    }
+
+    @Test
+    void unpublishedSchemaIdentifiersSelectTheSoleDeclaredSchema() throws Exception {
+        var response = json("""
+                {"metadata":{"currentSchemaId":null,"schemas":[
+                  {"schemaId":null,"fields":[{"id":2,"name":"embedding","type":"VECTOR(3)","required":true}]}
+                ]}}
+                """);
+        assertThat(CatalogMetadataParser.parseColumns(response))
+                .containsExactly(new MetadataColumnInfo(2, "embedding", "VECTOR(3)", true));
+    }
+
+    @Test
+    void unpublishedSchemaIdentifiersCannotSelectAmongSeveralSchemas() throws Exception {
+        for (String body : List.of(
+                """
+                {"metadata":{"currentSchemaId":null,"schemas":[
+                  {"schemaId":null,"fields":[]},{"schemaId":null,"fields":[]}
+                ]}}
+                """,
+                "{\"metadata\":{\"currentSchemaId\":7,\"schemas\":[{\"schemaId\":null,\"fields\":[]}]}}")) {
+            assertThatThrownBy(() -> CatalogMetadataParser.parseColumns(json(body)))
+                    .as(body).isInstanceOf(PangrovaProtocolException.class);
+        }
+    }
+
+    @Test
     void malformedTableMetadataCannotBecomeEmptyOrPartialColumns() throws Exception {
         for (String body : List.of("{}", "[]", "{\"metadata\":null}",
                 "{\"metadata\":{\"currentSchemaId\":\"7\",\"schemas\":[]}}",

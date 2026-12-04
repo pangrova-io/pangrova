@@ -118,7 +118,7 @@ final class IcebergReadBinder {
                 Optional.ofNullable(snapshot).map(Snapshot::snapshotId),
                 readSchema.schemaJson(), partitionSpecJson,
                 capturedMetadata.formatVersion(), properties, handle.readMode(), handle.fromSnapshotId(),
-                handle.toSnapshotId(), handle.pushedLimit());
+                handle.toSnapshotId(), handle.pushedLimit(), capturedMetadata.metadataFileLocation());
         TableStatistics statistics = snapshot == null ? new TableStatistics(0, 0, 0, Map.of())
                 : IcebergStatisticsCollector.planningStatistics(snapshot, table, bound, schema);
         var physicalOwner = physicalOwner(capturedMetadata, bound, schemaIdentity.isPresent());
