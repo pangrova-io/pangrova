@@ -36,8 +36,7 @@ public final class CoordinatorIndexingConfiguration {
         var cache = cacheBytes < 0 ? CacheConfig.DEFAULT : new CacheConfig(cacheBytes);
         var eval = new EvalConfig(
                 config.getInt(IndexingOptions.EVAL_PARALLELISM),
-                config.getLong(IndexingOptions.EVAL_TIMEOUT_MS),
-                config.getBoolean(IndexingOptions.EVAL_INCLUDE_STALE));
+                config.getLong(IndexingOptions.EVAL_TIMEOUT_MS));
         var gc = new GcConfig(
                 config.getInt(IndexingOptions.GC_INTERVAL_MINUTES),
                 config.getInt(IndexingOptions.GC_GRACE_PERIOD_MINUTES));

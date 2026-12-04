@@ -151,7 +151,6 @@ indexing:
   eval:
     parallelism: 8
     timeout-ms: 5000
-    include-stale: true
   gc:
     interval-minutes: 60
     grace-period-minutes: 1440

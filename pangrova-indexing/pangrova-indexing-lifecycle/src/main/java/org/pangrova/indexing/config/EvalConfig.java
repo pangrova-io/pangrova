@@ -5,15 +5,13 @@ package org.pangrova.indexing.config;
  *
  * @param parallelism   max parallel evaluations (default 8)
  * @param evalTimeoutMs per-split evaluation timeout in ms (default 5000)
- * @param includeStale  whether to include STALE indexes in evaluation (default true)
  */
 public record EvalConfig(
         int parallelism,
-        long evalTimeoutMs,
-        boolean includeStale
+        long evalTimeoutMs
 ) {
 
-    public static final EvalConfig DEFAULT = new EvalConfig(8, 5000, true);
+    public static final EvalConfig DEFAULT = new EvalConfig(8, 5000);
 
     public EvalConfig {
         if (parallelism < 0) {
