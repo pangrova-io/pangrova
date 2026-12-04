@@ -15,7 +15,7 @@ lance = "0.20"
 lance-io = "0.20"
 lance-core = "0.20"
 lance-table = "0.20"
-lance-file = "0.20"
+lance-file = "0.28"
 lance-encoding = "0.20"
 arrow = { version = "53", features = ["ffi"] }
 arrow-array = "53"
