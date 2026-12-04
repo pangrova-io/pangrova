@@ -24,7 +24,6 @@ import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ConfigResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ListNamespacesResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ListTablesResponse;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ListViewsResponse;
 import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.TableIdentifier;
 
 import java.util.List;
@@ -38,7 +37,7 @@ import java.util.regex.Pattern;
  * <ul>
  *   <li>{@code /v1/namespaces} — namespace CRUD</li>
  *   <li>{@code /v1/namespaces/{ns}/tables} — table CRUD within a namespace</li>
- *   <li>{@code /v1/namespaces/{ns}/views} — view listing within a namespace</li>
+ *   <li>{@code /v1/namespaces/{ns}/views} — always 501; views are not served</li>
  * </ul>
  *
  * <p>Every namespace and table operation runs under the authenticated request identity and the
@@ -75,8 +74,7 @@ public final class CatalogRestResource {
             "POST /v1/{prefix}/namespaces/{namespace}/tables",
             "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
             "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-            "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-            "GET /v1/{prefix}/namespaces/{namespace}/views");
+            "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}");
 
     private final CatalogRestOperations operations;
     private final TenantResolver tenants;
@@ -306,18 +304,13 @@ public final class CatalogRestResource {
 
     // ─── View Operations ─────────────────────────────────────────────────────────
 
-    /** Lists all views within a namespace. */
+    /** Views are not served by this catalog API; an empty list would misreport them as absent. */
     @GET
     @Path("/namespaces/{namespace}/views")
-    public Response listViews(@PathParam("namespace") String namespace,
+    public void listViews(@PathParam("namespace") String namespace,
             @Context ContainerRequestContext context) {
         validateNamespace(namespace);
-        List<TableIdentifier> views = operations.listViews(actor(context), namespace);
-        if (views == null) {
-            return errorResponse(HTTP_STATUS_NOT_FOUND, "NoSuchNamespaceException",
-                    "Namespace does not exist: " + namespace);
-        }
-        return Response.ok(new ListViewsResponse(views)).build();
+        operations.listViews(actor(context), namespace);
     }
 
     // ─── Helpers ─────────────────────────────────────────────────────────────────

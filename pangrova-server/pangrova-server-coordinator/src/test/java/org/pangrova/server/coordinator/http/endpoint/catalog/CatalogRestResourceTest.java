@@ -258,8 +258,7 @@ class CatalogRestResourceTest {
                 "POST /v1/{prefix}/namespaces/{namespace}/tables",
                 "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
                 "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-                "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-                "GET /v1/{prefix}/namespaces/{namespace}/views");
+                "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}");
     }
 
     @Test
@@ -635,10 +634,13 @@ class CatalogRestResourceTest {
     }
 
     @Test
-    void viewListingIsEmptyForAnExistingNamespaceAndAbsentForAMissingOne() throws Exception {
-        var existing = mapper.readTree(get("/v1/namespaces/test_catalog/views", aliceToken).body());
-        assertThat(existing.get("identifiers")).isEmpty();
-        assertThat(get("/v1/namespaces/no_such_catalog/views", aliceToken).statusCode()).isEqualTo(404);
+    void viewListingIsReportedAsUnsupportedInsteadOfAnEmptySuccess() throws Exception {
+        assertIcebergError(get("/v1/namespaces/test_catalog/views", aliceToken),
+                501, "UnsupportedOperationException");
+        assertIcebergError(get("/v1/namespaces/no_such_catalog/views", aliceToken),
+                501, "UnsupportedOperationException");
+        assertIcebergError(get("/v1/namespaces/test_catalog/views", bobToken),
+                403, "ForbiddenException");
     }
 
     // ── Error contract ──────────────────────────────────────────────────────────

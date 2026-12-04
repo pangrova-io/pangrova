@@ -367,11 +367,11 @@ public final class CatalogRestOperations {
         }
     }
 
-    /** Lists views in a namespace. Pangrova does not manage views through this API. */
-    public List<TableIdentifier> listViews(Actor actor, String namespace) {
+    /** Views are not served by this catalog API; an empty list would misreport them as absent. */
+    public void listViews(Actor actor, String namespace) {
         NamespaceRef ref = namespace(namespace);
         requireCatalogAccess(actor, ref.catalog());
-        return catalogExists(ref.catalog()) ? List.of() : null;
+        throw unsupported("Listing views is not supported by this catalog API");
     }
 
     // ─── Internal Helpers ────────────────────────────────────────────────────────

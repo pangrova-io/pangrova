@@ -164,13 +164,6 @@ public final class CatalogRestResponse {
             int sourceId,
             int fieldId) {}
 
-    /** GET /v1/namespaces/{ns}/views response. */
-    public record ListViewsResponse(List<TableIdentifier> identifiers) {
-        public ListViewsResponse {
-            identifiers = List.copyOf(identifiers);
-        }
-    }
-
     /** Error response following REST catalog specification. */
     public record ErrorResponse(ErrorBody error) {}
 

@@ -101,16 +101,15 @@ part of that notation and is never a request path.
     "POST /v1/{prefix}/namespaces/{namespace}/tables",
     "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
     "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}",
-    "GET /v1/{prefix}/namespaces/{namespace}/views"
+    "DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}"
   ]
 }
 ```
 
 An official Iceberg REST client replaces its own default endpoint set with this list as
 soon as it is non-empty, so the list stays honest: a route that is not served — table
-commits, table renames, table registration, metrics reporting, credential vending,
-scan planning — is absent, and the client refuses those operations itself.
+commits, table renames, table registration, view listing, metrics reporting, credential
+vending, scan planning — is absent, and the client refuses those operations itself.
 
 ## Namespaces
 
@@ -330,10 +329,12 @@ control identity and version remain those of the resolved connector table.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/v1/namespaces/{namespace}/views` | List views in a namespace |
+| `GET` | `/v1/namespaces/{namespace}/views` | Always `501`; views are not served |
 
-Pangrova does not manage views through this API, so an existing namespace returns an
-empty list and a missing namespace returns `404`.
+Pangrova does not serve views through this API. The route answers `501` with the
+`UnsupportedOperationException` error type for every namespace, because an empty list
+would report views that really exist as absent. The endpoint is also absent from the
+`/v1/config` list, so an official client refuses it before sending a request.
 
 ## Error Handling
 
