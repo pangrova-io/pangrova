@@ -91,7 +91,7 @@ jobs:
   ordinary-full-dataset:
     needs: protocol-contract
     if: ${{ !cancelled() }}
-    name: Official full SDK single archive and ordinary C Data reader
+    name: Official full Dataset SDK and ordinary C Data reader
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
