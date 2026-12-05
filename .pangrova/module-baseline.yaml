@@ -2512,6 +2512,7 @@ artifacts:
       - org.pangrova.persistence.catalog.postgresql.invalidation
       - org.pangrova.persistence.catalog.postgresql.projection
       - org.pangrova.persistence.catalog.postgresql.source
+      - org.pangrova.persistence.catalog.postgresql.source.exception
       - org.pangrova.persistence.catalog.postgresql.synchronization
       - org.pangrova.persistence.catalog.postgresql.transaction
     pomDependencies:
