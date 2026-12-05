@@ -366,6 +366,10 @@ public class CatalogRegistry implements CatalogReadAccess {
         if (loaded != null || registering.contains(name)) {
             return loaded;
         }
+        // A process without a durable membership store cannot read a catalog through; the name is absent.
+        if (store == null) {
+            return null;
+        }
         CatalogDescriptor descriptor = store.getCatalogDescriptor(name)
                 .filter(candidate -> candidate.deploymentUse() == CatalogDeploymentUse.SERVING)
                 .orElse(null);
