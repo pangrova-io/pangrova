@@ -672,7 +672,7 @@ pub unsafe extern "C" fn lance_ffi_writer_destroy(writer: *mut LanceCWriter) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::Float64Array;
+    use arrow_array::{Array, Float64Array};
 
     #[test]
     fn rejected_dataset_append_consumes_the_caller_arrow_owner() {
@@ -706,7 +706,7 @@ mod tests {
         assert_eq!(evidence.encoders_and_uploads_joined, 0);
         assert_eq!(evidence.private_stage_cleaned, 0);
         assert_eq!(unsafe { lance_ffi_writer_destroy(ptr::null_mut()) }, -1);
-        assert_eq!(crate::lance_ffi_abi_version(), 17);
+        assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 17);
     }
 
     #[test]
@@ -714,5 +714,55 @@ mod tests {
         assert!(LanceWriteOperation::parse(0).is_err());
         assert!(LanceWriteOperation::parse(99).is_err());
         assert!(LanceWriteOperation::parse(1).is_ok());
+    }
+
+    fn temporary_dataset_uri() -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let mut path = std::env::temp_dir();
+        path.push(format!("pangrova-m2-write-{}-{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&path).expect("temporary dataset root");
+        path.push("table.lance");
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn transaction_sidecar_is_written_through_the_scoped_store() {
+        let uri = temporary_dataset_uri();
+        let storage = StorageContext::test_local(&uri);
+        let relative = "attempt-1/transaction-sidecar.pb";
+        let payload = b"canonical-transaction-bytes";
+        let runtime = crate::modern_read_ffi::runtime().expect("modern runtime");
+        let version = runtime
+            .block_on(write_transaction_sidecar(&storage, &uri, relative, payload))
+            .expect("sidecar write");
+        assert!(version.is_empty(), "a local object store reports no provider version");
+        let written = std::path::Path::new(&uri).join(relative);
+        assert_eq!(std::fs::read(&written).expect("sidecar bytes"), payload);
+    }
+
+    #[test]
+    fn relative_object_keys_reject_traversal_and_unnormalized_forms() {
+        for rejected in [
+            "", "/leading", "trailing/", "a//b", "a\\b", "s3://x", "a/../b", "a/./b", "sp ace",
+        ] {
+            assert!(
+                validate_relative_object_key(rejected, "field").is_err(),
+                "{rejected} must be rejected"
+            );
+        }
+        assert!(validate_relative_object_key("attempt-1/transaction-abc.pb", "field").is_ok());
+    }
+
+    #[test]
+    fn transaction_object_key_binds_the_digest_under_the_staging_prefix() {
+        let digest = [0xab_u8; SHA256_DIGEST_SIZE];
+        assert_eq!(
+            transaction_object_key("attempt-1", &digest).expect("derived key"),
+            format!("attempt-1/transaction-{}.pb", "ab".repeat(SHA256_DIGEST_SIZE))
+        );
+        assert!(transaction_object_key("bad prefix", &digest).is_err());
     }
 }
