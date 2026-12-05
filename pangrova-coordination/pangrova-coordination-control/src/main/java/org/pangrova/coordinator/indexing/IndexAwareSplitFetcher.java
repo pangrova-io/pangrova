@@ -52,6 +52,7 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
     private final IndexSplitFilter splitFilter;
     private final IndexMetadataStore metadataStore;
     private final IndexPredicateAnalyzer predicateAnalyzer;
+    private final IndexSkipRatioRecorder skipRatioRecorder;
 
     /**
      * Creates a split fetcher with optional index filtering and metadata.
@@ -63,10 +64,13 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
     public IndexAwareSplitFetcher(
             CatalogRegistry catalogRegistry,
             IndexSplitFilter splitFilter,
-            IndexMetadataStore metadataStore) {
+            IndexMetadataStore metadataStore,
+            IndexSkipRatioRecorder skipRatioRecorder) {
         this.catalogRegistry = catalogRegistry;
         this.splitFilter = splitFilter;
         this.metadataStore = metadataStore;
+        this.skipRatioRecorder = java.util.Objects.requireNonNull(
+                skipRatioRecorder, "skipRatioRecorder");
         this.predicateAnalyzer = new IndexPredicateAnalyzer();
     }
 
@@ -259,8 +263,10 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
                 ? predicateAnalyzer.analyzeQualifiedComposite(predicates, schemaMatched)
                 : predicateAnalyzer.analyze(predicates, schemaMatched);
         if (hints.isEmpty()) return splits;
-        return filterSplitsForTable(splits, table, hints, snapshotToken,
+        var filtered = filterSplitsForTable(splits, table, hints, snapshotToken,
                 selected.readBinding().orElseThrow().sourceIdentity(), fileGranularity);
+        skipRatioRecorder.record(session.tenantId(), table, columns, splits.size(), filtered.size());
+        return filtered;
     }
 
     private List<ConnectorSplit> filterSplitsForTable(

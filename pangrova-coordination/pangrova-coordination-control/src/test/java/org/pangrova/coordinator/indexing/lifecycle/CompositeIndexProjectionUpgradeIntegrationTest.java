@@ -258,7 +258,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                 var sourceDescriptor = new org.pangrova.planner.analysis.SplitSourceDescriptor(
                         "cat", "db", "items", org.pangrova.connector.api.metadata.Constraint.EMPTY,
                         COLUMNS, java.util.Optional.of(current));
-                var fetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(registry, null, indexes);
+                var fetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
                         List.of(sourceDescriptor), Map.of())).isEmpty();
                 var wrong = new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(

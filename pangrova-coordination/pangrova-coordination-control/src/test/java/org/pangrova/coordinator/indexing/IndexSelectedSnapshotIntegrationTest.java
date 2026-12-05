@@ -204,7 +204,7 @@ class IndexSelectedSnapshotIntegrationTest {
                 var current = selected(connector, "current-competing");
                 createIndex(indexes, registry, source, "by_id_current");
                 assertThat(old.snapshot()).isNotEqualTo(current.snapshot());
-                var fetcher = new IndexAwareSplitFetcher(registry, null, indexes);
+                var fetcher = new IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 assertExactCandidate(indexes, fetcher, old, "by_id_old");
                 assertExactCandidate(indexes, fetcher, current, "by_id_current");
                 assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
@@ -285,7 +285,7 @@ class IndexSelectedSnapshotIntegrationTest {
                 var fragment = compositePredicateFragment();
                 var scan = fragment.singleScanPredicates().orElseThrow();
                 try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
-                    var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes);
+                    var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                     // The ordinary route remains disabled until the complete Native route is qualified.
                     assertNoCompositeHint(fetcher.filterSelectedSplits(scan, List.of(selected.source()), selected.splits(),
                             Map.of(), actor(), FileGranularity.WHOLE_OBJECT), selected.splits());
@@ -449,8 +449,8 @@ class IndexSelectedSnapshotIntegrationTest {
                                             "id", 999L, 999L, 0, 1, 1, 1)))));
             try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 8));
                     var serial = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
-                var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes);
-                var serialFetcher = new IndexAwareSplitFetcher(registry, serial, indexes);
+                var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
+                var serialFetcher = new IndexAwareSplitFetcher(registry, serial, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 verifyExactSelection(fetcher, old, current, indexes.getIndexFileMappings(index.indexId()));
                 assertThat(canonicalHints(apply(fetcher, current, current.splits(), Map.of())))
                         .containsExactlyElementsOf(canonicalHints(

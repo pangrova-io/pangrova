@@ -218,7 +218,9 @@ final class QueryBootstrap {
                 ? new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker() : null;
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
-        SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases, accessControl)
+        var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
+        SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
+                accessControl, skipRatios)
                 .buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
@@ -231,7 +233,7 @@ final class QueryBootstrap {
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
                 moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService));
-        wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog), catalog);
+        wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
                 java.util.Optional.ofNullable(readerPinLeases)
@@ -346,15 +348,16 @@ final class QueryBootstrap {
     }
 
     static IndexAwareSplitFetcher createIndexedReads(ModuleIntegrationBootstrap moduleBootstrap,
-            CatalogRegistry catalog) {
+            CatalogRegistry catalog,
+            org.pangrova.coordinator.indexing.IndexSkipRatioRecorder skipRatioRecorder) {
         if (moduleBootstrap == null) return null;
         var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing != null) {
             return new IndexAwareSplitFetcher(catalog, indexing.getSplitFilter(),
-                    indexing.getMetadataStore());
+                    indexing.getMetadataStore(), skipRatioRecorder);
         }
         var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
-        return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog);
+        return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog, skipRatioRecorder);
     }
 
     void shutdown() {

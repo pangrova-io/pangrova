@@ -708,7 +708,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                 }
                 List<ConnectorSplit> qualified = splits;
                 if (index != null) {
-                    var fetcher = new IndexAwareSplitFetcher(registry, null, indexes);
+                    var fetcher = new IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                     assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
                             List.of(source), Map.of())).contains(index);
                     try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {

@@ -2543,7 +2543,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             }
 
             var indexAwareSplitFetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore);
+                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
 
             LOG.info("event=index_infrastructure_initialized_in_e2e executor_type={} pruning=enabled",
                     indexExecutor.getClass().getSimpleName());

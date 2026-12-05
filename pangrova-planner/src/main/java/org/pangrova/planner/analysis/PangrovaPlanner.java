@@ -5,6 +5,7 @@ import org.pangrova.parser.syntax.TimeTravelSqlClauses.Analysis;
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.planner.cost.CostModelConfig;
+import org.pangrova.planner.cost.IndexCostFactor;
 import org.pangrova.planner.type.PlannerTypeFactory;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.plan.RelOptCluster;
@@ -103,8 +104,11 @@ public final class PangrovaPlanner {
                 typeFactory, rootSchema, defaultSchemaPath);
         var hepProgram = PlannerComponentFactory.buildHepProgram();
         this.statisticsCollector = deps.statisticsCollector();
+        IndexCostFactor indexCostFactor = deps.indexAvailabilityProvider() != null
+                ? new IndexCostFactor(deps.indexAvailabilityProvider()) : null;
         this.costEstimator = deps.statisticsCollector() != null
-                ? new StatisticsBasedCostEstimator(deps.statisticsCollector())
+                ? new StatisticsBasedCostEstimator(deps.statisticsCollector(),
+                        deps.indexStatisticsProvider(), indexCostFactor)
                 : null;
         var mvCatalog = deps.materializedViewCatalog();
         this.materializedViewRewritePass = new MaterializedViewRewritePass(
@@ -129,7 +133,8 @@ public final class PangrovaPlanner {
         var selectedCostModel = deps.costModelConfig() != null ? deps.costModelConfig() : CostModelConfig.SSD_DEFAULT;
         this.costModelConfig = selectedCostModel;
         this.cboEnabled = cboConfig.enabled();
-        var optimizationContext = new OptimizationContext(cboConfig, selectedCostModel, this.costEstimator);
+        var optimizationContext = new OptimizationContext(
+                cboConfig, selectedCostModel, this.costEstimator, indexCostFactor);
         this.optimizationRunner = new PlanOptimizationRunner(
                 List.of(
                         new HepOptimizationPass(hepProgram),
