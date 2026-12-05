@@ -48,12 +48,29 @@ public final class PangrovaCli {
 
     /** Runs the interactive SQL shell with connection settings parsed from {@code args}. */
     public static void main(String[] args) throws IOException {
-        if (wantsHelp(args)) {
-            printUsage(System.out);
-            return;
-        }
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-            run(args, reader, System.out, TerminalStyle.detect());
+            int status = execute(args, reader, System.out, System.err);
+            if (status != 0) {
+                System.exit(status);
+            }
+        }
+    }
+
+    /**
+     * Runs the shell and returns the process status: 0 on success or usage, 2 for an invalid
+     * invocation, and 1 for any other failure.
+     */
+    static int execute(String[] args, BufferedReader reader, java.io.PrintStream out,
+            java.io.PrintStream err) {
+        try {
+            run(args, reader, out, TerminalStyle.detect());
+            return 0;
+        } catch (IllegalArgumentException usage) {
+            err.println("error: " + usage.getMessage());
+            return 2;
+        } catch (RuntimeException failure) {
+            err.println("error: " + failure.getMessage());
+            return 1;
         }
     }
 
