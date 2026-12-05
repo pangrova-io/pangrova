@@ -180,7 +180,6 @@ def verify_official_resolution(root, metadata):
 # production seal/verify modes above. It is evidence for the eventual
 # single-SDK cutover, not an ABI17 claim or a partial production artifact.
 PENDING_OFFICIAL_SYMBOLS = frozenset({
-    "lance_ffi_abi_version",
     "lance_ffi_cleanup_objects",
     "lance_ffi_prepare_write",
     "lance_ffi_writer_open",
