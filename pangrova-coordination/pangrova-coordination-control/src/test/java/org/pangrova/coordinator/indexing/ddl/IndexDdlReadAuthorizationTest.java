@@ -308,7 +308,7 @@ class IndexDdlReadAuthorizationTest {
         var registry = catalogRegistry(table);
         var dependencies = new IndexDdlContext(store, new IndexBuildServices(builder, null),
                 registry, new ConnectorAccessorResolver(registry));
-        return new IndexDdlExecutor(dependencies, null, accessControl);
+        return new IndexDdlExecutor(dependencies, accessControl);
     }
 
     private IndexDdlExecutor executorAtCapacity(AccessControl accessControl, IndexMetadataStore store) {
@@ -323,7 +323,7 @@ class IndexDdlReadAuthorizationTest {
         var registry = catalogRegistry(table("col1"));
         var dependencies = new IndexDdlContext(store, new IndexBuildServices(builder, null),
                 registry, new ConnectorAccessorResolver(registry));
-        return new IndexDdlExecutor(dependencies, null, accessControl);
+        return new IndexDdlExecutor(dependencies, accessControl);
     }
 
     private static CreateIndexStatement create() {

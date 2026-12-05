@@ -138,8 +138,7 @@ class IndexCommitHistoryReconciliationIntegrationTest {
                 assertThat(new IndexGenerationRefresher(context, null).refresh(initial, new IndexRefreshInput(base,
                         List.of(info(updated), info(c)), List.of(updated.location()), true))).isFalse();
                 try (var ddl = new org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor(
-                        new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver),
-                        null, null)) {
+                        new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver), null)) {
                     ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(INDEX,
                             org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")),
                             new org.pangrova.query.api.session.QuerySession("scalar-history-rebuild", Map.of(),
@@ -323,7 +322,7 @@ class IndexCommitHistoryReconciliationIntegrationTest {
             // Finish each genuine initial build and its snapshot-pin callback
             // before starting the next. Contention belongs to the later
             // deliberate online reservation, not fixture initialization.
-            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(name, Identifier.of("cat", "db", "items"),
                         List.of("id"), "BTREE", false, Map.of(), true), actor);
             }

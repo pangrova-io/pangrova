@@ -339,8 +339,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
     private static void rebuild(JdbcIndexMetadataStore indexes, IndexBuildServices services,
             CatalogRegistry registry, ConnectorAccessorResolver resolver, String name) {
         try (var ddl = new org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor(
-                new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver),
-                null, null)) {
+                new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver), null)) {
             ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(name,
                     org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")),
                     new org.pangrova.query.api.session.QuerySession("scalar-owner-rebuild", Map.of(),

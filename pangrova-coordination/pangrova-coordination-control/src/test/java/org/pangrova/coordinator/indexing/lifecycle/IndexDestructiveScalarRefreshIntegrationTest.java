@@ -606,7 +606,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
 
         String create(String name) {
             try (var ddl = new IndexDdlExecutor(
-                    new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                    new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(name,
                         org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"),
                         List.of("id"), "BTREE", false, Map.of(), true), actor());
@@ -617,7 +617,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
 
         void rebuild(String name) {
             try (var ddl = new IndexDdlExecutor(
-                    new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                    new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(name,
                         org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")), actor());
             }

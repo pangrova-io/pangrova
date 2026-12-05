@@ -9,7 +9,6 @@ import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
 import org.pangrova.coordinator.indexing.ScalarSelectedSource;
-import org.pangrova.indexing.storage.IndexCache;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.parser.api.ast.statement.AlterIndexStatement;
 import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
@@ -68,15 +67,12 @@ public final class IndexDdlExecutor implements AutoCloseable {
 
     private final IndexDdlContext deps;
     private final Set<CompletableFuture<Void>> inFlightCompletions = ConcurrentHashMap.newKeySet();
-    private final IndexCache indexCache;
     private final AccessControl accessControl;
     private final ExecutorService callbackExecutor;
 
     /** Creates an index DDL executor with durable metadata and callback dependencies. */
-    public IndexDdlExecutor(IndexDdlContext deps, IndexCache indexCache,
-                     AccessControl accessControl) {
+    public IndexDdlExecutor(IndexDdlContext deps, AccessControl accessControl) {
         this.deps = deps;
-        this.indexCache = indexCache;
         this.accessControl = accessControl;
         this.callbackExecutor = org.pangrova.common.concurrency.ManagedExecutorFactory
                 .newBoundedThreadPool("index-build-callback", 4, CALLBACK_QUEUE_CAPACITY);
@@ -295,9 +291,6 @@ public final class IndexDdlExecutor implements AutoCloseable {
                 }
                 deps.indexMetadataStore().dropIndex(descriptor.indexId(), Instant.now());
             });
-            if (indexCache != null) {
-                indexCache.invalidateIndex(descriptor.indexId());
-            }
         }
         emitCacheEvent("DROP", target.indexId(), tableRef);
         LOG.info("action=drop_index indexId={} index={} table={} generationsDropped={}",

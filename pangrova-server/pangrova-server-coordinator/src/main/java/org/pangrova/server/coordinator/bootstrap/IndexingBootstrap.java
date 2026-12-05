@@ -32,7 +32,6 @@ import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.build.IndexBuildMetrics;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.indexing.storage.IndexCache;
 import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -59,7 +58,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Bootstraps all indexing subsystem components in dependency order.
  *
- * <p>Initialization: IndexEngineRegistry → IndexCache → IndexStorageManager →
+ * <p>Initialization: IndexEngineRegistry → IndexStorageManager →
  * IndexBuildCoordinator → IndexSplitFilter →
  * StuckBuildRecovery → GC → ConsistencyChecker → DDL executor registration.</p>
  *
@@ -80,7 +79,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     // Components (ordered by initialization, shutdown is reverse)
     private IndexEngineRegistry engineRegistry;
-    private IndexCache indexCache;
     private IndexStorageManager storageManager;
     private IndexBuildCoordinator buildCoordinator;
     private IndexSplitFilter splitFilter;
@@ -256,7 +254,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         startCacheInvalidation();
         IndexDdlContext ddlDeps = new IndexDdlContext(
                 metadataStore, buildServices, catalogRegistry, accessorResolver);
-        ddlExecutor = new IndexDdlExecutor(ddlDeps, indexCache, accessControl);
+        ddlExecutor = new IndexDdlExecutor(ddlDeps, accessControl);
         // Register external callbacks only after local resources are initialized.
         if (config.commitListenerEnabled()) {
             registerCommitListeners(accessorResolver, catalogRegistry);
@@ -272,7 +270,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
             throw new IllegalStateException("Indexing requires at least one JVM file-pruning strategy");
         }
         LOG.info("event=indexing_phase phase=engine_registry providers={}", engineRegistry.size());
-        indexCache = new IndexCache(config.cacheSizeBytes());
         storageManager = new IndexStorageManager();
         TypeSerializerRegistry serdeRegistry = TypeSerializerRegistry.fromStrategies(engineRegistry.providers());
         IndexSerializer serializer = new IndexSerializer(serdeRegistry, config.checksumEnabled());
@@ -287,7 +284,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                     LOG.warn("event=native_snapshot_pin_pressure_metrics_unavailable", failure);
                 }
             }
-            new org.pangrova.indexing.storage.IndexCacheMetrics(metricsProvider, indexCache);
         }
         return serializer;
     }
@@ -525,7 +521,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 List<CacheEvent> events = metadataStore.pollCacheEvents(
                         lastProcessedEventId.get(), 100);
                 for (CacheEvent event : events) {
-                    indexCache.invalidateIndex(event.indexId());
                     lastProcessedEventId.set(event.eventId());
                 }
             } catch (Exception e) {
@@ -600,7 +595,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     }
 
     /** Returns the index cache for DDL executor. */
-    IndexCache getIndexCache() { return indexCache; }
 
     /** Returns the metadata store for index hint generation. */
     public IndexMetadataStore getMetadataStore() { return metadataStore; }
@@ -685,7 +679,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                         leaderElection.release();
                     }
                 });
-        indexCache = null;
         LOG.info("event=indexing_shutdown_completed");
     }
 

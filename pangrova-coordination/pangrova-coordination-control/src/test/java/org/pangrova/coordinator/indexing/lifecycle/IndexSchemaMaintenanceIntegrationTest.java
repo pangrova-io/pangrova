@@ -219,14 +219,14 @@ class IndexSchemaMaintenanceIntegrationTest {
     }
 
     private static void create(IndexDdlContext context) {
-        try (var executor = new IndexDdlExecutor(context, null, null)) {
+        try (var executor = new IndexDdlExecutor(context, null)) {
             executor.executeCreateIndex(new CreateIndexStatement(INDEX_NAME, SQL_TABLE,
                     List.of("value"), "BTREE", false, Map.of(), true), session());
         }
     }
 
     private static void rebuild(IndexDdlContext context) {
-        try (var executor = new IndexDdlExecutor(context, null, null)) {
+        try (var executor = new IndexDdlExecutor(context, null)) {
             executor.executeAlterIndex(new AlterIndexStatement(INDEX_NAME, SQL_TABLE), session());
         }
     }

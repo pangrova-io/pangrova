@@ -58,7 +58,7 @@ class MetadataStoreShowResultSchemaIntegrationTest extends ContainerTestBase {
         try (var builder = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("show-index-shape", false, null, null), null, null, null), null);
              var ddl = new IndexDdlExecutor(new IndexDdlContext(store, new IndexBuildServices(builder, null),
-                     registry, new ConnectorAccessorResolver(registry)), null, null);
+                     registry, new ConnectorAccessorResolver(registry)), null);
              var results = new MetadataShowResultSchemaTest.ResultHarness()) {
             var task = new ShowIndexesTask(ddl);
             var stmt = new ShowIndexesStatement(Identifier.of("test_cat", "default", "orders"));

@@ -121,8 +121,7 @@ class PaimonHistoricalIndexRefreshIntegrationTest {
                     new MetadataBackedGenerationChecker(indexes),
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
                 var services = new IndexBuildServices(builds, null);
-                try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver),
-                        null, null)) {
+                try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null)) {
                     ddl.executeCreateIndex(new CreateIndexStatement("idx",
                             org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"),
                             COLUMNS, "BTREE", false, Map.of(), true), session());

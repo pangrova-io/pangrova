@@ -439,8 +439,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
         try (var coordinator = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("native-attempt-fence", false, null, null), null, null, null), null);
              var executor = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)),
-                     null, null)) {
+                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)), null)) {
             executor.recordBuildFailure(first, firstAttempt, new IllegalStateException("late submission failure"));
         }
         assertThat(indexes.isIndexGenerationSnapshotBuildable("index-1", 1, SNAPSHOT, secondStarted)).isTrue();
@@ -477,8 +476,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
         try (var coordinator = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("native-attempt-initial", false, null, null), null, null, null), null);
              var executor = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)),
-                     null, null)) {
+                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)), null)) {
             executor.recordBuildFailure(descriptor, capturedAttempt, new IllegalStateException("initial failed"));
         }
         assertThat(indexes.findIndex(descriptor.indexId())).hasValueSatisfying(failed -> {

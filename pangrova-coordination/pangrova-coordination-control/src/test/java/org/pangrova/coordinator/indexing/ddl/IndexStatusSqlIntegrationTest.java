@@ -329,8 +329,7 @@ class IndexStatusSqlIntegrationTest {
                         session -> fixture.resolver.forSession(session).resolveSnapshotPinProvider());
                 var services = new IndexBuildServices(fixture.builds, nativeService);
                 try (var ddl = new IndexDdlExecutor(
-                        new IndexDdlContext(fixture.indexes, services, fixture.registry, fixture.resolver),
-                        null, fixture.access)) {
+                        new IndexDdlContext(fixture.indexes, services, fixture.registry, fixture.resolver), fixture.access)) {
                     ddl.executeCreateIndex(new CreateIndexStatement("native_empty", SQL_TABLE, List.of("embedding"),
                             "VECTOR", false, Map.of("algorithm", "HNSW", "metric", "COSINE"), true),
                             actor(TENANT, "builder"));
@@ -606,7 +605,7 @@ class IndexStatusSqlIntegrationTest {
         }
 
         private IndexDdlExecutor ddl(IndexMetadataStore store) {
-            return new IndexDdlExecutor(new IndexDdlContext(store, services, registry, resolver), null, access);
+            return new IndexDdlExecutor(new IndexDdlContext(store, services, registry, resolver), access);
         }
 
         void assertDigestMismatch() throws SQLException {
@@ -659,8 +658,7 @@ class IndexStatusSqlIntegrationTest {
 
         StatementResult statusWithNative(DurableIndexBuildService nativeService) {
             var nativeServices = new IndexBuildServices(builds, nativeService);
-            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, nativeServices, registry, resolver),
-                    null, access)) {
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, nativeServices, registry, resolver), access)) {
                 var session = actor(TENANT, "builder");
                 return new ShowIndexesTask(ddl).execute((ShowIndexesStatement) PARSER.parse(STATUS_SQL),
                         new StatementExecutionContext(null, session.queryId(), session));

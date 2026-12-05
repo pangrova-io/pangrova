@@ -289,7 +289,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
             enabled.checkAll();
             assertThat(indexes.findIndex(TEMPORAL)).contains(parked);
         }
-        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null, null)) {
+        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null)) {
             ddl.executeAlterIndex(new AlterIndexStatement(LEGACY, SQL_TABLE), session());
         }
         assertThat(selectable(indexes, snapshot, "amount")).containsExactly(LEGACY);
@@ -297,7 +297,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
         verifyIndex(fixture, LEGACY, snapshot, 1, Map.of(first.path(), INITIAL));
         assertThat(indexes.getIndexFileMappings(LEGACY)).contains(oldMapping);
         assertThat(pins.getSnapshotPinsForIndex("cat", "db", "items", LEGACY)).containsAll(priorPins);
-        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null, null)) {
+        try (var ddl = new IndexDdlExecutor(fixture.ddl(), null)) {
             assertThatThrownBy(() -> ddl.executeCreateIndex(
                     new CreateIndexStatement("bad-date", SQL_TABLE, List.of("day"),
                             "BLOOM_FILTER", false, Map.of(), true), session()))
@@ -308,7 +308,7 @@ class PaimonDecimalScalarIndexUpgradeIntegrationTest {
     }
 
     private static void createQualified(IndexDdlContext context) {
-        try (var ddl = new IndexDdlExecutor(context, null, null)) {
+        try (var ddl = new IndexDdlExecutor(context, null)) {
             for (IndexType type : List.of(IndexType.BTREE, IndexType.HASH, IndexType.BITMAP)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(type.name(), SQL_TABLE,
                         List.of("amount"), type.name(), false, Map.of(), true), session());

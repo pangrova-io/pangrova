@@ -1917,7 +1917,6 @@ artifacts:
         - pangrova-indexing-codec
     exportedPackages:
       - org.pangrova.indexing.strategies.bitmap.provider
-      - org.pangrova.indexing.strategies.bloom.data
       - org.pangrova.indexing.strategies.bloom.provider
       - org.pangrova.indexing.strategies.bloom.serializer
       - org.pangrova.indexing.strategies.btree.provider

@@ -262,7 +262,7 @@ class IndexSelectedSnapshotIntegrationTest {
                         new MetadataBackedGenerationChecker(indexes), new DeferredSnapshotPinProvider(indexes, null,
                         resolver), null), null);
                         var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                                new IndexBuildServices(builds, null), registry, resolver), null, null)) {
+                                new IndexBuildServices(builds, null), registry, resolver), null)) {
                     ddl.executeCreateIndex(new CreateIndexStatement("by_id_region",
                             org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"), List.of("id", "region"),
                             "BTREE", false, Map.of("btree.page_size", "2", "btree.store_positions", "true"), true),
@@ -488,7 +488,7 @@ class IndexSelectedSnapshotIntegrationTest {
                 serializer, new JdbcIndexBuildClaimRepository(dataSource), new MetadataBackedGenerationChecker(indexes),
                 new DeferredSnapshotPinProvider(indexes, null, resolver), null), null);
                 var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                        new IndexBuildServices(builds, null), registry, resolver), null, null)) {
+                        new IndexBuildServices(builds, null), registry, resolver), null)) {
             ddl.executeCreateIndex(new CreateIndexStatement(indexName,
                     org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"), List.of("id"),
                     "BLOOM_FILTER", false, Map.of(), true), actor());
