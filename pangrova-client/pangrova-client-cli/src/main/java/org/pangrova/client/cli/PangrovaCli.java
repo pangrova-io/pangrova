@@ -340,7 +340,8 @@ public final class PangrovaCli {
     }
 
     private static ClientAuthentication parseAuthentication(java.util.Map<String, String> params) {
-        boolean basic = params.containsKey("--user") || params.containsKey("--password");
+        boolean basic = params.containsKey("--user") || params.containsKey("--password")
+                || params.containsKey("--password-env");
         boolean token = params.containsKey("--token");
         boolean tokenEnvironment = params.containsKey("--token-env");
         if (token && tokenEnvironment) {
@@ -350,23 +351,36 @@ public final class PangrovaCli {
             throw new IllegalArgumentException("Bearer token and Basic credentials are mutually exclusive");
         }
         if (basic) {
-            if (!params.containsKey("--user") || !params.containsKey("--password")) {
-                throw new IllegalArgumentException("Basic credentials require both --user and --password");
+            boolean passwordEnvironment = params.containsKey("--password-env");
+            if (params.containsKey("--password") && passwordEnvironment) {
+                throw new IllegalArgumentException("Basic password sources are mutually exclusive");
             }
-            return ClientAuthentication.basic(params.get("--user"), params.get("--password"));
+            if (!params.containsKey("--user") || (!params.containsKey("--password") && !passwordEnvironment)) {
+                throw new IllegalArgumentException(
+                        "Basic credentials require --user with --password or --password-env");
+            }
+            String password = passwordEnvironment
+                    ? readSecretEnvironment(params.get("--password-env"), "Basic password")
+                    : params.get("--password");
+            return ClientAuthentication.basic(params.get("--user"), password);
         }
         if (tokenEnvironment) {
-            String name = params.get("--token-env");
-            if (!name.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-                throw new IllegalArgumentException("Bearer token environment variable name is invalid");
-            }
-            String value = System.getenv(name);
-            if (value == null || value.isBlank()) {
-                throw new IllegalArgumentException("Bearer token environment variable is unset or blank");
-            }
-            return ClientAuthentication.bearer(value);
+            return ClientAuthentication.bearer(
+                    readSecretEnvironment(params.get("--token-env"), "Bearer token"));
         }
         return token ? ClientAuthentication.bearer(params.get("--token")) : null;
+    }
+
+    /** Reads a secret from the named environment variable without ever echoing its value. */
+    private static String readSecretEnvironment(String name, String description) {
+        if (name == null || !name.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            throw new IllegalArgumentException(description + " environment variable name is invalid");
+        }
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(description + " environment variable is unset or blank");
+        }
+        return value;
     }
 
     /**
@@ -444,7 +458,7 @@ public final class PangrovaCli {
         java.util.Map<String, String> params = new java.util.HashMap<>();
         var allowed = new java.util.HashSet<>(java.util.Set.of(
                 "--host", "--port", "--catalog", "--schema", "--query-timeout",
-                "--token", "--token-env", "--user", "--password", "--ssl", "--ssl-trust-store",
+                "--token", "--token-env", "--user", "--password", "--password-env", "--ssl", "--ssl-trust-store",
                 "--ssl-trust-store-password",
                 "--result-tls-root-ca", "--result-tls-certificate-chain", "--result-tls-private-key",
                 "--file", "--output", "--execution-receipt", "--sql-session-id", "--sql-session-revision",

@@ -30,6 +30,8 @@ trusted, isolated development instance using the NOOP authenticator:
 bin/pangrova-cli.sh --host localhost --port 8080
 
 `--help` (or `-h`) prints the accepted connection options and exits without connecting.
+
+Basic authentication accepts `--user` with either `--password` or `--password-env <NAME>`; the environment form keeps the secret out of the process argument list, which other local processes can read. The two password sources are mutually exclusive.
 ```
 
 For a credential-bearing connection, use the service's real authentication
