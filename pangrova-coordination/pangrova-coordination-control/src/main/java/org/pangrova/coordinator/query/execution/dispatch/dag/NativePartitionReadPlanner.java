@@ -67,7 +67,7 @@ final class NativePartitionReadPlanner {
     }
 
     /** Mirrors the retained read admission predicate; ineligible splits keep their current shape. */
-    private static boolean eligible(DataSplit data) {
+    static boolean eligible(DataSplit data) {
         if (!"lance".equals(data.getConnectorId()) || !data.hasCatalog() || !data.hasFileDetail()
                 || data.getPartitionValuesCount() != 0) {
             return false;
