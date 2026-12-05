@@ -20,6 +20,7 @@ use arrow_array::{
 };
 use arrow_schema::{ffi::FFI_ArrowSchema, ArrowError, DataType, Schema, SchemaRef};
 use lance::dataset::{transaction::Transaction, InsertBuilder, WriteMode, WriteParams};
+use lance_file::version::LanceFileVersion;
 use object_store::{path::Path, ObjectStoreExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -32,7 +33,6 @@ use crate::{
         LanceWriteOperation, TaskAttemptId as CanonicalTaskAttemptId,
     },
     managed_reference,
-    modern_managed_read as managed,
     modern_read_ffi::ffi,
     modern_storage_ffi::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage},
     physical_schema_identity,
@@ -270,6 +270,9 @@ fn start_writer(writer: &mut LanceCWriter) -> Result<(), String> {
                 let params = WriteParams {
                     mode: operation.write_mode(),
                     store_params: Some(storage.static_params()),
+                    // The ordinary cohort admits only the V1/V2_0/V2_1 file grammar, so the
+                    // production writer must not fall back to the SDK's V2_2 default.
+                    data_storage_version: Some(LanceFileVersion::V2_0),
                     ..Default::default()
                 };
                 let transaction = match operation {
@@ -292,7 +295,7 @@ fn start_writer(writer: &mut LanceCWriter) -> Result<(), String> {
                                 operation
                             ));
                         }
-                        let fenced_dataset = managed::open(
+                        let fenced_dataset = crate::modern_managed::open_for_uncommitted_write(
                             &storage,
                             accepted_base
                                 .as_ref()

@@ -9,7 +9,8 @@ use lance::dataset::builder::DatasetBuilder;
 use lance::Dataset;
 use lance_core::{Error, Result};
 use lance_io::object_store::{ObjectStore as LanceStore, ObjectStoreRegistry};
-use lance_table::format::{IndexMetadata, Manifest, Transaction};
+use lance_file::version::ConcreteFileVersion;
+use lance_table::format::{DataStorageFormat, IndexMetadata, Manifest, Transaction};
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
     PredecessorIdentity,
@@ -187,6 +188,9 @@ impl CatalogCommitHandler {
         writer: ManifestWriter,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
+        // The ordinary staged writer encodes every data file with the V2_0 grammar, so the
+        // published manifest must declare that same format instead of the SDK default.
+        manifest.data_storage_format = DataStorageFormat::new(ConcreteFileVersion::V2_0);
         let (relative, version, fingerprint) = self.candidate.as_ref().ok_or_else(|| {
             CommitError::OtherError(
                 std::io::Error::other("Frozen accepted source resolver cannot publish manifests")
@@ -595,6 +599,20 @@ pub(crate) async fn open(
     .await
 }
 
+/// An uncommitted data write keeps the accepted manifest frozen and read-admitted while
+/// new data objects go to the physical store. It can never publish a version: the
+/// connector's prepared write owns the only commit.
+#[allow(deprecated)]
+pub(crate) async fn open_for_uncommitted_write(
+    storage: &StorageContext,
+    reference: &AcceptedSourceSnapshotRef,
+) -> std::result::Result<Dataset, String> {
+    open_admitted(storage, reference, |base, location| {
+        Arc::new(RefusingCommitHandler { base, location })
+    })
+    .await
+}
+
 // SDK 15 offers no non-deprecated DatasetBuilder store injection; the frozen-manifest
 // store plus its catalog commit handler remain the only way to bind this
 // admitted manifest, so the deprecated builder injection is retained deliberately.
@@ -604,6 +622,18 @@ pub(crate) async fn open_with_handler(
     reference: &AcceptedSourceSnapshotRef,
     handler: Arc<dyn CommitHandler>,
 ) -> std::result::Result<Dataset, String> {
+    open_admitted(storage, reference, |_base, _location| handler).await
+}
+
+#[allow(deprecated)]
+async fn open_admitted<F>(
+    storage: &StorageContext,
+    reference: &AcceptedSourceSnapshotRef,
+    handler_for: F,
+) -> std::result::Result<Dataset, String>
+where
+    F: FnOnce(Path, ManifestLocation) -> Arc<dyn CommitHandler>,
+{
     validate(reference, &reference.dataset_uri, reference.version)?;
     storage.require_binding(reference.catalog.as_ref().unwrap(), &reference.tenant_id)?;
     storage.require_uri(&reference.dataset_uri, None)?;
@@ -637,6 +667,7 @@ pub(crate) async fn open_with_handler(
     if sha256(&bytes) != accepted_digest {
         return Err("Accepted source manifest bytes differ from its frozen membership".into());
     }
+    let manifest_path = path.clone();
     let frozen = InMemory::new();
     frozen
         .put(&path, PutPayload::from(bytes::Bytes::from(bytes)))
@@ -653,6 +684,20 @@ pub(crate) async fn open_with_handler(
     // fast path around the frozen bytes.
     let location = url::Url::parse(&format!("pangrova-managed:///{}", base))
         .map_err(|error| error.to_string())?;
+    let manifest_location = ManifestLocation {
+        version: reference.version,
+        path: manifest_path,
+        size: Some(reference.size_bytes),
+        naming_scheme: if reference.naming_scheme == "V1" {
+            ManifestNamingScheme::V1
+        } else {
+            ManifestNamingScheme::V2
+        },
+        e_tag: None,
+        identity: Some(reference.membership_id.clone()),
+        last_modified: None,
+    };
+    let handler = handler_for(base.clone(), manifest_location);
     let dataset = DatasetBuilder::from_uri(&reference.dataset_uri)
         .with_version(reference.version)
         .with_object_store(cache, location, handler)
@@ -680,6 +725,101 @@ pub(crate) async fn open_with_handler(
         return Err("Accepted source physical schema differs from its frozen membership".into());
     }
     Ok(dataset)
+}
+
+/// Resolves only the accepted manifest and refuses every publication, so an uncommitted
+/// data write can never create a version.
+struct RefusingCommitHandler {
+    base: Path,
+    location: ManifestLocation,
+}
+
+impl std::fmt::Debug for RefusingCommitHandler {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RefusingCommitHandler")
+            .field("base", &self.base)
+            .finish()
+    }
+}
+
+impl RefusingCommitHandler {
+    fn location(&self, base: &Path, version: u64) -> Result<ManifestLocation> {
+        if base != &self.base || version != self.location.version {
+            return Err(Error::invalid_input(
+                "Uncommitted write does not match its accepted catalog manifest",
+            ));
+        }
+        Ok(self.location.clone())
+    }
+}
+
+#[async_trait]
+impl CommitHandler for RefusingCommitHandler {
+    async fn resolve_latest_location(&self, base: &Path, _: &LanceStore) -> Result<ManifestLocation> {
+        self.location(base, self.location.version)
+    }
+    async fn resolve_version_location(
+        &self,
+        base: &Path,
+        version: u64,
+        _: &dyn ObjectStore,
+    ) -> Result<ManifestLocation> {
+        self.location(base, version)
+    }
+    async fn version_exists(
+        &self,
+        base: &Path,
+        version: u64,
+        _: &dyn ObjectStore,
+        _: ManifestNamingScheme,
+    ) -> Result<bool> {
+        Ok(base == &self.base && version == self.location.version)
+    }
+    fn list_detached_manifest_locations<'a>(
+        &self,
+        _: &Path,
+        _: &'a LanceStore,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        stream::empty().boxed()
+    }
+    fn list_manifest_locations<'a>(
+        &self,
+        base: &Path,
+        _: &'a LanceStore,
+        _: bool,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        stream::iter([self.location(base, self.location.version)]).boxed()
+    }
+    fn list_manifest_locations_since<'a>(
+        &self,
+        base: &Path,
+        _: &'a LanceStore,
+        since: u64,
+    ) -> BoxStream<'a, Result<ManifestLocation>> {
+        if since >= self.location.version {
+            stream::empty().boxed()
+        } else {
+            stream::iter([self.location(base, self.location.version)]).boxed()
+        }
+    }
+    async fn commit(
+        &self,
+        _: &mut Manifest,
+        _: Option<Vec<IndexMetadata>>,
+        _: &Path,
+        _: &LanceStore,
+        _: ManifestWriter,
+        _: ManifestNamingScheme,
+        _: Option<Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        Err(CommitError::OtherError(Error::invalid_input(
+            "An uncommitted data write cannot publish",
+        )))
+    }
+    async fn delete(&self, _: &Path) -> Result<()> {
+        Err(Error::invalid_input("An uncommitted data write cannot delete"))
+    }
 }
 
 /// Uses the same immutable physical-store adapter when preparing the first SDK version.
