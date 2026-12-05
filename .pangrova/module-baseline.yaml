@@ -2145,7 +2145,6 @@ artifacts:
         - pangrova-governance-runtime
         - pangrova-metadata-api
         - pangrova-metadata-codec
-        - pangrova-observability-api
         - pangrova-persistence-catalog-api
         - pangrova-persistence-security-api
         - pangrova-persistence-table-api
@@ -2345,7 +2344,6 @@ artifacts:
   pangrova-operations:
     path: pangrova-operations
     mainPackages:
-      - org.pangrova.operations
       - org.pangrova.operations.config
       - org.pangrova.operations.ddl
       - org.pangrova.operations.diagnostics
@@ -2362,7 +2360,6 @@ artifacts:
     imports:
       main:
         - pangrova-common
-        - pangrova-observability-api
       test:
         - pangrova-common
     exportedPackages:
@@ -3584,7 +3581,6 @@ artifacts:
       - org.pangrova.planner.api.statistics
       - org.pangrova.planner.constants
       - org.pangrova.planner.cost
-      - org.pangrova.planner.cost.aggregate
       - org.pangrova.planner.cost.convention
       - org.pangrova.planner.cost.distribution
       - org.pangrova.planner.cost.join
@@ -3680,6 +3676,7 @@ artifacts:
       - org.pangrova.planner.api.lineage
       - org.pangrova.planner.api.result
       - org.pangrova.planner.api.retrieval
+      - org.pangrova.planner.api.statistics
       - org.pangrova.planner.constants
       - org.pangrova.planner.cost
       - org.pangrova.planner.cost.distribution
