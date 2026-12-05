@@ -143,13 +143,15 @@ class PreparedStatementExecutionOwnerTest {
                 assertThat(query.polled.await(5, TimeUnit.SECONDS)).isTrue();
                 assertThatThrownBy(prepared::close).isInstanceOf(SQLException.class);
                 assertThat(execution.isDone()).isFalse();
+                assertThat(prepared.isClosed()).isFalse();
                 assertThatThrownBy(prepared::executeQuery).isInstanceOf(SQLException.class)
-                        .hasMessageContaining("closed");
+                        .hasMessageContaining("still owned");
                 assertThat(peer.submissions()).isEqualTo(1);
             } finally {
                 query.state.set("CANCELLED");
                 assertThat((Throwable) execution.get(5, TimeUnit.SECONDS)).isInstanceOf(SQLException.class);
                 prepared.close();
+                assertThat(prepared.isClosed()).isTrue();
             }
         }
     }
