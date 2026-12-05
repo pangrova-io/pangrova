@@ -38,8 +38,12 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Executes index DDL statements: CREATE/DROP/SHOW/ALTER INDEX.
@@ -63,6 +67,7 @@ public final class IndexDdlExecutor implements AutoCloseable {
     private static final int CALLBACK_QUEUE_CAPACITY = 256;
 
     private final IndexDdlContext deps;
+    private final Set<CompletableFuture<Void>> inFlightCompletions = ConcurrentHashMap.newKeySet();
     private final IndexCache indexCache;
     private final AccessControl accessControl;
     private final ExecutorService callbackExecutor;
@@ -79,7 +84,40 @@ public final class IndexDdlExecutor implements AutoCloseable {
 
     @Override
     public void close() {
+        drainInFlightCompletions();
         ResourceCloser.shutdownExecutor(callbackExecutor, CALLBACK_SHUTDOWN_TIMEOUT);
+    }
+
+    /**
+     * Waits for every registered build completion to finish so closing this executor cannot
+     * abandon an admitted build with its descriptor still BUILDING.
+     */
+    private void drainInFlightCompletions() {
+        long deadline = System.nanoTime() + CALLBACK_SHUTDOWN_TIMEOUT.toNanos();
+        while (true) {
+            List<CompletableFuture<Void>> pending = List.copyOf(inFlightCompletions);
+            if (pending.isEmpty()) {
+                return;
+            }
+            long remainingNanos = deadline - System.nanoTime();
+            if (remainingNanos <= 0) {
+                LOG.warn("event=build_completion_drain_timeout pending={}", pending.size());
+                return;
+            }
+            try {
+                CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]))
+                        .get(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException timeout) {
+                LOG.warn("event=build_completion_drain_timeout pending={}", pending.size());
+                return;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                LOG.warn("event=build_completion_drain_interrupted pending={}", pending.size());
+                return;
+            } catch (ExecutionException failed) {
+                LOG.warn("event=build_completion_drain_failed error={}", failed.getMessage());
+            }
+        }
     }
 
     /**
@@ -511,8 +549,25 @@ public final class IndexDdlExecutor implements AutoCloseable {
             ScalarSelectedSource source,
             int expectedFiles,
             CompletableFuture<org.pangrova.indexing.build.IndexBuildResult> future) {
-        future.whenComplete((result, failure) -> dispatchCompletion(
-                () -> handleBuildCompletion(descriptor, source, expectedFiles, result, failure)));
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        inFlightCompletions.add(completion);
+        future.whenComplete((result, failure) -> {
+            try {
+                dispatchCompletion(() -> {
+                    try {
+                        handleBuildCompletion(descriptor, source, expectedFiles, result, failure);
+                    } finally {
+                        inFlightCompletions.remove(completion);
+                        completion.complete(null);
+                    }
+                });
+            } catch (RuntimeException dispatchFailure) {
+                inFlightCompletions.remove(completion);
+                completion.completeExceptionally(dispatchFailure);
+                LOG.error("event=build_completion_dispatch_failed indexId={} error={}",
+                        descriptor.indexId(), dispatchFailure.getMessage(), dispatchFailure);
+            }
+        });
     }
 
     private void dispatchCompletion(Runnable completion) {
@@ -542,7 +597,13 @@ public final class IndexDdlExecutor implements AutoCloseable {
                     : new IllegalStateException("Index build failed", failure));
             return;
         }
-        processBuildResult(descriptor, source, expectedFiles, result);
+        try {
+            processBuildResult(descriptor, source, expectedFiles, result);
+        } catch (RuntimeException completionFailure) {
+            LOG.warn("event=build_completion_processing_failed indexId={} error={}",
+                    indexId, completionFailure.getMessage(), completionFailure);
+            recordBuildFailure(descriptor, completionFailure);
+        }
     }
 
     private void processBuildResult(IndexDescriptor building,
