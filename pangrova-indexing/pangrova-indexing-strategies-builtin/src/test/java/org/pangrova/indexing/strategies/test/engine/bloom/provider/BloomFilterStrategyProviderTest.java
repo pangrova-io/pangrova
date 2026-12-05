@@ -3,7 +3,6 @@ package org.pangrova.indexing.strategies.test.engine.bloom.provider;
 import org.pangrova.indexing.strategies.bloom.provider.BloomFilterStrategyProvider;
 
 import org.pangrova.common.bloom.SplitBlockBloomFilter;
-import org.pangrova.indexing.strategies.bloom.data.CachedBloomFilterIndexData;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.data.BloomFilterIndexData;
@@ -18,30 +17,11 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Unit tests for {@link BloomFilterStrategyProvider}, verifying both
- * cached (via {@link CachedBloomFilterIndexData}) and uncached evaluation paths.
+ * Unit tests for {@link BloomFilterStrategyProvider} evaluation.
  */
 class BloomFilterStrategyProviderTest {
 
     private final BloomFilterStrategyProvider provider = new BloomFilterStrategyProvider();
-
-    @Test
-    void evaluateWithCachedFilterReturnsKeepForInsertedValue() {
-        CachedBloomFilterIndexData cached = buildCachedData("hello", "world");
-
-        IndexEvalResult result = provider.evaluate(cached, new EqualTo("col", "hello"));
-
-        assertThat(result).isEqualTo(IndexEvalResult.KEEP);
-    }
-
-    @Test
-    void evaluateWithCachedFilterReturnsSkipForAbsentValue() {
-        CachedBloomFilterIndexData cached = buildCachedData("hello", "world");
-
-        IndexEvalResult result = provider.evaluate(cached, new EqualTo("col", "missing"));
-
-        assertThat(result).isEqualTo(IndexEvalResult.SKIP);
-    }
 
     @Test
     void evaluateWithUncachedBloomFilterStillWorks() {
@@ -56,12 +36,14 @@ class BloomFilterStrategyProviderTest {
     }
 
     @Test
-    void evaluateInListWithCachedFilter() {
-        CachedBloomFilterIndexData cached = buildCachedData("a", "b", "c");
+    void evaluateInListWithBloomFilter() {
+        SplitBlockBloomFilter filter = buildFilter("a", "b", "c");
+        BloomFilterIndexData data = new BloomFilterIndexData(
+                filter.toByteArray(), 8, filter.numBlocks() * 256L);
 
-        assertThat(provider.evaluate(cached, new InList("col", List.of("b", "x"))))
+        assertThat(provider.evaluate(data, new InList("col", List.of("b", "x"))))
                 .isEqualTo(IndexEvalResult.KEEP);
-        assertThat(provider.evaluate(cached, new InList("col", List.of("x", "y"))))
+        assertThat(provider.evaluate(data, new InList("col", List.of("x", "y"))))
                 .isEqualTo(IndexEvalResult.SKIP);
     }
 
@@ -76,13 +58,6 @@ class BloomFilterStrategyProviderTest {
     @Test
     void supportedTypeIsBloomFilter() {
         assertThat(provider.supportedType()).isEqualTo(IndexType.BLOOM_FILTER);
-    }
-
-    private static CachedBloomFilterIndexData buildCachedData(String... values) {
-        SplitBlockBloomFilter filter = buildFilter(values);
-        byte[] serialized = filter.toByteArray();
-        BloomFilterIndexData delegate = new BloomFilterIndexData(serialized, 8, filter.numBlocks() * 256L);
-        return new CachedBloomFilterIndexData(delegate, filter);
     }
 
     private static SplitBlockBloomFilter buildFilter(String... values) {

@@ -36,7 +36,6 @@ class IndexStrategyDiscoveryTest {
             var restored = serializer.deserialize(encoded).orElseThrow();
             assertThat(restored.indexType()).isEqualTo(type);
             assertThat(serializer.serialize(restored)).containsExactly(encoded);
-            assertThat(provider.prepareForEvaluation(restored).indexType()).isEqualTo(type);
         }
         for (var nativeType : List.of(IndexType.VECTOR, IndexType.INVERTED)) {
             assertThatThrownBy(() -> strategies.getProvider(nativeType)).isInstanceOf(IllegalArgumentException.class);

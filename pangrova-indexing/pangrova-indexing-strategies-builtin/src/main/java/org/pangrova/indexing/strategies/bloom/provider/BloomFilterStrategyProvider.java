@@ -5,7 +5,6 @@ import org.pangrova.indexing.strategies.bloom.serializer.BloomFilterSerializer;
 
 import org.pangrova.common.bloom.SplitBlockBloomFilter;
 import org.pangrova.indexing.strategies.normalization.IndexValueNormalizer;
-import org.pangrova.indexing.strategies.bloom.data.CachedBloomFilterIndexData;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import org.pangrova.indexing.api.enums.IndexType;
@@ -60,17 +59,6 @@ public final class BloomFilterStrategyProvider implements IndexStrategyProvider 
     }
 
     @Override
-    public IndexData prepareForEvaluation(IndexData data) {
-        if (data instanceof CachedBloomFilterIndexData) {
-            return data;
-        }
-        if (data instanceof BloomFilterIndexData bloom) {
-            return new CachedBloomFilterIndexData(bloom, SplitBlockBloomFilter.readBuffer(bloom.filterDataView()));
-        }
-        throw new IllegalArgumentException("Expected Bloom filter index data");
-    }
-
-    @Override
     public IndexEvalResult evaluate(IndexData indexData, IndexPredicate predicate) {
         SplitBlockBloomFilter filter = extractFilter(indexData);
         if (filter == null) {
@@ -95,14 +83,7 @@ public final class BloomFilterStrategyProvider implements IndexStrategyProvider 
         return IndexEvalResult.SKIP;
     }
 
-    /**
-     * Extracts the deserialized filter, preferring the cached version from
-     * {@link CachedBloomFilterIndexData} to avoid per-evaluation deserialization.
-     */
     private static SplitBlockBloomFilter extractFilter(IndexData indexData) {
-        if (indexData instanceof CachedBloomFilterIndexData cached) {
-            return cached.filter();
-        }
         if (indexData instanceof BloomFilterIndexData bloom) {
             return SplitBlockBloomFilter.readBuffer(bloom.filterDataView());
         }
