@@ -437,7 +437,6 @@ class IndexCommitHandlerStatisticsTest {
             return indexesForTable.stream().filter(index -> index.indexId().equals(id)).findFirst();
         }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return indexesForTable; }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}

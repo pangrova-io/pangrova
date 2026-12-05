@@ -47,6 +47,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
 import org.pangrova.coordinator.indexing.lifecycle.MetadataBackedGenerationChecker;
 import org.pangrova.coordinator.task.TestConnectorQuery;
+import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.evaluation.IndexEvaluatedSplit;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
@@ -267,8 +268,10 @@ class IndexSelectedSnapshotIntegrationTest {
                             "BTREE", false, Map.of("btree.page_size", "2", "btree.store_positions", "true"), true),
                             actor());
                 }
-                var index = indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items",
-                        List.of("id", "region"), false).get(0);
+                var index = indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
+                        .filter(candidate -> candidate.columnNames().containsAll(List.of("id", "region")))
+                        .filter(candidate -> candidate.state() == IndexState.READY)
+                        .findFirst().orElseThrow();
                 var mapping = indexes.getIndexFileMappings(index.indexId()).get(0);
                 byte[] bytes = Files.readAllBytes(Path.of(URI.create(mapping.indexFilePath())));
                 if (exportArtifact != null) {
@@ -414,7 +417,10 @@ class IndexSelectedSnapshotIntegrationTest {
                 Map.of(), "", Set.of(TENANT)));
         try {
             createIndex(indexes, registry, dataSource);
-            var index = indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of("id"), false).get(0);
+            var index = indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
+                    .filter(candidate -> candidate.columnNames().containsAll(List.of("id")))
+                    .filter(candidate -> candidate.state() == IndexState.READY)
+                    .findFirst().orElseThrow();
             var active = indexes.findActiveIndexGeneration(index.indexId()).orElseThrow();
             assertThat(active.sourceSnapshot()).isEqualTo(current.snapshot());
             assertThat(active.sourceId()).isEqualTo(current.source().readBinding().orElseThrow().sourceIdentity());

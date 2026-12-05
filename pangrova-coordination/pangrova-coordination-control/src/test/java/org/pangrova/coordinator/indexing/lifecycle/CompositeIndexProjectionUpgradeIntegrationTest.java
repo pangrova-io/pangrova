@@ -100,7 +100,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
             var snapshot = Long.toString(table.currentSnapshot().snapshotId());
             seedLegacy(db, indexes, claims, INDEX, COLUMNS, source, snapshot, table.schema());
             seedLegacy(db, indexes, claims, "single", List.of("id"), source, snapshot, table.schema());
-            assertThat(selectable(indexes)).isEmpty();
+            assertThat(selectable(indexes, snapshot)).isEmpty();
 
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
             var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(db),
@@ -119,7 +119,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                 try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(indexes, services, resolver,
                         config, new MaintenanceLeaderElection(new InMemoryDistributedLease(), "test")), null)) {
                     checker.checkAll();
-                    assertThat(selectable(indexes)).isEmpty();
+                    assertThat(selectable(indexes, snapshot)).isEmpty();
                     for (String id : List.of(INDEX, "single")) {
                         var stale = indexes.findIndex(id).orElseThrow();
                         assertThat(stale.state()).isEqualTo(IndexState.STALE);
@@ -129,7 +129,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                         rebuild(indexes, services, registry, resolver, id);
                     }
                     verify(indexes, serializer, table, 1, List.of(oldA, b));
-                    assertThat(selectable(indexes)).containsExactlyInAnyOrder("single", INDEX);
+                    assertThat(selectable(indexes, snapshot)).containsExactlyInAnyOrder("single", INDEX);
                     assertThat(indexes.getIndexFileMappings(INDEX)).extracting(IndexFileMapping::generation)
                             .containsExactlyInAnyOrder(0, 1);
                     assertThat(indexes.findIndex("single").orElseThrow().generation()).isOne();
@@ -298,9 +298,9 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
         CompositeIndexKey key() { return new CompositeIndexKey(List.of(category, amount, id)); }
     }
 
-    private static List<String> selectable(JdbcIndexMetadataStore indexes) {
-        return indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of("id"), true)
-                .stream().map(IndexDescriptor::indexId).toList();
+    private static List<String> selectable(JdbcIndexMetadataStore indexes, String snapshot) {
+        return indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items", snapshot, List.of("id"))
+                .stream().map(candidate -> candidate.descriptor().indexId()).toList();
     }
 
     private static DataFile file(Table table, String name, List<Item> items) throws Exception {

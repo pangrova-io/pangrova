@@ -214,7 +214,7 @@ class IndexSchemaMaintenanceIntegrationTest {
                 fenced.indexId(), fenced.generation() + 1, target)).isEmpty();
         assertThat(indexes.beginIndexGeneration(fenced.indexId(), fenced.generation() + 1, target,
                 Instant.now(), fenced.updatedAt(), fenced.state(), fenced.generation())).isFalse();
-        assertThat(indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of("value"), false))
+        assertThat(indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items", target, List.of("value")))
                 .isEmpty();
     }
 

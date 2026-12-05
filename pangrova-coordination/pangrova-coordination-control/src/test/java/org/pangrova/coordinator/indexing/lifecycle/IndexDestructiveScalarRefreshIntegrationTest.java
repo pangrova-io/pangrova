@@ -224,8 +224,6 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                         org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
                 assertThat(fixture.indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items",
                         snapshot(table), List.of("id"))).isEmpty();
-                assertThat(fixture.indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items",
-                        List.of("id"), false)).isEmpty();
                 var selection = new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(
                         incompatible.generation(), incompatible.sourceSnapshot(),
                         incompatible.sourceId(), base.indexType());

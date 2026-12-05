@@ -406,13 +406,6 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         return descriptorStore.findIndexesByTableForGlobalMaintenance(catalog, schema, table);
     }
 
-    @Override
-    public List<IndexDescriptor> findReadyIndexesForColumns(
-            String tenantId, String catalog, String schema, String table,
-            List<String> columns, boolean includeStale) {
-        return descriptorStore.findReadyIndexesForColumns(
-                tenantId, catalog, schema, table, columns, includeStale);
-    }
 
     @Override
     public List<PublishedIndexCandidate> findPublishedIndexCandidates(

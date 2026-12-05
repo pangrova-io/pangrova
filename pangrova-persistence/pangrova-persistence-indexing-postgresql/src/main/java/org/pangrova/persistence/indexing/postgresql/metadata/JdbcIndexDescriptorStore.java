@@ -26,7 +26,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -1081,44 +1080,6 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         }, IndexMetadataMapper::mapDescriptorList);
     }
 
-    List<IndexDescriptor> findReadyIndexesForColumns(
-            String tenantId, String catalog, String schema, String table,
-            List<String> columns, boolean includeStale) {
-        try (var connection = dataSource().getConnection();
-                var selection = JdbcArraySelection.create(connection, columns);
-                var statement = connection.prepareStatement("""
-                        SELECT d.*, m.source_id, m.source_snapshot, m.artifact_type, m.format_id,
-                               m.format_major, m.format_minor, m.schema_sha256, m.writer_build_id,
-                               m.scalar_source_owner_identity, m.scalar_source_authority_sha256
-                        FROM index_descriptors d
-                        LEFT JOIN index_generation_manifests m ON m.index_id=d.index_id
-                        AND m.generation=d.generation AND m.state='ACTIVE'
-                        WHERE d.tenant_id=? AND d.catalog_name=? AND d.schema_name=? AND d.table_name=?
-                        AND (d.state='READY' OR (? AND d.state='STALE'))
-                        AND jsonb_exists_any(d.column_names, ?)
-                        """)) {
-            statement.setString(1, tenantId);
-            statement.setString(2, catalog);
-            statement.setString(3, schema);
-            statement.setString(4, table);
-            statement.setBoolean(5, includeStale);
-            statement.setArray(6, selection.array());
-            try (var rows = statement.executeQuery()) {
-                var indexes = new ArrayList<IndexDescriptor>();
-                while (rows.next()) {
-                    var index = mapDescriptor(rows);
-                    if ((index.indexType().requiresNativeArtifact()
-                            || IndexMetadataMapper.qualifiesScalarPublication(rows, index.indexType()))
-                            && index.columnNames().stream().anyMatch(columns::contains)) {
-                        indexes.add(index);
-                    }
-                }
-                return List.copyOf(indexes);
-            }
-        } catch (SQLException failure) {
-            throw new MetastoreException("Ready index selection failed", failure);
-        }
-    }
 
     void dropIndex(String indexId, Instant timestamp) {
         updateIndexState(indexId, IndexState.DROPPED.name(), timestamp);
