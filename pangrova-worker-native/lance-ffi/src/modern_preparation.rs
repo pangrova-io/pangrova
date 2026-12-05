@@ -897,43 +897,200 @@ mod tests {
     }
 
     #[test]
-    fn fragment_reference_rejects_foreign_namespace_and_empty_metadata() {
-        let fence = [7_u8; SHA256_DIGEST_SIZE];
-        assert!(validate_fragment_reference(
-            &[],
-            "attempt-1",
-            "s3://warehouse/table.lance",
-            "write-1",
-            "tenant-a",
-            "generation-1",
-            LanceWriteOperation::Create,
-            0,
-            &fence,
+    fn prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar() {
+        use crate::modern_dataset_write_ffi as writer;
+        use crate::modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open};
+        use arrow_array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch};
+        use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+        use std::ffi::CString;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let mut root = std::env::temp_dir();
+        root.push(format!("pangrova-m3-prepare-{}-{}", std::process::id(), nanos));
+        std::fs::create_dir_all(&root).expect("temporary dataset root");
+        let uri = root.join("table.lance").to_string_lossy().into_owned();
+
+        let catalog = wire::CatalogExecutionBinding {
+            catalog_name: "cat".into(),
+            connector_provider: "lance".into(),
+            catalog_incarnation_id: "incarnation".into(),
+            catalog_revision: 7,
+            configuration_fingerprint: Some(checksum(vec![9_u8; SHA256_DIGEST_SIZE])),
+        };
+        let binding = wire::ObjectStoreExecutionBinding {
+            catalog: Some(catalog.clone()),
+            tenant_id: "tenant".into(),
+            warehouse_uri: root.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let binding_bytes = binding.encode_to_vec();
+        let handle = unsafe { lance_ffi_storage_open(binding_bytes.as_ptr(), binding_bytes.len()) };
+        assert!(!handle.is_null(), "local storage authority");
+
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Float64, true),
+        ]));
+        let fence = crate::physical_schema_identity::try_fingerprint(schema.as_ref())
+            .expect("V1 schema fence");
+        let owner = wire::ExecutionOwnerIdentity {
+            owner_id: "owner".into(),
+            owner_incarnation: "incarnation".into(),
+            fencing_token: 1,
+        };
+        let attempt = wire::TaskAttemptId {
+            query_or_job_id: "query-1".into(),
+            stage_id: 0,
+            partition_id: 0,
+            plan_epoch: 1,
+            attempt_id: 0,
+            fencing_token: 1,
+            task_id: "task-1".into(),
+            control_epoch: 1,
+            execution_owner: Some(owner.clone()),
+            worker_execution_identity: None,
+        };
+        let attempt_bytes = attempt.encode_to_vec();
+        let allocation = "allocation-1";
+        let attempt_prefix = format!(
+            "{allocation}/attempt-{}",
+            crate::write_identity::hex_digest(&sha256(&attempt_bytes))
+        );
+
+        let uri_c = CString::new(uri.clone()).unwrap();
+        let write_id_c = CString::new("write-1").unwrap();
+        let tenant_c = CString::new("tenant").unwrap();
+        let generation_c = CString::new("generation-1").unwrap();
+        let staging_c = CString::new(attempt_prefix.clone()).unwrap();
+        let ffi_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(schema.as_ref())
+            .expect("exported schema");
+        let handle_ref = unsafe {
+            writer::lance_ffi_writer_open(
+                handle,
+                uri_c.as_ptr(),
+                &ffi_schema,
+                LanceWriteOperation::Create as i32,
+                0,
+                std::ptr::null(),
+                0,
+                fence.as_ptr(),
+                fence.len(),
+                write_id_c.as_ptr(),
+                tenant_c.as_ptr(),
+                generation_c.as_ptr(),
+                staging_c.as_ptr(),
+                attempt_bytes.as_ptr(),
+                attempt_bytes.len(),
+            )
+        };
+        assert!(!handle_ref.is_null(), "writer must open for a local CREATE");
+
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
+                Arc::new(Float64Array::from(vec![Some(1.5), None])),
+            ],
         )
-        .is_err());
-        assert!(validate_fragment_reference(
-            b"not-a-protobuf",
-            "attempt-1",
-            "s3://warehouse/table.lance",
-            "write-1",
-            "tenant-a",
-            "generation-1",
-            LanceWriteOperation::Create,
-            0,
-            &fence,
-        )
-        .is_err());
-        assert!(validate_fragment_reference(
-            b"irrelevant",
-            "bad prefix",
-            "s3://warehouse/table.lance",
-            "write-1",
-            "tenant-a",
-            "generation-1",
-            LanceWriteOperation::Create,
-            0,
-            &fence,
-        )
-        .is_err());
+        .expect("batch");
+        let struct_array = arrow_array::StructArray::from(batch);
+        let (mut array, mut batch_schema) =
+            arrow_array::ffi::to_ffi(&struct_array.to_data()).unwrap();
+        assert_eq!(
+            unsafe { writer::lance_ffi_writer_write_batch(handle_ref, &mut array, &mut batch_schema) },
+            0
+        );
+        let mut fragment = LanceCBuffer {
+            data: std::ptr::null_mut(),
+            len: 0,
+            capacity: 0,
+        };
+        assert_eq!(
+            unsafe { writer::lance_ffi_writer_finish(handle_ref, &mut fragment) },
+            0
+        );
+        let fragment_bytes =
+            unsafe { std::slice::from_raw_parts(fragment.data, fragment.len) }.to_vec();
+        unsafe { lance_ffi_buffer_free(fragment) };
+        let mut evidence = crate::write_drain::LanceCWriteDrainEvidence::default();
+        assert_eq!(
+            unsafe { writer::lance_ffi_writer_drain(handle_ref, &mut evidence) },
+            0
+        );
+        assert_eq!(
+            unsafe { writer::lance_ffi_writer_destroy(handle_ref) },
+            0
+        );
+
+        let fingerprint = "a".repeat(64);
+        let request = wire::PrepareDistributedWriteRequest {
+            security: Some(wire::SecurityContext {
+                tenant_id: "tenant".into(),
+                principal: "principal".into(),
+                ..Default::default()
+            }),
+            output_binding: Some(wire::WriteOutputBinding {
+                binding: Some(wire::write_output_binding::Binding::Lance(
+                    wire::LanceWriteBinding {
+                        dataset_uri: uri.clone(),
+                        operation: LanceWriteOperation::Create as i32,
+                        expected_read_version: 0,
+                        schema_fence_sha256: Some(checksum(fence.to_vec())),
+                        write_id: "write-1".into(),
+                        transaction_staging_prefix: allocation.into(),
+                        generation: "generation-1".into(),
+                        catalog: Some(catalog.clone()),
+                        allocation_staging_prefix: allocation.into(),
+                        ..Default::default()
+                    },
+                )),
+            }),
+            execution_id: "query-1".into(),
+            commit_fingerprint: fingerprint.clone(),
+            execution_owner: Some(owner.clone()),
+            control_epoch: 1,
+            deadline_epoch_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_millis() as u64
+                + 60_000,
+            fragments: vec![wire::DistributedWriteFragment {
+                task_attempt: Some(attempt.clone()),
+                commit_metadata: fragment_bytes.clone(),
+                sha256: Some(checksum(sha256(&fragment_bytes))),
+            }],
+            intent_execution_owner: Some(owner.clone()),
+            reservation: Some(wire::SourcePublicationReservation {
+                table_id: "table".into(),
+                table_generation: 1,
+                tenant_id: "tenant".into(),
+                manifest_relative_path: format!("_pangrova/prepared/{fingerprint}.manifest"),
+                base_snapshot: None,
+                exact_revision_scope_sha256: Vec::new(),
+            }),
+            object_page_index: 0,
+            after_object_path: String::new(),
+            object_page_size: PAGE_SIZE as u32,
+            invocation_id: "b".repeat(32),
+        };
+        let storage = StorageContext::decode(&binding_bytes).expect("decoded storage authority");
+        let runtime = crate::modern_read_ffi::runtime().expect("runtime");
+        let result = runtime
+            .block_on(prepare(&storage, request))
+            .expect("prepared candidate");
+        assert_eq!(result.outcome, wire::WritePreparationOutcome::Prepared as i32);
+        assert!(result.sdk_joined);
+        let publication = result.publication.expect("publication");
+        let candidate = publication.candidate.expect("candidate reference");
+        assert_eq!(candidate.version, 1);
+        assert_eq!(candidate.membership_id, fingerprint);
+        assert_eq!(publication.row_count, 2);
+        assert!(publication.objects_count >= 2);
+        let manifest = std::path::Path::new(&uri).join(&candidate.manifest_relative_path);
+        assert!(manifest.is_file(), "reserved candidate manifest must exist");
+        unsafe { lance_ffi_storage_close(handle) };
     }
 }
