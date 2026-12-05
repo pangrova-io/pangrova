@@ -19,7 +19,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.coordinator.file.importing.StageImportPreparationDispatcher;
-import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
+import org.pangrova.coordinator.scheduler.preparation.ManagedFilePreparationTransport;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
 import org.pangrova.coordinator.transport.ShuffleTlsConfig;

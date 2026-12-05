@@ -1,4 +1,6 @@
-package org.pangrova.coordinator.scheduler;
+package org.pangrova.coordinator.scheduler.preparation;
+
+import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
 
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;

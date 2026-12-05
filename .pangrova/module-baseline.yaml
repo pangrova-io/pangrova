@@ -906,6 +906,7 @@ artifacts:
       - org.pangrova.coordinator.result
       - org.pangrova.coordinator.scheduler
       - org.pangrova.coordinator.scheduler.placement
+      - org.pangrova.coordinator.scheduler.preparation
       - org.pangrova.coordinator.streaming
       - org.pangrova.coordinator.task
       - org.pangrova.coordinator.transport
@@ -1204,6 +1205,7 @@ artifacts:
       - org.pangrova.coordinator.result
       - org.pangrova.coordinator.scheduler
       - org.pangrova.coordinator.scheduler.placement
+      - org.pangrova.coordinator.scheduler.preparation
       - org.pangrova.coordinator.streaming
       - org.pangrova.coordinator.task
       - org.pangrova.coordinator.testinfra

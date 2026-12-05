@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.scheduler;
 
+import org.pangrova.coordinator.scheduler.preparation.ManagedFilePreparationTransport;
+
 import org.pangrova.scheduler.api.exception.CircuitBreakerOpenException;
 import org.pangrova.scheduler.api.exception.TaskDispatchException;
 import org.pangrova.scheduler.api.enums.ErrorCategory;
