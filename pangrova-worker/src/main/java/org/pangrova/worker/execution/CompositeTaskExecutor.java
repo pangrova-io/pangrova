@@ -20,16 +20,41 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private final TaskExecutor nativeExecutor;
-    private final WorkerExecutedTaskBackend workerBackend;
-    private final ConcurrentHashMap<Long, Long> workerHandles = new ConcurrentHashMap<>();
+    private final java.util.Map<org.pangrova.protocol.v2.TaskKind, WorkerExecutedTaskBackend> backendsByKind;
+    private final java.util.List<WorkerExecutedTaskBackend> workerBackends;
+    private final ConcurrentHashMap<Long, BackendHandle> workerHandles = new ConcurrentHashMap<>();
     private final AtomicLong nextWorkerHandle = new AtomicLong(Long.MAX_VALUE / 2);
 
+    /**
+     * Creates the router over the Native executor and the installed Worker backends.
+     *
+     * @param nativeExecutor sole owner of Native handles
+     * @param workerBackends Worker-JVM backends; two backends may not claim the same task kind
+     * @throws IllegalStateException when more than one backend claims a task kind
+     */
     public CompositeTaskExecutor(
             TaskExecutor nativeExecutor,
-            WorkerExecutedTaskBackend workerBackend) {
+            java.util.Collection<? extends WorkerExecutedTaskBackend> workerBackends) {
         this.nativeExecutor = java.util.Objects.requireNonNull(nativeExecutor, "nativeExecutor");
-        this.workerBackend = java.util.Objects.requireNonNull(workerBackend, "workerBackend");
+        this.workerBackends = java.util.List.copyOf(
+                java.util.Objects.requireNonNull(workerBackends, "workerBackends"));
+        var byKind = new java.util.EnumMap<org.pangrova.protocol.v2.TaskKind, WorkerExecutedTaskBackend>(
+                org.pangrova.protocol.v2.TaskKind.class);
+        for (var kind : org.pangrova.protocol.v2.TaskKind.values()) {
+            var owners = this.workerBackends.stream().filter(backend -> backend.supports(kind)).toList();
+            if (owners.size() > 1) {
+                throw new IllegalStateException(
+                        "Multiple Worker backends claim task kind " + kind + "; exactly one owner is required");
+            }
+            if (owners.size() == 1) {
+                byKind.put(kind, owners.get(0));
+            }
+        }
+        this.backendsByKind = java.util.Collections.unmodifiableMap(byKind);
     }
+
+    /** The actual backend owner and its positive handle behind one synthetic executor handle. */
+    private record BackendHandle(WorkerExecutedTaskBackend owner, long handle) { }
 
     TaskExecutor nativeDelegate() {
         return nativeExecutor;
@@ -37,7 +62,7 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
 
     /** Returns whether the installed Worker JVM backend owns this task kind. */
     public boolean supportsWorkerTask(org.pangrova.protocol.v2.TaskKind kind) {
-        return workerBackend.supports(kind);
+        return backendsByKind.containsKey(kind);
     }
 
     @Override
@@ -54,22 +79,26 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
     }
 
     private long createWorkerTask(TaskRequest request) {
-        long backendHandle = workerBackend.create(request);
+        var owner = backendsByKind.get(request.getTaskKind());
+        if (owner == null) {
+            throw new IllegalStateException("No Worker backend owns task kind " + request.getTaskKind());
+        }
+        long backendHandle = owner.create(request);
         if (backendHandle <= 0) {
             throw new IllegalStateException("Worker-executed backend returned no positive handle");
         }
         long synthetic = nextWorkerHandle.getAndDecrement();
-        workerHandles.put(synthetic, backendHandle);
+        workerHandles.put(synthetic, new BackendHandle(owner, backendHandle));
         return synthetic;
     }
 
     @Override
     public void startTask(long executorHandle) {
-        Long backendHandle = workerHandles.get(executorHandle);
-        if (backendHandle == null) {
+        BackendHandle backend = workerHandles.get(executorHandle);
+        if (backend == null) {
             nativeExecutor.startTask(executorHandle);
         } else {
-            workerBackend.start(backendHandle);
+            backend.owner().start(backend.handle());
         }
     }
 
@@ -83,13 +112,13 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
 
     @Override
     public Optional<byte[]> releaseTask(long executorHandle) {
-        Long backendHandle = workerHandles.get(executorHandle);
-        if (backendHandle == null) {
+        BackendHandle backend = workerHandles.get(executorHandle);
+        if (backend == null) {
             return nativeExecutor.releaseTask(executorHandle);
         }
         try {
-            Optional<byte[]> released = workerBackend.release(backendHandle);
-            workerHandles.remove(executorHandle, backendHandle);
+            Optional<byte[]> released = backend.owner().release(backend.handle());
+            workerHandles.remove(executorHandle, backend);
             return released;
         } catch (RuntimeException | Error failure) {
             // Retain the mapping so the caller can retry the same actual owner.
@@ -99,11 +128,11 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
 
     @Override
     public void cancelTask(long executorHandle) {
-        Long backendHandle = workerHandles.get(executorHandle);
-        if (backendHandle == null) {
+        BackendHandle backend = workerHandles.get(executorHandle);
+        if (backend == null) {
             nativeExecutor.cancelTask(executorHandle);
         } else {
-            workerBackend.cancel(backendHandle);
+            backend.owner().cancel(backend.handle());
         }
     }
 
@@ -126,42 +155,42 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
 
     @Override
     public boolean isFinished(long executorHandle) {
-        Long backendHandle = workerHandles.get(executorHandle);
-        return backendHandle == null
+        BackendHandle backend = workerHandles.get(executorHandle);
+        return backend == null
                 ? nativeExecutor.isFinished(executorHandle)
-                : workerBackend.isFinished(backendHandle);
+                : backend.owner().isFinished(backend.handle());
     }
 
     @Override
     public boolean awaitFinished(long executorHandle, int waitMillis) throws InterruptedException {
-        Long backendHandle = workerHandles.get(executorHandle);
-        return backendHandle == null
+        BackendHandle backend = workerHandles.get(executorHandle);
+        return backend == null
                 ? nativeExecutor.awaitFinished(executorHandle, waitMillis)
-                : workerBackend.awaitFinished(backendHandle, waitMillis);
+                : backend.owner().awaitFinished(backend.handle(), waitMillis);
     }
 
     @Override
     public byte[] getTaskStatus(long executorHandle) {
-        Long backendHandle = workerHandles.get(executorHandle);
-        return backendHandle == null
+        BackendHandle backend = workerHandles.get(executorHandle);
+        return backend == null
                 ? nativeExecutor.getTaskStatus(executorHandle)
-                : workerBackend.getTaskStatus(backendHandle);
+                : backend.owner().getTaskStatus(backend.handle());
     }
 
     @Override
     public byte[] getTaskStats(long executorHandle) {
-        Long backendHandle = workerHandles.get(executorHandle);
-        return backendHandle == null
+        BackendHandle backend = workerHandles.get(executorHandle);
+        return backend == null
                 ? nativeExecutor.getTaskStats(executorHandle)
-                : workerBackend.getTaskStats(backendHandle);
+                : backend.owner().getTaskStats(backend.handle());
     }
 
     @Override
     public java.util.List<byte[]> getTaskCommitFragments(long executorHandle) {
-        Long backendHandle = workerHandles.get(executorHandle);
-        return backendHandle == null
+        BackendHandle backend = workerHandles.get(executorHandle);
+        return backend == null
                 ? nativeExecutor.getTaskCommitFragments(executorHandle)
-                : workerBackend.getCommitFragments(backendHandle);
+                : backend.owner().getCommitFragments(backend.handle());
     }
 
     @Override
@@ -171,7 +200,21 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
 
     @Override
     public void close() {
-        workerBackend.close();
+        RuntimeException firstFailure = null;
+        for (WorkerExecutedTaskBackend backend : workerBackends) {
+            try {
+                backend.close();
+            } catch (RuntimeException failure) {
+                if (firstFailure == null) {
+                    firstFailure = failure;
+                } else {
+                    firstFailure.addSuppressed(failure);
+                }
+            }
+        }
+        if (firstFailure != null) {
+            throw firstFailure;
+        }
     }
 
 }

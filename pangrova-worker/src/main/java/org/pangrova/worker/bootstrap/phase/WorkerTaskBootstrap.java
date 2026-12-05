@@ -59,7 +59,7 @@ public final class WorkerTaskBootstrap {
         var workerBackend = refs.workerExecutedTaskBackend();
         if (workerBackend != null) {
             var composite = new org.pangrova.worker.execution.CompositeTaskExecutor(
-                    executor, workerBackend);
+                    executor, java.util.List.of(workerBackend));
             ownership.retain(composite);
             refs.setWorkerExecutedTaskBackend(null);
             executor = composite;

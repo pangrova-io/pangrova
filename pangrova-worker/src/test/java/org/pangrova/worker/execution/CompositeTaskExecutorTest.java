@@ -19,7 +19,7 @@ class CompositeTaskExecutorTest {
     void routesCdcTasksToTheWorkerBackendAndNativeTasksToNative() {
         RecordingNative nativeExecutor = new RecordingNative();
         RecordingBackend backend = new RecordingBackend();
-        CompositeTaskExecutor executor = new CompositeTaskExecutor(nativeExecutor, backend);
+        CompositeTaskExecutor executor = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(backend));
 
         long workerHandle = executor.createTask(cdcRequest());
         assertThat(executor.isWorkerExecuted(workerHandle)).isTrue();
@@ -42,11 +42,19 @@ class CompositeTaskExecutorTest {
     }
 
     @Test
+    void duplicateKindRegistrationIsRejectedAtConstruction() {
+        assertThatThrownBy(() -> new CompositeTaskExecutor(new RecordingNative(),
+                java.util.List.of(new RecordingBackend(), new RecordingBackend())))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Multiple Worker backends claim task kind");
+    }
+
+    @Test
     void forwardsTheSameAdmissionToTheNativeOwner() {
         var nativeExecutor = new RecordingNative();
         var admission = new ValidatedTaskSubmission(
                 SubmitTaskRequest.from(ActualNativeTaskFixture.valuesTaskRequest(false)));
-        try (var executor = new CompositeTaskExecutor(nativeExecutor, new RecordingBackend())) {
+        try (var executor = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(new RecordingBackend()))) {
             assertThat(executor.createAdmittedTask(admission)).isEqualTo(11);
             assertThat(nativeExecutor.admission).isSameAs(admission);
             assertThat(nativeExecutor.created).isZero();
@@ -56,7 +64,7 @@ class CompositeTaskExecutorTest {
     @Test
     void copyUsesTheSameNativeOwnerWithOrWithoutCdc() {
         try (var nativeExecutor = new NativeTaskExecutor();
-                var composite = new CompositeTaskExecutor(nativeExecutor, new RecordingBackend())) {
+                var composite = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(new RecordingBackend()))) {
             assertThat(NativeTaskExecutor.ownerOf(nativeExecutor)).containsSame(nativeExecutor);
             assertThat(NativeTaskExecutor.ownerOf(composite)).containsSame(nativeExecutor);
             assertThat(NativeTaskExecutor.ownerOf(new RecordingNative())).isEmpty();
