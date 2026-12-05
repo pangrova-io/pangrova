@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.http.endpoint.catalog;
+package org.pangrova.server.coordinator.http.endpoint;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;

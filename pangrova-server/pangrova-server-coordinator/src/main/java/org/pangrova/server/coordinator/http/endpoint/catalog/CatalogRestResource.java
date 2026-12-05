@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog;
 
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestErrors;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import jakarta.ws.rs.Consumes;
@@ -21,10 +23,10 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.security.tenant.TenantResolver;
 import org.pangrova.server.coordinator.http.endpoint.AuthenticationFilter;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ConfigResponse;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ListNamespacesResponse;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.ListTablesResponse;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.TableIdentifier;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.ConfigResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.ListNamespacesResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.ListTablesResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.TableIdentifier;
 
 import java.util.List;
 import java.util.Map;

@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.persistence.catalog.postgresql.source.exception.RetainedReadFailure;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
@@ -243,13 +244,6 @@ final class JdbcIcebergCatalogPublication {
                 throw new RetainedReadFailure(failure);
             }
         }
-    }
-
-    /** Preserves the original checked JDBC failure across the seal's Iterator contract. */
-    private static final class RetainedReadFailure extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-
-        RetainedReadFailure(SQLException cause) { super(cause); }
     }
 
     private static Member retainedMember(ResultSet row, CatalogWriteObjectReservation.Plan p) throws SQLException {

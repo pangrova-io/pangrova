@@ -16,7 +16,6 @@ import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.exception.TenantQuotaExceededException;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestErrors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

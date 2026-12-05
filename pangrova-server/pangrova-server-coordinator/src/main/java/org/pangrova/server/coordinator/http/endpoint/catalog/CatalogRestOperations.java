@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog;
 
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import jakarta.ws.rs.WebApplicationException;
@@ -23,16 +24,16 @@ import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.CreateNamespaceResponse;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.FieldPayload;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.GetNamespaceResponse;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.LoadTableResponse;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.PartitionFieldPayload;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.PartitionSpecPayload;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.SchemaPayload;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.TableIdentifier;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.TableMetadataPayload;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.UpdatePropertiesResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.CreateNamespaceResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.FieldPayload;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.GetNamespaceResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.LoadTableResponse;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.PartitionFieldPayload;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.PartitionSpecPayload;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.SchemaPayload;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.TableIdentifier;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.TableMetadataPayload;
+import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.UpdatePropertiesResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 

@@ -4,7 +4,6 @@ import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.common.client.error.ErrorDetail;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestErrors;
 
 /**
  * Renders a request failure that a filter detects before any resource method runs.
