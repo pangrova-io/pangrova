@@ -262,6 +262,26 @@ class CoordinatorTableMaintenanceTest {
     }
 
     @Test
+    void procedureWithoutSummaryRowReportsNoWorkInsteadOfACompletedRewrite() {
+        managed("orders");
+        metadata.resultRows = List.of();
+        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(result.filesCompacted()).isEmpty();
+        assertThat(result.filesProduced()).isEmpty();
+        assertThat(result.bytesRewritten()).isEmpty();
+    }
+
+    @Test
+    void cleanupWithoutSummaryRowReportsNoWorkInsteadOfACompletedRewrite() {
+        managed("orders");
+        metadata.resultRows = List.of();
+        var cleanup = spi.cleanOrphansAsync("test_cat.default.orders", Duration.ofDays(7)).join();
+        assertThat(cleanup.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(cleanup.filesRemoved()).isEmpty();
+    }
+
+    @Test
     void issuedProcedureWithLostAuthorityRemainsExceptionalInsteadOfSkipped() {
         TableControlRecord record = managed("orders");
         metadata.afterProcedure = () -> lease.renewAllowed = false;

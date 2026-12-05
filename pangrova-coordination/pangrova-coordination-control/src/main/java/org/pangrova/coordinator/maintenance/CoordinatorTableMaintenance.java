@@ -195,7 +195,11 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.COMPACT)) {
             return CompactionResult.skipped(tableName);
         }
-        TypedRow row = summaryRow(executor.executeAutomatic(MaintenanceOperation.COMPACT, ref));
+        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.COMPACT, ref);
+        if (performedNoWork(rows)) {
+            return CompactionResult.skipped(tableName);
+        }
+        TypedRow row = summaryRow(rows);
         return new CompactionResult(tableName, MaintenanceOutcome.COMPLETED,
                 metricValue(row, "files_compacted"),
                 metricValue(row, "files_produced"),
@@ -209,7 +213,11 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.REMOVE_ORPHAN_FILES)) {
             return OrphanCleanupResult.skipped(tableName);
         }
-        TypedRow row = summaryRow(executor.executeAutomatic(MaintenanceOperation.REMOVE_ORPHAN_FILES, ref));
+        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.REMOVE_ORPHAN_FILES, ref);
+        if (performedNoWork(rows)) {
+            return OrphanCleanupResult.skipped(tableName);
+        }
+        TypedRow row = summaryRow(rows);
         return new OrphanCleanupResult(tableName, MaintenanceOutcome.COMPLETED,
                 metricValue(row, "deleted_file_count"),
                 metricValue(row, "deleted_bytes"));
@@ -222,7 +230,11 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.EXPIRE_SNAPSHOTS)) {
             return SnapshotExpirationResult.skipped(tableName);
         }
-        TypedRow row = summaryRow(executor.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref));
+        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref);
+        if (performedNoWork(rows)) {
+            return SnapshotExpirationResult.skipped(tableName);
+        }
+        TypedRow row = summaryRow(rows);
         return new SnapshotExpirationResult(tableName, MaintenanceOutcome.COMPLETED,
                 metricValue(row, "expired_snapshots"));
     }
@@ -303,6 +315,11 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
     /** Only a single procedure summary has defined aggregate counter semantics. */
     private static TypedRow summaryRow(List<TypedRow> rows) {
         return rows == null || rows.size() != 1 ? null : rows.get(0);
+    }
+
+    /** A procedure that returned no row performed no work and must not report a rewrite. */
+    private static boolean performedNoWork(List<TypedRow> rows) {
+        return rows == null || rows.isEmpty();
     }
 
     private static OptionalLong nonNegativeMetric(long value) {
