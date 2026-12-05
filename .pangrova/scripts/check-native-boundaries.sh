@@ -101,4 +101,5 @@ fi
 
 python3 "${SCRIPT_DIR}/check-native-includes.py" "${SRC_DIR}" --verify-component-baseline
 python3 "${SCRIPT_DIR}/check-runtime-command-symmetry.py"
+python3 "${SCRIPT_DIR}/check-jni-declaration-symmetry.py"
 echo "PASS: native layout and JNI boundary are conforming"
