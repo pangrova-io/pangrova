@@ -100,6 +100,14 @@ public final class IcebergSnapshotAwareMetadata implements SnapshotAwareMetadata
     }
 
     @Override
+    public boolean snapshotAppliesDeletes(String snapshotId) {
+        Table table = loadTable();
+        validateSnapshotExists(table, snapshotId);
+        Snapshot snapshot = table.snapshot(Long.parseLong(snapshotId));
+        return !snapshot.deleteManifests(table.io()).isEmpty();
+    }
+
+    @Override
     public SnapshotRelation relation(String leftSnapshotId, String rightSnapshotId) {
         return relation(loadTable(), leftSnapshotId, rightSnapshotId);
     }

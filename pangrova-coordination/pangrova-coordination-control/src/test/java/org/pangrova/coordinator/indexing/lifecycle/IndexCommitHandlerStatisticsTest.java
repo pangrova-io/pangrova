@@ -469,6 +469,12 @@ class IndexCommitHandlerStatisticsTest {
     }
 
     private static final class SupersededSnapshotMetadata implements SnapshotAwareMetadata {
+
+        @Override
+        public boolean snapshotAppliesDeletes(String snapshotId) {
+            return true;
+        }
+
         private final AtomicInteger lineageReads = new AtomicInteger();
         private final AtomicInteger fileLists = new AtomicInteger();
         private final AtomicInteger sourceProofReads = new AtomicInteger();

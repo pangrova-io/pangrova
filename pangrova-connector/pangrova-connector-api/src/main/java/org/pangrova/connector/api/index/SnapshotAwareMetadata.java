@@ -45,6 +45,19 @@ public interface SnapshotAwareMetadata {
     List<SnapshotDataFile> listFilesAtSnapshot(String snapshotId);
 
     /**
+     * Reports whether the immutable snapshot applies row deletions to its data files.
+     *
+     * <p>Index builds read physical data files, so their row counts are pre-delete.
+     * Index-derived statistics may only be trusted when this returns {@code false};
+     * implementations must answer {@code true} whenever deletions cannot be ruled out.
+     *
+     * @param snapshotId immutable connector snapshot token
+     * @return {@code true} when the snapshot may remove rows from its data files
+     * @throws SnapshotExpiredException if the snapshot is no longer available
+     */
+    boolean snapshotAppliesDeletes(String snapshotId);
+
+    /**
      * Resolves the causal relationship between two snapshots without assuming
      * that snapshot tokens are numeric or lexically ordered.
      */

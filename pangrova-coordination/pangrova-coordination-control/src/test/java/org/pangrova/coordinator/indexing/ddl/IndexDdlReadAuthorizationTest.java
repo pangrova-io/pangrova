@@ -381,6 +381,10 @@ class IndexDdlReadAuthorizationTest {
                     case "nativeIndexCapabilities" -> List.of();
                     case "getSnapshotAwareMetadata" -> java.util.Optional.of(
                             new org.pangrova.connector.api.index.SnapshotAwareMetadata() {
+                                @Override public boolean snapshotAppliesDeletes(String snapshotId) {
+                                    return true;
+                                }
+
                                 @Override public java.util.Optional<String> currentSnapshotId() {
                                     return java.util.Optional.of("snap-1");
                                 }
