@@ -47,7 +47,7 @@ public interface SnapshotAwareMetadata {
     /**
      * Reports whether the immutable snapshot applies row deletions to its data files.
      *
-     * <p>Index builds read physical data files, so their row counts are pre-delete.
+     * Index builds read physical data files, so their row counts are pre-delete.
      * Index-derived statistics may only be trusted when this returns {@code false};
      * implementations must answer {@code true} whenever deletions cannot be ruled out.
      *
