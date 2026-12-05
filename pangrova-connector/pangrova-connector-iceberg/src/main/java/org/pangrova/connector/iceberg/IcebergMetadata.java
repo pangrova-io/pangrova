@@ -629,8 +629,9 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                             return IcebergMaintenanceProcedures.compactResult(target, empty,
                                     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
                         }
-                        throw new UnsupportedOperationException(
-                                "Iceberg rewrite requires receipt-backed publication for an accepted table");
+                        throw new UnsupportedOperationException(procedureName
+                                + " is not supported for an accepted Iceberg table; only compact has a "
+                                + "receipt-backed publication path");
                     });
         }
         return maintenanceProcedures.execute(procedureName, arguments);
