@@ -10,6 +10,7 @@ import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.types.enums.PangrovaType;
@@ -96,6 +97,8 @@ public final class GeneratedBuildTestConnectors {
     }
 
     static final class SnapshotConnectorMetadata implements ConnectorMetadata {
+        private static final PhysicalSourceOwner FIXTURE_PHYSICAL_OWNER =
+                new PhysicalSourceOwner("a".repeat(64));
         private final Map<String, String> properties;
         private final String snapshot;
 
@@ -140,13 +143,25 @@ public final class GeneratedBuildTestConnectors {
                     new SchemaTableName("sales", "documents"), fields.stream()
                     .map(ConnectorTableMetadata.Column::name).toList(), fields, properties),
                     TableDeclarationEvidence.EXACT);
+            // An empty selection still proves its physical owner, and its source identity is that owner.
+            String sourceIdentity = empty ? FIXTURE_PHYSICAL_OWNER.identity() : selected;
             return new ConnectorReadSelection(new SnapshotTableHandle(selected), declaration,
                     empty ? new TableStatistics(0, 0) : TableStatistics.UNKNOWN,
-                    empty ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT, snapshotId, selected,
+                    empty ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT, snapshotId, sourceIdentity,
                     Optional.of(new ConnectorReadSchemaIdentity(
                             new TableIdentity("fixture", "documents-owner", "/fixture/documents", "schema-v1"),
                             "fixture.field-ids", fields, FieldIdStability.NON_REUSABLE_NAMESPACE)),
-                    Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.of(FIXTURE_PHYSICAL_OWNER));
+        }
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+            return Optional.of(new org.pangrova.connector.api.index.ConnectorIndexCapabilities() {
+                @Override
+                public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
+                    return source.physicalOwner();
+                }
+            });
         }
 
         @Override
