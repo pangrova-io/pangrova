@@ -82,6 +82,8 @@ coordinator:
     # are cancelled and the client receives a timeout error.
     # Increase for analytical workloads with large scans.
     timeout: "10m"
+    adaptive:
+      enabled: true
 
     # Maximum number of queries executing concurrently.
     max-concurrent: 200

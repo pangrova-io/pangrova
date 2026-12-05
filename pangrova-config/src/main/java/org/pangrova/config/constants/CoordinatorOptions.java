@@ -246,6 +246,14 @@ public final class CoordinatorOptions {
             .withDescription("Maximum query execution time before timeout")
             .build();
 
+    public static final ConfigOption<Boolean> QUERY_ADAPTIVE_ENABLED =
+            ConfigOptions.key("coordinator.query.adaptive.enabled")
+            .booleanType()
+            .defaultValue(true)
+            .withDescription("Enable adaptive query execution: partition coalescing, skew handling "
+                    + "and broadcast switching")
+            .build();
+
     public static final ConfigOption<Integer> QUERY_MAX_CONCURRENT =
             ConfigOptions.key("coordinator.query.max-concurrent")
             .intType()

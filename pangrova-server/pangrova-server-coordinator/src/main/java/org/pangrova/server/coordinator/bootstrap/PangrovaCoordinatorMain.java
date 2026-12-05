@@ -112,7 +112,8 @@ public final class PangrovaCoordinatorMain {
                 new SpillBudget(
                         config.getLong(CoordinatorOptions.TASK_SPILL_MAX_BYTES)),
                 config.getInt(CoordinatorOptions.WORKER_MAX_RETRY),
-                config.getString(CoordinatorOptions.PLACEMENT_PROVIDER));
+                config.getString(CoordinatorOptions.PLACEMENT_PROVIDER),
+                config.getBoolean(CoordinatorOptions.QUERY_ADAPTIVE_ENABLED));
         boolean indexingEnabled = config.getBoolean(CoordinatorOptions.INDEXING_ENABLED);
         String indexBasePath = config.getString(CoordinatorOptions.INDEX_BASE_PATH);
         if (indexBasePath == null || indexBasePath.isBlank()) {

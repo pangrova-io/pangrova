@@ -37,6 +37,8 @@ coordinator:
     placement-provider: load-balanced
     timeout: "5m"
     max-concurrent: 100
+    adaptive:
+      enabled: true
 
   # Per-task byte grant. Zero disables task spilling; positive values also
   # require worker.spill.directory on each executing Worker.

@@ -208,7 +208,9 @@ final class QueryExecutionBootstrap {
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
                 config.effectiveTaskTimeoutSeconds(),
-                org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED,
+                config.adaptiveQueryEnabled()
+                        ? org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED
+                        : org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.DISABLED,
                 shuffleSession, coordinationService,
                 coordinationService != null ? config.coordinatorId() : null,
                 stateJournal,

@@ -114,6 +114,7 @@ system properties (`-D...`) on every coordinator. Explicit backend selection req
 | `coordinator.query.timeout` | duration | `"5m"` | Maximum query execution time before timeout |
 | `coordinator.query.placement-provider` | string | `load-balanced` | Installed worker placement strategy ID |
 | `coordinator.query.max-concurrent` | int | `100` | Maximum number of concurrently executing queries |
+| `coordinator.query.adaptive.enabled` | boolean | `true` | Enables adaptive query execution (partition coalescing, skew handling, broadcast switching). Disable to compare results against a no-optimization baseline. |
 | `coordinator.task.spill.max-bytes` | long | `8589934592` (8 GiB) | Per-task spill ceiling. The shipped `coordinator.yml` sets this to zero. Native physical writes require a positive value and a Worker-local spill directory. |
 
 Task spill budgets are signed 64-bit non-negative byte counts. Invalid, negative,
