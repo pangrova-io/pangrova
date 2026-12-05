@@ -151,7 +151,9 @@ class RestTransport:
                 error = payload.get("error")
                 if not isinstance(error, dict):
                     error = payload
-                if isinstance(error.get("error_code"), str):
+                if isinstance(error.get("type"), str):
+                    code = error["type"]
+                elif isinstance(error.get("error_code"), str):
                     code = error["error_code"]
                 elif isinstance(error.get("code"), str):
                     code = error["code"]

@@ -602,6 +602,18 @@ class ClientTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "ACCESS_DENIED")
             self.assertEqual(ctx.exception.status, 403)
 
+    def test_iceberg_catalog_error_type_is_preserved(self):
+        fixture = CoordinatorFixture()
+        fixture.override = lambda *_: (
+            404,
+            {"error": {"message": "table missing", "type": "NoSuchTableException", "code": 404}},
+        )
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with self.assertRaises(RequestError) as ctx:
+                client.submit("SELECT 1")
+            self.assertEqual(ctx.exception.code, "NoSuchTableException")
+            self.assertEqual(ctx.exception.status, 404)
+
     def test_missing_version_is_protocol_error(self):
         fixture = CoordinatorFixture()
         with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
