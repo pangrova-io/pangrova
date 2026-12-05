@@ -818,12 +818,12 @@ class ShuffleOutputDedup:
 
 ### 8.3 Trade-offs
 
-| Aspect | Current | With Speculative Execution |
+| Aspect | Current | With Speculative Execution (planned, not implemented) |
 |--------|---------|---------------------------|
 | Tail latency | Unbounded by slow Workers; 60s+ penalty | Detected in seconds; bounded by healthy Worker speed |
 | Resource overhead | None | Up to 10% extra tasks (configurable cap) |
 | Complexity | Simple | Medium — duplicate management + shuffle dedup |
-| Correctness | N/A | Shuffle dedup ensures exactly-once downstream semantics |
+| Correctness | N/A | Duplicate management and shuffle dedup suppress duplicate records; no end-to-end exactly-once guarantee is claimed, because the downstream sink owns deduplication |
 
 ### 8.4 Migration Path
 
