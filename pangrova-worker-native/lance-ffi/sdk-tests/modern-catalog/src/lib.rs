@@ -151,6 +151,9 @@ mod scan_identity;
 #[cfg(feature = "managed-dataset-abi")]
 #[path = "../../../src/modern_managed_read.rs"]
 mod modern_managed_read;
+#[cfg(all(feature = "managed-dataset-abi", feature = "staged-writer"))]
+#[path = "../../../src/modern_dataset_write_ffi.rs"]
+mod modern_dataset_write_ffi;
 #[cfg(feature = "native-read-abi")]
 #[path = "../../../src/physical_payload.rs"]
 mod physical_payload;

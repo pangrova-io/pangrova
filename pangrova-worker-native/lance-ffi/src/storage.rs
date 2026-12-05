@@ -324,7 +324,7 @@ impl StorageContext {
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
-    fn static_params(&self) -> ObjectStoreParams {
+    pub(crate) fn static_params(&self) -> ObjectStoreParams {
         // The official Lance 15 accessor retains the supplied immutable
         // Worker-owned settings. No ambient provider or implicit refresh.
         ObjectStoreParams {

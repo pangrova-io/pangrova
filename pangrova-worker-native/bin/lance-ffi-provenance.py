@@ -182,11 +182,6 @@ def verify_official_resolution(root, metadata):
 PENDING_OFFICIAL_SYMBOLS = frozenset({
     "lance_ffi_cleanup_objects",
     "lance_ffi_prepare_write",
-    "lance_ffi_writer_open",
-    "lance_ffi_writer_write_batch",
-    "lance_ffi_writer_finish",
-    "lance_ffi_writer_drain",
-    "lance_ffi_writer_destroy",
 })
 
 
