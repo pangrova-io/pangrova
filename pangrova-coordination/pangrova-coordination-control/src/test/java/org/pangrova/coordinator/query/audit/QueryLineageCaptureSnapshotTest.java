@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.audit;
 
+// behaviour: lineage.source-revision-identity
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;

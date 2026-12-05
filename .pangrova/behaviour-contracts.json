@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "behaviours": [
+    {
+      "id": "lineage.source-revision-identity",
+      "doc": "docs/architecture/data-governance.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/query/audit/QueryLineageCaptureSnapshotTest.java",
+        "pangrova-governance/pangrova-governance-lineage-openlineage/src/test/java/org/pangrova/governance/lineage/openlineage/OpenLineageHttpTransportTest.java"
+      ]
+    },
+    {
+      "id": "result.detach-reopen",
+      "doc": "docs/architecture/native-execution.md",
+      "tests": [
+        "pangrova-transport/pangrova-transport-client/src/test/java/org/pangrova/transport/client/FlightResultCursorTest.java",
+        "pangrova-worker-native/test/engine/result/ResultOwnershipStateTest.cpp"
+      ]
+    },
+    {
+      "id": "storage.canonical-object-key",
+      "doc": "docs/architecture/file-storage.md",
+      "tests": [
+        "pangrova-common/src/test/java/org/pangrova/common/file/ExactObjectRevisionTest.java",
+        "pangrova-filesystem/pangrova-filesystem-s3/src/test/java/org/pangrova/filesystem/s3/object/S3ExactConditionalCreateTest.java"
+      ]
+    }
+  ]
+}

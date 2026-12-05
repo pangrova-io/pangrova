@@ -1,5 +1,7 @@
 package org.pangrova.common.file;
 
+// behaviour: storage.canonical-object-key
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 

@@ -181,6 +181,8 @@ public class LineageEventEmitter {
 
 ### 3.2.1 Source revision identity
 
+<!-- behaviour: lineage.source-revision-identity -->
+
 The terminal query lineage carries the exact source revision each input dataset was read
 from, as `SourceSnapshot(connectorId, identity)` on the lineage dataset:
 

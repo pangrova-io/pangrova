@@ -1,5 +1,7 @@
 package org.pangrova.filesystem.s3.object;
 
+// behaviour: storage.canonical-object-key
+
 import org.pangrova.testing.testkit.file.S3UploadWire;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;

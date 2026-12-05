@@ -1,5 +1,7 @@
 package org.pangrova.governance.lineage.openlineage;
 
+// behaviour: lineage.source-revision-identity
+
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.DatasetRef;
 import org.pangrova.governance.api.lineage.LineageEvent;

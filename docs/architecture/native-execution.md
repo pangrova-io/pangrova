@@ -279,6 +279,8 @@ ownership of each batch during transport.
 
 #### Result detach and reopen
 
+<!-- behaviour: result.detach-reopen -->
+
 A client may hand a live result attempt back to the producer instead of cancelling it.
 `DetachableResultCursor.detach()` declares the detach over the Flight `pangrova.result.detach`
 action with the stream's own read authority, receives a producer-signed resume token and closes

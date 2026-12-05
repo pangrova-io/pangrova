@@ -174,3 +174,5 @@ TEST_F(ResultOwnershipStateTest, PreparationAndRevocationCannotReportDrainEarly)
 }
 }  // namespace
 }  // namespace pangrova::result::test
+
+// behaviour: result.detach-reopen
