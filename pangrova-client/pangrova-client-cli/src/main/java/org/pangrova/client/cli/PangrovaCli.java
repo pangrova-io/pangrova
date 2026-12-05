@@ -48,9 +48,33 @@ public final class PangrovaCli {
 
     /** Runs the interactive SQL shell with connection settings parsed from {@code args}. */
     public static void main(String[] args) throws IOException {
+        if (wantsHelp(args)) {
+            printUsage(System.out);
+            return;
+        }
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
             run(args, reader, System.out, TerminalStyle.detect());
         }
+    }
+
+    /** Returns whether the caller asked for usage instead of a connection. */
+    static boolean wantsHelp(String[] args) {
+        for (String arg : args) {
+            if ("--help".equals(arg) || "-h".equals(arg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Prints the connection options this shell accepts. */
+    static void printUsage(java.io.PrintStream out) {
+        out.println("Usage: java -jar pangrova-client-cli-<version>-exec.jar [options]");
+        out.println("Connection: --host --port (default " + DEFAULT_HOST + ":" + DEFAULT_PORT + ")");
+        out.println("Authentication: --token | --token-env | --user with --password");
+        out.println("Transport: --ssl --ssl-trust-store --ssl-trust-store-password");
+        out.println("Batch: --file --output --execution-receipt");
+        out.println("See docs/getting-started/clients/cli.md for the remaining command options.");
     }
 
     /** Runs the same shell over caller-owned console streams, without replacing global process streams. */
@@ -59,6 +83,10 @@ public final class PangrovaCli {
     }
 
     private static void run(String[] args, BufferedReader reader, java.io.PrintStream out, TerminalStyle style) {
+        if (wantsHelp(args)) {
+            printUsage(out);
+            return;
+        }
         CliArgs parsed = parseArgs(args);
         if (parsed.execution instanceof QueryJobRun job) {
             runQueryJob(parsed, job.command(), out);
@@ -321,7 +349,12 @@ public final class PangrovaCli {
         if (basic && (token || tokenEnvironment)) {
             throw new IllegalArgumentException("Bearer token and Basic credentials are mutually exclusive");
         }
-        if (basic) return ClientAuthentication.basic(params.get("--user"), params.get("--password"));
+        if (basic) {
+            if (!params.containsKey("--user") || !params.containsKey("--password")) {
+                throw new IllegalArgumentException("Basic credentials require both --user and --password");
+            }
+            return ClientAuthentication.basic(params.get("--user"), params.get("--password"));
+        }
         if (tokenEnvironment) {
             String name = params.get("--token-env");
             if (!name.matches("[A-Za-z_][A-Za-z0-9_]*")) {

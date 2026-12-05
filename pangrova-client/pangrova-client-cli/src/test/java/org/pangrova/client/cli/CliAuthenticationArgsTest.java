@@ -29,6 +29,15 @@ class CliAuthenticationArgsTest {
     }
 
     @Test
+    void halfBasicCredentialsReportTheMissingOptionInsteadOfFailingOnNull() {
+        for (String[] args : new String[][]{{"--user", "reader"}, {"--password", "secret"}}) {
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(args))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Basic credentials require both --user and --password");
+        }
+    }
+
+    @Test
     void environmentTokenSourcesCannotBecomeAnonymousOrRevealValues() {
         for (String name : new String[]{"", "invalid-name", "PANGROVA_CLI_TEST_ABSENT_TOKEN_7C427804"}) {
             assertThatThrownBy(() -> PangrovaCli.parseArgs(new String[]{"--token-env", name}))

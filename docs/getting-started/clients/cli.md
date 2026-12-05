@@ -28,6 +28,8 @@ trusted, isolated development instance using the NOOP authenticator:
 
 ```bash
 bin/pangrova-cli.sh --host localhost --port 8080
+
+`--help` (or `-h`) prints the accepted connection options and exits without connecting.
 ```
 
 For a credential-bearing connection, use the service's real authentication
