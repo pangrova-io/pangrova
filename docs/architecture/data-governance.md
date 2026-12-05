@@ -179,6 +179,24 @@ public class LineageEventEmitter {
 }
 ```
 
+### 3.2.1 Source revision identity
+
+The terminal query lineage carries the exact source revision each input dataset was read
+from, as `SourceSnapshot(connectorId, identity)` on the lineage dataset:
+
+* **Authority.** The dispatched wire split is the only authority for what a stage actually
+  read. `DAGDispatchEngine` reports `DataSplit.source_snapshot` for every planned split, and
+  the lineage owner joins those observations to the captured logical sources by qualified
+  source id (including dynamic-table renames captured at plan time).
+* **One revision per source.** A query reads one revision per source, so a second distinct
+  revision for the same source is rejected instead of being reconciled.
+* **Connector-scoped identity.** The identity is whatever the connector pinned: an Iceberg or
+  Paimon snapshot id, a Lance dataset version, or the exact metadata location a system read
+  selected.
+* **Emission.** The OpenLineage backend publishes it as the dataset `version` facet on both
+  input and output datasets. Metadata maintenance publishes the expired snapshot through the
+  same structured field instead of embedding it in the operation text.
+
 ### 3.3 Lineage Query API
 
 

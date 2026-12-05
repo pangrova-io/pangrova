@@ -15,8 +15,8 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
 
-    public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver) {
-        this.resolver = Objects.requireNonNull(resolver, "resolver must not be null");
+    public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authority) {
+        this.resolver = Objects.requireNonNull(authority, "authority must not be null");
     }
 
     public Optional<NativeDatasetReadReceiptPort> forCatalog(CatalogDescriptor catalog) {

@@ -9,8 +9,6 @@ import java.util.Objects;
 import org.pangrova.query.api.event.QueryCompletedEvent;
 import org.pangrova.query.api.event.QueryCreatedEvent;
 import org.pangrova.query.api.event.QueryEventListener;
-import org.pangrova.query.api.lineage.QueryLineageMetadata;
-import org.pangrova.governance.api.lineage.DatasetRef;
 
 /** Publishes logical query admission and terminal events through the OpenLineage emitter. */
 public final class LineageQueryEventListener implements QueryEventListener {
@@ -34,15 +32,7 @@ public final class LineageQueryEventListener implements QueryEventListener {
             default -> throw new IllegalArgumentException("Query lineage requires a terminal state");
         };
         emitter.emitTerminalEvent(type, event.queryId(), event.sql(),
-                datasets(event.lineage().inputs()), datasets(event.lineage().outputs()),
+                LineageFacts.datasets(event.lineage().inputs()), LineageFacts.datasets(event.lineage().outputs()),
                 event.failureMessage().map(message -> Map.of("error", message)).orElseGet(Map::of));
-    }
-
-    private static List<DatasetRef> datasets(List<QueryLineageMetadata.Dataset> datasets) {
-        return datasets.stream().map(dataset -> new DatasetRef(dataset.namespace(), dataset.name(),
-                dataset.columns().stream().map(column -> new DatasetRef.ColumnLineage(column.name(),
-                        column.sources().stream().map(source -> new DatasetRef.SourceColumnRef(
-                                source.namespace(), source.dataset(), source.column())).toList(),
-                        column.derivation())).toList())).toList();
     }
 }

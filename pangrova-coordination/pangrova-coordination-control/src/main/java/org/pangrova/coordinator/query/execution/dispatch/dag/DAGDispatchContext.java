@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import org.pangrova.coordinator.query.audit.SourceSnapshotObserver;
 import org.pangrova.coordinator.query.execution.dispatch.shuffle.UnavailableExternalShuffleLifecycle;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
@@ -29,31 +30,15 @@ public record DAGDispatchContext(
         ShuffleLifecycleManager shuffleLifecycleManager,
         ResilienceRegistry resilienceRegistry,
         QueryStateJournal stateJournal,
-        NativeReadReceiptPorts nativeReadReceiptPorts
+        NativeReadReceiptPorts nativeReadReceiptPorts,
+        SourceSnapshotObserver sourceSnapshotObserver
 ) {
-    /** Compatibility shape for callers without Native exact read-receipt planning. */
-    public DAGDispatchContext(
-            TaskDispatcher dispatcher,
-            CoordinatorTaskTracker taskTracker,
-            LineageEventEmitter lineageEmitter,
-            CatalogRegistry catalogRegistry,
-            long taskTimeoutSeconds,
-            AdaptiveQueryConfig adaptiveQueryConfig,
-            SpeculativeStageHandler speculativeStageHandler,
-            PipelineConfig pipelineConfig,
-            ShuffleLifecycleManager shuffleLifecycleManager,
-            ResilienceRegistry resilienceRegistry,
-            QueryStateJournal stateJournal) {
-        this(dispatcher, taskTracker, lineageEmitter, catalogRegistry, taskTimeoutSeconds,
-                adaptiveQueryConfig, speculativeStageHandler, pipelineConfig, shuffleLifecycleManager,
-                resilienceRegistry, stateJournal, new NativeReadReceiptPorts());
-    }
-
     private static final long DEFAULT_TASK_TIMEOUT_SECONDS = 300;
 
     /** Validates the sole process configuration; zero means its explicit bounded default. */
     public DAGDispatchContext {
         checkNotNull(dispatcher, "dispatcher must not be null");
+        checkNotNull(sourceSnapshotObserver, "sourceSnapshotObserver must not be null");
         // catalogRegistry: nullable — absent in minimal bootstrap without metadata module
         if (taskTimeoutSeconds < 0) {
             throw new IllegalArgumentException("Configured task timeout must not be negative");

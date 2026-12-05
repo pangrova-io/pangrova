@@ -79,8 +79,8 @@ class ModuleIntegrationE2ETest extends SqlE2ETestBase {
         @DisplayName("Start and complete events emitted for query lifecycle")
         void startAndCompleteEventsEmitted() {
             String queryId = "lineage-q-" + System.nanoTime();
-            List<DatasetRef> inputs = List.of(new DatasetRef("ns", "input_table", List.of()));
-            List<DatasetRef> outputs = List.of(new DatasetRef("ns", "output_table", List.of()));
+            List<DatasetRef> inputs = List.of(new DatasetRef("ns", "input_table", List.of(), null));
+            List<DatasetRef> outputs = List.of(new DatasetRef("ns", "output_table", List.of(), null));
 
             emitter.emitStartEvent(queryId, "SELECT * FROM t", inputs, outputs);
             emitter.emitCompleteEvent(queryId);

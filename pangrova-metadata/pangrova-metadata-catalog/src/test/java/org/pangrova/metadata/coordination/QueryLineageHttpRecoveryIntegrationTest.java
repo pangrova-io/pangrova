@@ -51,8 +51,8 @@ class QueryLineageHttpRecoveryIntegrationTest {
                     .map(kind -> new DatasetRef.ColumnLineage(kind.name(), List.of(source), kind)).toList();
             try (var transport = transport(null, STARTUP_HTTP_TIMEOUT_MS)) {
                 transport.send(new LineageEvent(LineageEventType.START, id, "fixture-readiness", "SELECT 1",
-                        List.of(new DatasetRef(reference.namespace(), "warm.source", List.of())),
-                        List.of(new DatasetRef(reference.namespace(), "warm.target", columns)),
+                        List.of(new DatasetRef(reference.namespace(), "warm.source", List.of(), null)),
+                        List.of(new DatasetRef(reference.namespace(), "warm.target", columns, null)),
                         Map.of(), Instant.now()));
             }
             assertThat(reference.events(UUID.fromString(id))).hasSize(1);
@@ -225,8 +225,8 @@ class QueryLineageHttpRecoveryIntegrationTest {
         var column = new QueryLineageMetadata.Column("total", List.of(source),
                 ColumnDerivationKind.AGGREGATE);
         var metadata = new QueryLineageMetadata(
-                List.of(new QueryLineageMetadata.Dataset(reference.namespace(), "source.orders", List.of())),
-                List.of(new QueryLineageMetadata.Dataset(reference.namespace(), "target.totals", List.of(column))));
+                List.of(new QueryLineageMetadata.Dataset(reference.namespace(), "source.orders", List.of(), null)),
+                List.of(new QueryLineageMetadata.Dataset(reference.namespace(), "target.totals", List.of(column), null)));
         return new QueryLineageFact(reference.namespace(), run, phase, timestamp,
                 phase == LineageEventType.START ? "INSERT INTO target.totals SELECT SUM(amount) FROM source.orders" : null,
                 phase == LineageEventType.FAIL ? "actual query failure" : null, metadata);

@@ -73,6 +73,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             "dag-dispatch-deadline", 2);
     private final DAGLifecycleController lifecycle;
     private final NativePartitionReadPlanner nativeReadPlanner;
+    private final org.pangrova.coordinator.query.audit.SourceSnapshotObserver sourceSnapshots;
     private volatile QueryOperatorStatsRegistry operatorStats;
     private final org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DurableDAGControl durableControl;
 
@@ -98,6 +99,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         this.stageSplitFetcher = new StageSplitFetcher(dependencies.catalogRegistry(), splitFetcher);
         this.nativeReadPlanner = new NativePartitionReadPlanner(
                 dependencies.catalogRegistry(), dependencies.nativeReadReceiptPorts());
+        this.sourceSnapshots = dependencies.sourceSnapshotObserver();
         this.adaptiveShuffleInputs = new AdaptiveShuffleInputs(dependencies.adaptiveQueryConfig());
         this.downstreamStageScheduler = new DownstreamStageScheduler(dependencies.taskTracker());
         this.lateProbeFilters = new LateProbeFilterDelivery(dependencies.dispatcher(), dependencies.taskTracker());
@@ -613,6 +615,13 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                     state.queryId(), plan.stageId());
         }
         var buildFilter = state.filterForBuild(stage.stageId());
+        // The lineage owner joins these revisions to the captured logical sources; the wire split
+        // is the only authority for what this stage actually reads.
+        for (QuerySplit split : plannedSplits) {
+            var data = split.data();
+            sourceSnapshots.observe(state.queryId(), data.getSourceId(),
+                    data.getConnectorId().isEmpty() ? null : data.getConnectorId(), data.getSourceSnapshot());
+        }
         var dispatch = new LeafStageDispatcher.LeafDispatch(
                 state.execution(), plan, boundPlan, plannedSplits, state.workerSelector(),
                 state.dag(), state.dispatched(), writeConfig,

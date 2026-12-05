@@ -207,10 +207,15 @@ public final class OpenLineageHttpTransport implements LineageBackend {
     }
 
     private OpenLineage.InputDataset toInputDataset(DatasetRef ref) {
-        return openLineage.newInputDatasetBuilder()
+        var builder = openLineage.newInputDatasetBuilder()
                 .namespace(ref.namespace() != null ? ref.namespace() : namespace)
-                .name(ref.name())
-                .build();
+                .name(ref.name());
+        if (ref.sourceSnapshot() != null) {
+            builder.facets(openLineage.newDatasetFacetsBuilder()
+                    .version(openLineage.newDatasetVersionDatasetFacet(ref.sourceSnapshot().identity()))
+                    .build());
+        }
+        return builder.build();
     }
 
     private OpenLineage.OutputDataset toOutputDataset(DatasetRef ref) {
@@ -218,10 +223,18 @@ public final class OpenLineageHttpTransport implements LineageBackend {
                 .namespace(ref.namespace() != null ? ref.namespace() : namespace)
                 .name(ref.name());
 
+        var facets = openLineage.newDatasetFacetsBuilder();
+        boolean faceted = false;
         if (!ref.columnLineage().isEmpty()) {
-            builder.facets(openLineage.newDatasetFacetsBuilder()
-                    .columnLineage(buildColumnLineageFacet(ref))
-                    .build());
+            facets.columnLineage(buildColumnLineageFacet(ref));
+            faceted = true;
+        }
+        if (ref.sourceSnapshot() != null) {
+            facets.version(openLineage.newDatasetVersionDatasetFacet(ref.sourceSnapshot().identity()));
+            faceted = true;
+        }
+        if (faceted) {
+            builder.facets(facets.build());
         }
 
         return builder.build();
