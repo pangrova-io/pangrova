@@ -448,7 +448,7 @@ as the generic `*_REQUEST_FAILED`.
 | `Authorization: Bearer <jwt-token>` | JWT authentication |
 | `Authorization: Basic <base64(user:password)>` | Base64-encoded UTF-8 credentials for password authentication; use TLS |
 | `X-Pangrova-Api-Version` | Clients send their API version. The response advertises the server’s current version. |
-| `X-Pangrova-Request-Id` | Client-generated request ID for tracing and idempotent retries |
+| `X-Pangrova-Request-Id` | Client-generated request ID. The Coordinator does not read it today; only `Idempotency-Key` deduplicates retries. |
 | `Idempotency-Key` | Deduplicates retried `POST /v1/query/submit` requests |
 
 ### Health Check
