@@ -33,16 +33,19 @@ final class SqlCompilerFactory {
     private final org.pangrova.materialization.usecase.ReaderPinLeases readerPins;
     private final AccessControl accessControl;
     private final org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator skipRatios;
+    private final org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore;
 
     SqlCompilerFactory(CoordinatorBootstrapConfig config, MetadataBootstrap metadataBootstrap,
             org.pangrova.materialization.usecase.ReaderPinLeases readerPins,
             AccessControl accessControl,
-            org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator skipRatios) {
+            org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator skipRatios,
+            org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore) {
         this.config = config;
         this.metadataBootstrap = metadataBootstrap;
         this.readerPins = readerPins;
         this.accessControl = accessControl;
         this.skipRatios = skipRatios;
+        this.indexMetadataStore = indexMetadataStore;
     }
 
     /**
@@ -75,11 +78,21 @@ final class SqlCompilerFactory {
                 tenantId == null
                         ? (tableName, column) -> 0.0
                         : (tableName, column) -> skipRatios.skipRatio(tenantId, tableName, column);
+        // Index-derived statistics are admitted only for an exactly published, non-deleting
+        // snapshot; the provider itself stays conservative and returns an empty map otherwise.
+        org.pangrova.planner.cost.IndexStatisticsProvider indexStatistics =
+                indexMetadataStore == null || tenantId == null
+                        ? null
+                        : new org.pangrova.coordinator.indexing.IndexDerivedStatisticsProvider(
+                                indexMetadataStore, tenantId,
+                                table -> java.util.Optional.ofNullable(
+                                        plannedSnapshotToken(session, readBindings, table)),
+                                table -> snapshotAwareMetadata(session, table));
         // A retained physical vector must not resolve or pin a substitute publication.
         if (PlanningSnapshotSelectors.hasExactSourceScope(session)) {
             return new PangrovaPlanner(rootSchema, path,
                     new PlannerContext(stats, null, null, null, CboConfig.DEFAULT,
-                            CostModelConfig.SSD_DEFAULT, indexAvailability, null));
+                            CostModelConfig.SSD_DEFAULT, indexAvailability, indexStatistics));
         }
         DynamicTableRewriter dynamicTableRewriter = null;
         var catalog = metadataBootstrap.materializationCatalog();
@@ -96,7 +109,29 @@ final class SqlCompilerFactory {
         return new PangrovaPlanner(rootSchema, path,
                 new PlannerContext(stats, mvCatalog,
                         dynamicTableRewriter, null, CboConfig.DEFAULT, CostModelConfig.SSD_DEFAULT,
-                        indexAvailability, null));
+                        indexAvailability, indexStatistics));
+    }
+
+    /** The planner reads the same selected snapshot token the split fetcher will use. */
+    private static String plannedSnapshotToken(org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.planner.metadata.catalog.PlanningReadBindingResolver readBindings,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table) {
+        var selected = readBindings.resolve(table.catalog(), table.schema(), table.table()).orElse(null);
+        var override = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.snapshot(
+                session, table.catalog(), table.schema(), table.table());
+        return org.pangrova.coordinator.indexing.IndexAwareSplitFetcher.selectedSnapshotToken(
+                selected, override.isPresent() ? override.getAsLong() : null);
+    }
+
+    private java.util.Optional<org.pangrova.connector.api.index.SnapshotAwareMetadata> snapshotAwareMetadata(
+            org.pangrova.connector.api.session.ConnectorSession session,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table) {
+        try {
+            var catalog = metadataBootstrap.catalogRegistry().getCatalog(table.catalog());
+            return catalog.getMetadata(session).getSnapshotAwareMetadata(table.schema(), table.table());
+        } catch (RuntimeException unavailable) {
+            return java.util.Optional.empty();
+        }
     }
 
     /** Leases every published generation this admitted query resolves for execution. */

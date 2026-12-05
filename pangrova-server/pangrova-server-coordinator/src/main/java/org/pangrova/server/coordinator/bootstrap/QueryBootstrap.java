@@ -229,7 +229,9 @@ final class QueryBootstrap {
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
         SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
-                accessControl, skipRatios)
+                accessControl, skipRatios,
+                moduleBootstrap == null || moduleBootstrap.getIndexingBootstrap() == null
+                        ? null : moduleBootstrap.getIndexingBootstrap().getMetadataStore())
                 .buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());

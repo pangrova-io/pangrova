@@ -405,10 +405,14 @@ public final class IndexAwareSplitFetcher implements org.pangrova.coordinator.qu
     }
 
     static String selectedSnapshotToken(SplitSourceDescriptor source, Map<String, Long> overrides) {
-        var selected = source.readBinding().orElse(null);
+        Long override = overrides == null ? null : overrides.get(source.qualifiedName());
+        return selectedSnapshotToken(source.readBinding().orElse(null), override);
+    }
+
+    /** The planner resolves this same selected token before any split exists. */
+    public static String selectedSnapshotToken(ConnectorReadSelection selected, Long override) {
         if (!supportsSnapshotRead(selected)) return null;
         long snapshot = selected.snapshotId().orElseThrow();
-        Long override = overrides == null ? null : overrides.get(source.qualifiedName());
         // The override is only a requested selector, not selected read authority.
         return override == null || override == snapshot ? Long.toString(snapshot) : null;
     }
