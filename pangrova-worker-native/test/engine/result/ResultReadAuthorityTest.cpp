@@ -101,5 +101,53 @@ TEST_F(ResultReadAuthorityTest, RejectsRawWrongDomainTamperedExpiredScopeAndUnkn
   authority.GetReflection()->MutableUnknownFields(&authority)->AddVarint(100, 1);
   EXPECT_FALSE(authenticateResultRead(ticket(authority)).ok());
 }
+ResultDetachGrant detachGrant(const ExecutionCallbackContext& context, uint64_t generation) {
+  ResultDetachGrant value;
+  *value.mutable_security() = context.security();
+  *value.mutable_attempt() = context.attempt();
+  value.set_scope(RESULT_READ_SCOPE_RESULT_STREAM);
+  value.set_expires_at_epoch_ms(context.deadline_epoch_ms());
+  value.set_detach_generation(generation);
+  return value;
+}
+
+TEST_F(ResultReadAuthorityTest, MintedDetachAuthorityRoundTripsAndBindsItsGeneration) {
+  const auto context = admitted();
+  const auto original = detachGrant(context, 3);
+  auto minted = mintResultDetach(original);
+  ASSERT_TRUE(minted.ok()) << minted.status().ToString();
+  auto authenticated = authenticateResultDetach(*minted);
+  ASSERT_TRUE(authenticated.ok()) << authenticated.status().ToString();
+  EXPECT_EQ(authenticated->detach_generation(), 3u);
+  EXPECT_TRUE(validateResultDetach(*authenticated, context).ok());
+  EXPECT_FALSE(authenticateResultRead(*minted).ok());
+}
+
+TEST_F(ResultReadAuthorityTest, DetachAuthorityRejectsAnotherAttemptAndLongerRetention) {
+  const auto context = admitted();
+  const auto original = detachGrant(context, 1);
+  auto minted = mintResultDetach(original);
+  ASSERT_TRUE(minted.ok()) << minted.status().ToString();
+  auto authenticated = authenticateResultDetach(*minted);
+  ASSERT_TRUE(authenticated.ok()) << authenticated.status().ToString();
+  auto other = admitted();
+  other.mutable_attempt()->set_task_id("other");
+  EXPECT_FALSE(validateResultDetach(*authenticated, other).ok());
+  auto beyond = context;
+  beyond.set_deadline_epoch_ms(context.deadline_epoch_ms() - 1);
+  EXPECT_FALSE(validateResultDetach(*authenticated, beyond).ok());
+}
+
+TEST_F(ResultReadAuthorityTest, DetachAuthorityRejectsUnknownFieldsAndWrongDomain) {
+  const auto context = admitted();
+  auto unknown = detachGrant(context, 1);
+  unknown.GetReflection()->MutableUnknownFields(&unknown)->AddVarint(100, 1);
+  auto minted = mintResultDetach(unknown);
+  ASSERT_TRUE(minted.ok()) << minted.status().ToString();
+  EXPECT_FALSE(authenticateResultDetach(*minted).ok());
+  const auto readTicket = ticket(grant(context));
+  EXPECT_FALSE(authenticateResultDetach(readTicket).ok());
+}
+
 }  // namespace
 }  // namespace pangrova::result::test

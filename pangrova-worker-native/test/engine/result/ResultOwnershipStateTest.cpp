@@ -38,6 +38,51 @@ TEST_F(ResultOwnershipStateTest, DeliversOnceOnlyAfterProducerQueueAndAllBorrows
   EXPECT_EQ(calls, 1);
 }
 
+TEST_F(ResultOwnershipStateTest, DetachKeepsAuthorityForAnExactResume) {
+  state_->acquireReader();
+  const auto generation = state_->beginDetach();
+  EXPECT_TRUE(state_->detachRequested());
+  state_->detachReader(7);
+  EXPECT_FALSE(state_->detachRequested());
+  EXPECT_TRUE(state_->detached());
+  EXPECT_EQ(state_->detachedBatches(), 7u);
+  EXPECT_FALSE(state_->evidence().drained());
+  // A fresh claim must not bypass the resume authority of a detached attempt.
+  EXPECT_THROW(state_->acquireReader(), std::runtime_error);
+  EXPECT_THROW(state_->resumeReader(generation + 1), std::runtime_error);
+  state_->resumeReader(generation);
+  EXPECT_FALSE(state_->detached());
+  state_->releaseReader();
+}
+
+TEST_F(ResultOwnershipStateTest, DetachRequiresTheOnlyActiveReader) {
+  EXPECT_THROW(state_->detachReader(1), std::logic_error);
+  state_->acquireReader();
+  state_->detachReader(0);
+  EXPECT_THROW(state_->detachReader(0), std::logic_error);
+}
+
+TEST_F(ResultOwnershipStateTest, EveryDetachMintsANewGeneration) {
+  state_->acquireReader();
+  const auto first = state_->beginDetach();
+  state_->detachReader(1);
+  state_->resumeReader(first);
+  const auto second = state_->beginDetach();
+  EXPECT_NE(first, second);
+  state_->detachReader(2);
+  EXPECT_THROW(state_->resumeReader(first), std::runtime_error);
+  state_->resumeReader(second);
+  state_->releaseReader();
+}
+
+TEST_F(ResultOwnershipStateTest, RevokedAuthorityRefusesResume) {
+  state_->acquireReader();
+  const auto generation = state_->beginDetach();
+  state_->detachReader(3);
+  state_->revokeAuthority();
+  EXPECT_THROW(state_->resumeReader(generation), std::runtime_error);
+}
+
 TEST_F(ResultOwnershipStateTest, RegistrationReplaysCompletedDrainOnce) {
   ResultOwnershipState owner;
   owner.revokeAndClearQueue();

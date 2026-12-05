@@ -27,6 +27,17 @@ class ResultOwnershipState {
   void revokeAndClearQueue();
   void acquireReader();
   void releaseReader() noexcept;
+  // Detach keeps the authority and its byte queue for a later resume of the same attempt.
+  // Returns the generation a resume token must carry.
+  uint64_t beginDetach() noexcept;
+  bool detachRequested() const noexcept;
+  uint64_t detachGeneration() const noexcept;
+  // Releases the only reader without revoking; records the payload batches it delivered.
+  void detachReader(uint64_t deliveredBatches);
+  // Re-admits a reader for a detached attempt; the generation must match the detach exactly.
+  void resumeReader(uint64_t generation);
+  bool detached() const;
+  uint64_t detachedBatches() const;
   bool tryAcquireBatch();
   void acquireBatch();
   void releaseBatch() noexcept;
@@ -39,6 +50,10 @@ class ResultOwnershipState {
   std::function<void()> takeDrainedListenerLocked();
   mutable std::mutex mutex_;
   std::atomic<bool> authority_revoked_{false};
+  std::atomic<bool> detach_requested_{false};
+  std::atomic<uint64_t> detach_generation_{0};
+  bool detached_ = false;
+  uint64_t detached_batches_ = 0;
   bool producer_stopped_ = false;
   bool queue_cleared_ = false;
   uint64_t active_readers_ = 0;

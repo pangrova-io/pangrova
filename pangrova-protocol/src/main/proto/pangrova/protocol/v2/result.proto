@@ -24,6 +24,19 @@ message ResultReadGrant {
   uint64 expires_at_epoch_ms = 4;
 }
 
+// Producer-issued authority to resume one detached result stream. The producer mints it only
+// for an attempt whose reader detached while the authority and its byte queue are still live,
+// and only while the detached retention budget still admits another retained result.
+message ResultDetachGrant {
+  SecurityContext security = 1;
+  TaskAttemptId attempt = 2;
+  ResultReadScope scope = 3;
+  uint64 expires_at_epoch_ms = 4;
+  // Detach generation of the attempt. A resume must present the generation the producer minted
+  // for this detach, so an older token can never resume a later one.
+  uint64 detach_generation = 5;
+}
+
 // Immutable, bounded control-plane reference to one task-attempt-private Lance
 // transaction. The key is relative to the connector-bound dataset root and
 // must remain within its exact staging prefix; it is never an arbitrary URI.

@@ -277,6 +277,25 @@ values together. The public schema binds names and metadata to the validated
 arrays and buffers. The reader verifies declared vector dimensions and retains
 ownership of each batch during transport.
 
+#### Result detach and reopen
+
+A client may hand a live result attempt back to the producer instead of cancelling it.
+`DetachableResultCursor.detach()` declares the detach over the Flight `pangrova.result.detach`
+action with the stream's own read authority, receives a producer-signed resume token and closes
+the stream. The producer keeps the authority and its byte queue, records the position the
+detached reader reached, and retains the attempt beyond task teardown until the token expires or
+the result is resumed.
+
+`FlightResultFetcher.reopen(token)` resumes the same attempt from that recorded position. The
+token carries the detach generation, so an older token can never resume a later detach, and a
+resume after the retention deadline fails explicitly. Retained detached results are bounded by
+the configured count; a detach beyond that budget is refused. Closing a cursor without detaching
+keeps its existing destructive meaning: the attempt is cancelled.
+
+The transport does not promise exactly-once delivery across a detach. A resume continues from the
+producer's recorded position, and a client that loses rows between detach and resume must handle
+that itself.
+
 ## 6. JNI Boundary
 
 The JNI layer transfers task-control commands, canonical v2 task bytes and

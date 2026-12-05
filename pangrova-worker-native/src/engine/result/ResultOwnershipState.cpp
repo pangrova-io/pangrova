@@ -36,7 +36,48 @@ void ResultOwnershipState::acquireReader() {
   if (authorityRevoked()) throw std::runtime_error("Result authority was revoked");
   // One authorized Flight stream owns the attempt.
   if (active_readers_ != 0) throw std::runtime_error("Result stream already has a reader");
+  if (detached_) throw std::runtime_error("Result stream is detached and requires its resume authority");
   ++active_readers_;
+}
+uint64_t ResultOwnershipState::beginDetach() noexcept {
+  detach_requested_.store(true, std::memory_order_release);
+  return detach_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+bool ResultOwnershipState::detachRequested() const noexcept {
+  return detach_requested_.load(std::memory_order_acquire);
+}
+uint64_t ResultOwnershipState::detachGeneration() const noexcept {
+  return detach_generation_.load(std::memory_order_acquire);
+}
+void ResultOwnershipState::detachReader(uint64_t deliveredBatches) {
+  std::function<void()> notify;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (active_readers_ != 1) throw std::logic_error("Result detach requires the only active reader");
+    --active_readers_;
+    detached_ = true;
+    detached_batches_ = deliveredBatches;
+    detach_requested_.store(false, std::memory_order_release);
+    notify = takeDrainedListenerLocked();
+  }
+  if (notify) notify();
+}
+void ResultOwnershipState::resumeReader(uint64_t generation) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (authorityRevoked()) throw std::runtime_error("Result authority was revoked");
+  if (!detached_ || detachGeneration() != generation) {
+    throw std::runtime_error("Result resume does not match its detach generation");
+  }
+  detached_ = false;
+  ++active_readers_;
+}
+bool ResultOwnershipState::detached() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return detached_;
+}
+uint64_t ResultOwnershipState::detachedBatches() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return detached_batches_;
 }
 void ResultOwnershipState::releaseReader() noexcept {
   std::function<void()> notify;

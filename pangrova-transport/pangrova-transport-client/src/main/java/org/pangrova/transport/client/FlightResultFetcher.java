@@ -162,7 +162,18 @@ public final class FlightResultFetcher implements AutoCloseable {
 
     /** Opens the stream and reads through the first data batch or EOF under the caller's deadline. */
     public ResultCursor open(ResultEndpoint endpoint, long deadlineEpochMs) {
-        return openCursor(endpoint, deadlineEpochMs, true);
+        return openCursor(endpoint, deadlineEpochMs, true, null);
+    }
+
+    /** Opens a cursor that can detach its attempt instead of cancelling it. */
+    public DetachableResultCursor openDetachable(ResultEndpoint endpoint, long deadlineEpochMs) {
+        return openCursor(endpoint, deadlineEpochMs, true, null);
+    }
+
+    /** Resumes a detached attempt from its retained registration. */
+    public ResultCursor reopen(DetachedResult detached) {
+        Objects.requireNonNull(detached, "detached");
+        return openCursor(detached.endpoint(), detached.deadlineEpochMs(), true, detached.token());
     }
 
     /**
@@ -173,12 +184,13 @@ public final class FlightResultFetcher implements AutoCloseable {
             throws IOException {
         Objects.requireNonNull(output, "Arrow IPC output");
         if (!output.isOpen()) throw new IOException("Arrow IPC output is closed");
-        try (var cursor = openCursor(endpoint, deadlineEpochMs, false)) {
+        try (var cursor = openCursor(endpoint, deadlineEpochMs, false, null)) {
             return cursor.exportArrowIpc(output);
         }
     }
 
-    private FlightCursor openCursor(ResultEndpoint endpoint, long deadlineEpochMs, boolean readColumnDescriptors) {
+    private FlightCursor openCursor(ResultEndpoint endpoint, long deadlineEpochMs,
+            boolean readColumnDescriptors, String resumeToken) {
         Objects.requireNonNull(endpoint, "endpoint");
         var operation = lifecycle.enter();
         ResultTransportLifecycle.ClientLease lease = null;
@@ -186,7 +198,8 @@ public final class FlightResultFetcher implements AutoCloseable {
         try {
             Location location = resolveLocation(endpoint);
             lease = lifecycle.client(poolKey(endpoint), () -> buildClient(location));
-            stream = lifecycle.stream(lease, openStream(lease.client(), endpoint, deadlineEpochMs), batchReadExecutor);
+            stream = lifecycle.stream(lease, openStream(lease.client(), endpoint, deadlineEpochMs, resumeToken),
+                    batchReadExecutor);
             var cursor = new FlightCursor(endpoint, deadlineEpochMs, operation, lease, stream);
             cursor.prime(readColumnDescriptors);
             return cursor;
@@ -232,19 +245,20 @@ public final class FlightResultFetcher implements AutoCloseable {
     }
 
     private static FlightStream openStream(
-            FlightClient client, ResultEndpoint endpoint, long deadlineEpochMs) {
+            FlightClient client, ResultEndpoint endpoint, long deadlineEpochMs, String resumeToken) {
+        var requested = resumeToken == null ? ticket(endpoint)
+                : new Ticket(resumeToken.getBytes(StandardCharsets.UTF_8));
         if (deadlineEpochMs == Long.MAX_VALUE) {
-            return client.getStream(ticket(endpoint));
+            return client.getStream(requested);
         }
         long remainingMs = deadlineEpochMs - System.currentTimeMillis();
         if (remainingMs <= 0) {
             throw queryDeadlineExceeded(endpoint, null);
         }
-        return client.getStream(ticket(endpoint),
-                CallOptions.timeout(remainingMs, TimeUnit.MILLISECONDS));
+        return client.getStream(requested, CallOptions.timeout(remainingMs, TimeUnit.MILLISECONDS));
     }
 
-    private final class FlightCursor implements ResultCursor {
+    private final class FlightCursor implements DetachableResultCursor {
         private final ResultEndpoint endpoint;
         private final long deadlineEpochMs;
         private final ResultTransportLifecycle.Operation operation;
@@ -352,6 +366,30 @@ public final class FlightResultFetcher implements AutoCloseable {
             } catch (TransportException failure) {
                 readFailure = failure;
                 throw failure;
+            }
+        }
+
+        @Override
+        public DetachedResult detach() {
+            if (closed) throw new IllegalStateException("Result cursor is closed");
+            var token = requestDetachToken();
+            var detached = new DetachedResult(endpoint, token, deadlineEpochMs);
+            close();
+            return detached;
+        }
+
+        private String requestDetachToken() {
+            try {
+                var action = new org.apache.arrow.flight.Action("pangrova.result.detach",
+                        endpoint.ticket().getBytes(StandardCharsets.UTF_8));
+                var results = lease.client().doAction(action);
+                if (!results.hasNext()) {
+                    throw serverError("TRANSPORT_RESULT_DETACH_MISSING",
+                            "Result detach returned no resume authority at " + detail(endpoint), -1, null);
+                }
+                return new String(results.next().getBody(), StandardCharsets.UTF_8);
+            } catch (RuntimeException failure) {
+                throw readError(endpoint, deadlineEpochMs, failure, lease);
             }
         }
 
