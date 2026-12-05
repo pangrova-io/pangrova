@@ -42,8 +42,26 @@ final class NativePartitionReadPlanner {
         } catch (IllegalArgumentException | InvalidProtocolBufferException notAnOrdinaryRead) {
             return splits;
         }
-        var planned = new ArrayList<QuerySplit>(splits.size());
         var authorities = new java.util.HashMap<String, org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort>();
+        for (QuerySplit split : splits) {
+            DataSplit data = split.data();
+            if (!eligible(data)) {
+                continue;
+            }
+            String catalogName = data.getCatalog().getCatalogName();
+            if (!authorities.containsKey(catalogName)) {
+                var authority = ports
+                        .forCatalog(registry.getCatalog(catalogName).getDescriptor())
+                        .orElse(null);
+                if (authority == null) {
+                    // No Native receipt authority is wired for this deployment, so the stage keeps
+                    // its existing unplanned contract instead of failing an otherwise valid read.
+                    return splits;
+                }
+                authorities.put(catalogName, authority);
+            }
+        }
+        var planned = new ArrayList<QuerySplit>(splits.size());
         for (QuerySplit split : splits) {
             DataSplit data = split.data();
             if (!eligible(data)) {
@@ -54,11 +72,7 @@ final class NativePartitionReadPlanner {
             if (source.length != 3) {
                 throw new IllegalArgumentException("Retained read split lacks its qualified source");
             }
-            String catalogName = data.getCatalog().getCatalogName();
-            var port = authorities.computeIfAbsent(catalogName, name -> ports
-                    .forCatalog(registry.getCatalog(name).getDescriptor())
-                    .orElseThrow(() -> new IllegalStateException(
-                            "Native read receipt authority is unavailable")));
+            var port = authorities.get(data.getCatalog().getCatalogName());
             var connectorSession = SessionContextConverter.toConnectorSession(session, source[0], source[1]);
             planned.add(new QuerySplit(port.planReadSplit(connectorSession, data, projection),
                     split.filePaths(), split.estimatedPlacementWeight()));
