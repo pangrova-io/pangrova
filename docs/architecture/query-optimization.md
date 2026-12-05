@@ -970,10 +970,14 @@ This section defines the metrics and tracing integration points for the query op
 
 From the span hierarchy defined in [14 §8.2](./observability.md):
 
-- `query.optimize` — Top-level optimization span (Coordinator, INTERNAL)
-  - `query.optimize.rbo` — Rule-based optimization phase
-  - `query.optimize.cbo` — Cost-based optimization phase
-  - `query.optimize.statistics` — Statistics collection phase
+`QueryTracer.startPhaseSpan(phase, parent)` produces a `query.<phase>` span, but no production
+caller starts an optimization-phase span today. The spans below are therefore **not emitted** and
+must not be relied on by dashboards, alerts or SLOs:
+
+- `query.optimize` — Top-level optimization span (not emitted)
+  - `query.optimize.rbo` — Rule-based optimization phase (not emitted)
+  - `query.optimize.cbo` — Cost-based optimization phase (not emitted)
+  - `query.optimize.statistics` — Statistics collection phase (not emitted)
 
 ### 10.3 Log Events
 

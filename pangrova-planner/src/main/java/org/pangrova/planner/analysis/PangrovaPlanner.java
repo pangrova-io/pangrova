@@ -122,9 +122,9 @@ public final class PangrovaPlanner {
                         dynamicTableAstRewriter);
         this.versionPinner = deps.metadataVersionProvider() != null
                 ? new CrossCatalogVersionPinner(deps.metadataVersionProvider()) : null;
-        // CBO disabled by default: Calcite RelDecorrelator hits internal assertion
-        // errors (allLessThan) on correlated subqueries under CBO. Enable via
-        // explicit CboConfig once the Calcite decorator issue is resolved.
+        // Production supplies CboConfig.DEFAULT through SqlCompilerFactory; this fallback only
+        // covers planners built without dependencies. Decorrelation runs through
+        // PlannerDecorrelator, which catches Throwable and skips instead of propagating assertions.
         var cboConfig = deps.cboConfig() != null ? deps.cboConfig() : org.pangrova.planner.cost.CboConfig.DISABLED;
         var selectedCostModel = deps.costModelConfig() != null ? deps.costModelConfig() : CostModelConfig.SSD_DEFAULT;
         this.costModelConfig = selectedCostModel;
