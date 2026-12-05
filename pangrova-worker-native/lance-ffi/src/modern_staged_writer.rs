@@ -464,6 +464,13 @@ impl ModernStagedWriter {
         }
     }
 
+    /// A failed stage has no completed encoding, so its private spill is removed once the
+    /// local handle is dropped. No object was ever published for this attempt.
+    pub(crate) fn abort_failed_stage(&mut self) -> Result<()> {
+        self.writer = None;
+        self.stage.close().map_err(Error::invalid_input)
+    }
+
     pub(crate) fn closed_facts(&self) -> Result<&StagedFileFacts> {
         self.facts.as_ref().ok_or_else(|| {
             Error::invalid_input("Modern physical stage has no closed encoding facts")
