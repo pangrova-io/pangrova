@@ -48,7 +48,7 @@ const MAX_INLINE_FRAGMENT_BYTES: usize = 64 * 1024;
 const MAX_ACCEPTED_BASE_BYTES: usize = 64 * 1024;
 
 impl LanceWriteOperation {
-    fn parse(value: i32) -> Result<Self, String> {
+    pub(crate) fn parse(value: i32) -> Result<Self, String> {
         let operation = Self::try_from(value)
             .map_err(|_| "Lance write operation is outside the canonical enum".to_owned())?;
         if operation == Self::Unspecified {
@@ -135,7 +135,7 @@ impl RecordBatchReader for ChannelBatchReader {
     }
 }
 
-fn validate_relative_object_key(value: &str, field: &str) -> Result<(), String> {
+pub(crate) fn validate_relative_object_key(value: &str, field: &str) -> Result<(), String> {
     if value.is_empty()
         || value.len() > 2048
         || value.starts_with('/')
@@ -157,7 +157,7 @@ fn validate_relative_object_key(value: &str, field: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn transaction_object_key(prefix: &str, transaction_sha256: &[u8]) -> Result<String, String> {
+pub(crate) fn transaction_object_key(prefix: &str, transaction_sha256: &[u8]) -> Result<String, String> {
     validate_relative_object_key(prefix, "transaction_staging_prefix")?;
     Ok(format!(
         "{prefix}/transaction-{}.pb",
@@ -165,7 +165,7 @@ fn transaction_object_key(prefix: &str, transaction_sha256: &[u8]) -> Result<Str
     ))
 }
 
-fn object_path(base: &Path, relative_key: &str) -> Result<Path, String> {
+pub(crate) fn object_path(base: &Path, relative_key: &str) -> Result<Path, String> {
     validate_relative_object_key(relative_key, "relative_object_key")?;
     Ok(relative_key
         .split('/')
@@ -194,7 +194,7 @@ async fn write_transaction_sidecar(
     Ok(version)
 }
 
-fn validate_sidecar_version(uri: &str, version: &str) -> Result<(), String> {
+pub(crate) fn validate_sidecar_version(uri: &str, version: &str) -> Result<(), String> {
     if !version.is_empty() && (!uri.starts_with("s3://") || version == "null" || version.len() > 1024)
     {
         return Err("Invalid write-time S3 sidecar version".into());
@@ -217,7 +217,7 @@ fn parse_sha256(
     Ok(digest)
 }
 
-fn sha256(value: &[u8]) -> Vec<u8> {
+pub(crate) fn sha256(value: &[u8]) -> Vec<u8> {
     Sha256::digest(value).to_vec()
 }
 

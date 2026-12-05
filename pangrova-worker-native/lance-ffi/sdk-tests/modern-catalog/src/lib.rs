@@ -154,6 +154,12 @@ mod modern_managed_read;
 #[cfg(all(feature = "managed-dataset-abi", feature = "staged-writer"))]
 #[path = "../../../src/modern_dataset_write_ffi.rs"]
 mod modern_dataset_write_ffi;
+#[cfg(all(feature = "managed-dataset-abi", feature = "staged-writer"))]
+#[path = "../../../src/modern_managed.rs"]
+mod modern_managed;
+#[cfg(all(feature = "managed-dataset-abi", feature = "staged-writer"))]
+#[path = "../../../src/modern_preparation.rs"]
+mod modern_preparation;
 #[cfg(feature = "native-read-abi")]
 #[path = "../../../src/physical_payload.rs"]
 mod physical_payload;

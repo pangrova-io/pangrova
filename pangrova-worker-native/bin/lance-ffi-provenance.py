@@ -181,7 +181,6 @@ def verify_official_resolution(root, metadata):
 # single-SDK cutover, not an ABI17 claim or a partial production artifact.
 PENDING_OFFICIAL_SYMBOLS = frozenset({
     "lance_ffi_cleanup_objects",
-    "lance_ffi_prepare_write",
 })
 
 
