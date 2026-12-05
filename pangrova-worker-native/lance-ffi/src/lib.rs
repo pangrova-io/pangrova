@@ -35,7 +35,8 @@ mod blob_contract;
 #[path = "../sdk-tests/modern-catalog/src/catalog.rs"]
 mod catalog;
 
-#[cfg(feature = "qualification")]
+#[cfg(feature = "snapshot-reader")]
+#[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 #[path = "modern/blob_descriptor.rs"]
 mod blob_descriptor;
 #[cfg(feature = "catalog")]
@@ -106,7 +107,8 @@ mod fragment_page;
 #[path = "modern/row_visibility.rs"]
 mod row_visibility;
 
-#[cfg(feature = "qualification")]
+#[cfg(feature = "snapshot-reader")]
+#[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 #[path = "modern/schema_projection.rs"]
 mod schema_projection;
 
@@ -119,12 +121,16 @@ mod schema_identity_corpus;
 #[cfg(feature = "qualification")]
 #[path = "../sdk-tests/modern-catalog/src/arrow_fence_v3_tests.rs"]
 mod arrow_fence_v3_tests;
-#[cfg(feature = "qualification")]
+#[cfg(feature = "snapshot-reader")]
+#[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 #[path = "modern_read.rs"]
 mod modern_read;
 #[cfg(feature = "native-read-abi")]
 #[path = "modern_read_ffi.rs"]
 mod modern_read_ffi;
+#[cfg(feature = "native-read-abi")]
+#[path = "modern_plan_partition_read_ffi.rs"]
+mod modern_plan_partition_read_ffi;
 #[cfg(feature = "native-read-abi")]
 #[path = "exact_range_policy.rs"]
 mod exact_range_policy;

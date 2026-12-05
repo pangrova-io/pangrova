@@ -25,31 +25,15 @@ class RuntimeCommandSymmetryTest(unittest.TestCase):
     def test_declared_command_without_native_case_fails(self):
         self.assertEqual(
             ["RUNTIME_COMMAND_TYPE_B is declared but the Native dispatcher has no case"],
-            symmetry.evaluate(PROTO, DISPATCH, pending=frozenset()))
-
-    def test_pending_entry_is_accepted(self):
-        self.assertEqual([], symmetry.evaluate(
-            PROTO, DISPATCH, pending=frozenset({"RUNTIME_COMMAND_TYPE_B"})))
-
-    def test_stale_pending_entry_fails(self):
-        self.assertEqual(
-            ["RUNTIME_COMMAND_TYPE_B is declared but the Native dispatcher has no case",
-             "RUNTIME_COMMAND_TYPE_A is pending but already has a Native dispatcher case"],
-            symmetry.evaluate(PROTO, DISPATCH, pending=frozenset({"RUNTIME_COMMAND_TYPE_A"})))
+            symmetry.evaluate(PROTO, DISPATCH))
 
     def test_undeclared_native_case_fails(self):
-        errors = symmetry.evaluate(
-            PROTO,
-            DISPATCH + "  case proto::RUNTIME_COMMAND_TYPE_C:\n    break;\n",
-            pending=frozenset({"RUNTIME_COMMAND_TYPE_B"}))
-        self.assertEqual(
-            ["RUNTIME_COMMAND_TYPE_C has a Native dispatcher case but is not declared"], errors)
-
-    def test_pending_entry_must_be_declared(self):
         self.assertEqual(
             ["RUNTIME_COMMAND_TYPE_B is declared but the Native dispatcher has no case",
-             "RUNTIME_COMMAND_TYPE_D is pending but not declared"],
-            symmetry.evaluate(PROTO, DISPATCH, pending=frozenset({"RUNTIME_COMMAND_TYPE_D"})))
+             "RUNTIME_COMMAND_TYPE_C has a Native dispatcher case but is not declared"],
+            symmetry.evaluate(
+                PROTO,
+                DISPATCH + "  case proto::RUNTIME_COMMAND_TYPE_C:\n    break;\n"))
 
 
 if __name__ == "__main__":

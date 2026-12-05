@@ -19,10 +19,6 @@ DECLARED = re.compile(r"^\s*(RUNTIME_COMMAND_TYPE_[A-Z0-9_]+)\s*=\s*\d+\s*;", re
 CASE = re.compile(r"case\s+proto::(RUNTIME_COMMAND_TYPE_[A-Z0-9_]+)\s*:")
 EXEMPT = {"RUNTIME_COMMAND_TYPE_UNSPECIFIED"}
 
-# Declared commands whose Native handler does not exist yet. Every entry is a
-# known one-sided contract and must be removed once the handler lands.
-PENDING_NATIVE_COMMANDS = frozenset({"RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ"})
-
 
 def declared_commands(proto_text):
     return set(DECLARED.findall(proto_text))
@@ -32,18 +28,14 @@ def dispatched_commands(dispatcher_text):
     return set(CASE.findall(dispatcher_text))
 
 
-def evaluate(proto_text, dispatcher_text, pending=PENDING_NATIVE_COMMANDS):
+def evaluate(proto_text, dispatcher_text):
     declared = declared_commands(proto_text)
     dispatched = dispatched_commands(dispatcher_text)
     errors = []
-    for name in sorted(declared - EXEMPT - dispatched - pending):
+    for name in sorted(declared - EXEMPT - dispatched):
         errors.append(f"{name} is declared but the Native dispatcher has no case")
     for name in sorted(dispatched - declared):
         errors.append(f"{name} has a Native dispatcher case but is not declared")
-    for name in sorted(pending - declared):
-        errors.append(f"{name} is pending but not declared")
-    for name in sorted(pending & dispatched):
-        errors.append(f"{name} is pending but already has a Native dispatcher case")
     return errors
 
 

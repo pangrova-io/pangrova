@@ -420,7 +420,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.speculativeStageHandler(),
                 deps.workerManager().requiresLocalShuffle() ? PipelineConfig.LOCAL : PipelineConfig.ENABLED,
                 deps.shuffleLifecycleManager(),
-                deps.resilienceRegistry(), deps.stateJournal()),
+                deps.resilienceRegistry(), deps.stateJournal(),
+                deps.nativeReadReceiptPorts()),
                 buildStageHandlers(deps),
                 deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(), deps.generatedValueReadResolver());
     }

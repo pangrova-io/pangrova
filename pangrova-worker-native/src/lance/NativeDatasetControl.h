@@ -20,6 +20,7 @@ class NativeDatasetControl final {
       const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse cleanupObjects(const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse scanPartitions(const protocol::v2::RuntimeCommand& command);
+  static protocol::v2::RuntimeCommandResponse planPartitionRead(const protocol::v2::RuntimeCommand& command);
 };
 
 }  // namespace pangrova::jni

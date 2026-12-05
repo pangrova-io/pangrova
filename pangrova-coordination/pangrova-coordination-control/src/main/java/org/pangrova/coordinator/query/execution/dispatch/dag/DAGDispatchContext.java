@@ -28,8 +28,27 @@ public record DAGDispatchContext(
         PipelineConfig pipelineConfig,
         ShuffleLifecycleManager shuffleLifecycleManager,
         ResilienceRegistry resilienceRegistry,
-        QueryStateJournal stateJournal
+        QueryStateJournal stateJournal,
+        NativeReadReceiptPorts nativeReadReceiptPorts
 ) {
+    /** Compatibility shape for callers without Native exact read-receipt planning. */
+    public DAGDispatchContext(
+            TaskDispatcher dispatcher,
+            CoordinatorTaskTracker taskTracker,
+            LineageEventEmitter lineageEmitter,
+            CatalogRegistry catalogRegistry,
+            long taskTimeoutSeconds,
+            AdaptiveQueryConfig adaptiveQueryConfig,
+            SpeculativeStageHandler speculativeStageHandler,
+            PipelineConfig pipelineConfig,
+            ShuffleLifecycleManager shuffleLifecycleManager,
+            ResilienceRegistry resilienceRegistry,
+            QueryStateJournal stateJournal) {
+        this(dispatcher, taskTracker, lineageEmitter, catalogRegistry, taskTimeoutSeconds,
+                adaptiveQueryConfig, speculativeStageHandler, pipelineConfig, shuffleLifecycleManager,
+                resilienceRegistry, stateJournal, new NativeReadReceiptPorts());
+    }
+
     private static final long DEFAULT_TASK_TIMEOUT_SECONDS = 300;
 
     /** Validates the sole process configuration; zero means its explicit bounded default. */

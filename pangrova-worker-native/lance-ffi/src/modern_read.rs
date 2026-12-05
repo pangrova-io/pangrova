@@ -198,7 +198,7 @@ pub(crate) struct SnapshotReadSession {
     decoded_budget: usize,
 }
 
-#[cfg(feature = "ordinary-row-delete")]
+#[cfg(all(feature = "ordinary-row-delete", feature = "qualification"))]
 #[path = "modern/row_delete.rs"]
 mod row_delete;
 
@@ -219,7 +219,7 @@ pub(crate) struct ManifestPartitionPage {
 
 /// A local write stage tied to the exact accepted source manifest. The
 /// surrounding catalog still owns allocation, provider receipts and CAS.
-#[cfg(feature = "staged-writer")]
+#[cfg(all(feature = "staged-writer", feature = "qualification"))]
 pub(crate) struct AcceptedAppendStage {
     source_manifest_sha256: [u8; 32],
     writer: crate::modern_staged_writer::ModernStagedWriter,
@@ -227,13 +227,13 @@ pub(crate) struct AcceptedAppendStage {
 
 /// Closed immutable append metadata remains tied to the same original
 /// accepted manifest even after the local encoder and spill are released.
-#[cfg(feature = "ordinary-append")]
+#[cfg(all(feature = "ordinary-append", feature = "qualification"))]
 pub(crate) struct VerifiedAppendFile {
     source_manifest_sha256: [u8; 32],
     file: crate::modern_staged_writer::VerifiedStagedFile,
 }
 
-#[cfg(feature = "staged-writer")]
+#[cfg(all(feature = "staged-writer", feature = "qualification"))]
 impl AcceptedAppendStage {
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         self.writer.write(batch).await
@@ -542,7 +542,7 @@ impl SnapshotReadSession {
 
     /// Build an ordinary metadata-only candidate from this exact accepted
     /// parent; neither these bytes nor a successful SDK build publish it.
-    #[cfg(feature = "schema-project")]
+    #[cfg(all(feature = "schema-project", feature = "qualification"))]
     pub(crate) async fn prepare_schema_reorder(
         &self,
         order: &[i32],
@@ -564,7 +564,7 @@ impl SnapshotReadSession {
 
     /// Private ordinary append encoding uses exactly this accepted schema.
     /// Its successful local stage remains a candidate, never publication.
-    #[cfg(feature = "staged-writer")]
+    #[cfg(all(feature = "staged-writer", feature = "qualification"))]
     pub(crate) async fn stage_ordinary_append(
         &self,
         parent: &std::path::Path,
@@ -601,7 +601,7 @@ impl SnapshotReadSession {
     /// exact output receipt through its allocated producer route. Read back
     /// that same immutable object in bounded ranges, not a latest observation.
     /// Nothing here grants a new receipt, updates the catalog or publishes.
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     pub(crate) async fn prepare_ordinary_append(
         &self,
         stage: &mut AcceptedAppendStage,
@@ -619,7 +619,7 @@ impl SnapshotReadSession {
 
     /// Complete one member of a multi-file append. The caller gets the
     /// verified descriptor once the stage has released its private spill.
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     pub(crate) async fn complete_ordinary_append_file(
         &self,
         stage: &mut AcceptedAppendStage,
@@ -631,7 +631,7 @@ impl SnapshotReadSession {
         Ok(file)
     }
 
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     async fn verify_ordinary_append_file(
         &self,
         stage: &AcceptedAppendStage,
@@ -655,7 +655,7 @@ impl SnapshotReadSession {
 
     /// Prepare a deterministic metadata-only append from the caller's
     /// existing attempt order, using the same original accepted manifest.
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     pub(crate) async fn prepare_ordinary_append_many(
         &self,
         files: &[VerifiedAppendFile],
@@ -684,7 +684,7 @@ impl SnapshotReadSession {
     /// Ordinary replacement uses the modern accepted V3 source and the
     /// official fresh field-ID allocation. The private local file stage
     /// cannot publish or alter that source.
-    #[cfg(feature = "ordinary-create")]
+    #[cfg(all(feature = "ordinary-create", feature = "qualification"))]
     pub(crate) async fn stage_ordinary_replacement(
         &self,
         parent: &std::path::Path,
@@ -705,7 +705,7 @@ impl SnapshotReadSession {
     /// The candidate references only newly allocated successful outputs.
     /// The original exact accepted version and historical objects remain
     /// owned by the existing metadata lifecycle.
-    #[cfg(feature = "ordinary-create")]
+    #[cfg(all(feature = "ordinary-create", feature = "qualification"))]
     pub(crate) async fn prepare_ordinary_replacement_many(
         &self,
         stages: &[crate::modern_dataset_stage::CompletedOverwriteFile],

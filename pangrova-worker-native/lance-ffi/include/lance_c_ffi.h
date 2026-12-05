@@ -38,7 +38,7 @@ typedef struct LanceCVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 17u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 18u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {
@@ -264,6 +264,16 @@ int32_t lance_ffi_storage_read_range(const LanceCStorage* storage, const char* u
 int32_t lance_ffi_scan_partitions(const LanceCStorage* storage,
                                 const uint8_t* canonical_request, size_t request_len,
                                 LanceCBuffer* out_page);
+
+/**
+ * Returns canonical DatasetPlanPartitionReadResult metadata: the accepted
+ * manifest partition and final physical projection are echoed verbatim, and the
+ * SDK-selected physical objects are listed in strictly ascending relative-path
+ * order. No data read and no provider receipt is issued here.
+ */
+int32_t lance_ffi_plan_partition_read(const LanceCStorage* storage,
+                                const uint8_t* canonical_request, size_t request_len,
+                                LanceCBuffer* out_result);
 
 /**
  * Compute the canonical Lance write schema fence. The contract is SHA-256 of

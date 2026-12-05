@@ -60,6 +60,15 @@ import org.slf4j.LoggerFactory;
 /** Bootstraps the query subsystem via modular configuration. */
 final class QueryBootstrap {
 
+    private org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts =
+            new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts();
+
+    /** Binds the late Native exact read-receipt authority before execution wiring starts. */
+    void setNativeReadReceiptPorts(
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+        this.nativeReadReceiptPorts = java.util.Objects.requireNonNull(ports, "ports must not be null");
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(QueryBootstrap.class);
     private static final long EXECUTOR_DRAIN_TIMEOUT_MILLIS = 5_000;
 
@@ -317,6 +326,7 @@ final class QueryBootstrap {
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
                 featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
+        queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (stageImports != null) queryExecutionBootstrap.setStageImportWrites(stageImports.writeAdmission());
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),

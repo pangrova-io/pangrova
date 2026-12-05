@@ -72,6 +72,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
     private final ScheduledExecutorService deadlines = ManagedExecutorFactory.newScheduledThreadPool(
             "dag-dispatch-deadline", 2);
     private final DAGLifecycleController lifecycle;
+    private final NativePartitionReadPlanner nativeReadPlanner;
     private volatile QueryOperatorStatsRegistry operatorStats;
     private final org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DurableDAGControl durableControl;
 
@@ -95,6 +96,8 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         this.stagePlanBinder = new DAGStagePlanBinder(new RetrievalGenerationResolver(artifactResolver),
                 generatedValueReads);
         this.stageSplitFetcher = new StageSplitFetcher(dependencies.catalogRegistry(), splitFetcher);
+        this.nativeReadPlanner = new NativePartitionReadPlanner(
+                dependencies.catalogRegistry(), dependencies.nativeReadReceiptPorts());
         this.adaptiveShuffleInputs = new AdaptiveShuffleInputs(dependencies.adaptiveQueryConfig());
         this.downstreamStageScheduler = new DownstreamStageScheduler(dependencies.taskTracker());
         this.lateProbeFilters = new LateProbeFilterDelivery(dependencies.dispatcher(), dependencies.taskTracker());
@@ -597,9 +600,14 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         var writeConfig = queryContext == null
                 || state.dag().findDownstreamEdge(plan.stageId()) != null
                 ? null : queryContext.writeConfig();
+        // Exact Native receipts are planned once per stage scheduling, against the
+        // final bound plan, and never inside the bounded split-enumeration budget.
+        List<QuerySplit> plannedSplits = writeConfig == null
+                ? nativeReadPlanner.plan(state.session(), boundPlan, splits)
+                : splits;
         var buildFilter = state.filterForBuild(stage.stageId());
         var dispatch = new LeafStageDispatcher.LeafDispatch(
-                state.execution(), plan, boundPlan, splits, state.workerSelector(),
+                state.execution(), plan, boundPlan, plannedSplits, state.workerSelector(),
                 state.dag(), state.dispatched(), writeConfig,
                 !compiled.retrievalTopKHints().isEmpty(),
                 planEpoch, null,

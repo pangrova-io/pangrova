@@ -14,6 +14,8 @@ class CleanupSourceObjectsRequest;
 class CleanupSourceObjectsResult;
 class DatasetScanPartitionsRequest;
 class DatasetScanPartitionsResult;
+class DatasetPlanPartitionReadRequest;
+class DatasetPlanPartitionReadResult;
 }
 
 namespace pangrova::lance {
@@ -31,6 +33,8 @@ class LanceDatasetPublication final {
       const protocol::v2::CleanupSourceObjectsRequest& request, const std::string& storageBinding);
   static protocol::v2::DatasetScanPartitionsResult scanPartitions(
       const protocol::v2::DatasetScanPartitionsRequest& request, const std::string& storageBinding);
+  static protocol::v2::DatasetPlanPartitionReadResult planPartitionRead(
+      const protocol::v2::DatasetPlanPartitionReadRequest& request, const std::string& storageBinding);
 };
 
 }  // namespace pangrova::lance

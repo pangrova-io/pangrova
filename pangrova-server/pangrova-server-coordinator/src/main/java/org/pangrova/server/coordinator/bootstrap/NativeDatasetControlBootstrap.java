@@ -39,6 +39,14 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, sourceCatalog(catalog)));
     }
 
+    synchronized Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> receiptPortForCatalog(
+            CatalogDescriptor catalog) {
+        if (closed) {
+            throw new IllegalStateException("Native metadata control bootstrap is closed");
+        }
+        return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, sourceCatalog(catalog)));
+    }
+
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(
             CatalogDescriptor catalog) {
         if (closed) throw new IllegalStateException("Native metadata control bootstrap is closed");
