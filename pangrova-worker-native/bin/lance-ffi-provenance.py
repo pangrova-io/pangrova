@@ -179,9 +179,7 @@ def verify_official_resolution(root, metadata):
 # The explicitly incomplete official archive is never accepted by the
 # production seal/verify modes above. It is evidence for the eventual
 # single-SDK cutover, not an ABI17 claim or a partial production artifact.
-PENDING_OFFICIAL_SYMBOLS = frozenset({
-    "lance_ffi_cleanup_objects",
-})
+PENDING_OFFICIAL_SYMBOLS = frozenset()
 
 
 def official_candidate_inputs(root):

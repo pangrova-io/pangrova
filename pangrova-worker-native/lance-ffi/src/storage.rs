@@ -275,7 +275,7 @@ impl StorageContext {
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
-    fn artifact_transport(&self, uri: &str)
+    pub(crate) fn artifact_transport(&self, uri: &str)
             -> Result<(AmazonS3, HttpClient, object_store::path::Path), String> {
         self.require_uri(uri, Some(&self.tenant))?;
         let location = url::Url::parse(uri).map_err(|_| "Invalid versioned S3 object URI")?;
@@ -321,6 +321,11 @@ impl StorageContext {
             .get_or_insert_with(HashMap::new)
             .extend(self.options.clone());
         params
+    }
+
+    #[cfg(pangrova_sdk_modern_storage)]
+    pub(crate) fn options_value(&self, key: &str) -> Option<String> {
+        self.options.get(key).cloned()
     }
 
     #[cfg(pangrova_sdk_modern_storage)]
