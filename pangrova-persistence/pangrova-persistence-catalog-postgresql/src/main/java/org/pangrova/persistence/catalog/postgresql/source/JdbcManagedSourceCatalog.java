@@ -194,6 +194,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 if (run != null) JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
                 return result;
             }
+            if (run != null) {
+                throw new IllegalStateException(
+                        "Controlled Iceberg compaction requires an enrolled retained head for " + key);
+            }
             return rewrite.get();
         });
     }
