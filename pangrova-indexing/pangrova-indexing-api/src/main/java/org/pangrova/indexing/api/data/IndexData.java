@@ -37,9 +37,6 @@ public interface IndexData {
      */
     IndexType indexType();
 
-    /**
-     * Returns the approximate memory footprint in bytes.
-     * Used by IndexCache for eviction decisions.
-     */
+    /** Returns the approximate memory footprint in bytes. */
     long estimatedSizeInBytes();
 }
