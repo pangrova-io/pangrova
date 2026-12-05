@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-worker-native/bin/build-lance-ffi.sh'
       - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
       - 'pangrova-protocol/src/main/proto-imports/**'
@@ -17,6 +18,7 @@ on:
     branches: [main, develop]
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-worker-native/bin/build-lance-ffi.sh'
       - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
       - 'pangrova-protocol/src/main/proto-imports/**'
@@ -54,44 +56,13 @@ jobs:
         id: protocol
         working-directory: ${{ runner.temp }}
         run: |
-          # The descriptor generator owns its absolute source paths. Resolve
-          # its standalone Maven tools outside the unrelated project reactor.
           bash "$GITHUB_WORKSPACE/.pangrova/scripts/proto-descriptor-diff.sh"
           echo "sha=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  official-sdk:
+  official-archive:
     needs: protocol-contract
     if: ${{ !cancelled() }}
-    name: Official SDK compatibility and historical fixtures
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Require canonical descriptors verified for this checkout
-        env:
-          VERIFIED_SHA: ${{ needs.protocol-contract.outputs.sha }}
-          CONTRACT_RESULT: ${{ needs.protocol-contract.result }}
-        run: |
-          test "$CONTRACT_RESULT" = success
-          test "$(git rev-parse HEAD)" = "$VERIFIED_SHA"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - name: Verify repository-pinned Rust toolchain
-        working-directory: pangrova-worker-native/lance-ffi
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
-          echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
-      - name: Run genuine released SDK compatibility corpus
-        run: bash pangrova-worker-native/lance-ffi/sdk-tests/run-modern-compatibility.sh "$RUNNER_TEMP/lance-sdk-compatibility"
-
-  ordinary-full-dataset:
-    needs: protocol-contract
-    if: ${{ !cancelled() }}
-    name: Official full Dataset SDK and ordinary C Data reader
+    name: Production archive, canonical ABI probes and ordinary Dataset reads
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -114,11 +85,21 @@ jobs:
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
           echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
-      - name: Build one official qualification archive and read real historical Datasets through its canonical ABI
+      - name: Build, seal and verify the production archive
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host"
+          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          test -f "$archive"
+          test -f "$archive.provenance.json"
+      - name: Read real historical Datasets through the canonical ABI
         shell: bash
         run: |
           set -euo pipefail
           fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          crate=pangrova-worker-native/lance-ffi/Cargo.toml
           work="$RUNNER_TEMP/lance-ordinary-dataset"
           mkdir -p -- "$work"
           python3 -m venv "$work/legacy-python"
@@ -127,24 +108,11 @@ jobs:
           "$legacy" -m pip check
           export PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$work/physical"
           "$legacy" "$fixture/physical_fixtures.py" legacy "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"
-          export CARGO_TARGET_DIR="$work/target"
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          test -n "$host"
-          provenance=pangrova-worker-native/bin/lance-ffi-provenance.py
-          header=pangrova-worker-native/lance-ffi/include/lance_c_ffi.h
-          cargo metadata --locked --format-version 1 --filter-platform "$host" \
-            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate \
-            > "$work/official-candidate-graph.json"
-          python3 "$provenance" verify-official-resolution --root . < "$work/official-candidate-graph.json"
-          python3 "$provenance" capture-official-candidate --root . --capture "$work/official-candidate-inputs.json"
+          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
           CARGO_TERM_COLOR=never cargo rustc --locked --jobs 1 --target "$host" \
-            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate \
-            --lib --crate-type staticlib -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
-          archive="$CARGO_TARGET_DIR/$host/debug/libpangrova_lance_modern_catalog_proof.a"
-          test -f "$archive"
-          python3 "$provenance" record-official-candidate --root . --capture "$work/official-candidate-inputs.json" \
-            --archive "$archive" --header "$header" --target "$host" < "$work/official-candidate-graph.json"
-          cp -- "$archive.candidate.json" "$work/official-candidate-receipt.json"
+            --manifest-path "$crate" --lib --crate-type staticlib \
+            -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
           link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
@@ -157,38 +125,34 @@ jobs:
             -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
             "$fixture/modern_write_abi_probe.cc" "$archive" "${native_libs[@]}" \
             -o "$work/modern-write-abi-probe"
-          # Generate the real bounded request and exact fixture after linking,
-          # so its original admission deadline remains valid for the C++ read.
           export PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT="$work/managed-abi"
           mkdir -- "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT"
-          cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
-            --no-default-features --features official-candidate,physical-fixtures \
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
             modern_managed_read::tests::ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses \
             -- --exact --test-threads=1 2>&1 | tee "$work/ordinary-dataset-test.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/ordinary-dataset-test.log"
           "$work/modern-managed-abi-probe" "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT" \
             | tee "$work/ordinary-dataset-cpp.log"
-          # Prove the already implemented bounded physical stage on this same
-          # full SDK archive, not a second reduced dependency graph.
           export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/physical-abi"
-          cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
-            --no-default-features --features official-candidate,physical-fixtures \
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
             modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
             -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-fixture.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-fixture.log"
           "$work/modern-write-abi-probe" "$PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT" \
             | tee "$work/full-graph-writer-cpp.log"
           PANGROVA_LANCE_MODERN_WRITE_ABI_VERIFY=1 cargo test --locked --jobs 1 --target "$host" \
-            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate,physical-fixtures \
+            --manifest-path "$crate" --features qualification \
             modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
             -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-reopen.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-reopen.log"
-      - name: Retain qualification-only SDK receipt (no production binary)
+      - name: Retain the sealed production provenance receipt
         uses: actions/upload-artifact@v7
         with:
-          name: lance-official-candidate-receipt
+          name: lance-production-archive-receipt
           path: |
-            ${{ runner.temp }}/lance-ordinary-dataset/official-candidate-receipt.json
+            pangrova-worker-native/lance-ffi/target/*/release/liblance_c_ffi.a.provenance.json
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-fixture.log

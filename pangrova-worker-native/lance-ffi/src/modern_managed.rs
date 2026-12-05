@@ -595,6 +595,10 @@ pub(crate) async fn open(
     .await
 }
 
+// SDK 15 offers no non-deprecated DatasetBuilder store injection; the frozen-manifest
+// store plus its catalog commit handler remain the only way to bind this
+// admitted manifest, so the deprecated builder injection is retained deliberately.
+#[allow(deprecated)]
 pub(crate) async fn open_with_handler(
     storage: &StorageContext,
     reference: &AcceptedSourceSnapshotRef,

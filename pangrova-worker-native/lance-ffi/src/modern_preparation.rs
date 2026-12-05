@@ -568,6 +568,10 @@ async fn head_size(store: &LanceStore, path: &Path) -> Result<u64, String> {
     Ok(response.meta.size as u64)
 }
 
+// SDK 15 offers no non-deprecated prepared-store injection for this commit path.
+// The prepared immutable store keeps its conditional-create aggregate
+// transaction semantics through this retained injection point.
+#[allow(deprecated)]
 pub(crate) async fn prepare(
     storage: &StorageContext,
     request: wire::PrepareDistributedWriteRequest,

@@ -2,56 +2,90 @@
 name = "lance-c-ffi"
 version = "0.1.0"
 edition = "2021"
-description = "C FFI bindings for Lance file format (read/write/scan via Arrow C Data Interface)"
 publish = false
+description = "C FFI bindings for the official Lance 15 SDK: read, write, scan, prepared-write publication and exact cleanup through the Arrow C Data Interface"
 
 [lib]
 name = "lance_c_ffi"
 crate-type = ["staticlib"]
 
+[features]
+default = ["official-candidate"]
+transport = ["dep:object_store", "dep:bytes", "dep:futures", "dep:tokio", "dep:uuid"]
+arrow-fence = ["dep:arrow-array", "dep:arrow-schema", "dep:arrow-ipc", "dep:flatbuffers", "dep:sha2"]
+snapshot-reader = ["catalog", "arrow-fence", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
+staged-writer = ["catalog", "arrow-fence", "dep:arrow-select", "dep:arrow-data"]
+schema-project = ["snapshot-reader", "dep:prost"]
+ordinary-append = ["snapshot-reader", "staged-writer", "dep:prost"]
+ordinary-create = ["snapshot-reader", "staged-writer", "dep:prost"]
+ordinary-row-delete = ["snapshot-reader", "dep:prost"]
+physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zstd", "dep:roaring", "dep:arrow-select"]
+lineage-fixtures = ["physical-fixtures"]
+schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
+native-owner-fixtures = ["snapshot-reader"]
+native-read-abi = ["snapshot-reader", "dep:reqwest", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]
+managed-dataset-abi = ["native-read-abi", "dep:lance"]
+official-candidate = ["managed-dataset-abi", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
+# Qualification-only modules: fixtures, ordinary staging/change and the
+# schema-identity corpus. The production archive never compiles them.
+qualification = ["snapshot-reader", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete", "physical-fixtures", "lineage-fixtures", "schema-fixtures", "transaction-compatibility", "arrow-fence"]
+transaction-compatibility = ["catalog", "dep:prost", "dep:serde_json"]
+catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "dep:lance-file", "dep:arrow-schema", "dep:arrow-array", "dep:lance-encoding", "dep:flatbuffers", "dep:sha2", "dep:async-trait", "dep:url", "dep:chrono"]
+
 [dependencies]
-pangrova-lance-schema-fence = { path = "schema-fence" }
-lance = "0.20"
-lance-io = "0.20"
-lance-core = "0.20"
-lance-table = "0.20"
-lance-file = "0.20"
-lance-encoding = "0.20"
-arrow = { version = "53", features = ["ffi"] }
-arrow-array = "53"
-arrow-data = "53"
-arrow-ipc = "53"
-arrow-select = "53"
-arrow-schema = "53"
-tokio = { version = "1", features = ["rt-multi-thread"] }
-futures = "0.3"
-prost = "0.13"
-prost-types = "0.13"
-sha2 = "0.10"
-# Use the same official HTTP-date decoder already locked by object_store.
-chrono = { version = "=0.4.39", default-features = false, features = ["clock"] }
-object_store = "0.10"
-# The already locked transport, with explicit no-proxy/no-redirect/no-retry policies
-# for scoped exact-generation reads. SigV4 stays in object_store::aws::AwsAuthorizer.
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "http2"] }
-async-trait = "0.1"
-uuid = { version = "1", features = ["v4"] }
-url = "2"
-percent-encoding = "2"
-bytes = "1"
+object_store = { version = "=0.14.2", features = ["aws"], optional = true }
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"], optional = true }
+bytes = { version = "1", optional = true }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }
+lance = { version = "=15.0.0", default-features = false, optional = true }
+lance-table = { version = "=15.0.0", optional = true }
+lance-io = { version = "=15.0.0", default-features = false, optional = true }
+lance-core = { version = "=15.0.0", optional = true }
+lance-file = { version = "=15.0.0", optional = true }
+lance-encoding = { version = "=15.0.0", optional = true }
+arrow-array = { version = "=59.3.3", features = ["ffi"], optional = true }
+arrow-schema = { version = "=59.3.3", features = ["ffi"], optional = true }
+arrow-ipc = { version = "=59.3.3", optional = true }
+arrow-select = { version = "=59.3.3", optional = true }
+arrow-data = { version = "=59.3.3", optional = true }
+roaring = { version = "=0.11.5", optional = true }
+flatbuffers = { version = "=25.12.19", default-features = false, optional = true }
+sha2 = { version = "=0.10.9", optional = true }
+async-trait = { version = "0.1", optional = true }
+url = { version = "=2.5.9", optional = true }
+chrono = { version = "=0.4.45", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+prost = { version = "=0.14.6", optional = true }
+prost-types = { version = "=0.14.6", optional = true }
+percent-encoding = { version = "2", optional = true }
 
 [dev-dependencies]
-arrow-buffer = "53"
+arrow-buffer = "=59.3.3"
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = { version = "=0.14.6", optional = true }
 
 [profile.release]
-# MEM-R5: thin LTO instead of fat LTO. Fat LTO (lto = true) loads bitcode for
-# the entire lance/datafusion/arrow/tokio dependency tree into a single linker
-# process (15GB+ peak), which exhausts 16GB machines and freezes the OS.
-# Thin LTO parallelizes per-module with ~10x lower peak memory at <2% perf cost.
 lto = "thin"
 codegen-units = 4
 opt-level = 3
 strip = "symbols"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.dev.package.lance-bitpacking]
+codegen-units = 256
+
+[profile.test.package.lance-bitpacking]
+codegen-units = 256
+
+[profile.release.package.lance-bitpacking]
+codegen-units = 256

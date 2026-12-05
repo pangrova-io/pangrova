@@ -195,14 +195,6 @@ runs:
         restore-keys: |
           pangrova-rust-${{ runner.os }}-${{ runner.arch }}-
 
-    # Raw owned SDK inputs are architecture independent and verified again
-    # by prepare-lance-sdk.sh; they are not Cargo registry artifacts.
-    - name: Cache verified owned Lance SDK archives
-      uses: actions/cache@v4
-      with:
-        path: ~/.pangrova/lance-sdk-archives
-        key: pangrova-owned-lance-archives-v1-${{ runner.os }}-${{ hashFiles('pangrova-worker-native/bin/prepare-lance-sdk.sh') }}
-
     - name: Install the toolchain pinned by rust-toolchain.toml
       shell: bash
       working-directory: pangrova-worker-native/lance-ffi
