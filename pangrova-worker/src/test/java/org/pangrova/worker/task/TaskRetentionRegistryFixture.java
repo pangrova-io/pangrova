@@ -11,7 +11,7 @@ public final class TaskRetentionRegistryFixture {
     private TaskRetentionRegistryFixture() {}
 
     public static TaskManager manager(Path directory) throws IOException {
-        return new TaskManager(ProcessIncarnationStore.open(directory));
+        return new TaskManager(ProcessIncarnationStore.open(directory), TaskLifecycleMetrics.disabled());
     }
 
     public static void addFinished(TaskManager manager, String id) {

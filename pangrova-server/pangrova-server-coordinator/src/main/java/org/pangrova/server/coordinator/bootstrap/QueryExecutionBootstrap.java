@@ -50,6 +50,15 @@ import org.slf4j.LoggerFactory;
  */
 final class QueryExecutionBootstrap {
 
+    private org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts =
+            new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts();
+
+    /** Binds the late Native exact read-receipt authority before the dispatcher is built. */
+    void setNativeReadReceiptPorts(
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+        this.nativeReadReceiptPorts = java.util.Objects.requireNonNull(ports, "ports must not be null");
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(QueryExecutionBootstrap.class);
 
     private final CoordinatorBootstrapConfig config;
@@ -208,12 +217,15 @@ final class QueryExecutionBootstrap {
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
                 config.effectiveTaskTimeoutSeconds(),
-                org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED,
+                config.adaptiveQueryEnabled()
+                        ? org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED
+                        : org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.DISABLED,
                 shuffleSession, coordinationService,
                 coordinationService != null ? config.coordinatorId() : null,
                 stateJournal,
                 indexedReads,
-                embeddingModelRegistry, publishedReads, generatedValueReads);
+                embeddingModelRegistry, publishedReads, generatedValueReads,
+                nativeReadReceiptPorts);
         // Late-binding reference: MERGE and INSERT SELECT dispatch functions need
         // QueryDispatcher, but QueryDispatcher needs StatementDispatcher. Resolve
         // via AtomicReference populated after QueryDispatcher construction.

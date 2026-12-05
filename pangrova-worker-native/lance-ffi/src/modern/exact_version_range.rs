@@ -93,6 +93,39 @@ impl ExactVersionReader {
         }).await.map_err(|_| ExactStatFailure::Deadline)?
     }
 
+    /// Status-aware HEAD of this exact version. Cleanup needs to distinguish an
+    /// absent version (404) from an unexpected provider answer, which the
+    /// stat() failure taxonomy intentionally collapses.
+    pub(crate) async fn head_status(&self) -> Result<u16, String> {
+        let request = self
+            .request("HEAD", None)
+            .map_err(|_| "Cannot construct scoped exact object request".to_owned())?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| "Scoped exact object request was not acknowledged".to_owned())?;
+        Ok(response.status().as_u16())
+    }
+
+    /// One authorized DELETE of this exact version. No retry and no fallback to
+    /// an unversioned delete.
+    pub(crate) async fn delete_version(&self) -> Result<(), String> {
+        let request = self
+            .request("DELETE", None)
+            .map_err(|_| "Cannot construct scoped exact object request".to_owned())?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| "Scoped exact object request was not acknowledged".to_owned())?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!("Exact S3 DELETE: {}", response.status()))
+        }
+    }
+
     /// Synchronous callers own and retain the destination until this future
     /// joins; failure invalidates every output byte. No payload allocation
     /// beyond one received bounded chunk and no SDK automatic retry.

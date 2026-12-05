@@ -11,6 +11,8 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.NewPartitions;
 import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.TopicExistsException;
+import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -33,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -133,13 +136,33 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
         producer = null;
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
             admin.deleteTopics(List.of(topic)).all().get(30, TimeUnit.SECONDS);
-            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-            while (admin.listTopics().names().get(10, TimeUnit.SECONDS).contains(topic)) {
+            long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            while (true) {
+                try {
+                    admin.describeTopics(List.of(topic)).all().get(10, TimeUnit.SECONDS);
+                } catch (ExecutionException absent) {
+                    if (absent.getCause() instanceof UnknownTopicOrPartitionException) {
+                        break;
+                    }
+                    throw absent;
+                }
                 if (System.nanoTime() >= deadline) {
                     throw new AssertionError("Deleted fixture topic is still described by its broker");
                 }
             }
-            admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1))).all().get(30, TimeUnit.SECONDS);
+            // The controller releases a deleted topic name asynchronously after the brokers stop
+            // describing it, so the recreate only succeeds once the name itself is free again.
+            while (true) {
+                try {
+                    admin.createTopics(List.of(new NewTopic(topic, 2, (short) 1))).all().get(30, TimeUnit.SECONDS);
+                    break;
+                } catch (ExecutionException notYetReleased) {
+                    if (!(notYetReleased.getCause() instanceof TopicExistsException)
+                            || System.nanoTime() >= deadline) {
+                        throw notYetReleased;
+                    }
+                }
+            }
         }
         var after = observeInventory();
         assertThat(after.partitions()).isEqualTo(before.partitions());

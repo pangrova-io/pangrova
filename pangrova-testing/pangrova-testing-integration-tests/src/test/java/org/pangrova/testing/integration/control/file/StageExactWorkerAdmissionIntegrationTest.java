@@ -18,7 +18,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
-import org.pangrova.coordinator.scheduler.ManagedFilePreparationTransport;
+import org.pangrova.coordinator.scheduler.preparation.ManagedFilePreparationTransport;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
@@ -419,7 +419,8 @@ class StageExactWorkerAdmissionIntegrationTest {
             manager = new TaskManager(new TaskManagerContext(nativeReports::add, new NativeTaskExecutor(),
                     new MemoryRefs(resources, node, null),
                     new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
-                    Executors.newSingleThreadExecutor()), workerId, 0.0, incarnation);
+                    Executors.newSingleThreadExecutor()), workerId, 0.0, incarnation,
+                    org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
             manager.setQuotaEnforcer(quota);
             manager.requireControlEpochHandshake();
             manager.observeControlEpoch(1);

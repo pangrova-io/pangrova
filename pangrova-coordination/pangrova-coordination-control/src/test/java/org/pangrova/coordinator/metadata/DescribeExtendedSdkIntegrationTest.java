@@ -167,7 +167,7 @@ class DescribeExtendedSdkIntegrationTest {
     private static void prepare(CatalogRegistry registry, String catalog) {
         var session = SessionContextConverter.toConnectorSession(query(), catalog, "db");
         var metadata = registry.metadataForQuery(catalog, session);
-        metadata.createSchema(session, "db");
+        metadata.createSchema(session, "db", Map.of());
         var columns = List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
                 file("managed"), file("external"), file("ordinary"));
         var properties = new LinkedHashMap<>(Map.of(FILE + "managed", "true", STORAGE + "managed", "MANAGED",

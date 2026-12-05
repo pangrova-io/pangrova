@@ -81,6 +81,15 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
     }
 
     @Override
+    public boolean snapshotAppliesDeletes(String snapshotId) {
+        validateSnapshotExists(snapshotId);
+        if (!(table instanceof FileStoreTable store)) {
+            return true;
+        }
+        return !store.schema().primaryKeys().isEmpty();
+    }
+
+    @Override
     public SnapshotRelation relation(String leftSnapshotId, String rightSnapshotId) {
         validateSnapshotExists(leftSnapshotId);
         validateSnapshotExists(rightSnapshotId);

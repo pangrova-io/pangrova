@@ -45,6 +45,8 @@ final class HttpBootstrap {
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource;
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource
             stageImportSourceResource;
+    private final org.pangrova.security.tenant.TenantResolver tenantResolver;
+    private final org.pangrova.security.api.authorization.AccessControl accessControl;
 
     private CoordinatorHttpServer httpServer;
     private QueryPeerRouting queryPeers;
@@ -73,6 +75,8 @@ final class HttpBootstrap {
         this.sqlSessionResource = queryBootstrap.sqlSessionResource();
         this.stageImportsResource = queryBootstrap.stageImportsResource();
         this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
+        this.tenantResolver = queryBootstrap.tenantResolver();
+        this.accessControl = queryBootstrap.accessControl();
     }
 
     int bind() {
@@ -88,7 +92,8 @@ final class HttpBootstrap {
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
                     coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource,
-                    stageImportsResource, stageImportSourceResource, sqlSessionResource);
+                    stageImportsResource, stageImportSourceResource, sqlSessionResource,
+                    tenantResolver, accessControl);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);

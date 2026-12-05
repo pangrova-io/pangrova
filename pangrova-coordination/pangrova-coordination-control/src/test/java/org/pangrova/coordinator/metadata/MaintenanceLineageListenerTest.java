@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.governance.api.lineage.DatasetRef;
 import org.pangrova.governance.api.lineage.LineageBackend;
 import org.pangrova.governance.api.lineage.LineageEvent;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.metadata.api.enums.ObjectKind;
 import org.pangrova.metadata.api.relation.ObjectRef;
@@ -40,12 +41,14 @@ class MaintenanceLineageListenerTest {
     @Test
     void snapshotCompletionRetainsTheObjectAndExpiredSnapshot() {
         var event = terminal(hook -> hook.onSnapshotExpired(PARENT, 42));
-        assertThat(event.outputDatasets()).containsExactly(dataset(PARENT));
-        assertThat(event.sql()).contains("snapshot=42");
+        assertThat(event.outputDatasets()).containsExactly(new DatasetRef(
+                PARENT.catalog() + "." + PARENT.schema(), PARENT.name(), List.of(),
+                new SourceSnapshot(null, "42")));
+        assertThat(event.sql()).contains("EXPIRE_SNAPSHOT");
     }
 
     private static DatasetRef dataset(ObjectRef ref) {
-        return new DatasetRef(ref.catalog() + "." + ref.schema(), ref.name(), List.of());
+        return new DatasetRef(ref.catalog() + "." + ref.schema(), ref.name(), List.of(), null);
     }
 
     private static LineageEvent terminal(Consumer<MaintenanceLineageListener> action) {

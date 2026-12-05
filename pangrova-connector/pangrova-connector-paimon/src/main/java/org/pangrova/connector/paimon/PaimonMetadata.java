@@ -16,6 +16,7 @@ import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.MetadataTableListing;
@@ -470,8 +471,25 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
-    public void createSchema(ConnectorSession session, String schemaName) {
-        PaimonDdlOperations.createSchema(catalog, schemaName);
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        PaimonDdlOperations.createSchema(catalog, schemaName, properties);
+    }
+
+    @Override
+    public void dropSchema(ConnectorSession session, String schemaName) {
+        PaimonDdlOperations.dropSchema(catalog, schemaName);
+    }
+
+    @Override
+    public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        return PaimonDdlOperations.schemaProperties(catalog, schemaName);
+    }
+
+    @Override
+    public SchemaPropertyMutation alterSchemaProperties(
+            ConnectorSession session, String schemaName,
+            Map<String, String> updates, List<String> removals) {
+        return PaimonDdlOperations.alterSchemaProperties(catalog, schemaName, updates, removals);
     }
 
     public String getCatalogName() {

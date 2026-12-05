@@ -35,7 +35,8 @@ public class TaskManager implements AutoCloseable {
 
     static final int MAX_TRACKED_TASKS = 50_000;
 
-    final WorkerTaskRegistry tasks = new WorkerTaskRegistry(MAX_TRACKED_TASKS);
+    final WorkerTaskRegistry tasks;
+    private final TaskLifecycleMetrics lifecycleMetrics;
 
     /** Bounded exact admissions survive task-resource cleanup until their deadlines. */
     final TaskAdmissionRegistry taskAdmissions = new TaskAdmissionRegistry(
@@ -127,13 +128,17 @@ public class TaskManager implements AutoCloseable {
      * @param deps               grouped dependencies (reporter, buffers, executor)
      * @param workerId           identifier of this worker node for status reporting
      * @param minAllocationRatio minimum allocated/requested ratio (0.0–1.0); task rejected if below
+     * @param lifecycleMetrics   owner of the task lifecycle instruments
      */
     public TaskManager(TaskManagerContext deps, String workerId, double minAllocationRatio,
-                       org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation) {
+                       org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation,
+                       TaskLifecycleMetrics lifecycleMetrics) {
         this.admissionIncarnation = checkNotNull(admissionIncarnation, "admissionIncarnation");
         admissionIncarnation.claimAuthority("worker-task-admission");
         checkNotNull(deps, "deps must not be null");
         checkNotNull(workerId, "workerId must not be null");
+        this.lifecycleMetrics = checkNotNull(lifecycleMetrics, "lifecycleMetrics");
+        this.tasks = new WorkerTaskRegistry(MAX_TRACKED_TASKS, lifecycleMetrics);
         this.deps = deps;
         TaskMemoryRequestor memoryRequestor = new TaskMemoryRequestor(
                 deps.resourceManager().getMemoryArbitrator(), minAllocationRatio);
@@ -163,7 +168,8 @@ public class TaskManager implements AutoCloseable {
     public static TaskManager forHttpWiringOnly() {
         try {
             return new TaskManager(org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
-                    java.nio.file.Files.createTempDirectory("pangrova-http-wiring-admission-")));
+                    java.nio.file.Files.createTempDirectory("pangrova-http-wiring-admission-")),
+                    TaskLifecycleMetrics.disabled());
         } catch (java.io.IOException failure) {
             throw new java.io.UncheckedIOException(failure);
         }
@@ -204,9 +210,12 @@ public class TaskManager implements AutoCloseable {
     /**
      * Internal constructor for state-machine-only mode (no execution pipeline).
      */
-    TaskManager(org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation) {
+    TaskManager(org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation,
+                TaskLifecycleMetrics lifecycleMetrics) {
         this.admissionIncarnation = checkNotNull(admissionIncarnation, "admissionIncarnation");
         admissionIncarnation.claimAuthority("worker-task-admission");
+        this.lifecycleMetrics = checkNotNull(lifecycleMetrics, "lifecycleMetrics");
+        this.tasks = new WorkerTaskRegistry(MAX_TRACKED_TASKS, lifecycleMetrics);
         this.deps = null;
         this.lifecycleManager = null;
         this.statusCollector = null;
@@ -654,8 +663,8 @@ public class TaskManager implements AutoCloseable {
             }
             if (info.compareAndSetState(current, target)) {
                 LOG.debug("event=task_transition taskId={} from={} to={}", taskId, current, target);
-                if (isTerminalState(target)) {
-                    onTerminalTransition(info, taskId);
+                if (TaskStateTransitions.isTerminal(target)) {
+                    onTerminalTransition(info, taskId, target);
                 }
                 return true;
             }
@@ -663,22 +672,15 @@ public class TaskManager implements AutoCloseable {
         }
     }
 
-    private static boolean isTerminalState(TaskState state) {
-        return state == TaskState.FINISHED || state == TaskState.FAILED
-                || state == TaskState.CANCELLED;
-    }
-
-    private void onTerminalTransition(TaskInfo info, String taskId) {
+    private void onTerminalTransition(TaskInfo info, String taskId, TaskState terminal) {
         QueryCancellationPropagator prop = cancellationPropagator;
         if (prop != null) {
             prop.deregisterTask(info.queryId(), taskId);
         }
-        boolean hasLiveTask = tasks.values().stream()
-                .filter(task -> task.queryId().equals(info.queryId()))
-                .anyMatch(task -> !isTerminalState(task.getState()));
-        if (!hasLiveTask) {
+        if (tasks.releaseLiveTask(info)) {
             executionOwnerFence.retire(info.queryId());
         }
+        lifecycleMetrics.observeTerminal(info, terminal);
         drainExecutor.signalTerminalTransition();
     }
 }

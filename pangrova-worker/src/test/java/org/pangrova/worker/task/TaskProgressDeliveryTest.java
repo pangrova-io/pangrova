@@ -83,7 +83,8 @@ class TaskProgressDeliveryTest {
             long available = runtime.arbitrator().getAvailableMemory();
             try (var manager = new TaskManager(new TaskManagerContext(reporter, runtime.executor(),
                     new MemoryRefs(resources, runtime.nodePool(), null), runtime.transports(), monitor),
-                    "progress-independent-worker", 0.0, runtime.admissionIncarnation())) {
+                    "progress-independent-worker", 0.0, runtime.admissionIncarnation(),
+                    TaskLifecycleMetrics.disabled())) {
                 var request = runtime.valuesRequest(false);
                 var submission = CompletableFuture.supplyAsync(
                         () -> manager.submitTask(SubmitTaskRequest.from(request)), submitter);

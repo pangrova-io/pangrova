@@ -50,7 +50,8 @@ class WorkerShuffleChannelAdmissionIntegrationTest extends ContainerTestBase {
             long available = runtime.arbitrator().getAvailableMemory();
             try (var manager = new TaskManager(new TaskManagerContext(observed::add, executor,
                     new MemoryRefs(resources, runtime.nodePool(), null), runtime.transports(), monitor),
-                    "actual-channel-admission-worker", 0.0, runtime.admissionIncarnation())) {
+                    "actual-channel-admission-worker", 0.0, runtime.admissionIncarnation(),
+                    org.pangrova.worker.task.TaskLifecycleMetrics.disabled())) {
                 var envelope = SubmitTaskRequest.from(request);
                 var id = manager.submitTask(envelope);
                 assertThat(manager.getReportedTaskState(id)).contains(org.pangrova.protocol.enums.ReportedTaskState.FAILED);

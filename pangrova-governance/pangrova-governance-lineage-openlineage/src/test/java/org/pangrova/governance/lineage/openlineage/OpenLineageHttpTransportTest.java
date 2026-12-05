@@ -1,8 +1,11 @@
 package org.pangrova.governance.lineage.openlineage;
 
+// behaviour: lineage.source-revision-identity
+
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.DatasetRef;
 import org.pangrova.governance.api.lineage.LineageEvent;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 
 import java.time.Instant;
 import java.util.List;
@@ -35,8 +38,8 @@ class OpenLineageHttpTransportTest {
 
     private static LineageEvent event(String runId) {
         return new LineageEvent(LineageEventType.START, runId, "pangrova-query", "SELECT 1",
-                List.of(new DatasetRef("pangrova", "db.t_in", List.of())),
-                List.of(new DatasetRef("pangrova", "db.t_out", List.of())),
+                List.of(new DatasetRef("pangrova", "db.t_in", List.of(), null)),
+                List.of(new DatasetRef("pangrova", "db.t_out", List.of(), null)),
                 Map.of(), Instant.now());
     }
 
@@ -76,5 +79,20 @@ class OpenLineageHttpTransportTest {
         assertThat(captured.at("/inputs/0/name").asText()).isEqualTo("db.t_in");
         assertThat(captured.at("/outputs/0/name").asText()).isEqualTo("db.t_out");
 
+    }
+
+    @Test
+    void observedSourceRevisionIsEmittedAsTheDatasetVersionFacet() throws Exception {
+        var snapshot = new SourceSnapshot("iceberg", "42");
+        var versioned = new LineageEvent(LineageEventType.START, "q-snapshot", "pangrova-query", "SELECT 1",
+                List.of(new DatasetRef("pangrova", "db.t_in", List.of(), snapshot)),
+                List.of(new DatasetRef("pangrova", "db.t_out", List.of(), snapshot)),
+                Map.of(), Instant.now());
+        try (OpenLineageHttpTransport sut = backend.transport()) {
+            sut.send(versioned);
+        }
+        var captured = backend.events("q-snapshot").get(0);
+        assertThat(captured.at("/inputs/0/facets/version/datasetVersion").asText()).isEqualTo("42");
+        assertThat(captured.at("/outputs/0/facets/version/datasetVersion").asText()).isEqualTo("42");
     }
 }

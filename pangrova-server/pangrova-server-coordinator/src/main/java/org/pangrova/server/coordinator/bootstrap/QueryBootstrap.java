@@ -60,6 +60,15 @@ import org.slf4j.LoggerFactory;
 /** Bootstraps the query subsystem via modular configuration. */
 final class QueryBootstrap {
 
+    private org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts =
+            new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts();
+
+    /** Binds the late Native exact read-receipt authority before execution wiring starts. */
+    void setNativeReadReceiptPorts(
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+        this.nativeReadReceiptPorts = java.util.Objects.requireNonNull(ports, "ports must not be null");
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(QueryBootstrap.class);
     private static final long EXECUTOR_DRAIN_TIMEOUT_MILLIS = 5_000;
 
@@ -113,7 +122,6 @@ final class QueryBootstrap {
             artifactBuildDispatcher;
     private org.pangrova.coordinator.materialization.MaterializationMaintenance
             materializationMaintenance;
-    private org.pangrova.observability.sdk.metrics.CoordinatorMetrics coordinatorMetrics;
     private QueryDispatcher queryDispatcher;
     private org.pangrova.persistence.query.api.state.QueryStateJournal stateJournal;
     private SqlSessionStore sqlSessions;
@@ -219,7 +227,11 @@ final class QueryBootstrap {
                 ? new org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker() : null;
         org.pangrova.materialization.usecase.ReaderPinLeases readerPinLeases =
                 createReaderPinLeases();
-        SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases, accessControl)
+        var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
+        SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
+                accessControl, skipRatios,
+                moduleBootstrap == null || moduleBootstrap.getIndexingBootstrap() == null
+                        ? null : moduleBootstrap.getIndexingBootstrap().getMetadataStore())
                 .buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
@@ -232,7 +244,7 @@ final class QueryBootstrap {
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
                 moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService));
-        wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog), catalog);
+        wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
                 java.util.Optional.ofNullable(readerPinLeases)
@@ -316,6 +328,7 @@ final class QueryBootstrap {
                 writeCommitTracker, generatedValueMaterialization, semanticViewStore,
                 featureViewService, materializationFactory.createTrainingDataset(catalog), embeddingModelRegistry,
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
+        queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         if (stageImports != null) queryExecutionBootstrap.setStageImportWrites(stageImports.writeAdmission());
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
@@ -347,15 +360,16 @@ final class QueryBootstrap {
     }
 
     static IndexAwareSplitFetcher createIndexedReads(ModuleIntegrationBootstrap moduleBootstrap,
-            CatalogRegistry catalog) {
+            CatalogRegistry catalog,
+            org.pangrova.coordinator.indexing.IndexSkipRatioRecorder skipRatioRecorder) {
         if (moduleBootstrap == null) return null;
         var indexing = moduleBootstrap.getIndexingBootstrap();
         if (indexing != null) {
             return new IndexAwareSplitFetcher(catalog, indexing.getSplitFilter(),
-                    indexing.getMetadataStore());
+                    indexing.getMetadataStore(), skipRatioRecorder);
         }
         var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
-        return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog);
+        return queryIndexing == null ? null : queryIndexing.createSplitFetcher(catalog, skipRatioRecorder);
     }
 
     void shutdown() {
@@ -715,7 +729,7 @@ final class QueryBootstrap {
         if (metricsProvider == null) {
             return;
         }
-        coordinatorMetrics = new org.pangrova.observability.sdk.metrics.CoordinatorMetrics(
+        new org.pangrova.observability.sdk.metrics.CoordinatorMetrics(
                 metricsProvider, () -> (double) workerManager.getActiveWorkers().size());
         LOG.info("event=coordinator_metrics_initialized");
     }
@@ -729,6 +743,12 @@ final class QueryBootstrap {
 
     SqlSessionResource sqlSessionResource() {
         return sqlSessions == null ? null : new SqlSessionResource(sqlSessions, moduleBootstrap.getTenantResolver());
+    }
+
+    AccessControl accessControl() { return accessControl; }
+
+    org.pangrova.security.tenant.TenantResolver tenantResolver() {
+        return moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver();
     }
 
     org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
@@ -753,7 +773,6 @@ final class QueryBootstrap {
 
     QueryManager queryManager() { return queryManager; }
     QueryAuditServices queryAuditServices() { return queryAuditServices; }
-    org.pangrova.observability.sdk.metrics.CoordinatorMetrics coordinatorMetrics() { return coordinatorMetrics; }
     TaskStatusReceiver taskStatusReceiver() { return taskStatusReceiver; }
     CoordinatorTaskTracker taskTracker() { return taskTracker; }
     CircuitBreakerPolicy circuitBreaker() { return circuitBreaker; }

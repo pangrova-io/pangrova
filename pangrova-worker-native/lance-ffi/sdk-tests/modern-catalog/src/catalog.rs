@@ -484,4 +484,5 @@ async fn read_accepted_manifest(
 }
 
 #[cfg(test)]
+#[path = "catalog/tests.rs"]
 mod tests;

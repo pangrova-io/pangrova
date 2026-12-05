@@ -53,7 +53,7 @@ class ScalarArtifactReclamationTest extends ContainerTestBase {
         var store = new JdbcIndexMetadataStore(source, TableWriteAuthorityFixture.create()::requireCurrent);
         var claims = new JdbcIndexBuildClaimRepository(source);
         var config = new IndexingConfig(root.toString(), true,
-                new RuntimeConfig(new BuildConfig(1, 1, 1), null, null),
+                new RuntimeConfig(new BuildConfig(1, 1, 1, 2, 64), null, null),
                 new LifecycleConfig(new GcConfig(1, 0), null, null));
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
                 .register(IndexType.HASH, new HashSerializer()).build());

@@ -83,9 +83,35 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Catalog cannot validate an Iceberg compaction lease");
     }
 
+    /** Largest row count one listing page may return; a larger request is rejected, never truncated. */
+    int MAX_LISTING_PAGE = 1024;
+
     void createSchema(String tenant, String schema);
-    List<String> listSchemas(String tenant);
-    List<SchemaTableName> listTables(String tenant);
+
+    /**
+     * Reads one bounded page of schema names strictly after {@code afterSchema} in the authority's own
+     * stable schema order. An empty cursor starts at the first name; the authority never stores a blank
+     * name, so the empty cursor cannot skip a row.
+     */
+    List<String> listSchemas(String tenant, String afterSchema, int limit);
+
+    /** Proves one schema's existence without reading its siblings. */
+    boolean schemaExists(String tenant, String schema);
+
+    /**
+     * Reads one bounded page of table heads strictly after {@code after} in the authority's stable
+     * (schema, table) order, optionally restricted to one schema. An empty cursor starts at the first head.
+     */
+    List<SchemaTableName> listTables(String tenant, Optional<String> schema, SchemaTableName after, int limit);
+
+    /** Rejects an unbounded or non-positive listing page request. */
+    static int requireListingPage(int limit) {
+        if (limit <= 0 || limit > MAX_LISTING_PAGE) {
+            throw new IllegalArgumentException("Listing page bound must be within 1.." + MAX_LISTING_PAGE);
+        }
+        return limit;
+    }
+
     void create(SourceTableState table);
     Optional<SourceTableState> load(SourceTableKey key);
     void drop(SourceTableState expected);

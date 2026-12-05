@@ -30,6 +30,7 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -261,6 +262,26 @@ class CoordinatorTableMaintenanceTest {
     }
 
     @Test
+    void procedureWithoutSummaryRowReportsNoWorkInsteadOfACompletedRewrite() {
+        managed("orders");
+        metadata.resultRows = List.of();
+        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(result.filesCompacted()).isEmpty();
+        assertThat(result.filesProduced()).isEmpty();
+        assertThat(result.bytesRewritten()).isEmpty();
+    }
+
+    @Test
+    void cleanupWithoutSummaryRowReportsNoWorkInsteadOfACompletedRewrite() {
+        managed("orders");
+        metadata.resultRows = List.of();
+        var cleanup = spi.cleanOrphansAsync("test_cat.default.orders", Duration.ofDays(7)).join();
+        assertThat(cleanup.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(cleanup.filesRemoved()).isEmpty();
+    }
+
+    @Test
     void issuedProcedureWithLostAuthorityRemainsExceptionalInsteadOfSkipped() {
         TableControlRecord record = managed("orders");
         metadata.afterProcedure = () -> lease.renewAllowed = false;
@@ -454,6 +475,19 @@ class CoordinatorTableMaintenanceTest {
         @Override
         public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
             return tables.values().stream().map(ConnectorTableMetadata::table).toList();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
 
         @Override

@@ -42,7 +42,7 @@ class QueryRoleIndexAccessTest {
             modules.setCatalogRegistry(catalogs);
             modules.startIndexQuery(store, null, ModelAuthorityFixtures.artifacts().builds(dataSource));
             assertThat(modules.getIndexingBootstrap()).isNull();
-            var reads = QueryBootstrap.createIndexedReads(modules, catalogs);
+            var reads = QueryBootstrap.createIndexedReads(modules, catalogs, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
             assertThat(reads).isNotNull();
             assertThat(reads.isIndexFilteringEnabled()).isTrue();
             assertThat(reads.lookupIndexes("tenant", "c.s.t", "value"))

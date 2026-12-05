@@ -151,7 +151,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 createCounter(deps.metricsProvider(), "pangrova.coordinator.queries.completed",
                         "Total queries completed", "queries"),
                 createCounter(deps.metricsProvider(), "pangrova.coordinator.queries.failed",
-                        "Total queries failed", "queries"));
+                        "Total queries failed", "queries"),
+                lifecycleMetrics);
     }
 
     private static LongCounter createCounter(MetricsProvider provider,
@@ -444,6 +445,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             applyPendingCancellation(queryId, sm);
             acquireAdmissionHealthProbe(sm);
             incrementCounter(querySubmitCounter);
+            lifecycleMetrics.observeRunningStart(sm);
             LOG.info("event=query_submitted queryId={}", queryId);
             auditBridge.emitAuditSubmitted(queryId, sm.getSql(), enriched, sm);
         } catch (RuntimeException | Error failure) {
@@ -821,6 +823,11 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
 
     public Map<String, QueryStateMachine> getStateMachines() {
         return queries.snapshot();
+    }
+
+    /** Returns a bounded newest-first page of local query membership without copying the registry. */
+    public QueryRegistry.QueryPage pageStateMachines(Predicate<QueryStateMachine> filter, int offset, int limit) {
+        return queries.page(filter, offset, limit);
     }
 
     public int cleanupTerminalQueries(Duration retention) {

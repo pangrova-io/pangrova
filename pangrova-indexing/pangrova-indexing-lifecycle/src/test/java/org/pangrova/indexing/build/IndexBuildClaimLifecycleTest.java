@@ -206,7 +206,7 @@ class IndexBuildClaimLifecycleTest {
 
     private IndexBuildCoordinator builder(Claims claims, IndexBuildMetrics metrics) {
         var config = new IndexingConfig(root.toString(), true,
-                new RuntimeConfig(new BuildConfig(1, 1, 1), null, null), null);
+                new RuntimeConfig(new BuildConfig(1, 1, 1, 2, 64), null, null), null);
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
                 .register(IndexType.HASH, new HashSerializer()).build());
         return new IndexBuildCoordinator(new IndexBuildContext(config,

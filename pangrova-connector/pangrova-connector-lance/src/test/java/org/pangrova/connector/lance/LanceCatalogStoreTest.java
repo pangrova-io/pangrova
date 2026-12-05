@@ -8,9 +8,13 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.types.mapping.PangrovaTypeConverter;
 
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -102,7 +106,7 @@ class LanceCatalogStoreTest extends ContainerTestBase {
         assertThat(historical.manifestDigest()[0]).isEqualTo(originalByte);
         assertThat(first.version()).isEqualTo(1);
         assertThatThrownBy(() -> restarted.loadSnapshot((LanceTableHandle) current.withTimeTravelSnapshot("3")))
-                .hasMessageContaining("Exact accepted source membership is absent");
+                .hasMessageContaining("Selected source version is not visible");
         assertThatThrownBy(() -> current.withTimeTravelSnapshot("0")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> current.withTimeTravelSnapshot("-1")).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new LanceSnapshotResolver(() -> restarted, Optional.empty(), catalog, warehouse.toString())
@@ -250,6 +254,31 @@ class LanceCatalogStoreTest extends ContainerTestBase {
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("changed generation");
         assertThat(store.load(replacement.catalog(), replacement.tenantId(), replacement.table()).tableId())
                 .isEqualTo(replacement.tableId());
+    }
+
+    @Test
+    void oneRowPagesStillReadEverySchemaAndTableExactlyOnce() {
+        store.createSchema(catalog, "tenant-a", "paged");
+        var column = new LanceColumn("id", PangrovaType.BIGINT,
+                PangrovaTypeConverter.toType(PangrovaType.BIGINT).getTypeSignature());
+        for (String table : List.of("t1", "t2", "t3")) {
+            store.create(new LanceTableHandle(catalog, "tenant-a", new SchemaTableName("paged", table),
+                    UUID.randomUUID().toString(), warehouse.resolve("paged/" + table + ".lance").toString(),
+                    List.of(column), Map.of(), new byte[32], 0, 1, 0));
+        }
+        var paged = new LanceCatalogStore(fixture.authority(), 1);
+        assertThat(paged.listSchemas(catalog, "tenant-a")).containsExactly("db", "paged");
+        assertThat(paged.listSchemas(catalog, "tenant-b")).isEmpty();
+        assertThat(paged.schemaExists(catalog, "tenant-a", "paged")).isTrue();
+        assertThat(paged.schemaExists(catalog, "tenant-a", "absent")).isFalse();
+        assertThat(paged.schemaExists(catalog, "tenant-b", "paged")).isFalse();
+        var expected = List.of(new SchemaTableName("paged", "t1"), new SchemaTableName("paged", "t2"),
+                new SchemaTableName("paged", "t3"));
+        assertThat(paged.list(catalog, "tenant-a", Optional.of("paged"))).containsExactlyElementsOf(expected);
+        assertThat(paged.list(catalog, "tenant-a", Optional.empty())).containsExactlyElementsOf(expected);
+        assertThat(paged.list(catalog, "tenant-a", Optional.of("db"))).isEmpty();
+        assertThatThrownBy(() -> new LanceCatalogStore(fixture.authority(), 0))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private LancePgSdkTestInputs.Prepared prepare(String dataset, String writeId, LanceWriteOperation operation,

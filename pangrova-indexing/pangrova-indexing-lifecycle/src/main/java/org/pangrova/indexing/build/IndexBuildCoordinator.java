@@ -5,6 +5,7 @@ import org.pangrova.indexing.enums.IndexBuildOutcome;
 import org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntents;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -13,7 +14,6 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -38,11 +38,13 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     private final boolean ownsExecutor;
     private final int maxConcurrentBuilds;
     private final int maxConcurrentBuildsPerTenant;
+    private final int maxPendingBuilds;
+    private final int maxPendingBuildsPerTenant;
     private final java.util.Map<String, Integer> activeBuildsByTenant = new java.util.HashMap<>();
     private final int batchFlushSize;
     private final AtomicInteger activeBuilds = new AtomicInteger();
     private final Object lifecycleLock = new Object();
-    private final Queue<BuildAttempt> pendingBuilds = new ConcurrentLinkedQueue<>();
+    private final Queue<BuildAttempt> pendingBuilds = new ArrayDeque<>();
     private final Set<BuildAttempt> builds = new HashSet<>();
     private volatile boolean paused;
     private volatile boolean closed;
@@ -67,6 +69,8 @@ public final class IndexBuildCoordinator implements AutoCloseable {
                 : context.buildExecutor();
         maxConcurrentBuilds = context.config().buildParallelism();
         maxConcurrentBuildsPerTenant = context.config().runtime().build().maxConcurrentPerTenant();
+        maxPendingBuilds = context.config().runtime().build().maxPendingBuilds();
+        maxPendingBuildsPerTenant = context.config().runtime().build().maxConcurrentPerTenant();
         batchFlushSize = context.config().batchFlushSize();
     }
 
@@ -133,6 +137,11 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             }
             builds.add(attempt);
             if (paused || !hasCapacity(attempt.request.descriptor().tenantId())) {
+                if (!canDefer(attempt.request.descriptor().tenantId())) {
+                    builds.remove(attempt);
+                    recordError(0, IndexBuildError.REJECTED);
+                    return rejectedFuture(descriptor.indexId(), "pending_queue_full");
+                }
                 pendingBuilds.add(attempt);
                 LOG.info("event=index_build_deferred indexId={} tenant={} reason=paused_or_at_capacity",
                         descriptor.indexId(), descriptor.tenantId());
@@ -147,7 +156,7 @@ public final class IndexBuildCoordinator implements AutoCloseable {
     }
 
     /** Returns whether a new build can be dispatched immediately. */
-    public boolean canAcceptBuild() {
+    private boolean canAcceptBuild() {
         return !closed && !paused && activeBuilds.get() < maxConcurrentBuilds;
     }
 
@@ -157,6 +166,28 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             return canAcceptBuild() && activeBuildsByTenant.getOrDefault(tenantId, 0)
                     < maxConcurrentBuildsPerTenant;
         }
+    }
+
+    /** Returns whether a tenant build can be dispatched or retained in the bounded deferral queue. */
+    public boolean canAdmitBuild(String tenantId) {
+        synchronized (lifecycleLock) {
+            return !closed && ((!paused && hasCapacity(tenantId)) || canDefer(tenantId));
+        }
+    }
+
+    /**
+     * Returns whether a deferred build may still be retained. A tenant may retain at most as many
+     * deferred builds as it may run concurrently, so one tenant cannot monopolize the shared queue
+     * and starve the others.
+     */
+    private boolean canDefer(String tenantId) {
+        if (pendingBuilds.size() >= maxPendingBuilds) {
+            return false;
+        }
+        long tenantPending = pendingBuilds.stream()
+                .filter(attempt -> attempt.request.descriptor().tenantId().equals(tenantId))
+                .count();
+        return tenantPending < maxPendingBuildsPerTenant;
     }
 
     private boolean hasCapacity(String tenantId) {
@@ -228,7 +259,11 @@ public final class IndexBuildCoordinator implements AutoCloseable {
             paused = false;
         }
         dispatchPendingBuilds();
-        LOG.info("event=index_build_resumed pendingBuilds={}", pendingBuilds.size());
+        int remaining;
+        synchronized (lifecycleLock) {
+            remaining = pendingBuilds.size();
+        }
+        LOG.info("event=index_build_resumed pendingBuilds={}", remaining);
     }
 
     private void dispatchPendingBuilds() {

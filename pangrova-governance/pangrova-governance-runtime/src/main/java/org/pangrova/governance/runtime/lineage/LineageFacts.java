@@ -27,12 +27,12 @@ final class LineageFacts {
                         metadata(namespace, event.outputDatasets())));
     }
 
-    private static List<DatasetRef> datasets(List<QueryLineageMetadata.Dataset> datasets) {
+    static List<DatasetRef> datasets(List<QueryLineageMetadata.Dataset> datasets) {
         return datasets.stream().map(dataset -> new DatasetRef(dataset.namespace(), dataset.name(),
                 dataset.columns().stream().map(column -> new DatasetRef.ColumnLineage(column.name(),
                         column.sources().stream().map(source -> new DatasetRef.SourceColumnRef(
                                 source.namespace(), source.dataset(), source.column())).toList(),
-                        column.derivation())).toList())).toList();
+                        column.derivation())).toList(), dataset.sourceSnapshot())).toList();
     }
 
     private static List<QueryLineageMetadata.Dataset> metadata(String namespace, List<DatasetRef> datasets) {
@@ -42,6 +42,6 @@ final class LineageFacts {
                         column.sourceColumns().stream().map(source -> new QueryLineageMetadata.SourceColumn(
                                 source.namespace() == null ? namespace : source.namespace(),
                                 source.dataset(), source.column())).toList(),
-                        column.derivation())).toList())).toList();
+                        column.derivation())).toList(), dataset.sourceSnapshot())).toList();
     }
 }

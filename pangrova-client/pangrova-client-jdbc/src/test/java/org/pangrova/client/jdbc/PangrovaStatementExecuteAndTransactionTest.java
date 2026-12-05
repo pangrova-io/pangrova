@@ -564,11 +564,13 @@ class PangrovaStatementExecuteAndTransactionTest {
         }
 
         @Test
-        @DisplayName("commit() is a no-op in auto-commit mode")
-        void commitIsNoop() throws Exception {
+        @DisplayName("commit() throws SQLFeatureNotSupportedException in auto-commit mode")
+        void commitThrows() throws Exception {
             server.start();
             try (PangrovaConnection conn = createConnection()) {
-                conn.commit(); // should not throw
+                assertThatThrownBy(conn::commit)
+                        .isInstanceOf(SQLFeatureNotSupportedException.class)
+                        .hasMessageContaining("does not support explicit transactions");
             }
         }
 

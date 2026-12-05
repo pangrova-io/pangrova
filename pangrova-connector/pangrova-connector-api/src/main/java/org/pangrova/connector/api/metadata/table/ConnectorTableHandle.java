@@ -74,6 +74,63 @@ public interface ConnectorTableHandle {
         return java.util.Optional.empty();
     }
 
+    /**
+     * Returns the table format version the connector captured for this handle.
+     *
+     * <p>Empty means the format does not declare a version; callers must never
+     * substitute a default version.</p>
+     */
+    default java.util.OptionalInt declaredFormatVersion() {
+        return java.util.OptionalInt.empty();
+    }
+
+    /**
+     * Returns the format-assigned identifier of the schema this handle captured.
+     *
+     * <p>Empty means the format does not assign one; callers must never substitute a
+     * placeholder identifier for a schema the connector cannot prove.</p>
+     */
+    default java.util.OptionalInt declaredSchemaId() {
+        return java.util.OptionalInt.empty();
+    }
+
+    /**
+     * Returns the format-assigned identifier of the default partition spec this handle captured.
+     *
+     * <p>Empty means the format does not assign one; callers must never substitute a
+     * placeholder identifier for a spec the connector cannot prove.</p>
+     */
+    default java.util.OptionalInt declaredPartitionSpecId() {
+        return java.util.OptionalInt.empty();
+    }
+
+    /** Returns the format-assigned fields of the default partition spec; empty when unproven. */
+    default java.util.List<DeclaredPartitionField> declaredPartitionFields() {
+        return java.util.List.of();
+    }
+
+    /**
+     * Returns the location of the metadata file of the exact metadata this handle captured.
+     *
+     * <p>Empty means the connector cannot prove which metadata file its declaration came from.
+     * Callers must never substitute the table root, and must never re-read a newer metadata file
+     * than the one the captured schema, spec and identity belong to.</p>
+     */
+    default java.util.Optional<String> declaredMetadataLocation() {
+        return java.util.Optional.empty();
+    }
+
+    /**
+     * Returns the format's own metadata document for the exact metadata this handle captured.
+     *
+     * <p>The document is the format's native serialization, not a Pangrova projection: a consumer that
+     * speaks the format's protocol must be able to parse it with the format's own parser. Empty means
+     * the connector cannot publish one; callers must never synthesize a document for such a table.</p>
+     */
+    default java.util.Optional<String> declaredFormatMetadataJson() {
+        return java.util.Optional.empty();
+    }
+
     /** Returns capabilities declared by the handle; undeclared means unsupported. */
     default TableCapabilities capabilities() {
         return TableCapabilities.UNSUPPORTED;

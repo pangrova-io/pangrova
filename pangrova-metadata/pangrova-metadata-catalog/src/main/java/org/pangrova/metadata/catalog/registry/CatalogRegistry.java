@@ -1,6 +1,7 @@
 package org.pangrova.metadata.catalog.registry;
 
 import org.pangrova.metadata.api.exception.CatalogAccessDeniedException;
+import org.pangrova.metadata.api.resolution.CatalogPropertyMutation;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -219,24 +220,47 @@ public class CatalogRegistry implements CatalogReadAccess {
      * Failed or unknown commits never compensate by deleting the durable deployment.
      */
     public void alterProperties(String name, String tenant, Map<String, String> updates) {
+        alterProperties(name, tenant, updates, List.of());
+    }
+
+    /**
+     * Publishes updates and removals of connector properties under one revision fence.
+     * A removal that does not exist is reported as missing and changes nothing.
+     */
+    public CatalogPropertyMutation alterProperties(String name, String tenant,
+            Map<String, String> updates, List<String> removals) {
         CatalogHandle previous;
+        CatalogDescriptor published;
+        List<String> updated;
+        List<String> removed;
+        List<String> missing;
         synchronized (this) {
             CatalogDescriptor current = requireVisibleDescriptor(name, tenant);
             if (registering.contains(name)) {
                 throw new CatalogBackendException("Catalog registration in progress: " + name);
             }
-            if (updates.isEmpty() || updates.keySet().stream().anyMatch("connector"::equalsIgnoreCase)) {
+            if (updates.isEmpty() && removals.isEmpty()) {
+                throw new IllegalArgumentException("Catalog property mutation requires an update or a removal");
+            }
+            if (updates.keySet().stream().anyMatch("connector"::equalsIgnoreCase)) {
                 throw new IllegalArgumentException(
                         "ALTER CATALOG requires connector properties and cannot replace its provider");
             }
+            if (removals.stream().anyMatch("connector"::equalsIgnoreCase)) {
+                throw new IllegalArgumentException("The catalog provider property cannot be removed");
+            }
             var properties = new HashMap<>(current.properties());
+            updated = List.copyOf(updates.keySet());
+            removed = removals.stream().filter(properties::containsKey).toList();
+            missing = removals.stream().filter(key -> !properties.containsKey(key)).toList();
             properties.putAll(updates);
-            CatalogDescriptor next = new CatalogDescriptor(name, current.type(), current.provider(),
+            removed.forEach(properties::remove);
+            published = new CatalogDescriptor(name, current.type(), current.provider(),
                     current.state(), properties, current.comment(), current.allowedTenants(),
                     current.incarnationId(), Math.incrementExact(current.revision()));
-            CatalogHandle replacement = createHandle(next);
+            CatalogHandle replacement = createHandle(published);
             try {
-                store.saveCatalogDescriptor(next);
+                store.saveCatalogDescriptor(published);
             } catch (RuntimeException | Error failure) {
                 abandonHandle(replacement, failure);
                 throw failure;
@@ -246,6 +270,30 @@ public class CatalogRegistry implements CatalogReadAccess {
         }
         // Durable publication and membership have already changed. Provider cleanup is independent.
         if (previous != null) retirements.tryClose(previous);
+        reconcileControlRecords(name, published);
+        return new CatalogPropertyMutation(updated, removed, missing);
+    }
+
+    /**
+     * Re-pins this catalog's controlled tables to the revision the caller just published.
+     *
+     * <p>The ownership fence refuses a record pinned to any other revision, so the owner that
+     * advanced the revision must reconcile them or the whole catalog becomes unreadable. Records
+     * of another incarnation are never rebound, so a recreated catalog still inherits nothing.</p>
+     */
+    private void reconcileControlRecords(String name, CatalogDescriptor published) {
+        var deployment = new CatalogDeploymentIdentity(published.incarnationId(), published.revision());
+        try {
+            int rebound = tableControl.reconcileCatalogRevision(name, deployment);
+            if (rebound > 0) {
+                LOG.info("event=catalog_control_records_reconciled catalog={} revision={} records={}",
+                        name, published.revision(), rebound);
+            }
+        } catch (RuntimeException | Error failure) {
+            throw new CatalogBackendException("Catalog '" + name + "' advanced to revision "
+                    + published.revision() + " but its controlled tables could not be reconciled; "
+                    + "repeat the property change to reconcile them", failure);
+        }
     }
 
     /** Binds tenant visibility and conditional deletion to exactly the same durable revision. */
@@ -297,12 +345,40 @@ public class CatalogRegistry implements CatalogReadAccess {
     public CatalogHandle getCatalog(String name) {
         CatalogHandle handle = catalogs.get(name);
         if (handle == null) {
+            handle = loadDurableCatalog(name);
+        }
+        if (handle == null) {
             throw new CatalogNotFoundException("Catalog '" + name + "' not found");
         }
         if (handle.getState() == CatalogState.SUSPENDED) {
             throw new CatalogSuspendedException("Catalog '" + name + "' is suspended");
         }
         return handle;
+    }
+
+    /**
+     * Loads a serving deployment this process has not loaded yet. The durable store owns catalog
+     * membership, so any coordinator can serve a catalog a peer registered without waiting for the
+     * next reconcile. A load failure propagates; it is never reported as an absent catalog.
+     */
+    private synchronized CatalogHandle loadDurableCatalog(String name) {
+        CatalogHandle loaded = catalogs.get(name);
+        if (loaded != null || registering.contains(name)) {
+            return loaded;
+        }
+        // A process without a durable membership store cannot read a catalog through; the name is absent.
+        if (store == null) {
+            return null;
+        }
+        CatalogDescriptor descriptor = store.getCatalogDescriptor(name)
+                .filter(candidate -> candidate.deploymentUse() == CatalogDeploymentUse.SERVING)
+                .orElse(null);
+        if (descriptor == null) {
+            return null;
+        }
+        loadCatalog(descriptor);
+        LOG.info("event=catalog_read_through_loaded catalog={}", name);
+        return catalogs.get(name);
     }
 
     /** Binds an acknowledged event subscription to the deployment, including subsequent revisions. */
@@ -393,6 +469,18 @@ public class CatalogRegistry implements CatalogReadAccess {
 
     public List<String> listCatalogNames() {
         return List.copyOf(catalogs.keySet());
+    }
+
+    /**
+     * Serving catalog names from the durable authority, including deployments this process has
+     * not loaded yet. Callers that must not observe a coordinator-local cache read through here;
+     * {@link #getCatalog(String)} loads any of these names on demand.
+     */
+    public List<String> listDurableCatalogNames() {
+        return store.listAllCatalogDescriptors().stream()
+                .filter(descriptor -> descriptor.deploymentUse() == CatalogDeploymentUse.SERVING)
+                .map(CatalogDescriptor::name)
+                .toList();
     }
 
     /** Resolves the deployment authority and rejects a stale local connector handle. */
@@ -534,9 +622,49 @@ public class CatalogRegistry implements CatalogReadAccess {
         return report;
     }
 
+    /**
+     * Reconciles exactly one catalog against storage, without leadership.
+     *
+     * <p>Peer coordinators only reconcile on the leader-gated periodic sync, so a catalog
+     * altered or dropped by another coordinator would otherwise leave this JVM serving a
+     * stale handle until a failover. This scoped variant converges the single named catalog
+     * on the cross-coordinator invalidation signal, using the same read, replacement and
+     * retirement path as {@link #reconcileFromStore()} so a peer converges identically.</p>
+     *
+     * @param name the catalog name carried by the invalidation entry
+     * @return a report describing what was loaded, removed, and what failed
+     * @throws IllegalArgumentException when the name is blank
+     */
+    public DivergenceReport reconcileCatalog(String name) {
+        if (name == null || name.isBlank()) {
+            throw new IllegalArgumentException("Catalog name must not be blank");
+        }
+        retirements.retryPending();
+        List<String> loaded = new ArrayList<>();
+        List<String> removed = new ArrayList<>();
+        List<String> loadFailed = new ArrayList<>();
+        List<CatalogHandle> replaced = new ArrayList<>();
+        synchronized (this) {
+            Map<String, CatalogDescriptor> storeByName = new HashMap<>();
+            store.getCatalogDescriptor(name).ifPresent(descriptor -> storeByName.put(name, descriptor));
+            loadChangedCatalogs(storeByName, loaded, loadFailed, replaced);
+            removeObsoleteCatalogs(storeByName.keySet(), Set.of(name), removed, replaced);
+        }
+        replaced.forEach(retirements::tryClose);
+
+        DivergenceReport report = new DivergenceReport(loaded, removed, loadFailed);
+
+        if (!report.isEmpty()) {
+            LOG.info("event=catalog_invalidation_reconciled catalog={} loaded={} removed={} loadFailed={}",
+                    name, loaded.size(), removed.size(), loadFailed.size());
+        }
+
+        return report;
+    }
+
     /** Indexes all store descriptors by catalog name. */
     private Map<String, CatalogDescriptor> indexStoreDescriptors() {
-        Map<String, CatalogDescriptor> storeByName = new java.util.HashMap<>();
+        Map<String, CatalogDescriptor> storeByName = new HashMap<>();
         for (CatalogDescriptor d : store.listAllCatalogDescriptors()) {
             storeByName.put(d.name(), d);
         }

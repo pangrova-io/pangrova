@@ -89,6 +89,8 @@ Durability requires working file/directory force, atomic publication and advisor
 locks. These tests do not qualify network filesystems or non-cooperating writers.
 
 Multipart staging binds the upload id to the exact object key in a durable private
+
+<!-- behaviour: storage.canonical-object-key -->
 marker. Completion consumes that marker before publication. If publication or cleanup
 has an uncertain outcome, completion cannot be replayed over a later writer. Abort
 cannot resurrect parts and concurrent abort is idempotent. Private staging, mutation

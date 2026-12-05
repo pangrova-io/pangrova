@@ -305,7 +305,7 @@ class JdbcInvalidationPollerTest {
 
         // A fresh poller stands in for the restarted process.
         var restarted = new PostgresInvalidationPoller(dataSource, new RecordingMetadataCache(),
-                1, registry, Optional.of("local"));
+                1, registry, Optional.of("local"), null);
         restarted.start();
         try {
             assertThat(restarted.getLastProcessedId()).isEqualTo(reported);
@@ -327,7 +327,8 @@ class JdbcInvalidationPollerTest {
         registry.register("local");
         registry.updateLastProcessedInvalidationId("local", 1);
         var resumedCache = new RecordingMetadataCache();
-        try (var reader = new PostgresInvalidationPoller(dataSource, resumedCache, 1, registry, Optional.of("local"))) {
+        try (var reader = new PostgresInvalidationPoller(dataSource, resumedCache,
+                1, registry, Optional.of("local"), null)) {
             assertThatThrownBy(reader::start).isInstanceOf(IllegalStateException.class).hasMessage("registry offline");
             assertThat(registry.lastProcessed("local")).isEqualTo(1);
             unavailable.set(false);
@@ -345,7 +346,7 @@ class JdbcInvalidationPollerTest {
 
         var freshCache = new RecordingMetadataCache();
         var fresh = new PostgresInvalidationPoller(dataSource, freshCache,
-                1, registry, Optional.of("local"));
+                1, registry, Optional.of("local"), null);
         fresh.start();
         try {
             await().atMost(5, SECONDS).until(() -> fresh.getLastProcessedId() == 2);
@@ -455,7 +456,7 @@ class JdbcInvalidationPollerTest {
         registry.register("local");
         registry.register("remote");
         poller.close();
-        poller = new PostgresInvalidationPoller(dataSource, cache, 1, registry, Optional.of("local"));
+        poller = new PostgresInvalidationPoller(dataSource, cache, 1, registry, Optional.of("local"), null);
         poller.writeInvalidation("first", InvalidationType.CATALOG);
         poller.writeInvalidation("second", InvalidationType.CATALOG);
         backdateAllEntries(48);
@@ -468,6 +469,42 @@ class JdbcInvalidationPollerTest {
         registry.updateLastProcessedInvalidationId("remote", 2);
         assertThat(poller.cleanup()).isEqualTo(1);
         assertThat(countRows()).isZero();
+    }
+
+    @Test
+    void catalogEntryConvergesTheLocalCatalogRegistry() {
+        var readerCache = new RecordingMetadataCache();
+        var converged = new java.util.ArrayList<String>();
+        try (var reader = new PostgresInvalidationPoller(dataSource, readerCache, 1,
+                null, Optional.empty(), converged::add)) {
+            reader.writeInvalidation("peer_catalog", InvalidationType.CATALOG);
+            reader.poll();
+
+            assertThat(converged).containsExactly("peer_catalog");
+            assertThat(readerCache.catalogInvalidations).containsExactly("peer_catalog");
+            assertThat(reader.getLastProcessedId()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void listenerFailureLeavesTheEntryUnacknowledgedForTheNextPoll() {
+        var readerCache = new RecordingMetadataCache();
+        var attempts = new java.util.concurrent.atomic.AtomicInteger();
+        try (var reader = new PostgresInvalidationPoller(dataSource, readerCache, 1,
+                null, Optional.empty(), catalog -> {
+                    if (attempts.incrementAndGet() == 1) {
+                        throw new IllegalStateException("catalog registry unavailable");
+                    }
+                })) {
+            reader.writeInvalidation("peer_catalog", InvalidationType.CATALOG);
+            reader.poll();
+
+            assertThat(reader.getLastProcessedId()).isZero();
+            reader.poll();
+
+            assertThat(attempts).hasValue(2);
+            assertThat(reader.getLastProcessedId()).isEqualTo(1);
+        }
     }
 
     // ── Helpers ──

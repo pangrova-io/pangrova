@@ -194,7 +194,7 @@ class JdbcQueryLineageOutboxIntegrationTest {
                 phase == LineageEventType.START ? "SELECT amount FROM catalog.schema.source" : null,
                 phase == LineageEventType.FAIL ? "actual terminal failure" : null,
                 new QueryLineageMetadata(List.of(new QueryLineageMetadata.Dataset("pangrova",
-                        "catalog.schema.source", List.of())), List.of()));
+                        "catalog.schema.source", List.of(), null)), List.of()));
     }
 
     private void sql(String sql) throws Exception {

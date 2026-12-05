@@ -412,8 +412,6 @@ class IndexGcGenerationFencingTest {
             return Optional.ofNullable(descriptors.get(id));
         }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return List.of(); }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(
-                String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public boolean retireDroppedIndexMappings(String id, Instant expectedUpdatedAt,
                 int expectedGeneration) {

@@ -856,46 +856,6 @@
 
     <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
     <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesSubmitted"/>
-        <Field name="queriesSubmitted"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesCompleted"/>
-        <Field name="queriesCompleted"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesFailed"/>
-        <Field name="queriesFailed"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesRunning"/>
-        <Field name="queriesRunning"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getTasksScheduled"/>
-        <Field name="tasksScheduled"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
         <Class name="org.pangrova.observability.sdk.metrics.WorkerMetrics"/>
         <Method name="getTasksReceived"/>
         <Field name="tasksReceived"/>
@@ -2401,20 +2361,6 @@
         <Class name="org.pangrova.indexing.build.IndexBuildContext" />
         <Method name="&lt;init&gt;" params="org.pangrova.indexing.config.IndexingConfig,org.pangrova.indexing.strategy.IndexEngineRegistry,org.pangrova.indexing.storage.IndexStorageManager,org.pangrova.indexing.codec.data.IndexSerializer,org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository,org.pangrova.indexing.build.GenerationChecker,org.pangrova.connector.api.index.SnapshotPinProvider,java.util.concurrent.ExecutorService" returns="void" />
         <Field name="storageManager" type="org.pangrova.indexing.storage.IndexStorageManager" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.indexing.evaluation.IndexEvaluationService" />
-        <Method name="&lt;init&gt;" params="org.pangrova.indexing.strategy.IndexEngineRegistry,org.pangrova.indexing.storage.IndexCache,org.pangrova.indexing.storage.IndexStorageManager,org.pangrova.indexing.codec.data.IndexSerializer,org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker" returns="void" />
-        <Field name="storageManager" type="org.pangrova.indexing.storage.IndexStorageManager" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <!-- The evaluator is deliberately bound to its owner-managed live cache, so
-         invalidation and admission are shared with the coordinator's write path. -->
-    <Match>
-        <Class name="org.pangrova.indexing.evaluation.IndexEvaluationService" />
-        <Method name="&lt;init&gt;" params="org.pangrova.indexing.strategy.IndexEngineRegistry,org.pangrova.indexing.storage.IndexCache,org.pangrova.indexing.storage.IndexStorageManager,org.pangrova.indexing.codec.data.IndexSerializer,org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker" returns="void" />
-        <Field name="cache" type="org.pangrova.indexing.storage.IndexCache" />
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>
     <!-- SplitBlockBloomFilter is final, has a private constructor, and exposes only

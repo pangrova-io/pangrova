@@ -24,6 +24,7 @@ import org.pangrova.parser.api.ast.statement.DropTableStatement;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -589,7 +590,15 @@ public final class DdlExecutor {
         String schema = parts.size() >= 2 ? parts.get(1) : parts.get(0);
         ConnectorSession session = SessionContextConverter.toConnectorSession(context, catalog, schema);
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(catalogRegistry, catalog, session);
-        metadata.createSchema(session, schema);
+        try {
+            metadata.createSchema(session, schema, Map.of());
+        } catch (SchemaAlreadyExistsException alreadyExists) {
+            if (!stmt.ifNotExists()) {
+                throw alreadyExists;
+            }
+            LOG.info("event=schema_already_exists catalog={} schema={}", catalog, schema);
+            return List.of();
+        }
         invalidateSchemaCache();
         LOG.info("event=schema_created catalog={} schema={}", catalog, schema);
         return List.of();

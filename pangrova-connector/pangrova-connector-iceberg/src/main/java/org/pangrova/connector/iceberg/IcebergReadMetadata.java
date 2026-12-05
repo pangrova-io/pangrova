@@ -133,6 +133,25 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         return catalogTables.listTables(schemaName);
     }
 
+    /**
+     * This read-scoped view owns no schema lifecycle, so creation stays explicitly unsupported
+     * rather than reporting a mutation that no write-capable owner performed.
+     */
+    @Override
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        throw new UnsupportedOperationException(
+                "Iceberg read metadata view cannot create schema: " + schemaName);
+    }
+
+    /**
+     * Reads the namespace properties this catalog actually published, proving absence from the
+     * catalog itself instead of assuming that the requested spelling exists.
+     */
+    @Override
+    public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        return IcebergDdlOperations.schemaProperties(catalog, schemaName);
+    }
+
     @Override
     public boolean supportsExactTableNameLookup() {
         return exactTableNameLookup;
@@ -319,7 +338,8 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         if (table.table().indexOf('$') >= 0) return ConnectorMetadata.super.describeNamedTable(session, table);
         var head = acceptedReads.lookup(session, table, OptionalLong.empty());
         if (head.isPresent()) return Optional.of(acceptedReads.withTable(head.get(), sdk ->
-                IcebergCatalogTables.declaration(table, sdk.schema(), sdk.properties())));
+                IcebergCatalogTables.declaration(table, sdk.schema(), sdk.properties(),
+                        Optional.of(IcebergReadBinder.liveIdentity(sdk.operations().current())))));
         return catalogTables.describeNamedTable(table);
     }
 

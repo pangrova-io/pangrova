@@ -49,6 +49,10 @@ import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetad
  */
 public final class CoordinatorBootstrap {
 
+    private final org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
+            nativeReadReceiptPorts =
+            new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts();
+
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorBootstrap.class);
     private static final java.time.Duration EXECUTION_OWNER_LEASE_TTL = java.time.Duration.ofSeconds(30);
 
@@ -167,6 +171,7 @@ public final class CoordinatorBootstrap {
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 observability.metricsProvider());
         query = buildQueryBootstrap();
+        query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         query.start(processStore == null ? null : processStore.identity());
         http = buildHttpBootstrap();
         int boundPort = http.bind();
@@ -368,6 +373,7 @@ public final class CoordinatorBootstrap {
                     modelAuthority, cl, tableStores.control());
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource, modelAuthority);
+            nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory());
@@ -428,10 +434,12 @@ public final class CoordinatorBootstrap {
         if (metadataBootstrap != null) {
             moduleBootstrap.catalogMaintenance().setVersionObserver(metadataBootstrap.versionObserver());
         }
-        // Wire invalidation poller for leader-gated TTL cleanup (Task 1.9)
+        // Wire invalidation poller for leader-gated TTL cleanup (Task 1.9) and for
+        // converging this coordinator's catalog registry on peer catalog mutations.
         if (metadataDataSource != null && metadataBootstrap != null) {
             var invalidationPoller = CoordinatorInvalidationProgress.createPoller(metadataDataSource,
-                    metadataBootstrap.metadataCache(), coordinatorRegistry, config.role(), config.coordinatorId());
+                    metadataBootstrap.metadataCache(), coordinatorRegistry, config.role(), config.coordinatorId(),
+                    metadataBootstrap.catalogRegistry()::reconcileCatalog);
             moduleBootstrap.catalogMaintenance().setInvalidationPoller(invalidationPoller);
             invalidationPoller.validateSchema();
             if (!config.role().isQuery()) {

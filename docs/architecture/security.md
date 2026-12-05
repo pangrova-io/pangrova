@@ -1030,6 +1030,12 @@ See [14 §7](./observability.md) for structured logging format.
 > **Audit implementation:** Security events use `AuditEventEmitter`. A separate
 > resource-audit logger and the unified `audit_events` storage model described in
 > the observability target design are not currently implemented.
+>
+> `AuditEventEmitter` writes asynchronously on a single bounded worker with a
+> queue capacity of 1000 events. `emit` never blocks the caller and never throws:
+> a writer failure is isolated, and an event that cannot be enqueued because the
+> queue is full is dropped and counted by `eventsDroppedTotal()`, which logs an
+> alert every 100 dropped events. A dropped event is lost, not retried.
 
 
 > **Configuration status:** Only the keys listed in

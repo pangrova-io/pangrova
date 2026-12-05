@@ -1,14 +1,11 @@
 package org.pangrova.coordinator.query;
 
 import org.pangrova.governance.api.enums.LineageEventType;
-import org.pangrova.governance.api.enums.ColumnDerivationKind;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 
-import java.util.List;
 import java.util.Optional;
 
 import org.pangrova.query.audit.QueryAuditEmitter;
-import org.pangrova.coordinator.query.audit.QueryLineageInfo;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
@@ -99,35 +96,12 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         if (auditEmitter != null) auditEmitter.emitTableAccessed(queryId, catalog, schema, table, session);
     }
 
-    QueryLineageMetadata captureTerminalLineage(String queryId) {
-        if (!lineageEnabled && events.isEmpty()) {
-            LOG.debug("event=lineage_skip reason=governance_disabled queryId={}", queryId);
-            return QueryLineageMetadata.empty();
-        }
-        QueryLineageInfo info = queryDispatcher.removeLineageInfo(queryId);
-        if (info == null) return QueryLineageMetadata.empty();
-        var inputs = info.sourceTables().stream().map(name -> new QueryLineageMetadata.Dataset(
-                "pangrova", name, List.of())).toList();
-        var columns = info.columnDerivations().stream().map(derivation -> {
-            var kind = switch (derivation.expression()) {
-                case DIRECT -> ColumnDerivationKind.DIRECT;
-                case TRANSFORM -> ColumnDerivationKind.TRANSFORM;
-                case AGGREGATE -> ColumnDerivationKind.AGGREGATE;
-            };
-            return new QueryLineageMetadata.Column(
-                    derivation.outputColumn(), derivation.sourceColumns().stream().map(source ->
-                            new QueryLineageMetadata.SourceColumn(
-                                    "pangrova", source.table(), source.column())).toList(), kind);
-        })
-                .toList();
-        var outputs = info.targetTables().stream().map(name -> new QueryLineageMetadata.Dataset(
-                "pangrova", name, columns)).toList();
-        return new QueryLineageMetadata(inputs, outputs);
-    }
-
     @Override
     public QueryLineageFact terminalFact(String queryId, QueryStateMachine state, QueryState target) {
-        if (!lineageEnabled) return null;
+        if (!lineageEnabled) {
+            LOG.debug("event=lineage_skip reason=governance_disabled queryId={}", queryId);
+            return null;
+        }
         LineageEventType phase = switch (target) {
             case FINISHED -> LineageEventType.COMPLETE;
             case FAILED -> LineageEventType.FAIL;
@@ -138,8 +112,13 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
             String failureMessage = phase == LineageEventType.FAIL
                     ? state.getError().map(QueryFailure::message).orElse("unknown") : null;
             return new QueryLineageFact(lineageEmitter.namespace(), queryId, phase,
-                    System.currentTimeMillis(), null, failureMessage, state.lineageMetadata());
+                    System.currentTimeMillis(), null, failureMessage, terminalLineage(queryId, state));
         });
+    }
+
+    /** The captured logical lineage joined with the source revisions the dispatched splits pinned. */
+    private QueryLineageMetadata terminalLineage(String queryId, QueryStateMachine state) {
+        return queryDispatcher.lineageWithObservedSnapshots(queryId, state.lineageMetadata());
     }
 
     /** Unadmitted failures also require a committed fact before logical cleanup can be released. */
@@ -157,12 +136,13 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
     private void emitTerminal(String queryId, QueryStateMachine state, QueryState finalState,
             Optional<String> error) {
         QueryLineageFact fact = terminalFact(queryId, state, state.getState());
+        QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
         if (fact != null && state.hasJournalOwnership() && !journalCommitsLineage) lineageEmitter.record(fact);
         queryDispatcher.removeLineageInfo(queryId);
         events.fireQueryCompleted(new QueryCompletedEvent(queryId, null, state.getAuditPrincipal(), finalState,
                 state.getCreatedAt().toEpochMilli(), fact == null ? System.currentTimeMillis() : fact.timestampMs(),
-                QueryStatistics.wallTimeOnly(state.getDurationMs()), error, state.lineageMetadata()));
+                QueryStatistics.wallTimeOnly(state.getDurationMs()), error, lineage));
     }
 
     public static QueryAuditEmitter createAuditEmitter(AuditEventEmitter emitter,

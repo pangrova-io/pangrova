@@ -59,7 +59,7 @@ public final class WorkerTaskBootstrap {
         var workerBackend = refs.workerExecutedTaskBackend();
         if (workerBackend != null) {
             var composite = new org.pangrova.worker.execution.CompositeTaskExecutor(
-                    executor, workerBackend);
+                    executor, java.util.List.of(workerBackend));
             ownership.retain(composite);
             refs.setWorkerExecutedTaskBackend(null);
             executor = composite;
@@ -82,7 +82,8 @@ public final class WorkerTaskBootstrap {
                         memoryDeps,
                         transportDeps,
                         retainedOrchestrationExecutor(config, ownership));
-        TaskManager tm = new TaskManager(deps, config.workerId(), 0.0, refs.admissionIncarnation());
+        TaskManager tm = new TaskManager(deps, config.workerId(), 0.0, refs.admissionIncarnation(),
+                new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
         ownership.publish(tm);
         refs.setTaskManager(tm);
         configureTaskManager(config, refs, tm, ownership);

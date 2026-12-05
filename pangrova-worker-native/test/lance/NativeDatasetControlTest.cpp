@@ -566,5 +566,13 @@ TEST_F(NativeDatasetControlTest, RejectsOversizedMetadataAndTooManyFragmentsBefo
   EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
 }
 
+TEST_F(NativeDatasetControlTest, PlanPartitionReadRejectsAnUnboundedRequestBeforeFfi) {
+  proto::DatasetPlanPartitionReadRequest request;
+  const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request);
+  EXPECT_FALSE(response.success());
+  EXPECT_EQ(response.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
+  EXPECT_FALSE(response.has_payload());
+}
+
 }  // namespace
 }  // namespace pangrova::jni::test

@@ -47,10 +47,14 @@ class PangrovaErrorCodeTest {
         assertThat(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED.getCode())
                 .isEqualTo("FILE-0006");
         assertThat(PangrovaErrorCode.FILE_LIMIT_EXCEEDED.getCode()).isEqualTo("FILE-0007");
+        assertThat(PangrovaErrorCode.CONNECTOR_SCHEMA_ALREADY_EXISTS.getCode())
+                .isEqualTo("CONNECTOR-0013");
+        assertThat(PangrovaErrorCode.CONNECTOR_SCHEMA_NOT_EMPTY.getCode())
+                .isEqualTo("CONNECTOR-0014");
     }
 
     @Test
     void enumHasExpectedSize() {
-        assertThat(PangrovaErrorCode.values()).hasSize(195);
+        assertThat(PangrovaErrorCode.values()).hasSize(196);
     }
 }

@@ -32,6 +32,9 @@ profile; they do not prescribe a production transport.
 | `GET` | `/v1/server/info` | Discover current and minimum supported API versions |
 | `POST` | `/v1/query/submit` | Submit a SQL query |
 | `GET` | `/v1/query/{queryId}/state` | Get query execution state |
+| `GET` | `/v1/query-status` | List queries as a bounded page |
+| `GET` | `/v1/query-status/{queryId}` | Detailed status for one query |
+| `GET` | `/v1/query-status/{queryId}/stages` | Stage-level breakdown for one query |
 | `GET` | `/v1/query/{queryId}/receipt-recovery` | Recover the terminal outcome for a signed, keyed receipt |
 | `POST` | `/v1/query/{queryId}/cancel` | Cancel a running query |
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
@@ -335,6 +338,61 @@ live state responses rather than serialized as null. `result_disposition`,
 `version`, and `drained` are mandatory for live state responses. Field availability
 otherwise depends on the current query state and retained execution evidence.
 
+### Query Listing
+
+`GET /v1/query-status` returns a bounded page of the Coordinator's local query
+membership. The page is ordered newest first, with the query id as tie-break, so
+repeated calls with the same parameters return the same projection and consecutive
+pages never repeat or omit a query.
+
+```bash
+curl "http://localhost:8080/v1/query-status?pageSize=2&pageToken=0&state=RUNNING"
+```
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `pageToken` | `0` | Zero-based offset into the ordered projection. Must be within `0..10000`; any other value is rejected with HTTP 400. |
+| `pageSize` | `50` | Requested page size, clamped to `1..200`. |
+| `state` | absent | Optional case-insensitive state filter, for example `RUNNING`. |
+
+```json
+{
+  "queries": [
+    {
+      "queryId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "state": "RUNNING",
+      "createdAt": "2026-12-05T04:25:57.019Z",
+      "elapsedMs": 1234,
+      "tenantId": "tenant-a",
+      "terminal": false
+    }
+  ],
+  "totalCount": 7,
+  "nextPageToken": "2"
+}
+```
+
+`totalCount` counts every query that matches the filter, independent of the page.
+`nextPageToken` is present only while more matches remain after the returned page.
+
+`GET /v1/query-status/{queryId}` returns the same identity with error code, error
+message, and stage count, and `GET /v1/query-status/{queryId}/stages` returns the
+stage breakdown sorted by stage id. Both return HTTP 404 for a query the Coordinator
+does not hold locally.
+
+The Web UI listing `GET /api/queries` uses the same bounded projection, restricted to
+the queries owned by the authenticated principal. It returns a bare JSON array and
+reports paging through response headers:
+
+| Header | Meaning |
+|--------|---------|
+| `X-Total-Count` | Number of queries owned by the calling principal. |
+| `X-Next-Page-Token` | Offset of the next page; absent on the last page. |
+
+Both listings reject a `pageToken` outside `0..10000` with HTTP 400. The Coordinator
+retains only `pageToken + pageSize` candidates while projecting a page, so a listing
+request never materializes the whole registry.
+
 ### Cancel a Query
 
 ```bash
@@ -372,6 +430,17 @@ All error responses use a consistent format:
 | 422 | `API_VERSION_UNSUPPORTED` | Invalid or unsupported API version on a version-checked endpoint |
 | 500 | `INTERNAL_ERROR` | Server-side failure |
 
+The Java HTTP SDK maps each body to a typed exception. A flat `ErrorDetail` body
+raises `PangrovaClientException` for 4xx and `PangrovaServerException` for 5xx,
+carrying `error_code` as `errorCode()`. An Iceberg REST catalog error body
+(`{"error":{"message","type","code"}}`) raises `PangrovaClientException` whose
+`errorCode()` is the published `type`, such as `NoSuchTableException` or
+`NotAuthorizedException`, so a caller classifies on the catalog contract instead
+of the status alone. A catalog body missing `type` or `message` is malformed and
+raises `PangrovaProtocolException` with `HTTP_<status>`. An expired per-request
+deadline is always reported as the operation's `*_REQUEST_TIMEOUT` code, never
+as the generic `*_REQUEST_FAILED`.
+
 ### Authentication Headers
 
 | Header | Description |
@@ -379,7 +448,7 @@ All error responses use a consistent format:
 | `Authorization: Bearer <jwt-token>` | JWT authentication |
 | `Authorization: Basic <base64(user:password)>` | Base64-encoded UTF-8 credentials for password authentication; use TLS |
 | `X-Pangrova-Api-Version` | Clients send their API version. The response advertises the server’s current version. |
-| `X-Pangrova-Request-Id` | Client-generated request ID for tracing and idempotent retries |
+| `X-Pangrova-Request-Id` | Client-generated request ID. The Coordinator does not read it today; only `Idempotency-Key` deduplicates retries. |
 | `Idempotency-Key` | Deduplicates retried `POST /v1/query/submit` requests |
 
 ### Health Check

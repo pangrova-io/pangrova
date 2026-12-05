@@ -13,6 +13,8 @@
  */
 package org.pangrova.transport.client;
 
+// behaviour: result.detach-reopen
+
 import org.apache.arrow.flight.FlightProducer;
 import org.apache.arrow.flight.FlightServer;
 import org.apache.arrow.flight.Location;
@@ -47,6 +49,22 @@ class FlightResultCursorTest {
     private static final int ROWS = 256;
     private static final int CELL_BYTES = 512;
     private static final long WINDOW_BYTES = 8L * 1024 * 1024;
+
+    @Test
+    void detachReturnsAResumeAuthorityAndReopenContinuesTheStream() throws Exception {
+        try (var allocator = new RootAllocator(32L * 1024 * 1024);
+             var producer = new BatchProducer(allocator, false)) {
+            try (var server = server(allocator, producer);
+                 var fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), WINDOW_BYTES)) {
+                var detached = fetcher.openDetachable(endpoint(server), deadline()).detach();
+                assertThat(detached.token()).isEqualTo("detached-token");
+                assertThat(producer.detachRequested.await(5, TimeUnit.SECONDS)).isTrue();
+                try (var resumed = fetcher.reopen(detached)) {
+                    assertThat(resumed.next()).isTrue();
+                }
+            }
+        }
+    }
 
     @Test
     void readsOrderedResultLargerThanAllocatorWindowAndDetachesValues() throws Exception {
@@ -156,10 +174,24 @@ class FlightResultCursorTest {
         private final boolean leaveOpen;
         private final CountDownLatch cancelled = new CountDownLatch(1);
         private final CountDownLatch exited = new CountDownLatch(1);
+        private final CountDownLatch detachRequested = new CountDownLatch(1);
 
         BatchProducer(RootAllocator allocator, boolean leaveOpen) {
             this.allocator = allocator;
             this.leaveOpen = leaveOpen;
+        }
+
+        @Override
+        public void doAction(CallContext context, org.apache.arrow.flight.Action action,
+                org.apache.arrow.flight.FlightProducer.StreamListener<org.apache.arrow.flight.Result> listener) {
+            if (!"pangrova.result.detach".equals(action.getType())) {
+                listener.onError(new IllegalStateException("Unsupported action " + action.getType()));
+                return;
+            }
+            detachRequested.countDown();
+            listener.onNext(new org.apache.arrow.flight.Result(
+                    "detached-token".getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            listener.onCompleted();
         }
 
         @Override

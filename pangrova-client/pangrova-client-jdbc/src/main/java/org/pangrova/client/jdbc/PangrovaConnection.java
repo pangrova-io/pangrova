@@ -34,7 +34,8 @@ import java.util.concurrent.Executor;
 
 /**
  * JDBC Connection wrapping an {@link PangrovaRestClient}.
- * Pangrova is read-mostly; autoCommit is a no-op.
+ * Pangrova has no explicit transactions: every statement is its own submission,
+ * so auto-commit is always on and the transaction methods reject rather than no-op.
  */
 public final class PangrovaConnection implements Connection {
 
@@ -224,7 +225,8 @@ public final class PangrovaConnection implements Connection {
     @Override
     public void commit() throws SQLException {
         checkOpen();
-        LOG.debug("commit() called — Pangrova uses auto-commit semantics, no-op");
+        throw new SQLFeatureNotSupportedException(
+                "Pangrova does not support explicit transactions; commit() is unavailable in auto-commit mode");
     }
 
     @Override

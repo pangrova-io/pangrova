@@ -70,6 +70,40 @@ import org.junit.jupiter.api.Test;
 class QueryManagerMetricsRecordingTest {
     private static final String REJECTIONS = "pangrova.coordinator.queries.admission.rejections";
     private static final String DISPATCH_QUEUE = "pangrova.coordinator.queries.dispatch.queue_ms";
+    private static final String RUNNING = "pangrova.coordinator.queries.running";
+    private static final String DURATION = "pangrova.coordinator.query.duration";
+
+    @Test
+    @DisplayName("an accepted submission pairs its running increment with exactly one terminal")
+    void submittedQueryPairsRunningWithItsSingleTerminal() {
+        var provider = new RecordingMetricsProvider();
+        var manager = newQueryManager(provider);
+
+        var submitted = submit(manager, "paired", "a");
+        manager.cancelQuery(submitted.queryId());
+        manager.retryPendingTerminalCompletions();
+
+        assertThat(manager.getQueryState(submitted.queryId())).hasValueSatisfying(state ->
+                assertThat(state).isIn(QueryState.FINISHED, QueryState.FAILED, QueryState.CANCELLED));
+        assertThat(provider.upDownIncrements(RUNNING)).isOne();
+        assertThat(provider.upDownDecrements(RUNNING)).isOne();
+        assertThat(provider.upDown(RUNNING)).isZero();
+        assertThat(provider.histogramCount(DURATION)).isOne();
+    }
+
+    @Test
+    @DisplayName("a registered state machine that never went through submission never moves running")
+    void registeredStateMachineWithoutSubmissionNeverMovesRunning() {
+        var provider = new RecordingMetricsProvider();
+        var manager = newQueryManager(provider);
+
+        String queryId = registerRunningQuery(manager);
+        manager.onAllTasksFinished(queryId);
+
+        assertThat(provider.upDownIncrements(RUNNING)).isZero();
+        assertThat(provider.upDownDecrements(RUNNING)).isZero();
+        assertThat(provider.histogramCount(DURATION)).isZero();
+    }
 
     @Test
     @DisplayName("completing a query records completed counter")
@@ -266,6 +300,8 @@ class QueryManagerMetricsRecordingTest {
         private boolean failLifecycleRecording;
         private final ConcurrentHashMap<String, AtomicLong> counters = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, AtomicLong> upDownCounters = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, AtomicLong> upDownIncrements = new ConcurrentHashMap<>();
+        private final ConcurrentHashMap<String, AtomicLong> upDownDecrements = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<String, AtomicLong> histogramCounts = new ConcurrentHashMap<>();
         private final ConcurrentHashMap<MetricAttributes, AtomicLong> rejectionCounts = new ConcurrentHashMap<>();
         private final ConcurrentLinkedQueue<Double> dispatchWaits = new ConcurrentLinkedQueue<>();
@@ -282,6 +318,16 @@ class QueryManagerMetricsRecordingTest {
 
         long upDown(String name) {
             AtomicLong v = upDownCounters.get(name);
+            return v == null ? 0L : v.get();
+        }
+
+        long upDownIncrements(String name) {
+            AtomicLong v = upDownIncrements.get(name);
+            return v == null ? 0L : v.get();
+        }
+
+        long upDownDecrements(String name) {
+            AtomicLong v = upDownDecrements.get(name);
             return v == null ? 0L : v.get();
         }
 
@@ -316,20 +362,49 @@ class QueryManagerMetricsRecordingTest {
 
         @Override
         public LongUpDownCounter createUpDownCounter(String name, String description, String unit) {
-            AtomicLong v = upDownCounters.computeIfAbsent(name, k -> new AtomicLong());
-            return v::addAndGet;
+            AtomicLong total = upDownCounters.computeIfAbsent(name, k -> new AtomicLong());
+            AtomicLong increments = upDownIncrements.computeIfAbsent(name, k -> new AtomicLong());
+            AtomicLong decrements = upDownDecrements.computeIfAbsent(name, k -> new AtomicLong());
+            return new LongUpDownCounter() {
+                @Override
+                public void add(long value) {
+                    record(value);
+                }
+
+                @Override
+                public void add(long value, MetricAttributes attributes) {
+                    record(value);
+                }
+
+                private void record(long value) {
+                    total.addAndGet(value);
+                    (value > 0 ? increments : decrements).incrementAndGet();
+                }
+            };
         }
 
         @Override
         public DoubleHistogram createHistogram(String name, String description,
                                                String unit, List<Double> boundaries) {
-            AtomicLong c = histogramCounts.computeIfAbsent(name, k -> new AtomicLong());
-            return value -> {
-                if (failLifecycleRecording && name.endsWith(".local_release_ms")) {
-                    throw new IllegalStateException("Metrics unavailable");
+            AtomicLong count = histogramCounts.computeIfAbsent(name, k -> new AtomicLong());
+            return new DoubleHistogram() {
+                @Override
+                public void record(double value) {
+                    accept(value);
                 }
-                if (name.equals(DISPATCH_QUEUE)) dispatchWaits.add(value);
-                c.incrementAndGet();
+
+                @Override
+                public void record(double value, MetricAttributes attributes) {
+                    accept(value);
+                }
+
+                private void accept(double value) {
+                    if (failLifecycleRecording && name.endsWith(".local_release_ms")) {
+                        throw new IllegalStateException("Metrics unavailable");
+                    }
+                    if (name.equals(DISPATCH_QUEUE)) dispatchWaits.add(value);
+                    count.incrementAndGet();
+                }
             };
         }
 

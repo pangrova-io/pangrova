@@ -1,5 +1,7 @@
 package org.pangrova.filesystem.s3.object;
 
+// behaviour: storage.canonical-object-key
+
 import org.pangrova.testing.testkit.file.S3UploadWire;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -198,11 +200,13 @@ class S3ExactConditionalCreateTest {
                     new ByteArrayInputStream(OLD), -1, null)).isInstanceOf(PangrovaException.class);
             assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "missing-input",
                     null, 1, null)).isInstanceOf(NullPointerException.class);
+            assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "nested/key name",
+                    new ByteArrayInputStream(OLD), OLD.length, null)).isInstanceOf(IllegalArgumentException.class);
             assertThat(fixture.calls).isEmpty();
 
-            var receipt = fixture.accessor.putReservedRevision(fixture.location, "nested/key name",
+            var receipt = fixture.accessor.putReservedRevision(fixture.location, "nested/key-name",
                     new ByteArrayInputStream(OLD), OLD.length, null);
-            assertThat(receipt).isEqualTo(fixture.location.exactRevision("nested/key name", VERSION, OLD.length));
+            assertThat(receipt).isEqualTo(fixture.location.exactRevision("nested/key-name", VERSION, OLD.length));
             assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
         }
     }

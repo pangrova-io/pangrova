@@ -2,9 +2,6 @@ package org.pangrova.indexing.pruning;
 
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.connector.iceberg.enums.IcebergSystemTableKind;
-import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
-import java.util.ServiceLoader;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
@@ -16,12 +13,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.handle.IcebergSystemTableSplit;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;
-import org.pangrova.indexing.strategy.IndexEngineRegistry;
-import org.pangrova.indexing.evaluation.IndexEvaluationService;
 import org.pangrova.indexing.storage.LocalFileSystemAccessor;
-import org.pangrova.indexing.codec.data.IndexSerializer;
-import org.pangrova.indexing.storage.IndexCache;
-import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
@@ -45,7 +37,6 @@ import org.pangrova.persistence.indexing.api.metadata.IndexPublicationRequest;
 import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRepository;
 import org.pangrova.protocol.index.IndexEvalHintProtoCodec;
 import org.pangrova.protocol.v2.DataSplit;
-import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.connector.api.index.predicate.EqualTo;
@@ -289,61 +280,6 @@ class IndexEvaluationAuthorityIntegrationTest {
         }
     }
 
-    @Test
-    void serviceResolverUsesRealPersistedAuthorityAndDoesNotConvertDenialToUnknown() {
-        IndexDescriptor descriptor = storedDescriptor();
-        var service = service();
-        var fs = new LocalFileSystemAccessor();
-        String indexFile = directory.resolve("not_built.index").toString();
-        assertThatThrownBy(() -> service.aggregateResults(List.of(descriptor), dataFile.toString(),
-                new EqualTo("id", 1L), fs, indexId -> {
-                    checkSelect();
-                    return indexFile;
-                })).isInstanceOf(AuthorizationDeniedException.class);
-        grantSelect();
-        assertThat(service.aggregateResults(List.of(descriptor), dataFile.toString(),
-                new EqualTo("id", 1L), fs, indexId -> {
-                    checkSelect();
-                    return indexFile;
-                })).isEqualTo(IndexEvalResult.UNKNOWN);
-        assertThat(grants.revokeGrants("reader", Privilege.SELECT, "lake", "public", "items"))
-                .isEqualTo(1);
-        assertThatThrownBy(() -> service.aggregateResults(List.of(descriptor), dataFile.toString(),
-                new EqualTo("id", 1L), fs, indexId -> {
-                    checkSelect();
-                    return indexFile;
-                })).isInstanceOf(AuthorizationDeniedException.class);
-    }
-
-    @Test
-    void actualMissingAndCorruptOptionalIndexFilesRemainUnknown() throws Exception {
-        IndexDescriptor descriptor = storedDescriptor();
-        var service = service();
-        var fs = new LocalFileSystemAccessor();
-        assertThat(service.evaluateFile(descriptor, dataFile.toString(),
-                directory.resolve("absent.index").toString(), new EqualTo("id", 1L), fs))
-                .isEqualTo(IndexEvalResult.UNKNOWN);
-        Path corrupt = directory.resolve("corrupt.index");
-        Files.writeString(corrupt, "invalid index envelope");
-        assertThat(service.aggregateResults(List.of(descriptor), dataFile.toString(),
-                new EqualTo("id", 1L), fs, indexId -> corrupt.toString()))
-                .isEqualTo(IndexEvalResult.UNKNOWN);
-    }
-
-    @Test
-    void serviceDoesNotClearAnInterruptedOwnersFlagOrReturnUnknown() {
-        IndexDescriptor descriptor = storedDescriptor();
-        Thread.currentThread().interrupt();
-        try {
-            assertThatThrownBy(() -> service().evaluateFile(descriptor, dataFile.toString(),
-                    directory.resolve("absent.index").toString(), new EqualTo("id", 1L),
-                    new LocalFileSystemAccessor())).isInstanceOf(CancellationException.class);
-            assertThat(Thread.currentThread().isInterrupted()).isTrue();
-        } finally {
-            Thread.interrupted();
-        }
-    }
-
     private IndexSplitFilter filter(long timeoutMillis) {
         return new IndexSplitFilter(metadata, new IndexEvalConfig(null, timeoutMillis, 0));
     }
@@ -394,10 +330,6 @@ class IndexEvaluationAuthorityIntegrationTest {
         return stored;
     }
 
-    private static IndexEvaluationService service() {
-        return new IndexEvaluationService(new IndexEngineRegistry(), new IndexCache(1_048_576),
-                new IndexStorageManager(), new IndexSerializer(TypeSerializerRegistry.fromStrategies(ServiceLoader.load(IndexStrategyProvider.class))));
-    }
     private static ConnectorSplit physicalSplit(String path, long snapshot) {
         return org.pangrova.connector.iceberg.handle.IcebergSplit.builder(path, 0, 16, "parquet")
                 .tableName("lake.public.items").snapshotId(snapshot).dataFileSizeBytes(16).build();

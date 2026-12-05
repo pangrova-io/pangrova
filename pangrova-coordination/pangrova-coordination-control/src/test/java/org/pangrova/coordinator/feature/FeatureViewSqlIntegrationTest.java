@@ -173,7 +173,7 @@ class FeatureViewSqlIntegrationTest {
         metadata = TestMetadataBootstrap.initialize(memoryTableStores(), store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), connectorFactory);
         var sourceSession = SessionContextConverter.toConnectorSession(session(), "lake", "raw");
         var connectorMetadata = metadata.catalogRegistry().getCatalog("lake").getMetadata(sourceSession);
-        connectorMetadata.createSchema(sourceSession, "raw");
+        connectorMetadata.createSchema(sourceSession, "raw", Map.of());
         connectorMetadata.createTable(sourceSession, new ConnectorTableMetadata(
                 new SchemaTableName("raw", "customers"), List.of("customer_id", "event_ts", "secret"),
                 List.of(new ConnectorTableMetadata.Column("customer_id", PangrovaType.BIGINT),

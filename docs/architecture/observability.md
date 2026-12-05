@@ -152,17 +152,15 @@ public class OpenTelemetryConfig {
 | `pangrova.coordinator.queries.submitted` | Counter | Total queries submitted |
 | `pangrova.coordinator.queries.completed` | Counter | Total queries completed successfully |
 | `pangrova.coordinator.queries.failed` | Counter | Total queries failed |
-| `pangrova.coordinator.queries.running` | UpDownCounter | Currently running queries |
+| `pangrova.coordinator.queries.running` | UpDownCounter | Accepted queries without published logical terminal effects, by `tenant_id` |
+| `pangrova.coordinator.query.duration` | Histogram | Accepted submission to logical terminal publication, by `tenant_id` |
 | `pangrova.coordinator.queries.admission.rejections` | Counter | Rejections by admission or by the dispatch executor, grouped by `reason` |
 | `pangrova.coordinator.queries.dispatch.queue_ms` | Histogram | Time from dispatch enqueue attempt until its executor callback starts |
 | `pangrova.coordinator.stage.dispatch.latency_ms` | Histogram | Actual dispatch phase duration, by phase and success or failure |
 | `pangrova.coordinator.stage.preparation.queue_ms` | Histogram | Downstream preparation submission to start, by final outcome |
 | `pangrova.coordinator.stage.preparation.run_ms` | Histogram | Downstream preparation start to finish, by final outcome |
 | `pangrova.coordinator.stage.preparation.outcomes` | Counter | Completed, skipped, failed or rejected preparations |
-| `pangrova.coordinator.query.latency` | Histogram | Query execution latency |
-| `pangrova.coordinator.tasks.scheduled` | Counter | Total tasks scheduled |
-| `pangrova.coordinator.scheduling.latency` | Histogram | Task scheduling latency |
-| `pangrova.coordinator.workers.active` | UpDownCounter | Active Worker count |
+| `pangrova.coordinator.workers.active` | Gauge | Active Worker count |
 | `pangrova.coordinator.queries.timed_out` | Counter | Queries for which timeout won the terminal transition |
 | `pangrova.coordinator.queries.terminal_cleanup.local_release_ms` | Histogram | Terminal cleanup entry to local ownership release, including retry and wait time |
 | `pangrova.coordinator.queries.terminal_cleanup.durable_retirements` | Counter | Acknowledged durable query retirements by `path` (`local` or `recovery`) |
@@ -182,21 +180,41 @@ pending recovery, stale grant, or later observation generates no sample. The
 counter adds no database calls. A lost commit acknowledgement or a process exit
 before recording can leave a committed retirement uncounted.
 
+`queries.running` and `query.duration` are paired per query: the accepted
+submission records the increment and the single logical terminal publication
+records both the decrement and the duration. A query whose terminal effects are
+already published cannot claim the increment, and an increment that fails to
+record releases its claim, so neither instrument can drift. Both carry only the
+`tenant_id` attribute, which is always present; a session without tenant scoping
+reports `default`. Neither instrument is evidence of remote drain or physical
+worker exit.
+
 ### 3.2 Worker Metrics
 
 | Metric Name | Type | Description |
 |--------|------|------|
-| `pangrova.worker.tasks.received` | Counter | Total tasks received |
-| `pangrova.worker.tasks.completed` | Counter | Total tasks completed |
-| `pangrova.worker.tasks.failed` | Counter | Total tasks failed |
-| `pangrova.worker.tasks.running` | UpDownCounter | Currently running tasks |
-| `pangrova.worker.task.latency` | Histogram | Task execution latency |
+| `pangrova.worker.tasks.received` | Counter | Task records admitted into the task registry |
+| `pangrova.worker.tasks.completed` | Counter | Terminal transitions that reached `FINISHED` |
+| `pangrova.worker.tasks.failed` | Counter | Terminal transitions that reached `FAILED` |
+| `pangrova.worker.tasks.running` | UpDownCounter | Task records holding a running observation claim |
+| `pangrova.worker.task.duration` | Histogram | Task start to terminal instant, in seconds |
 | `pangrova.worker.memory.used` | Gauge | Current memory usage |
 | `pangrova.worker.memory.reserved` | Gauge | Reserved memory |
 | `pangrova.worker.io.bytes.read` | Counter | Total bytes read |
 | `pangrova.worker.io.bytes.written` | Counter | Total bytes written |
 | `pangrova.worker.io.rows.read` | Counter | Total rows read |
 | `pangrova.worker.io.rows.written` | Counter | Total rows written |
+
+`tasks.received` moves once per successful registration; a record retained only for
+rollback cleanup contributes nothing. `tasks.running` moves once per task record because
+the record itself holds an exactly-once observation claim, so removal, an insert-conflict
+rollback, a rejected conflicting task record and a repeated release can never leave an
+unpaired increment or decrement. Terminal observations follow the single terminal
+transition: `task.duration` is recorded for every terminal state, including cancellation,
+while `tasks.completed` and `tasks.failed` count only their own outcome. None of these
+instruments carries dimensional attributes, because a task record exposes no tenant
+accessor. None of them is evidence of remote drain or physical worker exit; the I/O
+counters are registered but still have no production recorder.
 
 ## 4. Distributed Tracing
 
@@ -958,15 +976,18 @@ All Pangrova metrics use the `pangrova_` prefix (Prometheus) or `pangrova.` pref
 | Use Case | Instrument | Example |
 |----------|-----------|---------|
 | Monotonic count | Counter | `pangrova.coordinator.queries.submitted` |
-| Request latency | Histogram | `pangrova.coordinator.query.duration` |
-| Current value | Gauge | `pangrova.worker.memory.used_bytes` |
-| Non-monotonic count | UpDownCounter | `pangrova.worker.tasks.active` |
+| Request latency | Histogram | `pangrova.coordinator.stage.preparation.run_ms` |
+| Current value | Gauge | `pangrova.worker.memory.used` |
+| Non-monotonic count | UpDownCounter | `pangrova.coordinator.queries.running` |
 
 ### Component Metrics
 
-**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `queries.running`, `query.duration`, `planning.duration`, `scheduling.duration`
+**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `queries.running`, `query.duration`, `workers.active`
 
-**Worker**: `tasks.submitted`, `tasks.completed`, `tasks.failed`, `memory.used_bytes`, `memory.peak_bytes`, `io.read_bytes`, `io.read_rows`, `shuffle.write_bytes`
+**Worker**: `memory.used`, `memory.reserved`, `tasks.received`, `tasks.completed`, `tasks.failed`, `tasks.running`, `task.duration`
+
+`WorkerMetrics` also registers the `io.bytes.*` / `io.rows.*` counters, but no production
+path records them yet, so they are not emitted.
 
 **Native**: `velox.pipeline.duration`, `velox.operator.duration`, `velox.memory.current_bytes`, `velox.spill.bytes`
 

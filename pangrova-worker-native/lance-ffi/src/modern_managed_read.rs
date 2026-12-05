@@ -183,14 +183,52 @@ pub(crate) async fn open(storage: &StorageContext, reference: &AcceptedSourceSna
     let manifest = read_manifest(&sdk, &path, Some(reference.size_bytes)).await.map_err(|e| e.to_string())?;
     let schema: Schema = (&manifest.schema).into();
     crate::blob_contract::require_managed_dataset_schema(&schema)?;
-    if !manifest.base_paths.is_empty() || manifest.version != reference.version
-            || manifest.tag.as_ref() != Some(&reference.membership_id)
-            || !matches!(manifest.data_storage_format.lance_file_format(),
-                ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1)
-            || legacy_digest(&schema).map_err(|e| e.to_string())?.as_slice()
-                != reference.physical_schema_sha256.as_ref().unwrap().digest
-    {
-        return Err("Ordinary SDK manifest differs from its accepted historical membership".into());
+    if !manifest.base_paths.is_empty() {
+        return Err(format!(
+            "Ordinary SDK manifest differs from its accepted historical membership: {} base paths are present",
+            manifest.base_paths.len()
+        ));
+    }
+    if manifest.version != reference.version {
+        return Err(format!(
+            "Ordinary SDK manifest differs from its accepted historical membership: version {} is not the accepted {}",
+            manifest.version, reference.version
+        ));
+    }
+    if manifest.tag.as_ref() != Some(&reference.membership_id) {
+        return Err(format!(
+            "Ordinary SDK manifest differs from its accepted historical membership: tag {:?} is not the accepted membership {}",
+            manifest.tag, reference.membership_id
+        ));
+    }
+    let file_format = manifest.data_storage_format.lance_file_format();
+    if !matches!(
+        file_format,
+        ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1
+    ) {
+        let admitted = match file_format {
+            ConcreteFileVersion::V1 => "V1",
+            ConcreteFileVersion::V2_0 => "V2_0",
+            ConcreteFileVersion::V2_1 => "V2_1",
+            _ => "outside the admitted V1/V2_0/V2_1 grammar",
+        };
+        return Err(format!(
+            "Ordinary SDK manifest differs from its accepted historical membership: file format is {admitted}"
+        ));
+    }
+    let actual_schema = legacy_digest(&schema).map_err(|e| e.to_string())?;
+    let accepted_schema = reference
+        .physical_schema_sha256
+        .as_ref()
+        .ok_or("Accepted source membership has no physical schema digest")?
+        .digest
+        .as_slice();
+    if actual_schema.as_slice() != accepted_schema {
+        let to_hex = |bytes: &[u8]| bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        return Err(format!(
+            "Ordinary SDK manifest differs from its accepted historical membership: legacy schema fence {} is not the accepted {}",
+            to_hex(&actual_schema), to_hex(accepted_schema)
+        ));
     }
     let handler = Arc::new(CatalogReadResolver { base: base.clone(), location: ManifestLocation {
         version: reference.version, path, size: Some(reference.size_bytes),

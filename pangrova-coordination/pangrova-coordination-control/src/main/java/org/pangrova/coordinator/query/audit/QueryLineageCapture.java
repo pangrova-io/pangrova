@@ -14,6 +14,7 @@
 package org.pangrova.coordinator.query.audit;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.api.lineage.ColumnDerivation;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
@@ -21,13 +22,16 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Captures query lineage info (source/target tables) and column names from compiled plans.
+ * Captures query lineage info (source/target tables) and column names from compiled plans,
+ * and the exact source revisions the dispatched splits pinned.
  *
  * <p>Concurrency strategy: bounded ConcurrentHashMap (max 10000 entries) with
  * TTL-based eviction via ScheduledExecutorService. Entries not removed within
@@ -35,7 +39,7 @@ import java.util.concurrent.TimeUnit;
  * prevent unbounded memory growth.</p>
  */
 @ThreadSafe
-public final class QueryLineageCapture {
+public final class QueryLineageCapture implements SourceSnapshotObserver {
 
     private static final Logger LOG = LoggerFactory.getLogger(QueryLineageCapture.class);
 
@@ -47,9 +51,17 @@ public final class QueryLineageCapture {
             new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, TimestampedEntry<List<String>>> columnNamesMap =
             new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, TimestampedEntry<SourceObservations>> observationsMap =
+            new ConcurrentHashMap<>();
     private final long ttlMs;
 
     private record TimestampedEntry<T>(T value, long createdAtMs) {}
+
+    /** Per-query physical source identities and the revisions their dispatched splits pinned. */
+    private static final class SourceObservations {
+        private final Map<String, String> logicalToPhysical = new ConcurrentHashMap<>();
+        private final Map<String, SourceSnapshot> byPhysicalSource = new ConcurrentHashMap<>();
+    }
 
     public QueryLineageCapture() {
         this.ttlMs = DEFAULT_TTL_MS;
@@ -98,10 +110,13 @@ public final class QueryLineageCapture {
             String queryId, String sql, PlannedQuery plannedQuery) {
         List<String> sources = new ArrayList<>();
         List<String> targets = new ArrayList<>();
+        Map<String, String> logicalToPhysical = new HashMap<>();
         for (List<String> ref : plannedQuery.tableReferences()) {
             var physical = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(ref);
-            sources.add(plannedQuery.physicalToLogicalDynamicTables()
-                    .getOrDefault(physical, physical).toString());
+            var logical = plannedQuery.physicalToLogicalDynamicTables()
+                    .getOrDefault(physical, physical).toString();
+            logicalToPhysical.put(logical, physical.toString());
+            sources.add(logical);
         }
         plannedQuery.dmlWriteTarget().ifPresent(t ->
                 targets.add(String.join(".", t.qualifiedTableName())));
@@ -109,14 +124,60 @@ public final class QueryLineageCapture {
         var info = new QueryLineageInfo(sql, sources, targets, columnDerivations);
         if (checkCapacity("lineageInfo")) {
             lineageInfoMap.put(queryId, new TimestampedEntry<>(info, System.currentTimeMillis()));
+            observationsMap.compute(queryId, (key, entry) -> {
+                var observations = entry == null ? new SourceObservations() : entry.value();
+                observations.logicalToPhysical.putAll(logicalToPhysical);
+                return new TimestampedEntry<>(observations, System.currentTimeMillis());
+            });
         }
         return metadata(info);
+    }
+
+    /**
+     * Records the exact revision one dispatched split pinned for its source. One query reads one
+     * revision per source, so a second distinct revision for the same source is an execution
+     * contract violation rather than a lineage detail to reconcile.
+     */
+    @Override
+    public void observe(String queryId, String sourceId, String connectorId, String identity) {
+        if (queryId == null || sourceId == null || sourceId.isEmpty() || identity == null || identity.isEmpty()) {
+            return;
+        }
+        if (!checkCapacity("sourceSnapshots")) {
+            return;
+        }
+        var snapshot = new SourceSnapshot(connectorId, identity);
+        observationsMap.compute(queryId, (key, entry) -> {
+            var observations = entry == null ? new SourceObservations() : entry.value();
+            var existing = observations.byPhysicalSource.putIfAbsent(sourceId, snapshot);
+            if (existing != null && !existing.equals(snapshot)) {
+                throw new IllegalStateException("Query " + key + " dispatched two source revisions for "
+                        + sourceId + ": " + existing.identity() + " and " + snapshot.identity());
+            }
+            return new TimestampedEntry<>(observations, System.currentTimeMillis());
+        });
+    }
+
+    /** Attaches the observed source revisions to the matching input datasets of a captured lineage. */
+    public QueryLineageMetadata withObservedSnapshots(String queryId, QueryLineageMetadata metadata) {
+        var entry = observationsMap.get(queryId);
+        if (entry == null || entry.value().byPhysicalSource.isEmpty()) {
+            return metadata;
+        }
+        var observations = entry.value();
+        var inputs = metadata.inputs().stream().map(dataset -> {
+            var physical = observations.logicalToPhysical.getOrDefault(dataset.name(), dataset.name());
+            var snapshot = observations.byPhysicalSource.get(physical);
+            return snapshot == null ? dataset : new QueryLineageMetadata.Dataset(
+                    dataset.namespace(), dataset.name(), dataset.columns(), snapshot);
+        }).toList();
+        return new QueryLineageMetadata(inputs, metadata.outputs());
     }
 
     private static QueryLineageMetadata metadata(QueryLineageInfo info) {
         var inputs = info.sourceTables().stream().map(name ->
                 new QueryLineageMetadata.Dataset(
-                        "pangrova", name, List.of())).toList();
+                        "pangrova", name, List.of(), null)).toList();
         var columns = info.columnDerivations().stream().map(column ->
                 new QueryLineageMetadata.Column(column.outputColumn(),
                         column.sourceColumns().stream().map(source ->
@@ -125,7 +186,7 @@ public final class QueryLineageCapture {
                         column.expression())).toList();
         var outputs = info.targetTables().stream().map(name ->
                 new QueryLineageMetadata.Dataset(
-                        "pangrova", name, columns)).toList();
+                        "pangrova", name, columns, null)).toList();
         return new QueryLineageMetadata(inputs, outputs);
     }
 
@@ -133,8 +194,9 @@ public final class QueryLineageCapture {
         return plannedQuery.columnLineage();
     }
 
-    /** Returns and removes captured lineage info for a query. */
+    /** Returns and removes captured lineage info for a query, releasing its observed revisions. */
     public QueryLineageInfo removeLineageInfo(String queryId) {
+        observationsMap.remove(queryId);
         TimestampedEntry<QueryLineageInfo> entry = lineageInfoMap.remove(queryId);
         return entry != null ? entry.value() : null;
     }
@@ -162,7 +224,7 @@ public final class QueryLineageCapture {
     }
 
     private boolean checkCapacity(String mapName) {
-        int totalSize = lineageInfoMap.size() + columnNamesMap.size();
+        int totalSize = lineageInfoMap.size() + columnNamesMap.size() + observationsMap.size();
         if (totalSize >= MAX_ENTRIES) {
             LOG.warn("event=lineage_capture_full map={} size={} maxEntries={}",
                     mapName, totalSize, MAX_ENTRIES);
@@ -176,6 +238,7 @@ public final class QueryLineageCapture {
         int evicted = 0;
         evicted += evictMap(lineageInfoMap, now);
         evicted += evictMap(columnNamesMap, now);
+        evicted += evictMap(observationsMap, now);
         if (evicted > 0) {
             LOG.info("event=lineage_ttl_eviction evictedEntries={} remainingLineage={} remainingColumns={}",
                     evicted, lineageInfoMap.size(), columnNamesMap.size());

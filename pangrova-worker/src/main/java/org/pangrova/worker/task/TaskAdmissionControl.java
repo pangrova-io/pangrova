@@ -1,6 +1,6 @@
 package org.pangrova.worker.task;
 
-import org.pangrova.worker.enums.TaskState;
+import org.pangrova.worker.task.state.TaskStateTransitions;
 
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -37,7 +37,7 @@ final class TaskAdmissionControl {
         if (source != null && source.owns(request)) return source.seal(request);
         TaskInfo info = owner.tasks.get(sealed.workerTaskId());
         if (info == null) return Optional.empty();
-        if (isTerminal(info.getState())) {
+        if (TaskStateTransitions.isTerminal(info.getState())) {
             if (info.releasingResources()) return captureReceipt(info);
             owner.releaseTaskExecutor(info.taskId());
         } else {
@@ -60,10 +60,5 @@ final class TaskAdmissionControl {
         owner.taskAdmissions.retainDrainReceipt(info.taskId(), compact,
                 info.request().taskRequest().getDeadlineEpochMs());
         return Optional.of(compact);
-    }
-
-    private static boolean isTerminal(TaskState state) {
-        return state == TaskState.FINISHED || state == TaskState.FAILED
-                || state == TaskState.CANCELLED;
     }
 }

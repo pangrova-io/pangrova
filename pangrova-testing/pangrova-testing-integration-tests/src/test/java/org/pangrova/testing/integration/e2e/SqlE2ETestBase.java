@@ -2223,7 +2223,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 }));
         workerAdmissionIncarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
                 java.nio.file.Path.of(org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory()));
-        TaskManager manager = new TaskManager(deps, WORKER_ID, 0.0, workerAdmissionIncarnation);
+        TaskManager manager = new TaskManager(deps, WORKER_ID, 0.0, workerAdmissionIncarnation,
+                org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
         manager.requireControlEpochHandshake();
         manager.observeControlEpoch(requireE2ECoordination().getCurrentEpoch());
         workerCleanupTimer = (java.util.concurrent.ScheduledThreadPoolExecutor)
@@ -2542,7 +2543,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             }
 
             var indexAwareSplitFetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore);
+                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
 
             LOG.info("event=index_infrastructure_initialized_in_e2e executor_type={} pruning=enabled",
                     indexExecutor.getClass().getSimpleName());

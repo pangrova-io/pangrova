@@ -334,6 +334,15 @@ shutdown succeeds. Provider retirement failures identify the exact incarnation
 and revision in logs; they never re-admit an obsolete handle or change durable
 catalog state.
 
+Every Coordinator polls the committed invalidation log, so the catalog entry
+written by a peer's CREATE, ALTER or DROP converges this Coordinator's local
+registry for exactly that catalog name, without leadership and without waiting
+for the periodic full reconcile. The scoped convergence reads the same stored
+descriptor and uses the same replacement and retirement path as the full
+reconcile, so it cannot admit a handle the full reconcile would reject. A failed
+convergence leaves the entry unacknowledged, so the next poll re-applies it
+instead of leaving a peer permanently stale.
+
 
 
 

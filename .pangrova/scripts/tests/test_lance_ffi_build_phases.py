@@ -11,9 +11,6 @@ SCRIPT = Path(__file__).resolve().parents[3] / "pangrova-worker-native/bin/build
 TARGET = "x86_64-unknown-linux-gnu"
 TRANSFER_WARNING = "warning: spurious network error (3 tries remaining): transfer too slow"
 
-# Model Cargo's external command boundary, including its independent exit status
-# and unstructured human diagnostics. Actual archive/provenance checks have
-# their own fixture suite; this exercises the real build script's phase ordering.
 CARGO_FIXTURE = """#!/usr/bin/env python3
 import json
 import os
@@ -21,7 +18,7 @@ from pathlib import Path
 import sys
 
 args = sys.argv[1:]
-phase = args[2]
+phase = args[0]
 with Path(os.environ["CARGO_CALLS"]).open("a") as out:
     out.write(json.dumps(args) + "\\n")
 if phase == "fetch":
@@ -46,13 +43,12 @@ else:
     sys.exit(98)
 """
 
-PROVENANCE_FIXTURE = """import json
-import os
+PROVENANCE_FIXTURE = """import os
 from pathlib import Path
 import sys
 
-if sys.argv[1] == "verify-sdk-resolution":
-    json.load(sys.stdin)
+if sys.argv[1] == "verify-official-resolution":
+    sys.stdin.read()
 with Path(os.environ["PROVENANCE_CALLS"]).open("a") as out:
     out.write(sys.argv[1] + "\\n")
 """
@@ -70,14 +66,11 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
         self.script.parent.mkdir(parents=True)
         shutil.copyfile(SCRIPT, self.script)
         self.write(self.native / "lance-ffi/Cargo.toml", "[package]\nname = 'fixture'\n")
-        self.write(self.script.parent / "prepare-lance-sdk.sh", "exit 0\n")
         self.write(self.script.parent / "lance-ffi-provenance.py", PROVENANCE_FIXTURE)
-        for name, content in (("cargo", CARGO_FIXTURE), ("rustc", "#!/bin/sh\nexit 0\n"),
-                              ("protoc", "#!/bin/sh\nexit 0\n")):
+        for name, content in (("cargo", CARGO_FIXTURE), ("rustc", "#!/bin/sh\nexit 0\n")):
             path = self.bin_dir / name
             self.write(path, content)
             path.chmod(0o700)
-        self.write(self.root / "include/google/protobuf/empty.proto", "")
         self.cargo_calls = self.root / "cargo-calls"
         self.provenance_calls = self.root / "provenance-calls"
 
@@ -92,8 +85,6 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
             "CI": "false",
             "PATH": str(self.bin_dir) + os.pathsep + env["PATH"],
             "TMPDIR": str(self.root),
-            "PROTOC": str(self.bin_dir / "protoc"),
-            "PROTOC_INCLUDE": str(self.root / "include"),
             "CARGO_CALLS": str(self.cargo_calls),
             "PROVENANCE_CALLS": str(self.provenance_calls),
             "TRANSFER_WARNING": TRANSFER_WARNING,
@@ -117,19 +108,19 @@ class LanceFfiBuildPhasesTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(TRANSFER_WARNING, result.stderr)
         fetch, metadata, build = self.cargo_commands()
-        self.assertEqual(fetch[2:], ["fetch", "--color", "never", "--locked", "--target", TARGET])
-        self.assertEqual(metadata[2:], ["metadata", "--locked", "--offline", "--format-version", "1",
-                                       "--filter-platform", TARGET])
-        self.assertEqual(build[2:], ["build", "--color", "never", "--locked", "--offline", "--release",
-                                    "--target", TARGET])
+        self.assertEqual(fetch, ["fetch", "--color", "never", "--locked", "--target", TARGET])
+        self.assertEqual(metadata, ["metadata", "--locked", "--offline", "--format-version", "1",
+                                    "--filter-platform", TARGET])
+        self.assertEqual(build, ["build", "--color", "never", "--locked", "--offline", "--release",
+                                 "--target", TARGET])
         self.assertEqual(self.provenance_calls.read_text().splitlines(),
-                         ["prepare-sdk-lock", "capture", "verify-sdk-resolution", "seal"])
+                         ["capture", "verify-official-resolution", "seal"])
 
     def test_failed_acquisition_never_attempts_compilation(self):
         result = self.build(fetch_status=101)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("dependency acquisition failed", result.stderr)
-        self.assertEqual([args[2] for args in self.cargo_commands()], ["fetch"])
+        self.assertEqual([args[0] for args in self.cargo_commands()], ["fetch"])
         self.assert_not_sealed()
 
     def test_compiler_warning_is_still_fatal(self):

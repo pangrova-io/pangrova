@@ -221,16 +221,16 @@ public final class PangrovaDriver implements Driver {
             info.forEach((k, v) -> current.put(String.valueOf(k), String.valueOf(v)));
         }
         return new DriverPropertyInfo[]{
-                propInfo("token", current.get("token"), "Bearer token for authentication"),
+                secretInfo("token", "Bearer token for authentication"),
                 propInfo("user", current.get("user"), "Username for Basic authentication"),
-                propInfo("password", current.get("password"), "Password for Basic authentication"),
+                secretInfo("password", "Password for Basic authentication"),
                 propInfo("ssl", current.get("ssl"), "Enable TLS (true/false)"),
                 propInfo("sslTrustStore", current.get("sslTrustStore"), "Path to trust store"),
-                propInfo("sslTrustStorePassword", current.get("sslTrustStorePassword"), "Trust store password"),
+                secretInfo("sslTrustStorePassword", "Trust store password"),
                 propInfo("resultTlsRootCa", current.get("resultTlsRootCa"), "PEM result-channel trust roots"),
                 propInfo("resultTlsCertificateChain", current.get("resultTlsCertificateChain"),
                         "PEM result client certificate chain"),
-                propInfo("resultTlsPrivateKey", current.get("resultTlsPrivateKey"), "PEM result client private key"),
+                secretInfo("resultTlsPrivateKey", "PEM result client private key"),
                 propInfo("failover", current.get("failover"), "Comma-separated backup host:port endpoints"),
                 propInfo("retries", current.get("retries"), "Max retry attempts"),
                 propInfo("connectTimeoutMs", current.get("connectTimeoutMs"), "Connect timeout in milliseconds"),
@@ -244,6 +244,15 @@ public final class PangrovaDriver implements Driver {
         pi.required = false;
         pi.description = description;
         return pi;
+    }
+
+    /**
+     * Advertises a credential-bearing property without echoing its configured value. Tooling that
+     * inspects {@link DriverPropertyInfo} routinely logs or displays the reported values, so a
+     * credential must never travel back out through this metadata surface.
+     */
+    private static DriverPropertyInfo secretInfo(String name, String description) {
+        return propInfo(name, null, description + " (never echoed)");
     }
 
     @Override

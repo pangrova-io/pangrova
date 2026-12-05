@@ -265,10 +265,10 @@ public final class PangrovaStatement implements java.sql.Statement {
 
     @Override
     public void close() throws SQLException {
-        closed = true;
         if (submission.get() != null) {
             throw new SQLException("Statement execution has not drained; cancel and retry close", "HY010");
         }
+        closed = true;
         if (currentQuery.get() != null) {
             cancel();
         }

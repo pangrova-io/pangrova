@@ -5,6 +5,7 @@ import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
 import org.pangrova.common.client.session.RetryPolicy;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -26,6 +27,56 @@ class RestErrorPayloadTest {
     @ValueSource(strings = {"not json", "null", "{}", "{\"error_code\":\"INVALID\"}"})
     void malformedClientErrorRetainsHttpClassificationAndCause(String body) throws Exception {
         assertMalformedError(body, 400, PangrovaProtocolException.class, "HTTP_400");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{\"error\":{\"message\":\"Table does not exist\",\"type\":\"NoSuchTableException\",\"code\":404}}",
+            "{\"error\":{\"message\":\"Token expired\",\"type\":\"NotAuthorizedException\",\"code\":401}}"})
+    void catalogErrorBodyIsClassifiedByItsIcebergType(String body) throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/namespaces", exchange -> {
+            try (exchange) {
+                byte[] payload = body.getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(404, payload.length);
+                exchange.getResponseBody().write(payload);
+            }
+        });
+        server.start();
+        try (var client = PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
+                .coordinatorPort(server.getAddress().getPort()).retryPolicy(RetryPolicy.NONE).build()) {
+            assertThatThrownBy(client::listCatalogs)
+                    .isExactlyInstanceOf(PangrovaClientException.class)
+                    .satisfies(error -> {
+                        var typed = (PangrovaClientException) error;
+                        assertThat(typed.errorCode()).isIn("NoSuchTableException", "NotAuthorizedException");
+                        assertThat(typed.getMessage()).isNotBlank();
+                    });
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void catalogErrorBodyWithoutTypeOrMessageStaysMalformed() throws Exception {
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/namespaces", exchange -> {
+            try (exchange) {
+                byte[] payload = "{\"error\":{\"code\":404}}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(404, payload.length);
+                exchange.getResponseBody().write(payload);
+            }
+        });
+        server.start();
+        try (var client = PangrovaRestClient.builder().coordinatorHost("127.0.0.1")
+                .coordinatorPort(server.getAddress().getPort()).retryPolicy(RetryPolicy.NONE).build()) {
+            assertThatThrownBy(client::listCatalogs)
+                    .isInstanceOf(PangrovaProtocolException.class)
+                    .satisfies(error -> assertThat(((PangrovaClientException) error).errorCode())
+                            .isEqualTo("HTTP_404"));
+        } finally {
+            server.stop(0);
+        }
     }
 
     private void assertMalformedError(String body, int status,

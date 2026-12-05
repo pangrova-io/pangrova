@@ -17,7 +17,6 @@ on:
       - 'pangrova-worker-native/bin/apply-velox-patches.sh'
       - 'pangrova-worker-native/bin/record-function-provenance.sh'
       - 'pangrova-worker-native/bin/prepare-aws-sdk-source.sh'
-      - 'pangrova-worker-native/bin/prepare-lance-sdk.sh'
       - 'pangrova-worker-native/cmake/dependency-checks/re2/**'
       - 'pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp'
       - 'pangrova-worker-native/jni_exported_symbols.map'

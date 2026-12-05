@@ -66,7 +66,7 @@ class LanceFactoryAllocationIntegrationTest extends ContainerTestBase {
         var metadata = new LanceMetadata(name, warehouse.toString(), fixture::store, Optional.of(schemaPort()));
         var session = LanceSplitManagerTest.session("tenant-a");
         var tableName = new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "items");
-        metadata.createSchema(session, "db");
+        metadata.createSchema(session, "db", Map.of());
         var original = (LanceOutputHandle) metadata.createTable(session,
                 new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(tableName, List.of("id"),
                         List.of(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(

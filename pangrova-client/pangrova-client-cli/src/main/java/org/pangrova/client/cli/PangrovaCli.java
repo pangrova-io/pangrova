@@ -49,8 +49,49 @@ public final class PangrovaCli {
     /** Runs the interactive SQL shell with connection settings parsed from {@code args}. */
     public static void main(String[] args) throws IOException {
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
-            run(args, reader, System.out, TerminalStyle.detect());
+            int status = execute(args, reader, System.out, System.err);
+            if (status != 0) {
+                System.exit(status);
+            }
         }
+    }
+
+    /**
+     * Runs the shell and returns the process status: 0 on success or usage, 2 for an invalid
+     * invocation, and 1 for any other failure.
+     */
+    static int execute(String[] args, BufferedReader reader, java.io.PrintStream out,
+            java.io.PrintStream err) {
+        try {
+            run(args, reader, out, TerminalStyle.detect());
+            return 0;
+        } catch (IllegalArgumentException usage) {
+            err.println("error: " + usage.getMessage());
+            return 2;
+        } catch (RuntimeException failure) {
+            err.println("error: " + failure.getMessage());
+            return 1;
+        }
+    }
+
+    /** Returns whether the caller asked for usage instead of a connection. */
+    static boolean wantsHelp(String[] args) {
+        for (String arg : args) {
+            if ("--help".equals(arg) || "-h".equals(arg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Prints the connection options this shell accepts. */
+    static void printUsage(java.io.PrintStream out) {
+        out.println("Usage: java -jar pangrova-client-cli-<version>-exec.jar [options]");
+        out.println("Connection: --host --port (default " + DEFAULT_HOST + ":" + DEFAULT_PORT + ")");
+        out.println("Authentication: --token | --token-env | --user with --password");
+        out.println("Transport: --ssl --ssl-trust-store --ssl-trust-store-password");
+        out.println("Batch: --file --output --execution-receipt");
+        out.println("See docs/getting-started/clients/cli.md for the remaining command options.");
     }
 
     /** Runs the same shell over caller-owned console streams, without replacing global process streams. */
@@ -59,6 +100,10 @@ public final class PangrovaCli {
     }
 
     private static void run(String[] args, BufferedReader reader, java.io.PrintStream out, TerminalStyle style) {
+        if (wantsHelp(args)) {
+            printUsage(out);
+            return;
+        }
         CliArgs parsed = parseArgs(args);
         if (parsed.execution instanceof QueryJobRun job) {
             runQueryJob(parsed, job.command(), out);
@@ -312,7 +357,8 @@ public final class PangrovaCli {
     }
 
     private static ClientAuthentication parseAuthentication(java.util.Map<String, String> params) {
-        boolean basic = params.containsKey("--user") || params.containsKey("--password");
+        boolean basic = params.containsKey("--user") || params.containsKey("--password")
+                || params.containsKey("--password-env");
         boolean token = params.containsKey("--token");
         boolean tokenEnvironment = params.containsKey("--token-env");
         if (token && tokenEnvironment) {
@@ -321,19 +367,37 @@ public final class PangrovaCli {
         if (basic && (token || tokenEnvironment)) {
             throw new IllegalArgumentException("Bearer token and Basic credentials are mutually exclusive");
         }
-        if (basic) return ClientAuthentication.basic(params.get("--user"), params.get("--password"));
+        if (basic) {
+            boolean passwordEnvironment = params.containsKey("--password-env");
+            if (params.containsKey("--password") && passwordEnvironment) {
+                throw new IllegalArgumentException("Basic password sources are mutually exclusive");
+            }
+            if (!params.containsKey("--user") || (!params.containsKey("--password") && !passwordEnvironment)) {
+                throw new IllegalArgumentException(
+                        "Basic credentials require --user with --password or --password-env");
+            }
+            String password = passwordEnvironment
+                    ? readSecretEnvironment(params.get("--password-env"), "Basic password")
+                    : params.get("--password");
+            return ClientAuthentication.basic(params.get("--user"), password);
+        }
         if (tokenEnvironment) {
-            String name = params.get("--token-env");
-            if (!name.matches("[A-Za-z_][A-Za-z0-9_]*")) {
-                throw new IllegalArgumentException("Bearer token environment variable name is invalid");
-            }
-            String value = System.getenv(name);
-            if (value == null || value.isBlank()) {
-                throw new IllegalArgumentException("Bearer token environment variable is unset or blank");
-            }
-            return ClientAuthentication.bearer(value);
+            return ClientAuthentication.bearer(
+                    readSecretEnvironment(params.get("--token-env"), "Bearer token"));
         }
         return token ? ClientAuthentication.bearer(params.get("--token")) : null;
+    }
+
+    /** Reads a secret from the named environment variable without ever echoing its value. */
+    private static String readSecretEnvironment(String name, String description) {
+        if (name == null || !name.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            throw new IllegalArgumentException(description + " environment variable name is invalid");
+        }
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(description + " environment variable is unset or blank");
+        }
+        return value;
     }
 
     /**
@@ -411,7 +475,7 @@ public final class PangrovaCli {
         java.util.Map<String, String> params = new java.util.HashMap<>();
         var allowed = new java.util.HashSet<>(java.util.Set.of(
                 "--host", "--port", "--catalog", "--schema", "--query-timeout",
-                "--token", "--token-env", "--user", "--password", "--ssl", "--ssl-trust-store",
+                "--token", "--token-env", "--user", "--password", "--password-env", "--ssl", "--ssl-trust-store",
                 "--ssl-trust-store-password",
                 "--result-tls-root-ca", "--result-tls-certificate-chain", "--result-tls-private-key",
                 "--file", "--output", "--execution-receipt", "--sql-session-id", "--sql-session-revision",

@@ -276,7 +276,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
                 .toConnectorSession(context.session(), catalog, InternalNamespace.SCHEMA_NAME);
         var metadata = catalogs.getCatalog(catalog).getMetadata(session);
         if (!metadata.listSchemaNames(session).contains(InternalNamespace.SCHEMA_NAME)) {
-            metadata.createSchema(session, InternalNamespace.SCHEMA_NAME);
+            metadata.createSchema(session, InternalNamespace.SCHEMA_NAME, Map.of());
         }
     }
 

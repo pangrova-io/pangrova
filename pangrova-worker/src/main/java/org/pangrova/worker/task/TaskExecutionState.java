@@ -4,6 +4,7 @@ import org.pangrova.protocol.rest.task.TaskReportEvidence;
 
 import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.worker.enums.TaskState;
+import org.pangrova.worker.task.state.TaskStateTransitions;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CompletableFuture;
@@ -43,6 +44,9 @@ final class TaskExecutionState {
     // Native owner's only receipt or attempt an unknown-handle release again.
     private volatile byte[] stagedExecutorReleaseReceipt;
     private final java.util.concurrent.atomic.AtomicBoolean cancellationReported =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    // Owns the task's single running observation so a metric +1 can never be paired twice.
+    private final java.util.concurrent.atomic.AtomicBoolean runningObservation =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private final AtomicLong reportSequence = new AtomicLong(0);
 
@@ -92,7 +96,7 @@ final class TaskExecutionState {
 
     boolean compareAndSetState(TaskState expected, TaskState update) {
         boolean ok = state.compareAndSet(expected, update);
-        if (ok && isTerminal(update)) {
+        if (ok && TaskStateTransitions.isTerminal(update)) {
             if (update != TaskState.FINISHED) commitMetadata.set(null);
             // Record terminal time on first successful transition to a terminal state.
             terminalEpochMillis.compareAndSet(0L, System.currentTimeMillis());
@@ -113,12 +117,6 @@ final class TaskExecutionState {
     java.time.Instant terminalTime() {
         long t = terminalEpochMillis.get();
         return t == 0L ? null : java.time.Instant.ofEpochMilli(t);
-    }
-
-    private static boolean isTerminal(TaskState s) {
-        return s == TaskState.FINISHED
-                || s == TaskState.FAILED
-                || s == TaskState.CANCELLED;
     }
 
     // --- Executor handle (CAS for double-release prevention) ---
@@ -182,6 +180,18 @@ final class TaskExecutionState {
 
     boolean markCancellationReported() {
         return cancellationReported.compareAndSet(false, true);
+    }
+
+    // --- Running observation (exactly-once metric pairing) ---
+
+    /** Claims this task's single running observation; false when already claimed or released. */
+    boolean claimRunningObservation() {
+        return runningObservation.compareAndSet(false, true);
+    }
+
+    /** Releases the claim; true only for the caller that owned it. */
+    boolean releaseRunningObservation() {
+        return runningObservation.compareAndSet(true, false);
     }
 
     // --- Report sequencing ---

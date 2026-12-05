@@ -66,7 +66,7 @@ public record ExactObjectRevision(StorageType provider, String scopeSha256, Stri
 
     private static void requireObjectKey(String key) {
         if (!boundedUtf8(key, 1024) || key.indexOf('%') >= 0 || key.indexOf('\\') >= 0
-                || key.indexOf('?') >= 0 || key.indexOf('#') >= 0) {
+                || key.indexOf('?') >= 0 || key.indexOf('#') >= 0 || key.indexOf(' ') >= 0) {
             throw new IllegalArgumentException("Invalid canonical object key");
         }
         for (String part : key.split("/", -1)) {

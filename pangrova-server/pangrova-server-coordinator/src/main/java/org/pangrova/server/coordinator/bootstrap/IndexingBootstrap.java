@@ -29,11 +29,9 @@ import org.pangrova.indexing.build.IndexBuildCoordinator;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.config.IndexingConfig;
 import org.pangrova.indexing.api.descriptor.IndexDescriptor;
-import org.pangrova.indexing.evaluation.IndexEvaluationService;
 import org.pangrova.indexing.build.IndexBuildMetrics;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
-import org.pangrova.indexing.storage.IndexCache;
 import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -60,8 +58,8 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Bootstraps all indexing subsystem components in dependency order.
  *
- * <p>Initialization: IndexEngineRegistry → IndexCache → IndexStorageManager →
- * IndexBuildCoordinator → IndexEvaluationService → IndexSplitFilter →
+ * <p>Initialization: IndexEngineRegistry → IndexStorageManager →
+ * IndexBuildCoordinator → IndexSplitFilter →
  * StuckBuildRecovery → GC → ConsistencyChecker → DDL executor registration.</p>
  *
  * <p>The coordinator performs L0 (min/max metadata) and L1 (native connector)
@@ -81,10 +79,8 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
 
     // Components (ordered by initialization, shutdown is reverse)
     private IndexEngineRegistry engineRegistry;
-    private IndexCache indexCache;
     private IndexStorageManager storageManager;
     private IndexBuildCoordinator buildCoordinator;
-    private IndexEvaluationService evaluationService;
     private IndexSplitFilter splitFilter;
     private IndexCommitHandler commitHandler;
     private IndexGarbageCollector garbageCollector;
@@ -258,7 +254,7 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
         startCacheInvalidation();
         IndexDdlContext ddlDeps = new IndexDdlContext(
                 metadataStore, buildServices, catalogRegistry, accessorResolver);
-        ddlExecutor = new IndexDdlExecutor(ddlDeps, indexCache, accessControl);
+        ddlExecutor = new IndexDdlExecutor(ddlDeps, accessControl);
         // Register external callbacks only after local resources are initialized.
         if (config.commitListenerEnabled()) {
             registerCommitListeners(accessorResolver, catalogRegistry);
@@ -274,7 +270,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
             throw new IllegalStateException("Indexing requires at least one JVM file-pruning strategy");
         }
         LOG.info("event=indexing_phase phase=engine_registry providers={}", engineRegistry.size());
-        indexCache = new IndexCache(config.cacheSizeBytes());
         storageManager = new IndexStorageManager();
         TypeSerializerRegistry serdeRegistry = TypeSerializerRegistry.fromStrategies(engineRegistry.providers());
         IndexSerializer serializer = new IndexSerializer(serdeRegistry, config.checksumEnabled());
@@ -289,7 +284,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                     LOG.warn("event=native_snapshot_pin_pressure_metrics_unavailable", failure);
                 }
             }
-            new org.pangrova.indexing.storage.IndexCacheMetrics(metricsProvider, indexCache);
         }
         return serializer;
     }
@@ -305,20 +299,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 config, engineRegistry, storageManager, serializer,
                 buildClaims, generationChecker, scalarSnapshotPins, null);
         buildCoordinator = new IndexBuildCoordinator(buildDeps, buildMetrics, metadataStore);
-
-        // F-IDX-BREAKER: back the breaker with the shared metadata store so a
-        // tripped circuit is observed cluster-wide (multi-coordinator Active-Active),
-        // not just locally. Degrades to empty state when the metadata store is not
-        // JDBC-backed (default interface methods), matching prior noOp behaviour.
-        int circuitFailureThreshold = config.runtime().eval().circuitFailureThreshold();
-        java.time.Duration circuitOpenDuration =
-                java.time.Duration.ofSeconds(config.runtime().eval().circuitOpenDurationSeconds());
-        var breakerStateStore = new org.pangrova.coordinator.indexing.MetadataBreakerStateStore(
-                metadataStore, circuitFailureThreshold, circuitOpenDuration);
-        var circuitBreaker = new org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker(
-                circuitFailureThreshold, circuitOpenDuration, breakerStateStore);
-        evaluationService = new IndexEvaluationService(
-                engineRegistry, indexCache, storageManager, serializer, circuitBreaker);
 
         var evalConfig = new IndexEvalConfig(
                 evalMetrics, config.evalTimeoutMs(), config.evalParallelism());
@@ -541,7 +521,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                 List<CacheEvent> events = metadataStore.pollCacheEvents(
                         lastProcessedEventId.get(), 100);
                 for (CacheEvent event : events) {
-                    indexCache.invalidateIndex(event.indexId());
                     lastProcessedEventId.set(event.eventId());
                 }
             } catch (Exception e) {
@@ -616,7 +595,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
     }
 
     /** Returns the index cache for DDL executor. */
-    IndexCache getIndexCache() { return indexCache; }
 
     /** Returns the metadata store for index hint generation. */
     public IndexMetadataStore getMetadataStore() { return metadataStore; }
@@ -701,7 +679,6 @@ public final class IndexingBootstrap implements MaintenanceLeadershipListener, A
                         leaderElection.release();
                     }
                 });
-        indexCache = null;
         LOG.info("event=indexing_shutdown_completed");
     }
 

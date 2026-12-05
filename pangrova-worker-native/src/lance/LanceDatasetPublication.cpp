@@ -274,6 +274,58 @@ std::vector<std::string> validatePublication(const proto::PrepareDistributedWrit
   return prefixes;
 }
 
+// The Worker compares selected object paths in UTF-16 code-unit order, so the
+// same ordering is enforced here rather than a byte-wise approximation.
+std::u16string utf16(const std::string& value) {
+  std::u16string units;
+  units.reserve(value.size());
+  size_t index = 0;
+  while (index < value.size()) {
+    const auto lead = static_cast<unsigned char>(value[index]);
+    size_t extra = 0;
+    uint32_t code = lead;
+    if (lead >= 0xF0) { extra = 3; code = lead & 0x07u; }
+    else if (lead >= 0xE0) { extra = 2; code = lead & 0x0Fu; }
+    else if (lead >= 0xC0) { extra = 1; code = lead & 0x1Fu; }
+    else if (lead >= 0x80) { throw std::invalid_argument("Selected object path is not valid UTF-8"); }
+    if (index + extra >= value.size()) {
+      throw std::invalid_argument("Selected object path is not valid UTF-8");
+    }
+    for (size_t offset = 1; offset <= extra; ++offset) {
+      const auto continuation = static_cast<unsigned char>(value[index + offset]);
+      if ((continuation & 0xC0) != 0x80) {
+        throw std::invalid_argument("Selected object path is not valid UTF-8");
+      }
+      code = (code << 6) | (continuation & 0x3Fu);
+    }
+    index += extra + 1;
+    if (code >= 0x10000) {
+      code -= 0x10000;
+      units.push_back(static_cast<char16_t>(0xD800 + (code >> 10)));
+      units.push_back(static_cast<char16_t>(0xDC00 + (code & 0x3FF)));
+    } else {
+      units.push_back(static_cast<char16_t>(code));
+    }
+  }
+  return units;
+}
+
+void requireAscendingObjects(
+    const google::protobuf::RepeatedPtrField<proto::LancePartitionObjectRequirement>& objects,
+    const std::string& manifestPath) {
+  require(objects.size() <= 256, "Selected partition objects exceed their bound");
+  bool first = true;
+  std::u16string previous;
+  for (const auto& object : objects) {
+    require(text(object.relative_path(), 2048) && object.relative_path() != manifestPath,
+        "Selected partition object violates its canonical contract");
+    const auto units = utf16(object.relative_path());
+    require(first || previous < units, "Selected partition objects are not strictly ascending");
+    previous = units;
+    first = false;
+  }
+}
+
 void ensureRuntime() {
   if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION ||
       lance_ffi_runtime_init() != 0) {
@@ -457,6 +509,63 @@ proto::CleanupSourceObjectsResult LanceDatasetPublication::cleanupObjects(
       result.deleted_count() == static_cast<uint32_t>(request.objects_size()) &&
       canonical(result.objects_sha256()) == canonical(request.objects_sha256()), "Source cleanup differs from its exact joined deletion proof");
   validateKnownFields(result); return result;
+}
+
+proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead(
+    const proto::DatasetPlanPartitionReadRequest& request, const std::string& storageBinding) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  require(request.has_manifest_partition() && request.metadata_budget_bytes() > 0 &&
+      request.physical_projection_size() > 0 && request.physical_projection_size() <= 256,
+      "Partition read planning requires a bounded accepted partition request");
+  const auto& partition = request.manifest_partition();
+  const auto& accepted = partition.accepted_snapshot();
+  require(partition.has_accepted_snapshot() && partition.has_exact_read_receipts() &&
+      canonical(accepted.catalog()) == canonical(request.catalog()) &&
+      accepted.tenant_id() == request.security().tenant_id() && accepted.table_generation() > 0 &&
+      text(accepted.table_id()) && text(accepted.dataset_uri(), 8192) && accepted.size_bytes() > 0 &&
+      checksum(accepted.manifest_sha256()) && checksum(accepted.physical_schema_sha256()) &&
+      canonical(partition.manifest_sha256()) == canonical(accepted.manifest_sha256()) &&
+      canonical(partition.physical_schema_sha256()) == canonical(accepted.physical_schema_sha256()),
+      "Partition read planning requires its exact accepted catalog membership");
+  const auto& receipts = partition.exact_read_receipts();
+  require(receipts.has_manifest() && receipts.objects_size() == 0 && receipts.physical_projection_size() == 0 &&
+      text(receipts.manifest().relative_path()) &&
+      receipts.manifest().relative_path() == accepted.manifest_relative_path() &&
+      canonical(receipts.manifest().content_sha256()) == canonical(accepted.manifest_sha256()),
+      "Partition read planning requires its original manifest-only selection");
+  std::unordered_set<std::string> columns;
+  for (const auto& column : request.physical_projection()) {
+    require(text(column, 8192) && columns.insert(column).second,
+        "Partition read planning requires a unique bounded physical projection");
+  }
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer planned{};
+  const auto rc = lance_ffi_plan_partition_read(storage.get(),
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &planned);
+  if (rc != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Partition read planning failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  proto::DatasetPlanPartitionReadResult result;
+  const bool parsed = planned.len <= kMaxMetadataBytes && result.ParseFromArray(planned.data, planned.len);
+  lance_ffi_buffer_free(planned);
+  require(parsed && result.sdk_joined() &&
+      canonical(result.manifest_partition()) == canonical(request.manifest_partition()) &&
+      result.physical_projection_size() == request.physical_projection_size(),
+      "Partition read plan result violates the bounded accepted contract");
+  for (int index = 0; index < request.physical_projection_size(); ++index) {
+    require(result.physical_projection(index) == request.physical_projection(index),
+        "Partition read plan result differs from the requested physical projection");
+  }
+  validateKnownFields(result);
+  requireAscendingObjects(result.objects(), accepted.manifest_relative_path());
+  return result;
 }
 
 proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(

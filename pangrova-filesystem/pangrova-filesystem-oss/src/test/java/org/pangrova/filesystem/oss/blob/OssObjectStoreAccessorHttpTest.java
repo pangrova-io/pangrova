@@ -106,13 +106,15 @@ class OssObjectStoreAccessorHttpTest {
                     new ByteArrayInputStream(new byte[]{1}), -1, null)).isInstanceOf(PangrovaException.class);
             assertThatThrownBy(() -> accessor.putReservedRevision(location, "missing-input", null, 1, null))
                     .isInstanceOf(NullPointerException.class);
+            assertThatThrownBy(() -> accessor.putReservedRevision(location, "nested/key name",
+                    new ByteArrayInputStream(new byte[]{1}), 1, null)).isInstanceOf(IllegalArgumentException.class);
             assertThat(http.versions).hasValue(0);
             assertThat(http.puts).hasValue(0);
             assertThat(http.heads).hasValue(0);
 
-            var receipt = accessor.putReservedRevision(location, "nested/key name",
+            var receipt = accessor.putReservedRevision(location, "nested/key-name",
                     new ByteArrayInputStream(new byte[]{1}), 1, null);
-            assertThat(receipt).isEqualTo(location.exactRevision("nested/key name", "authored-version", 1));
+            assertThat(receipt).isEqualTo(location.exactRevision("nested/key-name", "authored-version", 1));
             assertThat(http.versions).hasValue(1);
             assertThat(http.puts).hasValue(1);
             assertThat(http.heads).hasValue(0);

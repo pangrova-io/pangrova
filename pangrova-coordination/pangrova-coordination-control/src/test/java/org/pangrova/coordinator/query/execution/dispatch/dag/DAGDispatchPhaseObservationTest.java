@@ -85,7 +85,7 @@ class DAGDispatchPhaseObservationTest {
         var context = new DAGDispatchContext((request, worker) -> {
             throw new AssertionError("A failed preparation must not dispatch a task");
         }, new CoordinatorTaskTracker(), null, null, 30, null, null, PipelineConfig.DISABLED,
-                null, null, null);
+                null, null, null, new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts(), new org.pangrova.coordinator.query.audit.QueryLineageCapture());
         WorkerSelector rejectAdmission = new WorkerSelector() {
             @Override
             public WorkerInfo select(String tenantId) {

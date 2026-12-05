@@ -3,6 +3,7 @@ package org.pangrova.coordinator.task;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMetadataLease;
 import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -172,5 +173,7 @@ class ConnectorMetadataCompilationTest {
         @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession s, ConnectorTableHandle h) { return null; }
         @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession s, ConnectorTableHandle h) { return Map.of(); }
         @Override public TableStatistics getTableStatistics(ConnectorSession s, ConnectorTableHandle h) { return TableStatistics.UNKNOWN; }
+        @Override public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) { throw new UnsupportedOperationException("createSchema not supported"); }
+        @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) { throw new SchemaNotFoundException(schemaName); }
     }
 }

@@ -1249,6 +1249,8 @@ void VeloxTaskRunner::failResultOutput(const std::string& failure) {
 
 void VeloxTaskRunner::revokeResultOutput() {
   if (!result_queue_) return;
+  // A detached result is retained by the server until its resume or retention deadline.
+  if (result::FlightResultServer::retainsDetachedResult(config_.task_id, result_ownership_)) return;
   result_ownership_->revokeAuthority();
   result::FlightResultServer::unregisterTaskOutputType(config_.task_id, result_ownership_);
   result_queue_->abort(arrow::Status::Cancelled("Result task was cancelled or released"));

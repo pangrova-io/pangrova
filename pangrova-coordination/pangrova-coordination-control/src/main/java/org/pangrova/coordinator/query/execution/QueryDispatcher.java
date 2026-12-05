@@ -106,7 +106,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 ? new QueryTracer(tracingProvider) : null;
         this.workerSelector = createWorkerSelector(deps);
         this.writeAuthorityResolver = writeAuthorityResolver;
-        var dagEngine = createDagEngine(deps);
+        var dagEngine = createDagEngine(deps, lineageCapture);
         long dagDispatchTimeoutMs = deps.taskTimeoutSeconds() > 0
                 ? deps.taskTimeoutSeconds() * 1000L : DEFAULT_DAG_DISPATCH_TIMEOUT_MS;
 
@@ -211,6 +211,12 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
 
     public QueryLineageInfo removeLineageInfo(String queryId) {
         return lineageCapture.removeLineageInfo(queryId);
+    }
+
+    /** Attaches the source revisions the dispatched splits pinned to the lineage captured for this query. */
+    public org.pangrova.query.api.lineage.QueryLineageMetadata lineageWithObservedSnapshots(
+            String queryId, org.pangrova.query.api.lineage.QueryLineageMetadata metadata) {
+        return lineageCapture.withObservedSnapshots(queryId, metadata);
     }
 
     private QuerySession bindConnectorAuthority(QueryStateMachine state,
@@ -411,7 +417,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     }
 
     private static DAGDispatchEngine createDagEngine(
-            QueryDispatcherContext deps) {
+            QueryDispatcherContext deps, QueryLineageCapture lineageCapture) {
         return new DAGDispatchEngine(new DAGDispatchContext(
                 deps.dispatcher(), deps.taskTracker(),
                 deps.lineageEmitter(), deps.catalogRegistry(),
@@ -420,7 +426,9 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.speculativeStageHandler(),
                 deps.workerManager().requiresLocalShuffle() ? PipelineConfig.LOCAL : PipelineConfig.ENABLED,
                 deps.shuffleLifecycleManager(),
-                deps.resilienceRegistry(), deps.stateJournal()),
+                deps.resilienceRegistry(), deps.stateJournal(),
+                deps.nativeReadReceiptPorts(),
+                lineageCapture),
                 buildStageHandlers(deps),
                 deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(), deps.generatedValueReadResolver());
     }

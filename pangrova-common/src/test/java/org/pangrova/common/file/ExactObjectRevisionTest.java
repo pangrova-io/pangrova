@@ -1,5 +1,7 @@
 package org.pangrova.common.file;
 
+// behaviour: storage.canonical-object-key
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 
@@ -11,19 +13,19 @@ class ExactObjectRevisionTest {
 
     @Test
     void opaqueVersionAndCanonicalKeyRemainExactAndAreRedactedFromDiagnostics() {
-        var revision = new ExactObjectRevision(StorageType.OSS, SCOPE, "nested/key name", "version+/=7", 0);
+        var revision = new ExactObjectRevision(StorageType.OSS, SCOPE, "nested/key-name", "version+/=7", 0);
         assertThat(revision.versionId()).isEqualTo("version+/=7");
-        assertThat(revision.objectKey()).isEqualTo("nested/key name");
-        assertThat(revision.toString()).doesNotContain("version+/=7", "nested/key name", SCOPE);
+        assertThat(revision.objectKey()).isEqualTo("nested/key-name");
+        assertThat(revision.toString()).doesNotContain("version+/=7", "nested/key-name", SCOPE);
     }
 
     @Test
     void validatedTargetRemainsVersionIndependentUntilAcknowledged() {
         for (StorageType provider : new StorageType[]{StorageType.S3, StorageType.OSS}) {
-            var target = new ExactObjectRevision.Target(provider, SCOPE, "nested/key name", 0);
+            var target = new ExactObjectRevision.Target(provider, SCOPE, "nested/key-name", 0);
             assertThat(target.acknowledged("version+/=7")).isEqualTo(
-                    new ExactObjectRevision(provider, SCOPE, "nested/key name", "version+/=7", 0));
-            assertThat(target.toString()).doesNotContain("nested/key name", SCOPE);
+                    new ExactObjectRevision(provider, SCOPE, "nested/key-name", "version+/=7", 0));
+            assertThat(target.toString()).doesNotContain("nested/key-name", SCOPE);
             assertThatThrownBy(() -> target.acknowledged(null)).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> target.acknowledged("null")).isInstanceOf(IllegalArgumentException.class);
         }
@@ -49,7 +51,7 @@ class ExactObjectRevisionTest {
     @Test
     void rejectAmbiguousAndOversizedObjectKeysAndNoncanonicalScope() {
         for (String key : new String[]{"/root", "root//item", "../item", "root/./item", "x%2fy", "q?a",
-                "q#b", "x\\y", "\0", "\ud800", "é".repeat(513)}) {
+                "q#b", "x\\y", "nested/key name", "\0", "\ud800", "é".repeat(513)}) {
             assertThatThrownBy(() -> new ExactObjectRevision(StorageType.OSS, SCOPE, key, "version", 1))
                     .isInstanceOf(IllegalArgumentException.class);
         }

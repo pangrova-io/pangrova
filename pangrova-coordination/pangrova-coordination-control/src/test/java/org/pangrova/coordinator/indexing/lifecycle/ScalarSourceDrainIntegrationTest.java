@@ -123,7 +123,7 @@ class ScalarSourceDrainIntegrationTest {
                 new MetadataBackedGenerationChecker(indexes), new DeferredSnapshotPinProvider(indexes, null, resolver),
                 null), null)) {
             var services = new IndexBuildServices(builds, null);
-            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+            try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeCreateIndex(new CreateIndexStatement("failed_strategy", Identifier.of("cat", "db", "items"),
                         List.of("id"), "BTREE", false, Map.of(), true),
                         new QuerySession("scalar-drain", Map.of(),

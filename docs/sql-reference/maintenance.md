@@ -414,3 +414,11 @@ Procedures that are not implemented for a connector fail with an unsupported-ope
 instead of reporting a no-op success; `merge_branch`, `repair`,
 `rewrite_file_index`, `reset_consumer`, and `rescale_bucket` are currently
 unsupported on Paimon.
+
+## Compaction scope ceiling
+
+A COMPACT run refuses a source scope larger than 1,500,000 snapshot data files **before** any staging output is written. That bound is the largest scope one official Iceberg single-snapshot `RewriteFiles` commit was measured to accept on a 2 GiB heap; the official SDK offers no bounded or streaming commit contract, so a larger scope is rejected rather than silently split into several snapshots.
+
+## Accepted-table procedure eligibility
+
+For an accepted (enrolled) Iceberg table only `compact` has a receipt-backed publication path. `rewrite_manifests`, `expire_snapshots`, `remove_orphan_files`, `rollback_to_snapshot`, `set_current_snapshot` and `cherrypick_snapshot` are rejected for such tables, and the rejection names the requested procedure.

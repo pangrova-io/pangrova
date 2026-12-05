@@ -123,7 +123,7 @@ class IcebergS3JdbcMinioIntegrationTest extends ContainerTestBase {
         var connector = new IcebergConnectorFactory().create("iceberg", config, Optional::empty);
         try {
             var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
-            metadata.createSchema(SESSION, "data");
+            metadata.createSchema(SESSION, "data", Map.of());
             metadata.createTable(SESSION, new ConnectorTableMetadata(new SchemaTableName("data", "events"),
                     List.of("id"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
                     Map.of()));

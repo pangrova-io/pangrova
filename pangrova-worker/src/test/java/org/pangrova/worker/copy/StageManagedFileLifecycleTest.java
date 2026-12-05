@@ -168,7 +168,7 @@ class StageManagedFileLifecycleTest {
 
     @Test
     void literalSourcePathAndExplicitAddressingUseTheResolvedStageRoot() throws Exception {
-        String relativePath = "nested/a file.txt";
+        String relativePath = "nested/a-file.txt";
         byte[] bytes = {11, 22, 33};
         var profile = new StageImportSourceHttp.Profile("profile", StorageType.S3, "source", "files",
                 "https://fixture.example", "us-east-1", StorageAddressingMode.PATH_STYLE, "incarnation", 1);

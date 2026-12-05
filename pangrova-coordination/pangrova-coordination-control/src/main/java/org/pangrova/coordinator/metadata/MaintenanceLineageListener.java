@@ -2,6 +2,7 @@ package org.pangrova.coordinator.metadata;
 
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.governance.api.lineage.DatasetRef;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
 import org.pangrova.metadata.api.dependency.MetadataMaintenanceHook;
 import org.pangrova.metadata.api.relation.ObjectRef;
@@ -47,10 +48,8 @@ public final class MaintenanceLineageListener implements MetadataMaintenanceHook
     @Override
     public void onSnapshotExpired(ObjectRef ref, long snapshotId) {
         String eventId = "dep-expire-" + UUID.randomUUID();
-        DatasetRef dataset = toDatasetRef(ref);
-        emitCompletedOperation(eventId,
-                "EXPIRE_SNAPSHOT " + ref + " snapshot=" + snapshotId,
-                List.of(), List.of(dataset));
+        DatasetRef dataset = toDatasetRef(ref, new SourceSnapshot(null, Long.toString(snapshotId)));
+        emitCompletedOperation(eventId, "EXPIRE_SNAPSHOT " + ref, List.of(), List.of(dataset));
         LOG.debug("event=maintenance_lineage_expire_emitted ref={} snapshotId={}", ref, snapshotId);
     }
 
@@ -75,7 +74,11 @@ public final class MaintenanceLineageListener implements MetadataMaintenanceHook
     }
 
     private static DatasetRef toDatasetRef(ObjectRef ref) {
+        return toDatasetRef(ref, null);
+    }
+
+    private static DatasetRef toDatasetRef(ObjectRef ref, SourceSnapshot sourceSnapshot) {
         String namespace = ref.catalog() + "." + ref.schema();
-        return new DatasetRef(namespace, ref.name(), List.of());
+        return new DatasetRef(namespace, ref.name(), List.of(), sourceSnapshot);
     }
 }

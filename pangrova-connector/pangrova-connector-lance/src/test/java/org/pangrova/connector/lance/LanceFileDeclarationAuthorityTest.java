@@ -72,7 +72,7 @@ class LanceFileDeclarationAuthorityTest {
         var oracle = new SchemaOracle();
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.of(oracle));
         var session = session(catalog);
-        metadata.createSchema(session, TABLE.schema());
+        metadata.createSchema(session, TABLE.schema(), Map.of());
         try (var allocator = new RootAllocator();
                 var scalar = Dataset.create(allocator, warehouse.resolve("scalar-oracle.lance").toString(),
                         new Schema(List.of(ID)), new WriteParams.Builder().build());
@@ -157,7 +157,7 @@ class LanceFileDeclarationAuthorityTest {
         var oracle = new SchemaOracle();
         var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.of(oracle));
         var session = session(catalog);
-        metadata.createSchema(session, TABLE.schema());
+        metadata.createSchema(session, TABLE.schema(), Map.of());
         var originalSchema = new Schema(List.of(ID, decimalField(12, 2), fileField(true)));
         var bigId = Field.nullable("id", new ArrowType.Int(64, true));
         var idSchema = new Schema(List.of(bigId, decimalField(12, 2), fileField(true)));

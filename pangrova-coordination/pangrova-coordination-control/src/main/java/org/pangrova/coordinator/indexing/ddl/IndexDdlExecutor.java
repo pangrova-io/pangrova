@@ -9,7 +9,6 @@ import org.pangrova.indexing.build.BuildMappingPersister;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.indexing.IndexGenerationPublisher;
 import org.pangrova.coordinator.indexing.ScalarSelectedSource;
-import org.pangrova.indexing.storage.IndexCache;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.parser.api.ast.statement.AlterIndexStatement;
 import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
@@ -37,8 +36,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Executes index DDL statements: CREATE/DROP/SHOW/ALTER INDEX.
@@ -59,25 +63,57 @@ public final class IndexDdlExecutor implements AutoCloseable {
                     "published_source_objects", "current_files", "covered_files", "coverage_ratio").stream())
             .toList();
     private static final java.time.Duration CALLBACK_SHUTDOWN_TIMEOUT = java.time.Duration.ofSeconds(30);
+    private static final int CALLBACK_QUEUE_CAPACITY = 256;
 
     private final IndexDdlContext deps;
-    private final IndexCache indexCache;
+    private final Set<CompletableFuture<Void>> inFlightCompletions = ConcurrentHashMap.newKeySet();
     private final AccessControl accessControl;
     private final ExecutorService callbackExecutor;
 
     /** Creates an index DDL executor with durable metadata and callback dependencies. */
-    public IndexDdlExecutor(IndexDdlContext deps, IndexCache indexCache,
-                     AccessControl accessControl) {
+    public IndexDdlExecutor(IndexDdlContext deps, AccessControl accessControl) {
         this.deps = deps;
-        this.indexCache = indexCache;
         this.accessControl = accessControl;
         this.callbackExecutor = org.pangrova.common.concurrency.ManagedExecutorFactory
-                .newFixedThreadPool("index-build-callback", 4);
+                .newBoundedThreadPool("index-build-callback", 4, CALLBACK_QUEUE_CAPACITY);
     }
 
     @Override
     public void close() {
+        drainInFlightCompletions();
         ResourceCloser.shutdownExecutor(callbackExecutor, CALLBACK_SHUTDOWN_TIMEOUT);
+    }
+
+    /**
+     * Waits for every registered build completion to finish so closing this executor cannot
+     * abandon an admitted build with its descriptor still BUILDING.
+     */
+    private void drainInFlightCompletions() {
+        long deadline = System.nanoTime() + CALLBACK_SHUTDOWN_TIMEOUT.toNanos();
+        while (true) {
+            List<CompletableFuture<Void>> pending = List.copyOf(inFlightCompletions);
+            if (pending.isEmpty()) {
+                return;
+            }
+            long remainingNanos = deadline - System.nanoTime();
+            if (remainingNanos <= 0) {
+                LOG.warn("event=build_completion_drain_timeout pending={}", pending.size());
+                return;
+            }
+            try {
+                CompletableFuture.allOf(pending.toArray(new CompletableFuture[0]))
+                        .get(remainingNanos, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException timeout) {
+                LOG.warn("event=build_completion_drain_timeout pending={}", pending.size());
+                return;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                LOG.warn("event=build_completion_drain_interrupted pending={}", pending.size());
+                return;
+            } catch (ExecutionException failed) {
+                LOG.warn("event=build_completion_drain_failed error={}", failed.getMessage());
+            }
+        }
     }
 
     /**
@@ -154,6 +190,13 @@ public final class IndexDdlExecutor implements AutoCloseable {
                 IndexBuildProperties.canonicalize(indexType, stmt.properties()),
                 buildInput.sourceSnapshot(), tenantId, schemaFingerprint);
         requireNativeBuildSupport(descriptor);
+        if (!nativeArtifact
+                && findActiveIndex(stmt.indexName(), tableRef, tenantId) == null
+                && !deps.buildServices().dataSkipping().canAdmitBuild(tenantId)) {
+            throw new PangrovaException(
+                    PangrovaErrorCode.METADATA_INDEX_VALIDATION_ERROR,
+                    "Index build admission is at capacity for '" + stmt.indexName() + "'");
+        }
 
         String nativeAttempt = nativeArtifact ? UUID.randomUUID().toString() : null;
         List<TypedRow> earlyResult = registerIndexOrSkip(descriptor, stmt, user, tableRef, tenantId, nativeAttempt);
@@ -248,9 +291,6 @@ public final class IndexDdlExecutor implements AutoCloseable {
                 }
                 deps.indexMetadataStore().dropIndex(descriptor.indexId(), Instant.now());
             });
-            if (indexCache != null) {
-                indexCache.invalidateIndex(descriptor.indexId());
-            }
         }
         emitCacheEvent("DROP", target.indexId(), tableRef);
         LOG.info("action=drop_index indexId={} index={} table={} generationsDropped={}",
@@ -479,8 +519,9 @@ public final class IndexDdlExecutor implements AutoCloseable {
                             deps.indexMetadataStore(), batch, descriptor.generation(),
                             descriptor.buildSnapshotId());
 
-            Future<?> future = deps.buildServices().dataSkipping().submitBuildTask(
-                    descriptor, dataFiles, fsAccessor, columnReader, proof.physicalOwner(), mappingConsumer);
+            CompletableFuture<org.pangrova.indexing.build.IndexBuildResult> future =
+                    deps.buildServices().dataSkipping().submitBuildTask(
+                            descriptor, dataFiles, fsAccessor, columnReader, proof.physicalOwner(), mappingConsumer);
             registerBuildCompletionHandler(descriptor, proof, dataFiles.size(), future);
         } catch (Exception e) {
             recordBuildFailure(descriptor, nativeAttempt, e);
@@ -499,27 +540,62 @@ public final class IndexDdlExecutor implements AutoCloseable {
      */
     private void registerBuildCompletionHandler(IndexDescriptor descriptor,
             ScalarSelectedSource source,
-            int expectedFiles, Future<?> future) {
-        callbackExecutor.submit(() -> handleBuildCompletion(descriptor, source, expectedFiles, future));
+            int expectedFiles,
+            CompletableFuture<org.pangrova.indexing.build.IndexBuildResult> future) {
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        inFlightCompletions.add(completion);
+        future.whenComplete((result, failure) -> {
+            try {
+                dispatchCompletion(() -> {
+                    try {
+                        handleBuildCompletion(descriptor, source, expectedFiles, result, failure);
+                    } finally {
+                        inFlightCompletions.remove(completion);
+                        completion.complete(null);
+                    }
+                });
+            } catch (RuntimeException dispatchFailure) {
+                inFlightCompletions.remove(completion);
+                completion.completeExceptionally(dispatchFailure);
+                LOG.error("event=build_completion_dispatch_failed indexId={} error={}",
+                        descriptor.indexId(), dispatchFailure.getMessage(), dispatchFailure);
+            }
+        });
+    }
+
+    private void dispatchCompletion(Runnable completion) {
+        try {
+            callbackExecutor.execute(completion);
+        } catch (RejectedExecutionException rejected) {
+            LOG.warn("event=build_completion_inline reason=callback_queue_full");
+            completion.run();
+        }
     }
 
     private void handleBuildCompletion(IndexDescriptor descriptor,
             ScalarSelectedSource source,
-            int expectedFiles, Future<?> future) {
+            int expectedFiles,
+            org.pangrova.indexing.build.IndexBuildResult result,
+            Throwable failure) {
         String indexId = descriptor.indexId();
+        if (failure != null) {
+            if (failure instanceof java.util.concurrent.CancellationException) {
+                LOG.info("event=build_cancelled indexId={}", indexId);
+            } else {
+                LOG.warn("event=build_completion_handler_error indexId={} error={}",
+                        indexId, failure.getMessage());
+            }
+            recordBuildFailure(descriptor, failure instanceof Exception exception
+                    ? exception
+                    : new IllegalStateException("Index build failed", failure));
+            return;
+        }
         try {
-            var result = (org.pangrova.indexing.build.IndexBuildResult) future.get();
             processBuildResult(descriptor, source, expectedFiles, result);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            recordBuildFailure(descriptor, e);
-        } catch (java.util.concurrent.CancellationException e) {
-            LOG.info("event=build_cancelled indexId={}", indexId);
-            recordBuildFailure(descriptor, e);
-        } catch (Exception e) {
-            LOG.warn("event=build_completion_handler_error indexId={} error={}",
-                    indexId, e.getMessage());
-            recordBuildFailure(descriptor, e);
+        } catch (RuntimeException completionFailure) {
+            LOG.warn("event=build_completion_processing_failed indexId={} error={}",
+                    indexId, completionFailure.getMessage(), completionFailure);
+            recordBuildFailure(descriptor, completionFailure);
         }
     }
 

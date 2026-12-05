@@ -61,8 +61,10 @@ class NullComponentSkipLoggingTest {
     @Test
     void lineageEmitterNull_emitsDebugLogWithSkipEvent() {
         QueryAuditDispatcher bridge = new QueryAuditDispatcher(null, null, null);
+        var state = new org.pangrova.query.lifecycle.QueryStateMachine();
 
-        bridge.captureTerminalLineage("q-test-001");
+        assertThat(bridge.terminalFact("q-test-001", state,
+                org.pangrova.query.api.enums.QueryState.FINISHED)).isNull();
 
         assertThat(appender.list).hasSize(1);
         ILoggingEvent event = appender.list.get(0);
@@ -75,11 +77,12 @@ class NullComponentSkipLoggingTest {
 
     @Test
     void lineageEmitterNull_doesNotCallQueryDispatcher() {
-        // queryDispatcher is also null — if lineage skip works correctly,
-        // we never reach queryDispatcher.removeLineageInfo() and no NPE occurs
+        // queryDispatcher is also null — the disabled lineage path must not reach it
         QueryAuditDispatcher bridge = new QueryAuditDispatcher(null, null, null);
+        var state = new org.pangrova.query.lifecycle.QueryStateMachine();
 
-        bridge.captureTerminalLineage("q-safe");
+        assertThat(bridge.terminalFact("q-safe", state,
+                org.pangrova.query.api.enums.QueryState.FINISHED)).isNull();
 
         assertThat(appender.list).hasSize(1);
         assertThat(appender.list.get(0).getFormattedMessage())

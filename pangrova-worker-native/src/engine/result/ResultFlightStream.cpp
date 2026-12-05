@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -42,10 +43,15 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
  public:
   ResultFlightStream(FlightResultServer::TaskOutputInfo info,
       std::shared_ptr<arrow::Schema> display, int64_t timeoutSeconds,
-      const arrow::flight::ServerCallContext* context)
+      const arrow::flight::ServerCallContext* context, std::optional<uint64_t> resumeGeneration)
       : info_(std::move(info)), display_(std::move(display)),
         timeout_seconds_(timeoutSeconds), context_(context) {
-    info_.ownership->acquireReader();
+    if (resumeGeneration) {
+      info_.ownership->resumeReader(*resumeGeneration);
+      delivery_.set_payload_batches(info_.ownership->detachedBatches());
+    } else {
+      info_.ownership->acquireReader();
+    }
   }
 
   ~ResultFlightStream() override {
@@ -117,6 +123,13 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
   arrow::Status finish(bool committed) {
     if (closed_) return failure_;
     closed_ = true;
+    if (!committed && failure_.ok() && info_.ownership->detachRequested()) {
+      // A detached reader keeps the authority and its byte queue for an exact resume.
+      info_.ownership->detachReader(delivery_.payload_batches());
+      schema_frame_ = ResultPayloadQueue::Frame{};
+      if (info_.report_detached) info_.report_detached();
+      return arrow::Status::OK();
+    }
     const auto release = folly::makeGuard([this] { info_.ownership->releaseReader(); });
     if (failure_.ok()) {
       if (!committed) {
@@ -182,7 +195,7 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
 
 arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> resultFlightStream(
     FlightResultServer::TaskOutputInfo info, int64_t timeoutSeconds,
-    const arrow::flight::ServerCallContext* context) {
+    const arrow::flight::ServerCallContext* context, std::optional<uint64_t> resumeGeneration) {
   if (!info.claimed || !info.pool || !info.queue || !info.output_type || !info.wire_schema ||
       !info.ownership || static_cast<size_t>(info.wire_schema->num_fields()) != info.output_type->size() ||
       info.column_labels.size() != info.output_type->size()) {
@@ -208,7 +221,7 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> resultFlightStre
   const auto ownership = info.ownership;
   try {
     return std::make_unique<ResultFlightStream>(
-        std::move(info), std::move(display), timeoutSeconds, context);
+        std::move(info), std::move(display), timeoutSeconds, context, resumeGeneration);
   } catch (const std::runtime_error& error) {
     if (ownership->authorityRevoked()) {
       return arrow::Status::Cancelled("Result reader admission failed: ", error.what());

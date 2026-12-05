@@ -59,9 +59,6 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
 
     @Override
     public Response toResponse(Exception exception) {
-        int status = resolveHttpStatus(exception);
-        String errorCode = resolveErrorCode(exception, status);
-        String errorType = resolveErrorType(status);
         // JSON decoding fails before the resource method runs. Jackson can include
         // offending source text in an exception, which may contain the bearer nonce.
         boolean privateCopyRequest = requestUri != null
@@ -69,6 +66,22 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
                         || requestUri.getPath().startsWith("v1/internal/stage-import-source/"));
         String message = privateCopyRequest
                 ? "Private source request rejected" : resolveMessage(exception);
+        String path = requestUri == null ? null : requestUri.getPath();
+
+        if (CatalogRestErrors.isCatalogPath(path)) {
+            CatalogRestErrors.Failure failure = CatalogRestErrors.failure(exception, message);
+            logException(failure.status(), "REST_CATALOG", message, exception);
+            Response.ResponseBuilder catalogResponse = exception instanceof WebApplicationException webException
+                    ? Response.fromResponse(webException.getResponse()) : Response.status(failure.status());
+            return catalogResponse.header("Content-Length", null).header("Content-Encoding", null)
+                    .type(MediaType.APPLICATION_JSON_TYPE)
+                    .entity(CatalogRestErrors.body(failure))
+                    .build();
+        }
+
+        int status = resolveHttpStatus(exception);
+        String errorCode = resolveErrorCode(exception, status);
+        String errorType = resolveErrorType(status);
 
         if (privateCopyRequest) {
             LOG.warn("Private source request rejected: status={} errorCode={}", status, errorCode);
@@ -79,9 +92,8 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         ErrorDetail detail = new ErrorDetail(errorCode, errorType, message);
         Response.ResponseBuilder response = exception instanceof WebApplicationException webException
                 ? Response.fromResponse(webException.getResponse()) : Response.status(status);
-        if (exception instanceof SqlSessionException || (requestUri != null
-                && (requestUri.getPath().equals(SQL_SESSION_PATH)
-                        || requestUri.getPath().startsWith(SQL_SESSION_PATH + "/")))) {
+        if (exception instanceof SqlSessionException || (path != null
+                && (path.equals(SQL_SESSION_PATH) || path.startsWith(SQL_SESSION_PATH + "/")))) {
             response.header("Cache-Control", "no-store").header("Referrer-Policy", "no-referrer");
         }
         // The JSON error replaces the original entity; retain protocol headers such as Allow,
@@ -109,7 +121,10 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
         }
         if (exception instanceof PangrovaException failure) {
             Integer domainStatus = switch (failure.getErrorCode()) {
-                case METADATA_FILE_SPACE_NOT_FOUND, FILE_OBJECT_NOT_FOUND -> HTTP_STATUS_NOT_FOUND;
+                case METADATA_FILE_SPACE_NOT_FOUND, FILE_OBJECT_NOT_FOUND, CONNECTOR_SCHEMA_NOT_FOUND ->
+                    HTTP_STATUS_NOT_FOUND;
+                case METADATA_CATALOG_ACCESS_DENIED -> HTTP_STATUS_FORBIDDEN;
+                case CONNECTOR_SCHEMA_ALREADY_EXISTS, CONNECTOR_SCHEMA_NOT_EMPTY -> HTTP_STATUS_CONFLICT;
                 case FILE_PATH_INVALID, PARSER_SYNTAX_ERROR, PARSER_UNSUPPORTED_FEATURE -> HTTP_STATUS_BAD_REQUEST;
                 case FILE_STORAGE_UNAVAILABLE, FILE_STORAGE_NOT_CONFIGURED, COORDINATOR_QUERY_REJECTED ->
                     HTTP_STATUS_SERVICE_UNAVAILABLE;

@@ -67,9 +67,10 @@ public final class IndexQueryBootstrap implements AutoCloseable {
 
     /** Creates the query-side reader while this bootstrap retains filter ownership. */
     org.pangrova.coordinator.indexing.IndexAwareSplitFetcher createSplitFetcher(
-            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
+            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs,
+            org.pangrova.coordinator.indexing.IndexSkipRatioRecorder skipRatioRecorder) {
         return new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                catalogs, splitFilter, metadataStore);
+                catalogs, splitFilter, metadataStore, skipRatioRecorder);
     }
 
     @Override

@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.pangrova.metadata.api.cache.InvalidationEntry;
 import org.pangrova.metadata.api.cache.MetadataCache;
 import org.pangrova.metadata.api.cache.InvalidationProgressRegistry;
+import org.pangrova.metadata.api.cache.CatalogInvalidationListener;
 
 /**
  * Polls the {@code invalidation_log} JDBC table at a fixed interval and applies
@@ -84,6 +85,7 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
     private boolean started;
     private final InvalidationProgressRegistry progressRegistry;
     private final Optional<String> reportingCoordinatorId;
+    private final CatalogInvalidationListener catalogListener;
 
     /**
      * Creates a poller with the default 5-second poll interval.
@@ -104,7 +106,7 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
      */
     public PostgresInvalidationPoller(DataSource dataSource, MetadataCache cache,
                                   long pollIntervalSeconds) {
-        this(dataSource, cache, pollIntervalSeconds, null, Optional.empty());
+        this(dataSource, cache, pollIntervalSeconds, null, Optional.empty(), null);
     }
 
     /**
@@ -115,17 +117,36 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
     public PostgresInvalidationPoller(DataSource dataSource, MetadataCache cache,
             InvalidationProgressRegistry progressRegistry, Optional<String> reportingCoordinatorId) {
         this(dataSource, cache, DEFAULT_POLL_INTERVAL_SECONDS,
-                Objects.requireNonNull(progressRegistry, "progressRegistry"), reportingCoordinatorId);
+                Objects.requireNonNull(progressRegistry, "progressRegistry"),
+                reportingCoordinatorId, null);
+    }
+
+    /**
+     * Binds cluster cleanup to the live membership floor before starting and converges the
+     * local catalog registry on every CATALOG entry. A registered query coordinator supplies
+     * its ID to resume and report. A maintenance-only reader uses an empty ID and still
+     * observes every live query coordinator's watermark.
+     *
+     * @param catalogListener reconciles local catalog state for a CATALOG entry, or null when
+     *                        this reader owns no catalog registry
+     */
+    public PostgresInvalidationPoller(DataSource dataSource, MetadataCache cache,
+            InvalidationProgressRegistry progressRegistry, Optional<String> reportingCoordinatorId,
+            CatalogInvalidationListener catalogListener) {
+        this(dataSource, cache, DEFAULT_POLL_INTERVAL_SECONDS,
+                progressRegistry, reportingCoordinatorId, catalogListener);
     }
 
     PostgresInvalidationPoller(DataSource dataSource, MetadataCache cache, long pollIntervalSeconds,
-            InvalidationProgressRegistry progressRegistry, Optional<String> reportingCoordinatorId) {
+            InvalidationProgressRegistry progressRegistry, Optional<String> reportingCoordinatorId,
+            CatalogInvalidationListener catalogListener) {
         this.reportingCoordinatorId = Objects.requireNonNull(reportingCoordinatorId, "reportingCoordinatorId");
         if (reportingCoordinatorId.isPresent() && (reportingCoordinatorId.get().isBlank()
                 || progressRegistry == null)) {
             throw new IllegalArgumentException("Reporting requires a coordinator ID and progress registry");
         }
         this.progressRegistry = progressRegistry;
+        this.catalogListener = catalogListener;
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource must not be null");
         this.cache = Objects.requireNonNull(cache, "cache must not be null");
         if (pollIntervalSeconds <= 0) {
@@ -325,6 +346,9 @@ public final class PostgresInvalidationPoller implements AutoCloseable,
 
     private void applyCatalogInvalidation(InvalidationEntry entry) {
         cache.invalidateCatalog(entry.cacheKey());
+        if (catalogListener != null) {
+            catalogListener.onCatalogInvalidated(entry.cacheKey());
+        }
         LOG.debug("event=invalidation_applied type=CATALOG key={}", entry.cacheKey());
     }
 

@@ -214,19 +214,19 @@ class IndexSchemaMaintenanceIntegrationTest {
                 fenced.indexId(), fenced.generation() + 1, target)).isEmpty();
         assertThat(indexes.beginIndexGeneration(fenced.indexId(), fenced.generation() + 1, target,
                 Instant.now(), fenced.updatedAt(), fenced.state(), fenced.generation())).isFalse();
-        assertThat(indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of("value"), false))
+        assertThat(indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items", target, List.of("value")))
                 .isEmpty();
     }
 
     private static void create(IndexDdlContext context) {
-        try (var executor = new IndexDdlExecutor(context, null, null)) {
+        try (var executor = new IndexDdlExecutor(context, null)) {
             executor.executeCreateIndex(new CreateIndexStatement(INDEX_NAME, SQL_TABLE,
                     List.of("value"), "BTREE", false, Map.of(), true), session());
         }
     }
 
     private static void rebuild(IndexDdlContext context) {
-        try (var executor = new IndexDdlExecutor(context, null, null)) {
+        try (var executor = new IndexDdlExecutor(context, null)) {
             executor.executeAlterIndex(new AlterIndexStatement(INDEX_NAME, SQL_TABLE), session());
         }
     }

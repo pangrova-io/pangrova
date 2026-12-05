@@ -106,6 +106,22 @@ proto::RuntimeCommandResponse NativeDatasetControl::cleanupObjects(const proto::
     catch (const std::exception& error) { return failure(error, false); }
 }
 
+proto::RuntimeCommandResponse NativeDatasetControl::planPartitionRead(const proto::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<proto::DatasetPlanPartitionReadRequest>(command);
+    if (!request.has_manifest_partition() || !request.manifest_partition().has_accepted_snapshot()) {
+      throw std::invalid_argument("Partition read planning requires its accepted manifest partition");
+    }
+    const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
+        request.security().tenant_id(), request.manifest_partition().accepted_snapshot().dataset_uri());
+    return success(lance::LanceDatasetPublication::planPartitionRead(request, storage));
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
 proto::RuntimeCommandResponse NativeDatasetControl::scanPartitions(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::DatasetScanPartitionsRequest>(command);

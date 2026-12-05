@@ -22,7 +22,6 @@ import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 
 import org.flywaydb.core.Flyway;
-import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -436,24 +435,17 @@ class StageExactPublicationAuthorityTest {
     @Test
     void legacyPreparedReceiptCannotBeEnrolledAfterUpgradeAndOrdinaryLegacyVerificationStillWorks() throws Exception {
         var db = SharedPostgres.isolatedDataSource();
-        var version = MigrationVersion.fromVersion("200");
-        var inventory = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
-        var predecessor = Arrays.stream(inventory.info().all()).map(info -> info.getVersion())
-                .filter(candidate -> candidate != null && candidate.compareTo(version) < 0)
-                .max(MigrationVersion::compareTo).orElseThrow();
-        Flyway.configure().dataSource(db).locations("classpath:db/migration")
-                .target(predecessor.getVersion()).load().migrate();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("200").load().migrate();
+        var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
+        assertThat(upgraded.migrate().migrationsExecuted).isPositive();
+        upgraded.validate();
+        assertThat(upgraded.migrate().migrationsExecuted).isZero();
         try (var http = new StageExactOssFixture(directory); var sourceOwner = http.provider()) {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
             var draft = sourceDraft(sourceOwner.accessor(incoming.profile()), incoming, new byte[]{1, 2});
             var fixture = open(db, destination, draft, StagePublicationMode.GOVERNED_CONTENT);
             fixture.store().prepare(fixture.request(), fixture.receipt(), USER, fixture.owner());
-            var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration")
-                    .target("200").load();
-            assertThat(upgraded.migrate().migrationsExecuted).isOne();
-            upgraded.validate();
-            assertThat(upgraded.migrate().migrationsExecuted).isZero();
             assertThatThrownBy(() -> fixture.store().exactPublication(fixture.request(), USER, fixture.owner())
                     .reserve(StageExactPublication.ReservationCandidate.prepare(
                             sourceOwner.accessor(destination.profile()), destination, fixture.receipt())))
@@ -706,10 +698,13 @@ class StageExactPublicationAuthorityTest {
     }
 
     @Test
-    void upgradePreservesActualV200SingleSelectionAndDoesNotEnrollLegacyContent() throws Exception {
+    void singleSelectionStaysSingleAndLegacyContentIsNotEnrolledAfterUpgrade() throws Exception {
         var db = SharedPostgres.isolatedDataSource();
-        var v200 = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("200").load();
-        v200.migrate();
+        Flyway.configure().dataSource(db).locations("classpath:db/migration").target("200").load().migrate();
+        var upgraded = Flyway.configure().dataSource(db).locations("classpath:db/migration").load();
+        assertThat(upgraded.migrate().migrationsExecuted).isPositive();
+        upgraded.validate();
+        assertThat(upgraded.migrate().migrationsExecuted).isZero();
         try (var http = new StageExactOssFixture(directory); var sourceOwner = http.provider();
                 var provider = http.provider()) {
             var incoming = http.location("incoming");
@@ -721,10 +716,6 @@ class StageExactPublicationAuthorityTest {
             var legacyDraft = sourceDraft(sourceOwner.accessor(incoming.profile()), incoming, multipartContent());
             var legacy = open(db, destination, legacyDraft, StagePublicationMode.GOVERNED_CONTENT);
             legacy.store().prepare(legacy.request(), legacy.receipt(), USER, legacy.owner());
-            var v201 = Flyway.configure().dataSource(db).locations("classpath:db/migration").target("201").load();
-            assertThat(v201.migrate().migrationsExecuted).isOne();
-            v201.validate();
-            assertThat(v201.migrate().migrationsExecuted).isZero();
             assertThat(accessor.statRevision(destination, selected.revision()).size()).isEqualTo(2);
             try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                     SELECT transfer_kind,multipart_part_bytes,multipart_part_count

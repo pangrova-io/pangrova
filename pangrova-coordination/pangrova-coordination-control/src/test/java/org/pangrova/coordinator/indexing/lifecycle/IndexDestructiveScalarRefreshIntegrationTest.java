@@ -224,8 +224,6 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                         org.pangrova.persistence.indexing.api.metadata.IndexGenerationFormat.EXACT_SCALAR_SOURCE_OWNER_WRITER);
                 assertThat(fixture.indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items",
                         snapshot(table), List.of("id"))).isEmpty();
-                assertThat(fixture.indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items",
-                        List.of("id"), false)).isEmpty();
                 var selection = new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(
                         incompatible.generation(), incompatible.sourceSnapshot(),
                         incompatible.sourceId(), base.indexType());
@@ -608,7 +606,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
 
         String create(String name) {
             try (var ddl = new IndexDdlExecutor(
-                    new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                    new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeCreateIndex(new CreateIndexStatement(name,
                         org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"),
                         List.of("id"), "BTREE", false, Map.of(), true), actor());
@@ -619,7 +617,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
 
         void rebuild(String name) {
             try (var ddl = new IndexDdlExecutor(
-                    new IndexDdlContext(indexes, services, registry, resolver), null, null)) {
+                    new IndexDdlContext(indexes, services, registry, resolver), null)) {
                 ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(name,
                         org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")), actor());
             }
@@ -710,7 +708,7 @@ class IndexDestructiveScalarRefreshIntegrationTest {
                 }
                 List<ConnectorSplit> qualified = splits;
                 if (index != null) {
-                    var fetcher = new IndexAwareSplitFetcher(registry, null, indexes);
+                    var fetcher = new IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                     assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
                             List.of(source), Map.of())).contains(index);
                     try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {

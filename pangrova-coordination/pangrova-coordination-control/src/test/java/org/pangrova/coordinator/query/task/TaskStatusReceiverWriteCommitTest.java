@@ -44,6 +44,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -897,6 +898,16 @@ class TaskStatusReceiverWriteCommitTest {
         @Override
         public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of(); // not exercised in write-commit tests
+        }
+
+        @Override
+        public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("not exercised in write-commit tests");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

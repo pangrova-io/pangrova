@@ -6,6 +6,8 @@ import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
@@ -69,15 +71,44 @@ public final class LanceMetadata implements ConnectorMetadata {
         String tenant = LanceSessionIdentity.tenant(session);
         return store.get().listSchemas(catalog, tenant);
     }
-    @Override public void createSchema(ConnectorSession session, String schemaName) {
+    /**
+     * Creates one managed Lance schema with no properties.
+     *
+     * <p>Lance publishes no schema properties, so a non-empty declaration is rejected instead of
+     * being silently dropped. The store's own schema listing is the authoritative existence read;
+     * an already visible schema is reported as {@link SchemaAlreadyExistsException}.</p>
+     */
+    @Override public void createSchema(ConnectorSession session, String schemaName,
+            Map<String, String> properties) {
         String tenant = LanceSessionIdentity.tenant(session);
         LanceCatalogStore.requireSchema(schemaName);
+        java.util.Objects.requireNonNull(properties, "properties");
+        if (!properties.isEmpty()) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Lance publishes no schema properties; declared schema properties are rejected, never dropped");
+        }
+        if (store.get().schemaExists(catalog, tenant, schemaName)) {
+            throw new SchemaAlreadyExistsException(schemaName);
+        }
         store.get().createSchema(catalog, tenant, schemaName);
+    }
+    /**
+     * Proves that the schema exists through the store's own schema listing.
+     *
+     * <p>Lance publishes no schema properties at all, so an existing schema answers
+     * {@link Optional#empty()}; an absent schema is the typed {@link SchemaNotFoundException}.</p>
+     */
+    @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        String tenant = LanceSessionIdentity.tenant(session);
+        LanceCatalogStore.requireSchema(schemaName);
+        if (!store.get().schemaExists(catalog, tenant, schemaName)) {
+            throw new SchemaNotFoundException(schemaName);
+        }
+        return Optional.empty();
     }
     @Override public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
         String tenant = LanceSessionIdentity.tenant(session);
-        return store.get().list(catalog, tenant).stream()
-                .filter(table -> schemaName.isEmpty() || schemaName.orElseThrow().equals(table.schema())).toList();
+        return store.get().list(catalog, tenant, schemaName);
     }
     @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
         String tenant = LanceSessionIdentity.tenant(session);

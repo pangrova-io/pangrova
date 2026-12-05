@@ -60,6 +60,16 @@ and `JournalWriteException` belong to `persistence-query-api`. The same-connecti
 are standalone API values; the `ManagedSourceCatalog` extension consumes them.
 This split preserves the original validation, authority checks and SQL transaction owners.
 
+`ManagedSourceCatalog` reads schema and table names as bounded keyset pages. Every listing
+call takes an exclusive cursor plus a page bound, the port fixes `MAX_LISTING_PAGE` and
+rejects a bound outside `1..MAX_LISTING_PAGE` before any statement is prepared, and
+`schemaExists` is a dedicated single-row read rather than a listing. The PostgreSQL
+implementation orders by the stored primary key using the column's own collation, so the
+cursor predicate and the `ORDER BY` can never disagree, and it pushes a schema filter into
+SQL instead of filtering a materialized list. `LanceCatalogStore` is the only owner that
+loops those pages, so a catalog read holds at most one page of names; the SQL-facing
+`ConnectorMetadata.listTables` still returns the complete name list to Calcite.
+
 `ConnectorSplitSource.fixed(splits)` snapshots its input, returns at most the positive requested batch
 size, and supports idempotent close. `ConnectorBinaryPageCodec` uses **CUSTOM_BINARY**,
 not Arrow IPC. It supports null/string/int/long/double/boolean; unsupported values
@@ -485,23 +495,35 @@ See [14 §7](./observability.md) for structured logging format.
 
 ## REST Catalog API (v1)
 
-Pangrova implements the open table format REST Catalog specification (v1), enabling compatibility with Polaris, Tabular, Spark, Trino, and any REST-catalog-compatible client.
+Pangrova serves a read and browse surface of the open table format REST Catalog
+specification (v1). A table whose connector publishes an Iceberg metadata document is
+served in the Iceberg shape, so the official Iceberg REST client can load it and read its
+metadata file; table commits are not served, so write-oriented REST catalog clients
+cannot use this API as their catalog. See
+[REST Catalog API](../getting-started/clients/rest-catalog-api.md) for the response
+shapes and the advertised endpoint list.
 
 ### Endpoints
 
 | Path | Method | Description |
 |------|--------|-------------|
-| `/v1/config` | GET | Catalog configuration |
-| `/v1/oauth/tokens` | POST | OAuth2 token exchange |
+| `/v1/config` | GET | Catalog configuration and the advertised endpoint list |
+| `/v1/oauth/tokens` | POST | Rejected: Pangrova mints no catalog access tokens |
 | `/v1/namespaces` | GET/POST | List/Create namespaces |
 | `/v1/namespaces/{ns}` | GET/HEAD/DELETE | Namespace CRUD |
+| `/v1/namespaces/{ns}/properties` | POST | Update namespace properties |
 | `/v1/namespaces/{ns}/tables` | GET/POST | List/Create tables |
-| `/v1/namespaces/{ns}/tables/{t}` | GET/HEAD/DELETE | Table CRUD |
+| `/v1/namespaces/{ns}/tables/{t}` | GET/HEAD/DELETE | Table read/existence/drop |
 | `/v1/namespaces/{ns}/views` | GET | List views |
+
+Table commit, rename, register, credential vending, metrics reporting and scan planning
+are not served and are therefore absent from the advertised endpoint list.
 
 ### Authentication
 
-OAuth2 via `/v1/oauth/tokens`: `client_credentials` and `token_exchange` grants.
+Callers present a bearer token issued by the configured identity provider. The
+Coordinator verifies those tokens and holds no signing authority, so
+`/v1/oauth/tokens` answers `501` rather than issuing a token no request could use.
 
 ### Namespace Mapping
 
@@ -513,9 +535,13 @@ OAuth2 via `/v1/oauth/tokens`: `client_credentials` and `token_exchange` grants.
 
 ### Client Configuration
 
-**Spark**: `spark.sql.catalog.pangrova.type=rest`, `uri=http://coordinator:8080`
-**Trino**: `iceberg.catalog.type=rest`, `iceberg.rest-catalog.uri=http://coordinator:8080`
-**Polaris**: `catalog.type: rest`, `uri: http://coordinator:8080`
+An official Iceberg REST client configured with a static token reads this API:
+
+```
+type: rest
+uri: http://coordinator:8080
+token: <bearer token from the identity provider>
+```
 
 ---
 

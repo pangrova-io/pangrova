@@ -114,6 +114,7 @@ system properties (`-D...`) on every coordinator. Explicit backend selection req
 | `coordinator.query.timeout` | duration | `"5m"` | Maximum query execution time before timeout |
 | `coordinator.query.placement-provider` | string | `load-balanced` | Installed worker placement strategy ID |
 | `coordinator.query.max-concurrent` | int | `100` | Maximum number of concurrently executing queries |
+| `coordinator.query.adaptive.enabled` | boolean | `true` | Enables adaptive query execution (partition coalescing, skew handling, broadcast switching). Disable to compare results against a no-optimization baseline. |
 | `coordinator.task.spill.max-bytes` | long | `8589934592` (8 GiB) | Per-task spill ceiling. The shipped `coordinator.yml` sets this to zero. Native physical writes require a positive value and a Worker-local spill directory. |
 
 Task spill budgets are signed 64-bit non-negative byte counts. Invalid, negative,
@@ -186,10 +187,9 @@ except `security.enabled`, `tenant.enabled` and `indexing.enabled`.
 | `indexing.base-path` | string | — (required when indexing is enabled) | Durable scalar `.idx` and Native artifact staging root; PostgreSQL stores only descriptors, mappings and manifests |
 | `indexing.build.thread-pool-size` / `parallelism` / `batch-flush-size` | int | `4` / `4` / `500` | Scalar builder threads, per-index file concurrency and mapping batch size |
 | `indexing.build.max-concurrent-per-tenant` | int | `2` | Maximum admitted scalar builds for one tenant |
+| `indexing.build.max-pending` | int | `64` | Maximum scalar builds deferred while dispatch is paused or at capacity; a tenant may retain at most `max-concurrent-per-tenant` of them, and any further submission is rejected instead of being retained |
 | `indexing.cache.size-bytes` | long | `-1` | Coordinator scalar evaluation cache; negative selects `min(256 MiB, 12.5% of max heap)` |
 | `indexing.eval.parallelism` / `timeout-ms` | int / long | `8` / `5000` | Scalar split evaluation concurrency and timeout |
-| `indexing.eval.circuit-failure-threshold` / `circuit-open-seconds` | int | `5` / `60` | Scalar evaluation circuit breaker |
-| `indexing.eval.include-stale` | bool | `true` | Permit conservative hints for STALE scalar indexes |
 | `indexing.gc.interval-minutes` / `grace-period-minutes` | int | `60` / `1440` | Index GC interval and dropped-index grace period |
 | `indexing.commit-listener.enabled` / `poll-batch-size` | bool / int | `false` / `64` | Durable commit-driven maintenance and poll batch; enable only after lifecycle qualification |
 | `indexing.consistency.check-interval-minutes` / `rebuild-threshold` | int / double | `30` / `0.8` | Coverage check interval and refresh threshold |

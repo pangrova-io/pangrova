@@ -6,12 +6,31 @@
 #include <arrow/util/key_value_metadata.h>
 #include <chrono>
 #include <fstream>
+#include <optional>
 #include <exception>
 #include <stdexcept>
 #include <unordered_set>
 #include "engine/observability/PangrovaLog.h"
 
 namespace pangrova::result {
+namespace {
+int64_t epochMillis() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+class SingleResultStream final : public arrow::flight::ResultStream {
+ public:
+  explicit SingleResultStream(std::unique_ptr<arrow::flight::Result> result)
+      : result_(std::move(result)) {}
+  arrow::Result<std::unique_ptr<arrow::flight::Result>> Next() override {
+    return std::move(result_);
+  }
+
+ private:
+  std::unique_ptr<arrow::flight::Result> result_;
+};
+}  // namespace
 
 // F-NATIVE-SHUF-08: Singleton instance pointer for per-instance caches.
 std::atomic<FlightResultServer*> FlightResultServer::instance_{nullptr};
@@ -62,6 +81,8 @@ void FlightResultServer::unregisterTaskOutputType(const std::string& taskId,
     std::lock_guard<std::mutex> lock(server->output_type_mutex_);
     const auto found = server->output_type_cache_.find(taskId);
     if (found == server->output_type_cache_.end() || found->second.ownership != owner) return;
+    // A detaching reader still owns its stream; the detach moves the registration to retention.
+    if (found->second.ownership->detachRequested()) return;
     removed = std::move(found->second);
     server->output_type_cache_.erase(found);
   }
@@ -96,9 +117,89 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> FlightResultServ
     return arrow::Status::Invalid("Result authority is unavailable or already claimed");
   }
   info.claimed = true;
+  const std::string detachTaskId = taskId;
+  const auto detachOwner = info.ownership;
+  info.report_detached = [this, detachTaskId, detachOwner] {
+    std::lock_guard<std::mutex> detach_lock(output_type_mutex_);
+    const auto live = output_type_cache_.find(detachTaskId);
+    if (live == output_type_cache_.end() || live->second.ownership != detachOwner) return;
+    auto moved = std::move(live->second);
+    output_type_cache_.erase(live);
+    detached_[detachTaskId] = std::move(moved);
+  };
   auto claimed = info;
   lock.unlock();
   return resultFlightStream(std::move(claimed), config_.result_fetch_timeout_seconds, context);
+}
+
+arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> FlightResultServer::openDetachedTaskOutput(
+    const protocol::v2::ResultDetachGrant& grant,
+    const arrow::flight::ServerCallContext* context) {
+  const std::string taskId = grant.attempt().task_id();
+  std::unique_lock<std::mutex> lock(output_type_mutex_);
+  if (context && context->is_cancelled()) return arrow::Status::Cancelled("Result reader cancelled while opening");
+  const auto found = detached_.find(taskId);
+  if (!isRunning() || found == detached_.end() ||
+      !validateResultDetach(grant, found->second.authority).ok()) {
+    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthorized,
+        "Result detach authority has no matching retained registration");
+  }
+  auto& info = found->second;
+  if (info.claimed || info.ownership->authorityRevoked() || !info.ownership->detached()) {
+    return arrow::Status::Invalid("Result detach authority is unavailable or already resumed");
+  }
+  if (grant.expires_at_epoch_ms() <= static_cast<uint64_t>(epochMillis())) {
+    return arrow::Status::Invalid("Result detach authority expired");
+  }
+  info.claimed = true;
+  auto claimed = info;
+  lock.unlock();
+  return resultFlightStream(std::move(claimed), config_.result_fetch_timeout_seconds, context,
+      grant.detach_generation());
+}
+
+bool FlightResultServer::retainsDetachedResult(const std::string& taskId,
+    const std::shared_ptr<ResultOwnershipState>& owner) {
+  std::shared_lock<std::shared_mutex> service_lock(instance_mutex_);
+  auto* server = instance();
+  if (!server) return false;
+  std::lock_guard<std::mutex> lock(server->output_type_mutex_);
+  const auto live = server->output_type_cache_.find(taskId);
+  if (live != server->output_type_cache_.end() && live->second.ownership == owner &&
+      live->second.ownership->detachRequested()) {
+    return true;
+  }
+  const auto retained = server->detached_.find(taskId);
+  return retained != server->detached_.end() && retained->second.ownership == owner;
+}
+
+void FlightResultServer::releaseDetached(std::vector<TaskOutputInfo> expired) {
+  for (auto& info : expired) {
+    info.ownership->revokeAuthority();
+    info.queue->abort(arrow::Status::Cancelled("Result detach retention ended"));
+    info.ownership->revokeAndClearQueue();
+  }
+}
+
+void FlightResultServer::sweepDetached() {
+  while (sweeping_.load()) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    std::vector<TaskOutputInfo> expired;
+    {
+      std::lock_guard<std::mutex> lock(output_type_mutex_);
+      const auto now = static_cast<uint64_t>(epochMillis());
+      for (auto it = detached_.begin(); it != detached_.end();) {
+        const auto drained = it->second.ownership->evidence().drained();
+        if (drained || (!it->second.claimed && it->second.detach_expires_at_epoch_ms <= now)) {
+          expired.push_back(std::move(it->second));
+          it = detached_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    releaseDetached(std::move(expired));
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +325,8 @@ int FlightResultServer::start() {
 
   bound_port_ = port();
   running_.store(true);
+  sweeping_.store(true);
+  detached_sweeper_ = std::thread([this] { sweepDetached(); });
   {
     std::unique_lock<std::shared_mutex> service_lock(instance_mutex_);
     instance_.store(this, std::memory_order_release);
@@ -251,6 +354,15 @@ void FlightResultServer::stop() {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
   if (!initialized_) return;
   running_.store(false);
+  sweeping_.store(false);
+  if (detached_sweeper_.joinable()) detached_sweeper_.join();
+  std::vector<TaskOutputInfo> retainedResults;
+  {
+    std::lock_guard<std::mutex> lock(output_type_mutex_);
+    for (auto& entry : detached_) retainedResults.push_back(std::move(entry.second));
+    detached_.clear();
+  }
+  releaseDetached(std::move(retainedResults));
   {
     std::unique_lock<std::shared_mutex> service_lock(instance_mutex_);
     auto* expected = this;
@@ -303,10 +415,69 @@ arrow::Status FlightResultServer::DoGet(
     const arrow::flight::ServerCallContext& context, const arrow::flight::Ticket& request,
     std::unique_ptr<arrow::flight::FlightDataStream>* stream) {
   auto authenticated = authenticateResultRead(request.ticket);
-  if (!authenticated.ok()) return arrow::flight::MakeFlightError(
+  if (authenticated.ok()) {
+    ARROW_ASSIGN_OR_RAISE(*stream, openTaskOutput(*authenticated, &context));
+    return arrow::Status::OK();
+  }
+  auto detached = authenticateResultDetach(request.ticket);
+  if (detached.ok()) {
+    ARROW_ASSIGN_OR_RAISE(*stream, openDetachedTaskOutput(*detached, &context));
+    return arrow::Status::OK();
+  }
+  return arrow::flight::MakeFlightError(
       arrow::flight::FlightStatusCode::Unauthenticated, "Invalid result authority");
+}
+
+arrow::Status FlightResultServer::DoAction(
+    const arrow::flight::ServerCallContext& context, const arrow::flight::Action& action,
+    std::unique_ptr<arrow::flight::ResultStream>* result) {
+  if (action.type != "pangrova.result.detach") {
+    return arrow::Status::Invalid("Unsupported result action");
+  }
+  if (!action.body) return arrow::Status::Invalid("Result detach requires its read authority");
+  const std::string ticket(action.body->ToString());
+  auto authenticated = authenticateResultRead(ticket);
+  if (!authenticated.ok()) {
+    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthenticated,
+        "Invalid result authority");
+  }
   const auto& grant = *authenticated;
-  ARROW_ASSIGN_OR_RAISE(*stream, openTaskOutput(grant, &context));
+  const std::string taskId = grant.attempt().task_id();
+  std::lock_guard<std::mutex> lock(output_type_mutex_);
+  const auto live = output_type_cache_.find(taskId);
+  const auto retained = detached_.find(taskId);
+  const bool resumed = retained != detached_.end();
+  if (!isRunning() || (live == output_type_cache_.end() && !resumed)) {
+    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthorized,
+        "Result authority has no matching live registration");
+  }
+  auto& info = resumed ? retained->second : live->second;
+  if (!info.ready || !validateResultRead(grant, info.authority).ok()) {
+    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthorized,
+        "Result authority has no matching live registration");
+  }
+  if (!info.claimed || info.ownership->authorityRevoked()) {
+    return arrow::Status::Invalid("Result authority is unavailable or already detached");
+  }
+  if (!resumed && detached_.size() >= static_cast<size_t>(config_.max_detached_results)) {
+    return arrow::Status::Invalid("Result detach retention budget is exhausted");
+  }
+  protocol::v2::ResultDetachGrant detach;
+  detach.mutable_security()->CopyFrom(grant.security());
+  detach.mutable_attempt()->CopyFrom(grant.attempt());
+  detach.set_scope(grant.scope());
+  const auto retentionMillis = config_.detach_retention_seconds > 0
+      ? static_cast<uint64_t>(config_.detach_retention_seconds) * 1000 : 0;
+  detach.set_expires_at_epoch_ms(std::min<uint64_t>(info.authority.deadline_epoch_ms(),
+      static_cast<uint64_t>(epochMillis()) + retentionMillis));
+  detach.set_detach_generation(info.ownership->beginDetach());
+  info.detach_expires_at_epoch_ms = detach.expires_at_epoch_ms();
+  info.claimed = false;
+  auto minted = mintResultDetach(detach);
+  if (!minted.ok()) return minted.status();
+  auto payload = std::make_unique<arrow::flight::Result>();
+  payload->body = arrow::Buffer::FromString(*minted);
+  *result = std::make_unique<SingleResultStream>(std::move(payload));
   return arrow::Status::OK();
 }
 

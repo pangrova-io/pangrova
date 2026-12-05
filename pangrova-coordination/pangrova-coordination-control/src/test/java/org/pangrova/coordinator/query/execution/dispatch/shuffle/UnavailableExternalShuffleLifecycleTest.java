@@ -14,7 +14,7 @@ class UnavailableExternalShuffleLifecycleTest {
         var context = new DAGDispatchContext((request, worker) -> {
             throw new AssertionError("No task should be dispatched by this construction test");
         }, null, null, null, 0, null, null, null, null,
-                null, null);
+                null, null, new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts(), new org.pangrova.coordinator.query.audit.QueryLineageCapture());
         var lifecycle = context.shuffleLifecycleManager();
         assertThat(lifecycle).isSameAs(UnavailableExternalShuffleLifecycle.INSTANCE);
         assertThatThrownBy(() -> lifecycle.registerShuffle(

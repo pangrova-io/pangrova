@@ -36,10 +36,13 @@ class ObjectRevisionScopeTest {
             var location = location(provider, "bucket", ENDPOINT, "root", Map.of());
             // Ordinary legacy callers still resolve a leading slash as before.
             assertThat(location.key("/nested/item")).isEqualTo(location.key("nested/item"));
-            var target = location.exactTarget("nested/key name", 0);
-            assertThat(target.objectKey()).isEqualTo("root/nested/key name");
+            var target = location.exactTarget("nested/key-name", 0);
+            assertThat(target.objectKey()).isEqualTo("root/nested/key-name");
             assertThat(target.acknowledged("original")).isEqualTo(
-                    location.exactRevision("nested/key name", "original", 0));
+                    location.exactRevision("nested/key-name", "original", 0));
+            // The Native exact-object route rejects whitespace in a key, so this side must too.
+            assertThatThrownBy(() -> location.exactTarget("nested/key name", 0))
+                    .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> location.exactTarget("/nested/item", 0))
                     .isInstanceOf(PangrovaException.class);
             assertThatThrownBy(() -> location.exactTarget("é".repeat(513), 1))

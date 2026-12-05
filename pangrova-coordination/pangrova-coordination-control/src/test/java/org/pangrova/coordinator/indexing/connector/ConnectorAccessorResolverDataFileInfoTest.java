@@ -20,6 +20,7 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.index.statistics.DataFileStatistics;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -273,6 +274,18 @@ class ConnectorAccessorResolverDataFileInfoTest {
         public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
                 ConnectorSession session, Optional<String> schemaName) {
             return List.of();
+        }
+
+        @Override
+        public void createSchema(
+                ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession session, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

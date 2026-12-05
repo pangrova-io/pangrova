@@ -906,6 +906,7 @@ artifacts:
       - org.pangrova.coordinator.result
       - org.pangrova.coordinator.scheduler
       - org.pangrova.coordinator.scheduler.placement
+      - org.pangrova.coordinator.scheduler.preparation
       - org.pangrova.coordinator.streaming
       - org.pangrova.coordinator.task
       - org.pangrova.coordinator.transport
@@ -1204,6 +1205,7 @@ artifacts:
       - org.pangrova.coordinator.result
       - org.pangrova.coordinator.scheduler
       - org.pangrova.coordinator.scheduler.placement
+      - org.pangrova.coordinator.scheduler.preparation
       - org.pangrova.coordinator.streaming
       - org.pangrova.coordinator.task
       - org.pangrova.coordinator.testinfra
@@ -1880,7 +1882,6 @@ artifacts:
     mainPackages:
       - org.pangrova.indexing.strategies.bitmap.provider
       - org.pangrova.indexing.strategies.bitmap.serializer
-      - org.pangrova.indexing.strategies.bloom.data
       - org.pangrova.indexing.strategies.bloom.provider
       - org.pangrova.indexing.strategies.bloom.serializer
       - org.pangrova.indexing.strategies.btree.evaluator
@@ -1917,7 +1918,6 @@ artifacts:
         - pangrova-indexing-codec
     exportedPackages:
       - org.pangrova.indexing.strategies.bitmap.provider
-      - org.pangrova.indexing.strategies.bloom.data
       - org.pangrova.indexing.strategies.bloom.provider
       - org.pangrova.indexing.strategies.bloom.serializer
       - org.pangrova.indexing.strategies.btree.provider
@@ -2145,7 +2145,6 @@ artifacts:
         - pangrova-governance-runtime
         - pangrova-metadata-api
         - pangrova-metadata-codec
-        - pangrova-observability-api
         - pangrova-persistence-catalog-api
         - pangrova-persistence-security-api
         - pangrova-persistence-table-api
@@ -2345,7 +2344,6 @@ artifacts:
   pangrova-operations:
     path: pangrova-operations
     mainPackages:
-      - org.pangrova.operations
       - org.pangrova.operations.config
       - org.pangrova.operations.ddl
       - org.pangrova.operations.diagnostics
@@ -2362,7 +2360,6 @@ artifacts:
     imports:
       main:
         - pangrova-common
-        - pangrova-observability-api
       test:
         - pangrova-common
     exportedPackages:
@@ -2517,6 +2514,7 @@ artifacts:
       - org.pangrova.persistence.catalog.postgresql.invalidation
       - org.pangrova.persistence.catalog.postgresql.projection
       - org.pangrova.persistence.catalog.postgresql.source
+      - org.pangrova.persistence.catalog.postgresql.source.exception
       - org.pangrova.persistence.catalog.postgresql.synchronization
       - org.pangrova.persistence.catalog.postgresql.transaction
     pomDependencies:
@@ -3584,7 +3582,6 @@ artifacts:
       - org.pangrova.planner.api.statistics
       - org.pangrova.planner.constants
       - org.pangrova.planner.cost
-      - org.pangrova.planner.cost.aggregate
       - org.pangrova.planner.cost.convention
       - org.pangrova.planner.cost.distribution
       - org.pangrova.planner.cost.join
@@ -3680,6 +3677,7 @@ artifacts:
       - org.pangrova.planner.api.lineage
       - org.pangrova.planner.api.result
       - org.pangrova.planner.api.retrieval
+      - org.pangrova.planner.api.statistics
       - org.pangrova.planner.constants
       - org.pangrova.planner.cost
       - org.pangrova.planner.cost.distribution

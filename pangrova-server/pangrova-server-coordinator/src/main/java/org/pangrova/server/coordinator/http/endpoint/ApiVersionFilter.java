@@ -4,10 +4,7 @@ import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
 import jakarta.ws.rs.container.ContainerResponseContext;
 import jakarta.ws.rs.container.ContainerResponseFilter;
-import jakarta.ws.rs.core.MediaType;
-import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
-import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.constants.ApiVersion;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -92,12 +89,8 @@ public final class ApiVersionFilter implements ContainerRequestFilter, Container
         String message = String.format(
                 "Client API version %d is not supported. Server supports versions %d through %d.",
                 clientVersion, ApiVersion.MIN_SUPPORTED, ApiVersion.CURRENT);
-        ErrorDetail error = new ErrorDetail(
-                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message);
-        ctx.abortWith(Response.status(HTTP_STATUS_UNPROCESSABLE_ENTITY)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+        ctx.abortWith(RequestFailureResponses.of(ctx, HTTP_STATUS_UNPROCESSABLE_ENTITY,
+                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message));
     }
 
     private static void rejectInvalidVersion(ContainerRequestContext ctx, String headerValue) {
@@ -105,12 +98,8 @@ public final class ApiVersionFilter implements ContainerRequestFilter, Container
                 headerValue, ctx.getUriInfo().getPath());
         String message = String.format(
                 "Invalid API version header value: '%s'. Expected an integer.", headerValue);
-        ErrorDetail error = new ErrorDetail(
-                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message);
-        ctx.abortWith(Response.status(HTTP_STATUS_UNPROCESSABLE_ENTITY)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+        ctx.abortWith(RequestFailureResponses.of(ctx, HTTP_STATUS_UNPROCESSABLE_ENTITY,
+                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message));
     }
 
     private static String resolveClientIp(ContainerRequestContext ctx) {

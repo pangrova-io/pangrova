@@ -908,4 +908,8 @@ Can a slow node block the entire operation indefinitely? Worker heartbeat timeou
 
 ### CI Enforcement
 
-The `distributed-checklist` CI job detects critical module changes, verifies the PR body contains a "Distributed Correctness" section with at least one checked item and explanation.
+Distributed-correctness constraints are enforced by the repository gates that run in CI:
+`check-module-manifest.sh` for module ownership and allowed dependencies,
+`check-native-boundaries.sh` for the native layout, the JNI boundary and runtime-command
+symmetry, and `check-doc-class-refs.sh` for documented classes. There is no separate
+`distributed-checklist` job.

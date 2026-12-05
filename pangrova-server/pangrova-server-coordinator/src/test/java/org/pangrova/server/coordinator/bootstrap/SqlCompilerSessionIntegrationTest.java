@@ -62,7 +62,8 @@ class SqlCompilerSessionIntegrationTest {
         MetadataBootstrap metadata = MetadataBootstrap.initialize(memoryTableStores(), store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), factory);
         try {
             SqlCompiler template = new SqlCompilerFactory(CoordinatorBootstrapConfig.withDefaults("scope-test", 0),
-                    metadata, null, null).buildSqlCompiler();
+                    metadata, null, null, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator(),
+                    null).buildSqlCompiler();
             assertThatThrownBy(() -> template.compileToResult("SELECT 1"))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("forSession");
             assertDispatcherStartup(metadata, template);
@@ -101,10 +102,10 @@ class SqlCompilerSessionIntegrationTest {
         var alphaCatalog = alphaRoot.getSubSchema("scoped_lance", false);
         var betaCatalog = betaRoot.getSubSchema("scoped_lance", false);
         assertThat(alphaCatalog.getSubSchemaMap()).isEmpty();
-        handle.getMetadata(alpha).createSchema(alpha, "alpha_only");
+        handle.getMetadata(alpha).createSchema(alpha, "alpha_only", java.util.Map.of());
         assertThat(alphaCatalog.getSubSchemaMap()).containsOnlyKeys("alpha_only");
         assertThat(betaCatalog.getSubSchemaMap()).isEmpty();
-        handle.getMetadata(beta).createSchema(beta, "beta_only");
+        handle.getMetadata(beta).createSchema(beta, "beta_only", java.util.Map.of());
         assertThat(betaCatalog.getSubSchemaMap()).containsOnlyKeys("beta_only");
         assertThat(alphaCatalog.getSubSchemaMap()).containsOnlyKeys("alpha_only");
         var alphaCompiler = template.forSession(alpha);

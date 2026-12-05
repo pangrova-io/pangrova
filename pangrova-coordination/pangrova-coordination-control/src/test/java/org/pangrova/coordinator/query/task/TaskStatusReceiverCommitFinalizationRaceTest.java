@@ -33,6 +33,7 @@ import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -412,6 +413,16 @@ class TaskStatusReceiverCommitFinalizationRaceTest {
         @Override
         public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 }

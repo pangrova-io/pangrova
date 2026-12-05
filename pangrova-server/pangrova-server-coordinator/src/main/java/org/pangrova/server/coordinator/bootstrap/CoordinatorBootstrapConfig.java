@@ -304,7 +304,8 @@ public record CoordinatorBootstrapConfig(
     public record QueryConfig(
             long queryTimeoutSeconds, long timeoutCheckIntervalSeconds, long taskTimeoutSeconds,
             long queryRetentionSeconds, long queryCleanupIntervalSeconds,
-            SpillBudget spillBudget, int workerMaxRetry, String placementProvider) {
+            SpillBudget spillBudget, int workerMaxRetry, String placementProvider,
+            boolean adaptiveQueryEnabled) {
 
         public static final long DEFAULT_QUERY_TIMEOUT_SECONDS = 300;
         public static final long DEFAULT_TIMEOUT_CHECK_INTERVAL_SECONDS = 10;
@@ -330,7 +331,7 @@ public record CoordinatorBootstrapConfig(
             this(queryTimeoutSeconds, timeoutCheckIntervalSeconds, taskTimeoutSeconds,
                     DEFAULT_QUERY_RETENTION_SECONDS, DEFAULT_QUERY_CLEANUP_INTERVAL_SECONDS,
                     SpillBudget.DISABLED, DEFAULT_WORKER_MAX_RETRY,
-                            CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue());
+                            CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue(), true);
         }
 
         /** Uses disabled task spilling. */
@@ -339,7 +340,7 @@ public record CoordinatorBootstrapConfig(
                            long queryCleanupIntervalSeconds) {
             this(queryTimeoutSeconds, timeoutCheckIntervalSeconds, taskTimeoutSeconds,
                     queryRetentionSeconds, queryCleanupIntervalSeconds, SpillBudget.DISABLED,
-                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue());
+                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue(), true);
         }
 
         /** Returns the default query execution configuration. */
@@ -351,7 +352,7 @@ public record CoordinatorBootstrapConfig(
                     DEFAULT_QUERY_RETENTION_SECONDS,
                     DEFAULT_QUERY_CLEANUP_INTERVAL_SECONDS,
                     SpillBudget.DISABLED,
-                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue());
+                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue(), true);
         }
     }
 
@@ -514,6 +515,10 @@ public record CoordinatorBootstrapConfig(
     /** Returns the spill budget derived from query config, defaulting to disabled. */
     public SpillBudget spillBudget() {
         return query.spillBudget();
+    }
+
+    public boolean adaptiveQueryEnabled() {
+        return query.adaptiveQueryEnabled();
     }
 
     // -- Legacy constants for backward compatibility in tests --

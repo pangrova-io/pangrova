@@ -71,6 +71,11 @@ public final class IcebergCompactionExecutor {
     private static final long MAX_RECLUSTER_BYTES = 64L * 1024 * 1024;
     private static final long MAX_RECLUSTER_ROWS = 100_000L;
     private static final int MAX_RECLUSTER_FILES = 1_024;
+    /**
+     * Largest source-file scope one official single-snapshot RewriteFiles commit was measured to
+     * accept on a 2 GiB heap; the official SDK offers no bounded or streaming commit contract.
+     */
+    static final int MAX_COMPACTION_SOURCE_FILES = 1_500_000;
     public static final String COMPACTION_RUN = "pangrova.compaction.run-id";
     public static final String RECLUSTER_RUN = "pangrova.recluster.run-id";
     public static final String RECLUSTER_GENERATION = "pangrova.recluster.generation";
@@ -265,6 +270,7 @@ public final class IcebergCompactionExecutor {
         if (baseSnapshot == null) {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
+        requireWithinCommitCeiling(countSourceFiles(table, baseSnapshot.snapshotId()));
 
         Set<DataFile> oldDataFiles = new HashSet<>();
         Set<DeleteFile> oldDeleteFiles = new HashSet<>();
@@ -314,6 +320,34 @@ public final class IcebergCompactionExecutor {
         return new CompactionSummary(
                 oldDataFiles.size(), newDataFiles.size(),
                 totalBytesRewritten, bytesSaved, oldDeleteFiles.size());
+    }
+
+    /** Counts the immutable snapshot's source files without staging anything. */
+    private static int countSourceFiles(Table table, long snapshotId) {
+        int count = 0;
+        try (var tasks = table.newScan().useSnapshot(snapshotId).planFiles()) {
+            for (FileScanTask ignored : tasks) {
+                count++;
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("Failed to count compaction source files", e);
+        }
+        return count;
+    }
+
+    /**
+     * Refuses a scope the official commit cannot absorb, before any staging output exists.
+     *
+     * @param sourceFileCount immutable snapshot source files
+     * @throws IllegalArgumentException when the scope exceeds the measured single-commit ceiling
+     */
+    static void requireWithinCommitCeiling(int sourceFileCount) {
+        if (sourceFileCount > MAX_COMPACTION_SOURCE_FILES) {
+            throw new IllegalArgumentException("Compaction scope of " + sourceFileCount
+                    + " source files exceeds the measured single-commit ceiling of "
+                    + MAX_COMPACTION_SOURCE_FILES
+                    + "; the official Iceberg commit has no bounded form for this scope");
+        }
     }
 
     /** Plans against the supplied immutable snapshot without reading data files or creating output. */

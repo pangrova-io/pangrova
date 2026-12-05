@@ -243,7 +243,6 @@ public final class ImmutableFilterBoundary {
         Filter full = Filter.parseFilter(fullFilterPath);
         String manager = "org.pangrova.indexing.storage.IndexStorageManager";
         String context = "org.pangrova.indexing.build.IndexBuildContext";
-        String evaluation = "org.pangrova.indexing.evaluation.IndexEvaluationService";
         String cached = "org.pangrova.indexing.strategies.bloom.data.CachedBloomFilterIndexData";
         String bloom = "org.pangrova.common.bloom.SplitBlockBloomFilter";
         verifyIndexingMatch(full, context, "storageManager", "", manager,
@@ -255,14 +254,6 @@ public final class ImmutableFilterBoundary {
                 + "org.pangrova.indexing.build.GenerationChecker,"
                 + "org.pangrova.connector.api.index.SnapshotPinProvider,java.util.concurrent.ExecutorService",
                 "void", "storageManager", manager, "EI_EXPOSE_REP2");
-        String evaluationParams = "org.pangrova.indexing.strategy.IndexEngineRegistry,"
-                + "org.pangrova.indexing.storage.IndexCache," + manager + ","
-                + "org.pangrova.indexing.codec.data.IndexSerializer,"
-                + "org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker";
-        verifyIndexingMatch(full, evaluation, "<init>", evaluationParams, "void",
-                "storageManager", manager, "EI_EXPOSE_REP2");
-        verifyIndexingMatch(full, evaluation, "<init>", evaluationParams, "void",
-                "cache", "org.pangrova.indexing.storage.IndexCache", "EI_EXPOSE_REP2");
         verifyIndexingMatch(full, cached, "filter", "", bloom,
                 "deserializedFilter", bloom, "EI_EXPOSE_REP");
         verifyIndexingMatch(full, cached, "<init>",

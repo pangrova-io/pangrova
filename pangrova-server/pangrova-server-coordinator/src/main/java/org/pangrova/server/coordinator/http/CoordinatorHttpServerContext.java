@@ -35,6 +35,8 @@ import java.util.function.LongSupplier;
  * @param fileSpaceFilesResource optional Volume/Stage Files API ticket endpoint
  * @param sqlSessionResource    optional exact durable SQL session endpoint
  * @param metricsProvider       process metrics provider (nullable for standalone tests)
+ * @param tenantResolver        tenant resolution for authenticated identities (nullable)
+ * @param accessControl         authorization decisions for authenticated identities (nullable)
  */
 public record CoordinatorHttpServerContext(
         TaskStatusReceiver receiver,
@@ -55,7 +57,9 @@ public record CoordinatorHttpServerContext(
         org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
         org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
         org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
-        SqlSessionResource sqlSessionResource) {
+        SqlSessionResource sqlSessionResource,
+        org.pangrova.security.tenant.TenantResolver tenantResolver,
+        org.pangrova.security.api.authorization.AccessControl accessControl) {
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
@@ -65,7 +69,7 @@ public record CoordinatorHttpServerContext(
     }
 
     // CHECKSTYLE.OFF: ParameterNumber
-    /** Existing HTTP context without durable SQL session endpoints. */
+    /** Existing HTTP context without tenant resolution or authorization decisions. */
     public CoordinatorHttpServerContext(TaskStatusReceiver receiver, QueryManager queryManager,
             TracingHttpFilter tracingHttpFilter, AuthenticationManager authenticationManager,
             HealthCheckEndpoint healthCheckEndpoint, WorkerManager workerManager,
@@ -76,11 +80,13 @@ public record CoordinatorHttpServerContext(
             MetricsProvider metricsProvider,
             org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
             org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
-            org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource) {
+            org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
+            SqlSessionResource sqlSessionResource) {
         this(receiver, queryManager, tracingHttpFilter, authenticationManager, healthCheckEndpoint, workerManager,
                 profilerEndpoint, cdcHandler, queryProfileService, metadataService, internalAuthSecret,
                 coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource, metricsProvider,
-                trainingDatasetsResource, stageImportsResource, stageImportSourceResource, null);
+                trainingDatasetsResource, stageImportsResource, stageImportSourceResource, sqlSessionResource,
+                null, null);
     }
     // CHECKSTYLE.ON: ParameterNumber
 
@@ -98,7 +104,7 @@ public record CoordinatorHttpServerContext(
         this(receiver, queryManager, tracingHttpFilter, authenticationManager,
                 healthCheckEndpoint, workerManager, profilerEndpoint, cdcHandler, queryProfileService, metadataService,
                 internalAuthSecret, coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource,
-                metricsProvider, trainingDatasetsResource, null, null);
+                metricsProvider, trainingDatasetsResource, null, null, null);
     }
     // CHECKSTYLE.ON: ParameterNumber
 

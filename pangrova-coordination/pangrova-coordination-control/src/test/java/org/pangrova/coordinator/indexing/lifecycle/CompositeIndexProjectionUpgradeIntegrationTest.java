@@ -100,7 +100,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
             var snapshot = Long.toString(table.currentSnapshot().snapshotId());
             seedLegacy(db, indexes, claims, INDEX, COLUMNS, source, snapshot, table.schema());
             seedLegacy(db, indexes, claims, "single", List.of("id"), source, snapshot, table.schema());
-            assertThat(selectable(indexes)).isEmpty();
+            assertThat(selectable(indexes, snapshot)).isEmpty();
 
             var connector = new IcebergConnector("cat", catalog, new HadoopFileIO(new Configuration()), Set.of());
             var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(db),
@@ -119,7 +119,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                 try (var checker = new IndexConsistencyChecker(new IndexConsistencyContext(indexes, services, resolver,
                         config, new MaintenanceLeaderElection(new InMemoryDistributedLease(), "test")), null)) {
                     checker.checkAll();
-                    assertThat(selectable(indexes)).isEmpty();
+                    assertThat(selectable(indexes, snapshot)).isEmpty();
                     for (String id : List.of(INDEX, "single")) {
                         var stale = indexes.findIndex(id).orElseThrow();
                         assertThat(stale.state()).isEqualTo(IndexState.STALE);
@@ -129,7 +129,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                         rebuild(indexes, services, registry, resolver, id);
                     }
                     verify(indexes, serializer, table, 1, List.of(oldA, b));
-                    assertThat(selectable(indexes)).containsExactlyInAnyOrder("single", INDEX);
+                    assertThat(selectable(indexes, snapshot)).containsExactlyInAnyOrder("single", INDEX);
                     assertThat(indexes.getIndexFileMappings(INDEX)).extracting(IndexFileMapping::generation)
                             .containsExactlyInAnyOrder(0, 1);
                     assertThat(indexes.findIndex("single").orElseThrow().generation()).isOne();
@@ -258,7 +258,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
                 var sourceDescriptor = new org.pangrova.planner.analysis.SplitSourceDescriptor(
                         "cat", "db", "items", org.pangrova.connector.api.metadata.Constraint.EMPTY,
                         COLUMNS, java.util.Optional.of(current));
-                var fetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(registry, null, indexes);
+                var fetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
                         List.of(sourceDescriptor), Map.of())).isEmpty();
                 var wrong = new org.pangrova.persistence.indexing.api.metadata.IndexFileSelection(
@@ -298,9 +298,9 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
         CompositeIndexKey key() { return new CompositeIndexKey(List.of(category, amount, id)); }
     }
 
-    private static List<String> selectable(JdbcIndexMetadataStore indexes) {
-        return indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of("id"), true)
-                .stream().map(IndexDescriptor::indexId).toList();
+    private static List<String> selectable(JdbcIndexMetadataStore indexes, String snapshot) {
+        return indexes.findPublishedIndexCandidates(TENANT, "cat", "db", "items", snapshot, List.of("id"))
+                .stream().map(candidate -> candidate.descriptor().indexId()).toList();
     }
 
     private static DataFile file(Table table, String name, List<Item> items) throws Exception {
@@ -339,8 +339,7 @@ class CompositeIndexProjectionUpgradeIntegrationTest {
     private static void rebuild(JdbcIndexMetadataStore indexes, IndexBuildServices services,
             CatalogRegistry registry, ConnectorAccessorResolver resolver, String name) {
         try (var ddl = new org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor(
-                new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver),
-                null, null)) {
+                new org.pangrova.coordinator.indexing.ddl.IndexDdlContext(indexes, services, registry, resolver), null)) {
             ddl.executeAlterIndex(new org.pangrova.parser.api.ast.statement.AlterIndexStatement(name,
                     org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items")),
                     new org.pangrova.query.api.session.QuerySession("scalar-owner-rebuild", Map.of(),

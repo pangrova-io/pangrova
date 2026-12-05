@@ -6,10 +6,8 @@ import jakarta.annotation.Priority;
 import jakarta.ws.rs.Priorities;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
-import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
-import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.security.authentication.AuthenticationManager;
 import org.pangrova.security.api.authentication.AuthenticationRequest;
 import org.pangrova.security.api.authentication.AuthenticationResult;
@@ -259,33 +257,21 @@ public final class AuthenticationFilter implements ContainerRequestFilter {
 
     private static void rejectForbidden(ContainerRequestContext ctx, String message) {
         LOG.warn("event=internal_token_isolation_rejected path={}", ctx.getUriInfo().getPath());
-        ErrorDetail error = new ErrorDetail("FORBIDDEN", "FORBIDDEN", message);
-        ctx.abortWith(Response.status(Response.Status.FORBIDDEN)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+        ctx.abortWith(RequestFailureResponses.of(ctx, Response.Status.FORBIDDEN.getStatusCode(),
+                "FORBIDDEN", "FORBIDDEN", message));
     }
 
     private static void rejectTooManyRequests(ContainerRequestContext ctx, String ip) {
         LOG.warn("event=brute_force_blocked ip={}", ip);
-
-        ErrorDetail error = new ErrorDetail(
+        ctx.abortWith(RequestFailureResponses.of(ctx, HTTP_STATUS_TOO_MANY_REQUESTS,
                 "TOO_MANY_REQUESTS", "TOO_MANY_REQUESTS",
-                "Too many failed authentication attempts. Please try again later.");
-        ctx.abortWith(Response.status(HTTP_STATUS_TOO_MANY_REQUESTS)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+                "Too many failed authentication attempts. Please try again later."));
     }
 
     private static void rejectUnauthenticated(ContainerRequestContext ctx, String message) {
         String errorMessage = (message != null) ? message : "Authentication required";
         LOG.warn("Authentication failed: {}", errorMessage);
-
-        ErrorDetail error = new ErrorDetail("UNAUTHORIZED", "UNAUTHORIZED", errorMessage);
-        ctx.abortWith(Response.status(Response.Status.UNAUTHORIZED)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+        ctx.abortWith(RequestFailureResponses.of(ctx, Response.Status.UNAUTHORIZED.getStatusCode(),
+                "UNAUTHORIZED", "UNAUTHORIZED", errorMessage));
     }
 }

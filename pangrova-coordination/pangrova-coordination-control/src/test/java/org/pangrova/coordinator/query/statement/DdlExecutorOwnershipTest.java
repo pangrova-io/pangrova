@@ -36,6 +36,7 @@ import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.security.api.audit.AuditEventWriter;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -43,6 +44,8 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -54,6 +57,7 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -631,6 +635,48 @@ class DdlExecutorOwnershipTest {
                 "test_cat", "default", "users", "id", "classification", "sensitive", null, tableId));
     }
 
+    @Test
+    void createSchemaDelegatesANewSchemaToTheConnector() {
+        ddlExecutor.executeCreateSchema(schema("CREATE SCHEMA test_cat.analytics"), context());
+
+        assertThat(metadata.schemas).containsExactly("analytics");
+    }
+
+    @Test
+    void createSchemaRejectsAnExistingSchemaWithoutIfNotExists() {
+        metadata.schemas.add("analytics");
+
+        assertThatThrownBy(() -> ddlExecutor.executeCreateSchema(
+                schema("CREATE SCHEMA test_cat.analytics"), context()))
+                .isInstanceOf(SchemaAlreadyExistsException.class);
+    }
+
+    @Test
+    void createSchemaIfNotExistsMakesAnExistingSchemaANoOp() {
+        metadata.schemas.add("analytics");
+
+        assertThatCode(() -> ddlExecutor.executeCreateSchema(
+                schema("CREATE SCHEMA IF NOT EXISTS test_cat.analytics"), context()))
+                .doesNotThrowAnyException();
+        assertThat(metadata.schemas).containsExactly("analytics");
+    }
+
+    @Test
+    void createSchemaIfNotExistsStillPropagatesARealCreationFailure() {
+        metadata.schemaFailure = new org.pangrova.connector.api.exception.ConnectorException(
+                org.pangrova.common.enums.PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                "schema creation outcome unknown");
+
+        assertThatThrownBy(() -> ddlExecutor.executeCreateSchema(
+                schema("CREATE SCHEMA IF NOT EXISTS test_cat.analytics"), context()))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("outcome unknown");
+    }
+
+    private static CreateSchemaStatement schema(String sql) {
+        return (CreateSchemaStatement) new AntlrSqlParser().parse(sql);
+    }
+
     private void registerManaged(String table) {
         registry.tableControl().registrations().registerCreatedFromConnector(metadata, null,
                 "test_cat", "default", table, "alice", registry.requireCurrentCatalogIdentity("test_cat"));
@@ -660,6 +706,8 @@ class DdlExecutorOwnershipTest {
 
         private final Map<String, ConnectorTableMetadata> tables = new LinkedHashMap<>();
         private final Map<String, String> uuids = new LinkedHashMap<>();
+        private final Set<String> schemas = new LinkedHashSet<>();
+        private RuntimeException schemaFailure;
         private boolean altered;
         private boolean identityAvailable = true;
         private boolean identityFailure;
@@ -743,8 +791,26 @@ class DdlExecutorOwnershipTest {
         }
 
         @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!schemas.contains(schemaName) && !"default".equals(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
+
+        @Override
         public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
             return tables.values().stream().map(ConnectorTableMetadata::table).toList();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            if (schemaFailure != null) {
+                throw schemaFailure;
+            }
+            if (!schemas.add(schemaName)) {
+                throw new SchemaAlreadyExistsException(schemaName);
+            }
         }
 
         @Override

@@ -12,8 +12,7 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
         long acceptedOriginRevision, String exactRevisionScopeSha256) {
     /** Stable domain for the original managed source storage route; credentials are not part of it. */
     public static final String REVISION_PROFILE = "managed-source-v2";
-    private static final int MAX_RELATIVE_PATH_LENGTH = 8192;
-    private static final int ASCII_UPPER_BOUND = 127;
+    private static final int MAX_RELATIVE_PATH_LENGTH = 2048;
 
     public AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String tenant,
             String tableId, long generation, String datasetUri, long version, String manifestRelativePath,
@@ -63,14 +62,23 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
         }
     }
 
-    /** Validates the storage-relative path without decoding or normalizing an untrusted identity. */
+    /**
+     * Validates the storage-relative path without decoding or normalizing an untrusted identity.
+     * The canonical dataset-relative object key is the single storage authority shared with the
+     * Native Lance boundary: ASCII letters, digits and {@code / - _ . =} only.
+     */
     public static void requireRelativePath(String path) {
-        if (path == null || path.isBlank() || path.length() > MAX_RELATIVE_PATH_LENGTH || path.startsWith("/")
-                || path.contains("\\") || path.contains(":") || path.contains("%") || path.contains("?")
-                || path.contains("#") || !path.chars().allMatch(value -> value >= 32 && value < ASCII_UPPER_BOUND)
+        if (path == null || path.isEmpty() || path.length() > MAX_RELATIVE_PATH_LENGTH
+                || path.startsWith("/") || path.endsWith("/")
+                || !path.chars().allMatch(AcceptedSourceSnapshot::isCanonicalObjectKeyByte)
                 || java.util.Arrays.stream(path.split("/", -1))
                         .anyMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."))) {
             throw new IllegalArgumentException("Invalid source relative object path");
         }
+    }
+
+    private static boolean isCanonicalObjectKeyByte(int value) {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
+                || value == '/' || value == '-' || value == '_' || value == '.' || value == '=';
     }
 }
