@@ -76,6 +76,10 @@ class QueryLifecycleFailureAggregationTest {
 
     @AfterEach
     void tearDown() {
+        // The registry can only retire its handles once every borrowed query session is released.
+        if (service != null) {
+            queries.keySet().forEach(this::cleanup);
+        }
         if (registry != null) {
             registry.shutdown();
         }
@@ -186,6 +190,10 @@ class QueryLifecycleFailureAggregationTest {
 
         assertThat(service.queryScopes().cleanupQueryFailureTotal()).isEqualTo(1);
         assertThat(service.queryScopes().cleanupQuerySuccessTotal()).isEqualTo(1);
+
+        // The failed cleanup retains its retry owner; recover and release it so the registry can retire.
+        cleanupFailing.recovered = true;
+        cleanup("q-counter");
     }
 
     @Test

@@ -86,6 +86,8 @@ class CatalogMetadataTransactionTest {
 
     @AfterEach
     void tearDown() {
+        // The registry can only retire its handles once every borrowed query session is released.
+        queries.keySet().forEach(this::cleanup);
         registry.shutdown();
         dispatcher.shutdown();
     }
