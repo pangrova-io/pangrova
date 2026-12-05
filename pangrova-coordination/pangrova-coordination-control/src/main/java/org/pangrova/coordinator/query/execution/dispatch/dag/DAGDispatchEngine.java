@@ -605,6 +605,13 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         List<QuerySplit> plannedSplits = writeConfig == null
                 ? nativeReadPlanner.plan(state.session(), boundPlan, splits)
                 : splits;
+        if (plannedSplits != splits) {
+            // Receipt planning rewrites the wire split, so the canonical admission runs again
+            // against exactly what the task will carry.
+            org.pangrova.execution.split.CanonicalSplitValidator.validateAll(
+                    () -> plannedSplits.stream().map(QuerySplit::data).iterator(),
+                    state.queryId(), plan.stageId());
+        }
         var buildFilter = state.filterForBuild(stage.stageId());
         var dispatch = new LeafStageDispatcher.LeafDispatch(
                 state.execution(), plan, boundPlan, plannedSplits, state.workerSelector(),
