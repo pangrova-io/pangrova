@@ -144,7 +144,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     public PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication expected, SnapshotPinOwner owner) {
         return transaction(c -> {
             requireReadable(c, expected, owner);
-            return new PaimonAcceptedRequest(expected, JdbcPaimonAcceptedRequests.original(c, expected));
+            return JdbcPaimonAcceptedRequests.accepted(c, expected);
         });
     }
 
@@ -173,7 +173,7 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
     public PaimonAcceptedRequest taskParent(OriginalSdkWriteAdmission.Paimon admission) {
         return transaction(c -> {
             var parent = requireTaskReadable(c, admission);
-            return new PaimonAcceptedRequest(parent, JdbcPaimonAcceptedRequests.original(c, parent));
+            return JdbcPaimonAcceptedRequests.accepted(c, parent);
         });
     }
 

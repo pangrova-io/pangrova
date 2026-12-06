@@ -1,11 +1,17 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -16,6 +22,8 @@ import java.util.UUID;
  */
 @Internal
 public interface PaimonCompactionAuthority {
+    int MAX_ORIGINAL_MEMBERS_PER_PAGE = 256;
+
     /** Exposes this private authority from the catalog assembly. */
     interface Provider {
         PaimonCompactionAuthority paimonCompactionAuthority();
@@ -28,6 +36,19 @@ public interface PaimonCompactionAuthority {
      * The returned historical source supplies no retained read or write permission.
      */
     Admission reopen(SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
+    /** Record a single current original admission; no physical reservation or publication grant. */
+    Recorded admit(SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
+    /** Recover the same recorded admission under its original live maintenance lease. */
+    Recorded reopenRecorded(SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
+    /**
+     * Observe one bounded page of exact original receipts under the same recorded maintenance
+     * admission and live lease. These metadata identities allow replay of the original SDK
+     * inventory; they grant neither a provider read/write lease nor publication rights.
+     */
+    List<CatalogObjectMembership.Receipt> originalMembers(Recorded recorded, long start, int limit);
 
     /** Compare only the observed accepted publication; never a mutable filesystem latest snapshot. */
     static TableVersionToken version(PaimonRetainedPublication publication) {
@@ -55,6 +76,8 @@ public interface PaimonCompactionAuthority {
      */
     record Admission(SourceTableKey key, String principal, ConnectorMaintenanceRun run,
             PaimonAcceptedRequest source, PaimonInitialSchema seed, SourceCatalogDeclaration declaration) {
+        private static final int MAX_IDENTITY_BYTES = 8192;
+
         /** Verifies the exact accepted source identity before returning the observation. */
         public Admission {
             Objects.requireNonNull(key);
@@ -76,9 +99,42 @@ public interface PaimonCompactionAuthority {
             }
         }
 
+        /** Format-owned immutable owner identity. This is a locator, not a physical write permit. */
+        public String fingerprint() {
+            var accepted = publication();
+            var root = accepted.root();
+            var digest = Sha256Digests.sha256();
+            for (String field : List.of("pangrova-paimon-compaction-admission-v1",
+                    run.runId().toString(), run.tableId().toString(), principal, run.holder(),
+                    Long.toString(run.epoch()), run.versionBefore(),
+                    root.deployment().catalog(), root.deployment().incarnation(),
+                    Long.toString(root.deployment().revision()), root.tenant(), root.tableUuid().toString(),
+                    root.branch(), root.schema(), root.table(), root.scope().namespaceId(),
+                    root.scope().tableRoot(), Long.toString(root.schemaId()), root.schemaFingerprint(),
+                    accepted.revision().toString(), Long.toString(accepted.snapshot()), accepted.fingerprint(),
+                    accepted.requestSha256(), accepted.membershipSha256(), Long.toString(accepted.memberCount()))) {
+                byte[] bytes = field.getBytes(StandardCharsets.UTF_8);
+                if (field.isBlank() || bytes.length > MAX_IDENTITY_BYTES || field.indexOf('\0') >= 0
+                        || !StandardCharsets.UTF_8.newEncoder().canEncode(field)) {
+                    throw new IllegalArgumentException("Invalid Paimon original maintenance identity");
+                }
+                digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+                digest.update(bytes);
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        }
+
         /** The exact accepted source and original immutable SDK request form one observation. */
         public PaimonRetainedPublication publication() {
             return source.accepted();
+        }
+    }
+
+    /** Original immutable durable admission and database observation time; carries no write capability. */
+    record Recorded(Admission admission, Instant admittedAt) {
+        public Recorded {
+            Objects.requireNonNull(admission);
+            Objects.requireNonNull(admittedAt);
         }
     }
 }

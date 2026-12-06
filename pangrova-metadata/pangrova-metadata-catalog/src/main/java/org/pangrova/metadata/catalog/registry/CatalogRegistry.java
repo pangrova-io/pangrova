@@ -46,6 +46,7 @@ import java.util.function.Supplier;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
@@ -169,6 +170,7 @@ public class CatalogRegistry implements CatalogReadAccess {
             }
         }
         try {
+            descriptor = sealForPublication(descriptor);
             store.saveCatalogDescriptor(descriptor);
             try {
                 loadCatalog(descriptor);
@@ -258,6 +260,7 @@ public class CatalogRegistry implements CatalogReadAccess {
             published = new CatalogDescriptor(name, current.type(), current.provider(),
                     current.state(), properties, current.comment(), current.allowedTenants(),
                     current.incarnationId(), Math.incrementExact(current.revision()));
+            published = sealForPublication(published);
             CatalogHandle replacement = createHandle(published);
             try {
                 store.saveCatalogDescriptor(published);
@@ -824,6 +827,13 @@ public class CatalogRegistry implements CatalogReadAccess {
                                 + "; reload the local catalog before admission");
             }
         }
+    }
+
+    private CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
+        if (descriptor.type() == CatalogType.CONNECTOR && connectorHandleFactory != null) {
+            return connectorHandleFactory.sealForPublication(descriptor);
+        }
+        return descriptor;
     }
 
     private void loadCatalog(CatalogDescriptor descriptor) {

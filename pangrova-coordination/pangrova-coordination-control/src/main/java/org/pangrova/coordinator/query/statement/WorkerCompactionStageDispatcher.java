@@ -1,0 +1,252 @@
+package org.pangrova.coordinator.query.statement;
+
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.task.TaskJournalEventContext;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
+import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.journal.TaskStateEvent;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
+
+/**
+ * Stage-only orchestration over the existing durable execution journal and Worker dispatcher.
+ * Not installed until the Worker report and independent production admission contracts qualify.
+ * Neither dispatch nor an exit-only recovery result means the staged inventory was obtained.
+ */
+public final class WorkerCompactionStageDispatcher {
+    private final TaskDispatcher dispatcher;
+    private final QueryStateJournal journal;
+    private final RecoveredTaskDrainJournal recovered;
+    private final CompactionWorkerTaskAuthority authority;
+    private final CoordinatorTaskTracker tracker;
+
+    public enum Status {
+        DISPATCH_ACKNOWLEDGED,
+        ORIGINAL_REMAINS_OWNED,
+        ORIGINAL_DRAIN_RETAINED
+    }
+
+    /** Connects stage-only dispatch and recovery to the admitted durable authority. */
+    public WorkerCompactionStageDispatcher(TaskDispatcher dispatcher, QueryStateJournal journal,
+            RecoveredTaskDrainJournal recovered, CompactionWorkerTaskAuthority authority,
+            CoordinatorTaskTracker tracker) {
+        this.dispatcher = Objects.requireNonNull(dispatcher);
+        this.journal = Objects.requireNonNull(journal);
+        this.recovered = Objects.requireNonNull(recovered);
+        this.authority = Objects.requireNonNull(authority);
+        this.tracker = Objects.requireNonNull(tracker);
+    }
+
+    /** Candidate selected by a qualified scheduler, not by recovery of an already owned attempt. */
+    public record Admission(SubmitTaskRequest request, WorkerInfo worker) {
+        public Admission {
+            Objects.requireNonNull(request, "request");
+            Objects.requireNonNull(worker, "worker");
+        }
+    }
+
+    /**
+     * Visits one original attempt without waiting for execution completion. Transport admission and
+     * explicit successor drain recovery retain their existing request deadlines. The scheduler
+     * controls the number of such operations; a pending original must never be replaced.
+     */
+    public Optional<CompactionStage.Receipt> advanceOwned(CompactionStageCodec.Work work,
+            ExecutionAnchor anchor, Supplier<Optional<Admission>> admission,
+            BooleanSupplier permitDrainRecovery, Runnable requireAuthority) {
+        requireRun(work, anchor);
+        requireAuthority.run();
+        var original = find(work);
+        if (original.isEmpty()) {
+            var candidate = admission.get();
+            if (candidate.isPresent()) {
+                var selected = candidate.orElseThrow();
+                if (!work.equals(CompactionStageCodec.decode(selected.request().taskRequest().getCompactionStage()))) {
+                    throw new IllegalArgumentException("Compaction admission differs from its planned group");
+                }
+                requireAuthority.run();
+                issue(selected.request(), selected.worker(), anchor);
+            }
+        } else {
+            var owned = original.orElseThrow();
+            if (owned.bound() && !owned.drained()
+                    && owned.issuance().orElseThrow().issuance().fencingToken() < anchor.fencingToken()
+                    && permitDrainRecovery.getAsBoolean()) {
+                requireAuthority.run();
+                recover(work, anchor);
+            }
+        }
+        requireAuthority.run();
+        // Fresh durable state, not any synchronous acknowledgement, proves physical drain.
+        if (find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isEmpty()) {
+            return Optional.empty();
+        }
+        var receipt = recoverStageReceipt(work);
+        requireAuthority.run();
+        return receipt;
+    }
+
+    /** Admits one already planned group against the selected qualified Worker and execution owner. */
+    public Status issue(SubmitTaskRequest request, WorkerInfo worker, ExecutionAnchor anchor) {
+        var work = CompactionStageCodec.decode(request.taskRequest().getCompactionStage());
+        requireRun(work, anchor);
+        var original = find(work);
+        if (original.isPresent()) {
+            return original.orElseThrow().drained() ? Status.ORIGINAL_DRAIN_RETAINED : Status.ORIGINAL_REMAINS_OWNED;
+        }
+        var frozen = dispatcher.bindControlIdentity(dispatcher.bindWorkerIdentity(request, worker));
+        if (!work.equals(CompactionStageCodec.decodeTask(frozen.taskRequest()))) {
+            throw new IllegalArgumentException("Bound compaction request changed its exact planned group");
+        }
+        var seal = CanonicalTaskAdmissionSeals.create(frozen.taskRequest());
+        var attempt = seal.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var eventId = work.attempt().attemptId();
+        if (!attempt.getWorkerExecutionIdentity().equals(worker.workerExecutionIdentity().toProto())
+                || !attempt.getTaskId().equals(CompactionWorkerTaskAuthority.taskId(eventId))
+                || !owner.getOwnerId().equals(anchor.ownerId())
+                || !owner.getOwnerIncarnation().equals(anchor.ownerIncarnation())
+                || owner.getFencingToken() != anchor.fencingToken()
+                || frozen.canonicalBytes().length > CompactionWorkerTaskAuthority.MAX_STAGE_REQUEST_BYTES) {
+            throw new IllegalArgumentException("Bound compaction request changed its execution authority");
+        }
+        tracker.prepareTaskDispatch(frozen, worker);
+        try {
+            var event = tracker.issuanceFact(frozen, worker);
+            if (!eventId.equals(event.context().eventId())) {
+                throw new IllegalStateException("Compaction scheduled fact differs from the original group");
+            }
+            journal.appendTaskIssuancesSync(List.of(event));
+            var recorded = find(work).orElseThrow(
+                    () -> new IllegalStateException("Compaction issuance is not durable"));
+            if (!recorded.issuance().filter(event::equals).isPresent() || recorded.bound()) {
+                tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId());
+                return recorded.drained() ? Status.ORIGINAL_DRAIN_RETAINED : Status.ORIGINAL_REMAINS_OWNED;
+            }
+            // Association must commit before admitting the original request to its physical Worker.
+            if (!authority.bind(eventId, worker.workerId(), frozen.canonicalBytes())) {
+                tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId());
+                return Status.ORIGINAL_REMAINS_OWNED;
+            }
+            tracker.enterTaskDispatch(frozen);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure,
+                    () -> tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId()));
+            throw failure;
+        }
+        // Transport entry is owned: an ambiguous response cannot retire local or durable ownership.
+        var response = dispatcher.dispatchBound(frozen, worker);
+        if (response == null || !attempt.getTaskId().equals(response.taskId())) {
+            throw new IllegalStateException("Compaction Worker acknowledgement changed the original task");
+        }
+        return Status.DISPATCH_ACKNOWLEDGED;
+    }
+
+    /**
+     * Uses the original physical owner and current successor claim, never selects a second Worker.
+     * The original group remains unsettled even if its exit receipt is durable.
+     */
+    public Status recover(CompactionStageCodec.Work work, ExecutionAnchor successor) {
+        requireRun(work, successor);
+        var original = find(work).orElseThrow(() -> new IllegalStateException("Compaction issuance is absent"));
+        if (original.drained()) return Status.ORIGINAL_DRAIN_RETAINED;
+        // An unbound issuance is an ambiguous interrupted handoff, not evidence for local staging.
+        if (!original.bound()) return Status.ORIGINAL_REMAINS_OWNED;
+        var issued = original.issuance().orElseThrow();
+        if (issued.issuance().fencingToken() >= successor.fencingToken()) return Status.ORIGINAL_REMAINS_OWNED;
+        var result = dispatcher.recoverTaskDrain(issued).join();
+        if (!result.isSuccess()) return Status.ORIGINAL_REMAINS_OWNED;
+        try {
+            var seal = TaskAdmissionSealRequest.parseFrom(issued.issuance().admissionSeal());
+            var body = result.executionDrainReceipt().toByteArray();
+            CanonicalExecutionDrainReports.decode(body, seal.getAttempt());
+            if (!recovered.retainTaskDrains(successor,
+                    List.of(new RecoveredTaskDrainJournal.DrainReceipt(original.rowId(), body)))) {
+                return Status.ORIGINAL_REMAINS_OWNED;
+            }
+            return find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isPresent()
+                    ? Status.ORIGINAL_DRAIN_RETAINED : Status.ORIGINAL_REMAINS_OWNED;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Original compaction admission seal cannot be decoded", malformed);
+        }
+    }
+
+    /** Retains a validated original Worker stage report; callers must already own authenticated report delivery. */
+    public void retainStageReport(TaskRequest request, String workerId, long sequence, long timestampMs,
+            byte[] canonicalReport) {
+        var work = CompactionStageCodec.decodeTask(request);
+        var original = find(work).orElseThrow(() -> new IllegalStateException("Original compaction task is absent"));
+        var issued = original.issuance().orElseThrow();
+        if (!original.bound() || !issued.workerId().equals(workerId)
+                || !java.util.Arrays.equals(issued.issuance().admissionSeal(),
+                    CanonicalTaskAdmissionSeals.create(request).toByteArray())
+                || sequence <= 0 || canonicalReport.length > CompactionWorkerTaskAuthority.MAX_STAGE_REQUEST_BYTES) {
+            throw new IllegalArgumentException("Stage report differs from its original physical Worker issuance");
+        }
+        try {
+            var receipt = CompactionStageCodec.requireStageReport(request, TaskReport.parseFrom(canonicalReport));
+            var attempt = request.getAttempt();
+            var owner = attempt.getExecutionOwner();
+            var evidence = new TaskStateEvent.CompactionOutput(work.attempt().attemptId(),
+                    receipt.outputInventorySha256(), receipt.receiptReference(), receipt.outputFiles(),
+                    receipt.outputBytes(), canonicalReport);
+            journal.appendTaskEventSync(new TaskStateEvent(
+                    TaskJournalEventContext.create(attempt, sequence, timestampMs),
+                    attempt.getQueryOrJobId(), attempt.getTaskId(), workerId, "FINISHED", attempt.getStageId(),
+                    sequence, null, new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(),
+                    owner.getFencingToken(), evidence)));
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed compaction stage report", malformed);
+        }
+    }
+
+    /** Recovers actual stage output independently of a physical drain or current Worker selection. */
+    public Optional<CompactionStage.Receipt> recoverStageReceipt(CompactionStageCodec.Work work) {
+        var attempt = work.attempt();
+        return authority.stageEvidence(attempt.plan().run().runId(), work.pageOrdinal(),
+                attempt.group().ordinal(), attempt.attemptId()).map(evidence -> decodeStageEvidence(work, evidence));
+    }
+
+    private static CompactionStage.Receipt decodeStageEvidence(CompactionStageCodec.Work work,
+            CompactionWorkerTaskAuthority.StageEvidence evidence) {
+        try {
+            var request = TaskRequest.parseFrom(evidence.canonicalRequest());
+            if (!work.equals(CompactionStageCodec.decodeTask(request))) {
+                throw new IllegalStateException("Original compaction request differs from the recovered group");
+            }
+            return CompactionStageCodec.requireStageReport(request,
+                    TaskReport.parseFrom(evidence.output().canonicalReport()));
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Stored compaction stage evidence is malformed", malformed);
+        }
+    }
+
+    private java.util.Optional<CompactionWorkerTaskAuthority.Original> find(CompactionStageCodec.Work work) {
+        var attempt = work.attempt();
+        return authority.original(attempt.plan().run().runId(), work.pageOrdinal(),
+                attempt.group().ordinal(), attempt.attemptId());
+    }
+
+    private static void requireRun(CompactionStageCodec.Work work, ExecutionAnchor anchor) {
+        if (!work.attempt().plan().run().runId().toString().equals(anchor.executionId())) {
+            throw new IllegalArgumentException("Compaction execution anchor differs from its maintenance run");
+        }
+    }
+}

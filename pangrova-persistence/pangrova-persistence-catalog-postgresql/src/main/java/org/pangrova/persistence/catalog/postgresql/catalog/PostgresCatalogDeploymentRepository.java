@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.catalog;
 
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -30,18 +31,22 @@ import org.pangrova.persistence.catalog.postgresql.transaction.PostgresCatalogPe
 /** PostgreSQL implementation of {@link CatalogDeploymentRepository}; borrows the DataSource. */
 public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPersistenceBase
         implements CatalogDeploymentRepository, org.pangrova.persistence.catalog.api.catalog.CatalogStartupSeeds {
-    private static final int UPDATE_DEPLOYMENT_USE_PARAMETER = 11;
+    private static final int INSERT_STORAGE_CONTRACT_PARAMETER = 11;
+    private static final int UPDATE_PREVIOUS_REVISION_PARAMETER = 11;
+    private static final int UPDATE_DEPLOYMENT_USE_PARAMETER = 12;
     private static final String INSERT_CATALOG_SQL =
             "INSERT INTO catalog_definitions (name, type, provider, state, properties, comment, "
-                    + "allowed_tenants, incarnation_id, revision, deployment_use) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                    + "allowed_tenants, incarnation_id, revision, deployment_use, storage_contract) "
+                    + "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
                     + "ON CONFLICT (name) DO NOTHING";
     private static final String UPDATE_CATALOG_SQL =
             "UPDATE catalog_definitions SET type=?, provider=?, state=?, properties=?, comment=?, "
-                    + "allowed_tenants=?, revision=? WHERE name=? AND incarnation_id=? AND revision=? "
+                    + "allowed_tenants=?, revision=?, storage_contract=? "
+                    + "WHERE name=? AND incarnation_id=? AND revision=? "
                     + "AND deployment_use=?";
     private static final String INSERT_CATALOG_REVISION_SQL = "INSERT INTO catalog_descriptor_revisions "
             + "(name, type, provider, state, properties, comment, allowed_tenants, "
-            + "incarnation_id, revision, deployment_use) VALUES (?,?,?,?,?,?,?,?,?,?)";
+            + "incarnation_id, revision, deployment_use, storage_contract) VALUES (?,?,?,?,?,?,?,?,?,?,?)";
 
     public PostgresCatalogDeploymentRepository(DataSource dataSource) {
         super(dataSource);
@@ -121,7 +126,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
     @Override
     public Optional<CatalogDescriptor> getCatalogDescriptor(String name) {
         String sql = "SELECT name, type, provider, state, properties, comment, allowed_tenants, "
-                + "incarnation_id, revision, deployment_use "
+                + "incarnation_id, revision, deployment_use, storage_contract "
                 + "FROM catalog_definitions WHERE name=?";
         return executeQuery(sql, ps -> ps.setString(1, name),
                 rs -> rs.next() ? Optional.of(mapCatalogDescriptor(rs)) : Optional.empty());
@@ -143,7 +148,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
             return Optional.empty();
         }
         String sql = "SELECT name, type, provider, state, properties, comment, allowed_tenants, "
-                + "incarnation_id, revision, deployment_use FROM catalog_descriptor_revisions "
+                + "incarnation_id, revision, deployment_use, storage_contract FROM catalog_descriptor_revisions "
                 + "WHERE name=? AND incarnation_id=? AND revision=?";
         return executeQuery(sql, ps -> {
             ps.setString(1, name);
@@ -166,7 +171,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
     @Override
     public List<CatalogDescriptor> listAllCatalogDescriptors() {
         String sql = "SELECT name, type, provider, state, properties, comment, allowed_tenants, "
-                + "incarnation_id, revision, deployment_use "
+                + "incarnation_id, revision, deployment_use, storage_contract "
                 + "FROM catalog_definitions";
         return executeQuery(sql, ps -> { }, this::mapCatalogDescriptors);
     }
@@ -182,6 +187,7 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
         ps.setString(8, d.incarnationId());
         ps.setLong(9, d.revision());
         ps.setString(10, d.deploymentUse().name());
+        setJson(ps, INSERT_STORAGE_CONTRACT_PARAMETER, storageJson(d.storageContract()));
     }
 
     private void bindCatalogUpdate(PreparedStatement ps, CatalogDescriptor d) throws SQLException {
@@ -192,9 +198,10 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
         ps.setString(5, d.comment());
         setJson(ps, 6, toJson(d.allowedTenants()));
         ps.setLong(7, d.revision());
-        ps.setString(8, d.name());
-        ps.setString(9, d.incarnationId());
-        ps.setLong(10, d.revision() - 1);
+        setJson(ps, 8, storageJson(d.storageContract()));
+        ps.setString(9, d.name());
+        ps.setString(10, d.incarnationId());
+        ps.setLong(UPDATE_PREVIOUS_REVISION_PARAMETER, d.revision() - 1);
         ps.setString(UPDATE_DEPLOYMENT_USE_PARAMETER, d.deploymentUse().name());
     }
 
@@ -209,7 +216,8 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
                 fromJsonSet(rs.getString("allowed_tenants")),
                 rs.getString("incarnation_id"),
                 rs.getLong("revision"),
-                CatalogDeploymentUse.valueOf(rs.getString("deployment_use")));
+                CatalogDeploymentUse.valueOf(rs.getString("deployment_use")),
+                fromStorageJson(rs.getString("storage_contract")));
     }
 
     private List<CatalogDescriptor> mapCatalogDescriptors(ResultSet rs) throws SQLException {
@@ -218,6 +226,24 @@ public final class PostgresCatalogDeploymentRepository extends PostgresCatalogPe
             list.add(mapCatalogDescriptor(rs));
         }
         return list;
+    }
+
+    private static String storageJson(ConnectorStorageContract contract) {
+        if (contract == null) return null;
+        try {
+            return CanonicalJsonMapper.writeValueAsString(contract);
+        } catch (JsonProcessingException failure) {
+            throw new MetastoreException("Storage contract serialization failed", failure);
+        }
+    }
+
+    private static ConnectorStorageContract fromStorageJson(String json) {
+        if (json == null) return null;
+        try {
+            return CanonicalJsonMapper.readValue(json, ConnectorStorageContract.class);
+        } catch (JsonProcessingException failure) {
+            throw new MetastoreException("Storage contract deserialization failed", failure);
+        }
     }
 
     private Map<String, String> fromJsonMap(String json) {

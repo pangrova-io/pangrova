@@ -123,6 +123,12 @@ final class PaimonManifestClosure {
         return inspect(table, s, reader, budget, checkpoint, PaimonManifestSelectionKind.APPEND);
     }
 
+    /** APPEND whose original accepted parent explicitly carries compacted manifest history. */
+    static Selection inspectAppendCompactedBase(FileStoreTable table, Snapshot s, FileIO reader, Budget budget,
+            Runnable checkpoint) throws IOException {
+        return inspect(table, s, reader, budget, checkpoint, PaimonManifestSelectionKind.APPEND_COMPACTED_BASE);
+    }
+
     /**
      * Private structural proof of one SDK COMPACT closure. It admits no new
      * publication or public reader, and is distinct from the existing APPEND proof.
@@ -144,9 +150,9 @@ final class PaimonManifestClosure {
     private void inspect(Snapshot s) throws IOException {
         requireSnapshotScope(s);
         schema(s.schemaId());
-        readList(s.baseManifestList(), s.baseManifestListSize());
-        readList(s.deltaManifestList(), s.deltaManifestListSize());
-        if (kind == PaimonManifestSelectionKind.COMPACT) addCompactedMembers();
+        readList(s.baseManifestList(), s.baseManifestListSize(), true);
+        readList(s.deltaManifestList(), s.deltaManifestListSize(), false);
+        if (kind.mergesHistory()) addCompactedMembers();
     }
 
     private void requireSnapshotScope(Snapshot s) {
@@ -159,7 +165,7 @@ final class PaimonManifestClosure {
             throw unsupported();
         }
         if (!ordinaryStorage(table.coreOptions())) throw unsupported();
-        if (kind == PaimonManifestSelectionKind.COMPACT) requireOrdinaryCompaction();
+        if (kind.mergesHistory()) requireOrdinaryCompaction();
     }
 
     private void addCompactedMembers() {
@@ -206,20 +212,20 @@ final class PaimonManifestClosure {
         });
     }
 
-    private void readList(String name, Long bytes) throws IOException {
+    private void readList(String name, Long bytes, boolean base) throws IOException {
         name(name);
         if (bytes == null || bytes < 0) throw unsupported();
         Path path = paths.toManifestListPath(name);
         var file = table.store().manifestListFactory().create();
         beforeOpen(file, path, bytes);
         var codec = new ManifestFileMetaSerializer();
-        readRows(file, path, bytes, row -> readManifest(codec.fromRow(row)));
+        readRows(file, path, bytes, row -> readManifest(codec.fromRow(row), base));
     }
 
-    private void readManifest(ManifestFileMeta metadata) throws IOException {
+    private void readManifest(ManifestFileMeta metadata, boolean base) throws IOException {
         name(metadata.fileName());
         if (metadata.numDeletedFiles() < 0 || metadata.numAddedFiles() < 0
-                || (kind == PaimonManifestSelectionKind.APPEND && metadata.numDeletedFiles() != 0)
+                || (!kind.allowsDeletes(base) && metadata.numDeletedFiles() != 0)
                 || metadata.numAddedFiles() > budget.records() - records
                 || metadata.numDeletedFiles() > budget.records() - records - metadata.numAddedFiles()) {
             throw unsupported();
@@ -229,7 +235,7 @@ final class PaimonManifestClosure {
         var file = table.store().manifestFileFactory().create();
         beforeOpen(file, path, metadata.fileSize());
         var codec = new ManifestEntrySerializer();
-        if (kind == PaimonManifestSelectionKind.APPEND) {
+        if (!kind.mergesHistory()) {
             // Preserve the original additive traversal and its exact count.
             long adds = readRows(file, path, metadata.fileSize(), row -> addFile(codec.fromRow(row)));
             if (adds != metadata.numAddedFiles()) {

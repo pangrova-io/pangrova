@@ -19,6 +19,7 @@ enum TaskKind {
   TASK_KIND_BACKGROUND_VALIDATE = 6;
   TASK_KIND_BACKGROUND_EXPORT = 7;
   TASK_KIND_CDC_INGEST = 8;
+  TASK_KIND_COMPACT_STAGE = 9;
 }
 
 message PartitionValue {
@@ -127,6 +128,66 @@ message TaskRequest {
   reserved "build_key_ordinal";
   // Up to four sorted, distinct BIGINT columns in the producer ExchangeRel output.
   repeated uint32 build_key_ordinals = 24;
+  // One isolated maintenance group, never a publication or GC command.
+  CompactionStageBinding compaction_stage = 25;
+}
+
+// The exact, immutable metadata-only admission for one Worker compaction stage.
+message CompactionStageBinding {
+  CatalogExecutionBinding catalog = 1;
+  string schema_name = 2;
+  string table_name = 3;
+  string table_id = 4;
+  string run_id = 5;
+  string maintenance_holder = 6;
+  uint64 maintenance_epoch = 7;
+  string format = 8;
+  string format_table_uuid = 9;
+  string table_location = 10;
+  string schema_fingerprint = 11;
+  string source_version = 12;
+  string plan_fingerprint = 13;
+  string admission_sha256 = 14;
+  CompactionStageBudget budget = 15;
+  uint64 page_ordinal = 16;
+  CompactionStageGroup group = 17;
+  string group_attempt_id = 18;
+}
+
+message CompactionStageBudget {
+  uint32 max_groups_per_page = 1;
+  uint32 max_reference_bytes_per_page = 2;
+  uint32 max_input_files_per_group = 3;
+  uint64 max_input_bytes_per_group = 4;
+  uint64 max_working_set_bytes_per_group = 5;
+  uint32 max_output_files_per_group = 6;
+  uint64 max_output_bytes_per_group = 7;
+}
+
+message CompactionStageGroup {
+  uint64 ordinal = 1;
+  string layout_fingerprint = 2;
+  string partition_fingerprint = 3;
+  optional uint32 bucket = 4;
+  string input_inventory_sha256 = 5;
+  string input_reference = 6;
+  uint32 input_files = 7;
+  uint64 input_bytes = 8;
+  uint64 working_set_bytes = 9;
+}
+
+// Stage output evidence, separate from actual Worker task drain and catalog publication.
+message CompactionStageReceipt {
+  string table_id = 1;
+  string run_id = 2;
+  string admission_sha256 = 3;
+  uint64 group_ordinal = 4;
+  string group_attempt_id = 5;
+  string input_inventory_sha256 = 6;
+  string output_inventory_sha256 = 7;
+  string receipt_reference = 8;
+  uint32 output_files = 9;
+  uint64 output_bytes = 10;
 }
 
 // One bounded Worker-side CDC ingest attempt. The binding is admitted once and

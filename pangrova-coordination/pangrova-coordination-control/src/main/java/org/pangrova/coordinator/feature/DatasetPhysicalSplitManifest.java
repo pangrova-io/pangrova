@@ -1,9 +1,11 @@
 package org.pangrova.coordinator.feature;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -15,8 +17,8 @@ import java.util.function.Consumer;
  * nor an authorization grant; a persistent owner must bind the header to an exact Dataset version.
  */
 final class DatasetPhysicalSplitManifest {
-    static final int MAX_PAGE_MEMBERS = 256;
-    static final long MAX_PAGE_BYTES = 1024L * 1024;
+    static final int MAX_PAGE_MEMBERS = DatasetPhysicalManifest.MAX_PAGE_MEMBERS;
+    static final long MAX_PAGE_BYTES = DatasetPhysicalManifest.MAX_PAGE_BYTES;
 
     private DatasetPhysicalSplitManifest() {}
 
@@ -93,6 +95,51 @@ final class DatasetPhysicalSplitManifest {
         }
     }
 
+    /** Persist the exact plan already admitted by the original guarded source enumeration. */
+    static DatasetPhysicalManifest.Header persist(DatasetPhysicalSplitPlan plan,
+            DatasetPhysicalSplitPlan.Context context, TrainingDatasetLifecycleStore lifecycle,
+            TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent, java.time.Instant now) {
+        var header = new DatasetPhysicalManifest.Header(plan.sha256(), context.manifestSha256(),
+                context.storageScopeSha256(), plan.members().size());
+        return lifecycle.physicalManifests().seal(key, intent, header, consumer ->
+                visit(plan, page -> consumer.accept(new DatasetPhysicalManifest.Page(page.planSha256(),
+                        page.ordinal(), page.previousMemberId().orElse(""),
+                        storedMembers(page.members()), page.pageSha256()))), now);
+    }
+
+    /** Reopen exact indexed durable pages; no descriptor or provider version is looked up from a current path. */
+    static DatasetPhysicalSplitPlan reopenStored(DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
+            TrainingDatasetLifecycleStore lifecycle, TrainingDatasetLifecycleStore.Key key,
+            TrainingDatasetLifecycleStore.Intent intent, java.time.Instant now) {
+        var store = lifecycle.physicalManifests();
+        var header = store.find(key, intent, now).orElseThrow();
+        if (!header.logicalManifestSha256().equals(context.manifestSha256())
+                || !header.storageScopeSha256().equals(context.storageScopeSha256())) {
+            throw new IllegalStateException("Stored physical Dataset manifest differs from its admitted context");
+        }
+        return reopen(new Header(header.planSha256(), header.memberCount()), context, route, visitor -> {
+            String previous = "";
+            int remaining = header.memberCount();
+            while (remaining > 0) {
+                var page = store.page(key, intent, header.planSha256(), previous, now).orElseThrow();
+                var members = page.members().stream().map(member -> {
+                    try {
+                        var split = org.pangrova.protocol.v2.DataSplit.parseFrom(member.split().canonicalSplitBytes());
+                        return new DatasetPhysicalSplitPlan.Member(member.memberId(),
+                                new DatasetPhysicalSplitPlan.QualifiedFile(member.split(),
+                                        ExactSourceReadContract.require(split)));
+                    } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+                        throw new IllegalArgumentException("Invalid stored physical descriptor", failure);
+                    }
+                }).toList();
+                visitor.accept(new Page(page.planSha256(), page.ordinal(),
+                        previous.isEmpty() ? Optional.empty() : Optional.of(previous), members, page.pageSha256()));
+                previous = page.lastMemberId();
+                remaining -= members.size();
+            }
+        });
+    }
+
     @FunctionalInterface
     interface PageEnumeration {
         void visit(Consumer<Page> visitor);
@@ -100,7 +147,8 @@ final class DatasetPhysicalSplitManifest {
 
     /**
      * Reopens only the complete exact committed sequence under the caller's already admitted context.
-     * The existing in-memory total plan budget remains in force; this does not implement durable paging.
+     * The existing in-memory total plan budget remains in force; restoring the bounded private plan
+     * still materializes its immutable descriptors.
      */
     static DatasetPhysicalSplitPlan reopen(Header header, DatasetPhysicalSplitPlan.Context context,
             ObjectLocation route, PageEnumeration pages) {
@@ -158,15 +206,11 @@ final class DatasetPhysicalSplitManifest {
 
     private static String digest(String planSha256, int ordinal, Optional<String> previous,
             List<DatasetPhysicalSplitPlan.Member> members) {
-        var hash = Sha256Digests.sha256();
-        for (String field : List.of("dataset-physical-manifest-page-v1", planSha256, Integer.toString(ordinal),
-                previous.orElse(""), Integer.toString(members.size()))) {
-            Sha256Digests.updateUtf8Frame(hash, field);
-        }
-        for (var member : members) {
-            Sha256Digests.updateUtf8Frame(hash, member.id());
-            Sha256Digests.updateUtf8Frame(hash, member.file().encoded().splitSha256());
-        }
-        return HexFormat.of().formatHex(hash.digest());
+        return DatasetPhysicalManifest.pageDigest(planSha256, ordinal, previous.orElse(""), storedMembers(members));
+    }
+
+    private static List<DatasetPhysicalManifest.Member> storedMembers(List<DatasetPhysicalSplitPlan.Member> members) {
+        return members.stream().map(member -> new DatasetPhysicalManifest.Member(
+                member.id(), member.file().encoded())).toList();
     }
 }

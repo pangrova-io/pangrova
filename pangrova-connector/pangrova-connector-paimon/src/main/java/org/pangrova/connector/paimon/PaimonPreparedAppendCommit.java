@@ -22,12 +22,13 @@ import java.util.Objects;
  */
 final class PaimonPreparedAppendCommit implements SnapshotCommit {
     record Plan(PaimonSnapshotCommitPolicy.Head parent, String baseSnapshotUuid, String schemaFingerprint,
-            String fingerprint, PaimonManifestClosure.Budget budget) {
+            String fingerprint, PaimonManifestClosure.Budget budget, boolean compactHistory) {
         Plan {
             Objects.requireNonNull(parent);
             Objects.requireNonNull(budget);
             PaimonSnapshotCommitPolicy.requireParentUuid(parent, baseSnapshotUuid);
-            if (!"main".equals(parent.branch()) || !Sha256Digests.isSha256Hex(schemaFingerprint)
+            if ((parent.snapshotId() == 0 && compactHistory)
+                    || !"main".equals(parent.branch()) || !Sha256Digests.isSha256Hex(schemaFingerprint)
                     || !Sha256Digests.isSha256Hex(fingerprint)) {
                 throw new IllegalArgumentException("Unsealed catalog-managed Paimon append plan");
             }
@@ -83,9 +84,9 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
         CommitTableRequest sealed;
         try (var input = staging.open(snapshot)) {
             var selected = PaimonSnapshotCommitPolicy.appendMembership(parent, plan.schemaFingerprint(),
-                    snapshot, input, plan.budget());
+                    snapshot, input, plan.budget(), plan.compactHistory());
             var withEvidence = PaimonSnapshotCommitPolicy.mark(snapshot,
-                    PaimonSnapshotCommitPolicy.properties(parent, selected.membership()));
+                    PaimonSnapshotCommitPolicy.properties(parent, selected.membership(), plan.compactHistory()));
             sealed = request(withEvidence, stats);
             var claim = new PaimonSnapshotCommitPolicy.Claim(plan.fingerprint(),
                     PaimonSnapshotCommitPolicy.requestDigest(sealed));
@@ -112,6 +113,7 @@ final class PaimonPreparedAppendCommit implements SnapshotCommit {
         var req = JsonSerdeUtil.fromJson(new String(p.requestWire(), StandardCharsets.UTF_8), CommitTableRequest.class);
         PaimonSnapshotCommitPolicy.requireSdkBase(parent, plan.baseSnapshotUuid(), req.getBaseSnapshotUuid(),
                 req.getSnapshot());
+        PaimonSnapshotCommitPolicy.requireCompactionHistory(req.getSnapshot(), plan.compactHistory());
         if (!Sha256Digests.equalSha256(PaimonSnapshotCommitPolicy.requestDigest(req), p.requestDigest())) {
             throw new IllegalStateException("Retained Paimon wire is not the original typed SDK request");
         }

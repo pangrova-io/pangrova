@@ -438,8 +438,7 @@ public final class JdbcPaimonCatalogAuthority {
             requireOriginalParent(c, owner, root, plannedRevision, plannedSnapshot, intent);
             if (plannedSnapshot == 0) return java.util.Optional.empty();
             var accepted = JdbcPaimonAcceptedRequests.requirePublication(c, root, plannedRevision, plannedSnapshot);
-            return java.util.Optional.of(new PaimonAcceptedRequest(accepted,
-                    JdbcPaimonAcceptedRequests.original(c, accepted)));
+            return java.util.Optional.of(JdbcPaimonAcceptedRequests.accepted(c, accepted));
         });
     }
 
@@ -696,7 +695,7 @@ public final class JdbcPaimonCatalogAuthority {
             long snapshot) throws SQLException {
         if (snapshot == 0) return Optional.empty();
         var accepted = JdbcPaimonAcceptedRequests.requirePublication(c, root, revision, snapshot);
-        return Optional.of(new PaimonAcceptedRequest(accepted, JdbcPaimonAcceptedRequests.original(c, accepted)));
+        return Optional.of(JdbcPaimonAcceptedRequests.accepted(c, accepted));
     }
 
 

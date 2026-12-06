@@ -29,7 +29,7 @@ use lance_table::format::{DataFile, Manifest};
 use object_store::path::Path;
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
-use crate::accepted_objects::{physical_field_map, AcceptedObjects};
+use crate::accepted_objects::{physical_field_map, AcceptedObjects, DataFileLocation};
 use crate::exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget};
 
 const IO_BUDGET: u64 = 8 * 1024 * 1024;
@@ -161,7 +161,7 @@ pub(crate) async fn open_exact_blob_file(
     columns: &[&str],
     blob_column: &str,
     metadata_budget: u64,
-) -> Result<(FileReader, u32)> {
+) -> Result<(FileReader, u32, DataFileLocation)> {
     let fragment = manifest.fragments.iter().find(|f| f.id == fragment_id)
         .ok_or_else(|| Error::invalid_input("Unknown accepted fragment"))?;
     if fragment.deletion_file.is_some() {
@@ -180,7 +180,7 @@ pub(crate) async fn read_visible_blob_row(
     row: &crate::row_lineage::SnapshotRow,
     column: &str,
     metadata_budget: u64,
-) -> Result<(RecordBatch, u32)> {
+) -> Result<(RecordBatch, DataFileLocation)> {
     use futures::TryStreamExt;
     objects.require_manifest(manifest)?;
     if !row.belongs_to(objects) || row.snapshot() != snapshot {
@@ -194,7 +194,7 @@ pub(crate) async fn read_visible_blob_row(
         let path = objects.deletion_path(manifest, fragment.id, deletion)?;
         objects.require(deletion.base_id, &path)?.verify().await?;
     }
-    let (reader, field_id) =
+    let (reader, _, location) =
         open_blob_carrier(objects, manifest, fragment, &[column], column, metadata_budget).await?;
     let (_, mut batches) = read_accepted_indices(&reader, &[address.row_offset()]).await?;
     let batch = batches.try_next().await?
@@ -203,7 +203,7 @@ pub(crate) async fn read_visible_blob_row(
     if batches.try_next().await?.is_some() {
         return Err(Error::invalid_input("Exact Blob selection emitted more than one descriptor"));
     }
-    Ok((batch, field_id))
+    Ok((batch, location))
 }
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
@@ -214,7 +214,7 @@ async fn open_blob_carrier(
     columns: &[&str],
     blob_column: &str,
     metadata_budget: u64,
-) -> Result<(FileReader, u32)> {
+) -> Result<(FileReader, u32, DataFileLocation)> {
     if !fragment.overlays.is_empty() {
         return Err(Error::invalid_input("Blob row overlays are not supported"));
     }
@@ -246,6 +246,14 @@ async fn open_blob_carrier(
         return Err(Error::invalid_input("Accepted Blob file is not V2.2"));
     }
     let object = objects.file(manifest, file)?;
+    // The exact opened object is the carrier for this descriptor. Carry its
+    // original base, path and row bound forward; do not select the file again
+    // when a consumer later resolves an inline or sidecar payload.
+    let location = DataFileLocation {
+        base: file.base_id,
+        path: object.location().clone(),
+        physical_rows: rows,
+    };
     let projection = blob_projection(schema, file)?;
     let reader = open_scoped_file(
         object,
@@ -255,7 +263,7 @@ async fn open_blob_carrier(
         metadata_budget,
     )
     .await?;
-    Ok((reader, field_id))
+    Ok((reader, field_id, location))
 }
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]

@@ -5,6 +5,7 @@ import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.apache.paimon.shade.jackson2.com.fasterxml.jackson.databind.SerializationFeature;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
@@ -38,6 +39,8 @@ public final class PaimonSnapshotCommitPolicy {
     private static final String PREFIX = "pangrova.snapshot-cas.v1.";
     private static final String PARENT = PREFIX + "parent";
     private static final String MEMBERS = PREFIX + "members";
+    private static final String COMPACT_HISTORY = PREFIX + "compact-history";
+    private static final String COMPACT_HISTORY_V1 = "accepted-compact-base-v1";
     private static final int MAX_TEXT = 8192;
 
     private PaimonSnapshotCommitPolicy() {}
@@ -100,28 +103,32 @@ public final class PaimonSnapshotCommitPolicy {
      */
     static VerifiedSelection appendMembership(Head head, String schemaFingerprint, Snapshot snapshot,
             PaimonSharedObjectFileIO historical, PaimonManifestClosure.Budget budget) throws IOException {
+        return appendMembership(head, schemaFingerprint, snapshot, historical, budget, false);
+    }
+
+    static VerifiedSelection appendMembership(Head head, String schemaFingerprint, Snapshot snapshot,
+            PaimonSharedObjectFileIO historical, PaimonManifestClosure.Budget budget, boolean compactHistory)
+            throws IOException {
         historical.requireRetainedScope(head.scope());
         var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
-        return appendSelection(head, snapshot, bound, historical);
+        return appendSelection(head, snapshot, bound, historical, compactHistory, () -> {});
     }
 
     static VerifiedSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
-            PaimonSharedObjectFileIO historical) throws IOException {
-        return appendSelection(head, snapshot, bound, historical, () -> {});
-    }
-
-    static VerifiedSelection appendSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
-            PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
+            PaimonSharedObjectFileIO historical, boolean compactHistory, Runnable checkpoint) throws IOException {
         checkpoint.run();
         historical.requireRetainedScope(head.scope());
-        var selected = PaimonManifestClosure.inspectAppendSelection(
-                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
-        return sealSelection(head, snapshot, selected, historical, checkpoint);
+        var selection = compactHistory
+                ? PaimonManifestClosure.inspectAppendCompactedBase(
+                        bound.table(), snapshot, historical, bound.remaining(), checkpoint)
+                : PaimonManifestClosure.inspectAppendSelection(
+                        bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        return sealSelection(head, snapshot, selection, historical, checkpoint);
     }
 
     /**
-     * Private COMPACT candidate selection. The accepted append reader remains
-     * unchanged: callers must open the independently admitted candidate view.
+     * Private COMPACT candidate selection. Callers must open the independently
+     * admitted candidate view.
      * This is an exact receipt/closure proof, not a catalog publication.
      */
     static VerifiedSelection compactionMembership(Head head, String schemaFingerprint, Snapshot snapshot,
@@ -130,6 +137,13 @@ public final class PaimonSnapshotCommitPolicy {
         checkpoint.run();
         historical.requireRetainedScope(head.scope());
         var bound = PaimonRetainedSchema.open(head, schemaFingerprint, snapshot, historical, budget);
+        return compactionSelection(head, snapshot, bound, historical, checkpoint);
+    }
+
+    static VerifiedSelection compactionSelection(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
         var selected = PaimonManifestClosure.inspectCompactionSelection(
                 bound.table(), snapshot, historical, bound.remaining(), checkpoint);
         return sealSelection(head, snapshot, selected, historical, checkpoint);
@@ -241,9 +255,11 @@ public final class PaimonSnapshotCommitPolicy {
                 CommitTableRequest.class);
         var target = originalParent(proposal);
         var snapshot = Objects.requireNonNull(request.getSnapshot());
-        String expectedBase = originalParent.map(parent -> PaimonOriginalAppendParent.from(target,
-                parent.accepted().root(), schemaFingerprint, originalParent).snapshotUuid()).orElse(null);
+        var parent = originalParent.map(prior -> PaimonOriginalAppendParent.from(target,
+                prior.accepted().root(), schemaFingerprint, originalParent));
+        String expectedBase = parent.map(PaimonOriginalAppendParent::snapshotUuid).orElse(null);
         requireSdkBase(target, expectedBase, request.getBaseSnapshotUuid(), snapshot);
+        requireCompactionHistory(snapshot, parent.filter(PaimonOriginalAppendParent::compactionHistory).isPresent());
         if (!supportsJournal(intent, target.branch()) || snapshot.commitKind() != Snapshot.CommitKind.APPEND
                 || !matchesHandle(handle, intent, target.tableId(), target.tableRoot(), schemaFingerprint)
                 || schemaId != snapshot.schemaId() || !target.tableId().toString().equals(request.getTableId())
@@ -321,14 +337,36 @@ public final class PaimonSnapshotCommitPolicy {
 
     /** A current SDK snapshot has its own generated UUID, writer identity and explicitly authored append operation. */
     static String requireSdkIdentity(Snapshot snapshot) {
+        return requireAcceptedSdkIdentity(snapshot, PaimonAcceptedRequest.Kind.APPEND);
+    }
+
+    static String requireAcceptedSdkIdentity(Snapshot snapshot, PaimonAcceptedRequest.Kind kind) {
         Objects.requireNonNull(snapshot, "Paimon SDK snapshot");
+        var expected = switch (kind) {
+            case APPEND -> Snapshot.CommitKind.APPEND;
+            case COMPACT -> Snapshot.CommitKind.COMPACT;
+        };
         if (snapshot.version() != 3 || !canonicalUuid(snapshot.uuid())
                 || snapshot.operation() != Snapshot.Operation.WRITE
-                || snapshot.commitKind() != Snapshot.CommitKind.APPEND
+                || snapshot.commitKind() != expected
                 || snapshot.writerVersion() == null || snapshot.writerVersion().isBlank()) {
-            throw new IllegalArgumentException("Expected a current SDK-authored ordinary append snapshot");
+            throw new IllegalArgumentException("Expected a current SDK-authored ordinary " + kind + " snapshot");
         }
         return snapshot.uuid();
+    }
+
+    static boolean markedCompactionHistory(Snapshot snapshot) {
+        if (snapshot.properties() == null || !snapshot.properties().containsKey(COMPACT_HISTORY)) return false;
+        if (!COMPACT_HISTORY_V1.equals(snapshot.properties().get(COMPACT_HISTORY))) {
+            throw new IllegalArgumentException("Unsupported Paimon compaction history marker");
+        }
+        return true;
+    }
+
+    static void requireCompactionHistory(Snapshot snapshot, boolean expected) {
+        if (markedCompactionHistory(snapshot) != expected) {
+            throw new IllegalArgumentException("Paimon append compaction history differs from the accepted parent");
+        }
     }
 
     static void requireParentUuid(Head planned, String expectedBase) {
@@ -373,6 +411,7 @@ public final class PaimonSnapshotCommitPolicy {
         if (sdk.properties() != null) properties.putAll(sdk.properties());
         properties.remove(PARENT);
         properties.remove(MEMBERS);
+        properties.remove(COMPACT_HISTORY);
         return copy(sdk, properties.isEmpty() ? null : Map.copyOf(properties));
     }
 
@@ -388,6 +427,14 @@ public final class PaimonSnapshotCommitPolicy {
 
     /** These properties travel inside the SDK snapshot without adding a second pointer. */
     public static Map<String, String> properties(Head planned, Membership members) {
+        return properties(planned, members, false);
+    }
+
+    static Map<String, String> properties(Head planned, Membership members, boolean compactHistory) {
+        if (compactHistory) {
+            return Map.of(PARENT, planned.commitment(), MEMBERS, members.objects.digest(planned.scope()),
+                    COMPACT_HISTORY, COMPACT_HISTORY_V1);
+        }
         return Map.of(PARENT, planned.commitment(), MEMBERS, members.objects.digest(planned.scope()));
     }
 

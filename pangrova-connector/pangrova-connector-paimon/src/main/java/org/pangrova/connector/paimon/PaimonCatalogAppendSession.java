@@ -122,7 +122,7 @@ public final class PaimonCatalogAppendSession {
         TableSchema decoder = prior.isEmpty() ? schema : originalSchema(head, plan.root(), parent,
                 prior.orElseThrow(), location, stores, closureBudget);
         var commitPlan = new PaimonPreparedAppendCommit.Plan(head, parent.snapshotUuid(),
-                plan.root().schemaFingerprint(), plan.fingerprint(), closureBudget);
+                plan.root().schemaFingerprint(), plan.fingerprint(), closureBudget, parent.compactionHistory());
         try (var io = owned(stores, owner -> PaimonSharedObjectFileIO.staging(plan, parent, prior,
                 authority.reservations(), location, owner, drafts, limits.fileBytes(), limits.spoolBytes()))) {
             try (var commit = new PaimonPreparedAppendCommit(commitPlan,
@@ -134,7 +134,7 @@ public final class PaimonCatalogAppendSession {
                         messages.add(PaimonIssuedMessage.decode(worker.receipt(), plan.root().schemaId(),
                                 plan.parentSnapshot()));
                     }
-                    for (var worker : original) io.admitIssued(worker);
+                    for (var worker : original) io.admitVerified(worker.slot(), worker.receipt().object());
                 }
                 if (head.snapshotId() == 0) seedOriginalSchema(io, decoder, head);
                 // The official SDK may retry both false CAS and callback exceptions. The original
@@ -161,7 +161,7 @@ public final class PaimonCatalogAppendSession {
         var head = head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
         var original = PaimonOriginalAppendParent.from(head, plan.root(), plan.root().schemaFingerprint(), accepted);
         var frozen = new PaimonPreparedAppendCommit.Plan(head, original.snapshotUuid(),
-                plan.root().schemaFingerprint(), plan.fingerprint(), limits.closure());
+                plan.root().schemaFingerprint(), plan.fingerprint(), limits.closure(), original.compactionHistory());
         try (var commit = new PaimonPreparedAppendCommit(frozen, sdk -> {
             throw new IOException("Paimon replay has no new staging permission");
         }, authority, endpoint.get())) {
@@ -186,7 +186,7 @@ public final class PaimonCatalogAppendSession {
             Snapshot snapshot = selected.loader().load().orElseThrow();
             var raw = PaimonRetainedSchema.open(selected.head(), root.schemaFingerprint(),
                     snapshot, selected.io(), PaimonManifestClosure.Budget.maximum());
-            // Before exposing a row, prove the complete append closure, including each exact data revision.
+            // Before exposing a row, prove the complete accepted closure, including each exact data revision.
             requireAcceptedClosure(accepted, selected, snapshot, raw);
             long expected = snapshot.totalRecordCount();
             if (expected < 0) throw new IOException("Invalid accepted Paimon snapshot row count");
@@ -208,8 +208,12 @@ public final class PaimonCatalogAppendSession {
     static PaimonSnapshotCommitPolicy.VerifiedSelection requireAcceptedClosure(PaimonAcceptedRequest accepted,
             AcceptedInput selected, Snapshot snapshot, PaimonRetainedSchema.Bound bound, Runnable checkpoint)
             throws IOException {
-        var verified = PaimonSnapshotCommitPolicy.appendSelection(
-                selected.head(), snapshot, bound, selected.io(), checkpoint);
+        var verified = switch (accepted.kind()) {
+            case APPEND -> PaimonSnapshotCommitPolicy.appendSelection(
+                    selected.head(), snapshot, bound, selected.io(), selected.loader().compactionHistory(), checkpoint);
+            case COMPACT -> PaimonSnapshotCommitPolicy.compactionSelection(
+                    selected.head(), snapshot, bound, selected.io(), checkpoint);
+        };
         var scope = accepted.accepted().root().scope();
         String actual = CatalogObjectMembership.retained(scope,
                 checkpointed(verified.receipts().iterator(), checkpoint)).digest(scope);

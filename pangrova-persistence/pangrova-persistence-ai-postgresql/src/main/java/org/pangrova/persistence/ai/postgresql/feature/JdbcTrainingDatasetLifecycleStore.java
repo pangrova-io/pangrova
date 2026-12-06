@@ -12,6 +12,7 @@ import org.pangrova.ai.control.feature.CatalogExportRequest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -39,7 +40,8 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAft
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
 /** PostgreSQL owns immutable training definitions, publish intents and version/read fences. */
-public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetLifecycleStore {
+public final class JdbcTrainingDatasetLifecycleStore
+        implements TrainingDatasetLifecycleStore, DatasetPhysicalManifest.Store {
     static final String WHERE_KEY =
             " WHERE tenant_id=? AND catalog_name=? AND schema_name=? AND dataset_name=? AND version=?";
     // The primary source is a durable enrolled member, never reconstructed from a scalar prototype row.
@@ -401,6 +403,70 @@ public final class JdbcTrainingDatasetLifecycleStore implements TrainingDatasetL
             authorize(connection, key, intent);
             return result;
         });
+    }
+
+    @Override
+    public DatasetPhysicalManifest.Store physicalManifests() { return this; }
+
+    @Override
+    public DatasetPhysicalManifest.Header seal(Key key, Intent intent, DatasetPhysicalManifest.Header header,
+            DatasetPhysicalManifest.Pages pages, Instant now) {
+        return transaction(connection -> {
+            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            var result = JdbcDatasetPhysicalManifests.seal(connection, version, header, pages, now);
+            authorize(connection, key, intent);
+            return result;
+        });
+    }
+
+    @Override
+    public Optional<DatasetPhysicalManifest.Header> find(Key key, Intent intent, Instant now) {
+        return transaction(connection -> {
+            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            return JdbcDatasetPhysicalManifests.find(connection, key)
+                    .map(header -> requirePhysicalHeader(version, header));
+        });
+    }
+
+    @Override
+    public Optional<DatasetPhysicalManifest.Page> page(Key key, Intent intent, String planSha256,
+            String previousMemberId, Instant now) {
+        return transaction(connection -> {
+            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            var header = requirePhysicalHeader(version,
+                    JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow());
+            if (!planSha256.equals(header.planSha256())) {
+                throw new IllegalStateException("Physical Dataset plan differs from the exact sealed owner");
+            }
+            try {
+                return JdbcDatasetPhysicalManifests.page(connection, key, planSha256, previousMemberId);
+            } catch (java.io.IOException failure) {
+                throw new IllegalStateException("Cannot decode exact physical Dataset page", failure);
+            }
+        });
+    }
+
+    private static DatasetPhysicalManifest.Header requirePhysicalHeader(
+            Version version, DatasetPhysicalManifest.Header header) {
+        if (!version.snapshot().orElseThrow().manifestSha256().equals(header.logicalManifestSha256())) {
+            throw new IllegalStateException("Physical Dataset header differs from its current retained publication");
+        }
+        return header;
+    }
+
+    private Version requirePhysicalManifestOwner(Connection connection, Key key, Intent intent, Instant now)
+            throws SQLException {
+        var version = require(connection, key, true);
+        requireIntent(version, intent);
+        requireUnexpired(version, now);
+        authorize(connection, key, intent);
+        if (version.state() != TrainingDatasetState.PUBLISHED || version.pinState() != TrainingDatasetPinState.PINNED
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || JdbcDatasetSourceHolds.requireSingle(connection, version).state()
+                        != TrainingDatasetPinState.PINNED) {
+            throw new IllegalStateException("Physical Dataset manifest requires its existing retained scalar owner");
+        }
+        return version;
     }
 
     @Override public SnapshotQualifications snapshotQualifications() {

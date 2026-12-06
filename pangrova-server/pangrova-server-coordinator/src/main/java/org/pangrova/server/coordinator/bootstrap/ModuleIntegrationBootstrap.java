@@ -166,7 +166,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             return;
         }
         this.catalogRegistry = catalogs;
-        MaintenanceScheduler scheduler = buildMaintenanceScheduler(catalogs, config, dataSource);
+        MaintenanceScheduler scheduler = buildMaintenanceScheduler(catalogs, config);
         this.maintenanceScheduler = scheduler;
         CdcRegistrationStore cdcStore = createCdcRegistrationStore(dataSource);
         cdcRegistrationHandler = new CdcRegistrationHandler(cdcStore);
@@ -511,8 +511,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private MaintenanceScheduler buildMaintenanceScheduler(
-            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs, CoordinatorBootstrapConfig config,
-            DataSource dataSource) {
+            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs, CoordinatorBootstrapConfig config) {
         if (catalogs == null) {
             // Metadata-less mode has no ownership records. Keep the scheduler idle
             // rather than maintaining tables nobody has proved Pangrova may touch.
@@ -525,11 +524,9 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 org.pangrova.table.maintenance.MaintenanceConfig.defaults();
         var executor = new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
                 catalogs, policies, distributedLease, config.coordinatorId(), new OtelExecutionTraceContextFactory());
-        if (dataSource != null) {
-            var compactionAuthority =
-                    new org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority(dataSource);
-            executor.setCompactionPageAuthority(compactionAuthority);
-        }
+        // The durable page authority alone is not a qualified Worker dispatch route.
+        // Keep the established guarded connector maintenance path until Worker admission,
+        // report delivery and resumable run ownership are installed together.
         this.maintenanceTableSource =
                 new org.pangrova.coordinator.maintenance.ControlledTableSource(
                         catalogs.tableControl(), policies);

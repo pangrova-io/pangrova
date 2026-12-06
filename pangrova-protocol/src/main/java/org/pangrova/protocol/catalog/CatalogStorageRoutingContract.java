@@ -19,9 +19,9 @@ public final class CatalogStorageRoutingContract {
     private static final String S3_PREFIX = "native.storage.s3.";
     private static final String OSS_PREFIX = "native.storage.oss.";
     private static final List<String> ROUTING = List.of("endpoint", "region", "path-style-access", "tls-enabled");
-    // The existing catalog descriptor and wire binding identify provider/revision, but
-    // do not seal an independent connector routing contract revision. Until that
-    // identity is extended, an installed SPI declaration must match this v1 matrix.
+    // Historical unsealed descriptors still identify the v1 matrix. New sealed
+    // descriptors also match this qualified matrix; sealing is separate from
+    // expanding Native capabilities or introducing another routing policy.
     private static final Map<String, ConnectorStorageContract> V1_CONTRACTS = Map.of(
             ConnectorFormat.LANCE.connectorId(), requiredContract(ConnectorFormat.LANCE),
             ConnectorFormat.PAIMON.connectorId(), requiredContract(ConnectorFormat.PAIMON),
@@ -54,6 +54,16 @@ public final class CatalogStorageRoutingContract {
             throw new IllegalArgumentException(
                     "Installed connector storage declaration is not qualified for catalog identity v1: "
                             + installed.provider());
+        }
+        return installed;
+    }
+
+    /** Match a sealed deployment to the installed role without admitting a new Native route. */
+    public static ConnectorStorageContract requireInstalledIdentity(
+            ConnectorStorageContract installed, ConnectorStorageContract sealed) {
+        requireV1Compatible(installed);
+        if (sealed != null && !installed.equals(sealed)) {
+            throw new IllegalArgumentException("Installed connector storage identity differs from sealed deployment");
         }
         return installed;
     }

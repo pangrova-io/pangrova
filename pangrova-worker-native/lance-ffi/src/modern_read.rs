@@ -25,7 +25,7 @@ use tokio::sync::OnceCell;
 
 use crate::{
     accepted_objects::{AcceptedObjects, SnapshotAuthority},
-    blob_descriptor::{self, DataFileLocation, ResolvedBlob},
+    blob_descriptor::{self, ResolvedBlob},
     exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     joined_owner::JoinedReadTask,
     physical_file::{legacy_digest, read_visible_blob_row, METADATA_BUDGET},
@@ -745,8 +745,7 @@ impl SnapshotReadSession {
         self.manifest_object.verify().await?;
         let stable_rows = self.stable_scope().await?;
         let row = stable_rows.resolve(stable_row_id)?;
-        let address = row.address();
-        let (batch, field_id) = read_visible_blob_row(
+        let (batch, location) = read_visible_blob_row(
             &self.objects, &self.manifest, self.membership.id(), &row, column, self.metadata_budget,
         ).await?;
         let descriptors = batch
@@ -757,30 +756,6 @@ impl SnapshotReadSession {
         let Some(descriptor) = blob_descriptor::decode(batch.schema().field(0), descriptors, 0)?
         else {
             return Ok(None);
-        };
-        let fragment = self
-            .manifest
-            .fragments
-            .iter()
-            .find(|fragment| fragment.id == u64::from(address.fragment_id()))
-            .ok_or_else(|| invalid("Blob row partition is absent"))?;
-        let mut files = fragment
-            .files
-            .iter()
-            .filter(|file| file.fields.contains(&(field_id as i32)));
-        let file = files
-            .next()
-            .ok_or_else(|| invalid("Missing exact Blob carrier"))?;
-        if files.next().is_some() {
-            return Err(invalid("Ambiguous exact Blob carrier"));
-        }
-        let location = DataFileLocation {
-            base: file.base_id,
-            path: self.objects.file_path(&self.manifest, file)?,
-            physical_rows: fragment
-                .physical_rows
-                .ok_or_else(|| invalid("Missing Blob row bound"))?
-                as u64,
         };
         blob_descriptor::resolve_from_file(
             &self.objects,

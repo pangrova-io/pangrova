@@ -150,6 +150,111 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
     }
 
+    @Test
+    void physicalManifestSealRestartAndReclaimUseExactDatasetOwner() throws Exception {
+        verifyPhysicalManifest(MigratedPostgres.create());
+    }
+
+    static void verifyPhysicalManifest(DataSource db) throws Exception {
+        verifyPhysicalManifest(db, () -> {});
+    }
+
+    static void verifyPhysicalManifest(DataSource db, Runnable upgrade) throws Exception {
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "physical_manifest"), 88);
+        String root = "s3://bucket/table";
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setCatalogName("lake").setCatalogIncarnationId("instance").setCatalogRevision(1)
+                .setConnectorProvider("iceberg").setConfigurationFingerprint(
+                        org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[32])).build();
+        String catalogSha = Sha256Digests.sha256Hex(catalog.toByteArray());
+        var source = new Source("lake.raw.source", "42", "ICEBERG", "uuid", root, "schema");
+        var base = definition(key, source);
+        var definition = new Definition(key, source, base.columns(), base.outputSchemaBase64(),
+                base.outputSchemaSha256(), base.retentionUntil(), base.pinOwner(), base.strategy(), catalogSha);
+        var hold = new DatasetSourceHold(source, catalogSha, "exact-owner-selection", definition.pinOwner());
+        var logical = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
+        var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("id"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("id", Optional.empty()))), new TablePermission(
+                new QualifiedTableName("lake", "ml", "physical_manifest"),
+                Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", scope);
+        var store = store(db);
+        store.createWithSources(logical, definition, List.of(hold), false, NOW);
+        store.reservePublication(key, intent, NOW);
+        store.confirmSourceHold(key, intent, hold, ignored -> {}, NOW);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
+        store.markSnapshotPublished(key, new SnapshotPublication(manifest, hold.readIdentity(), NOW), intent, NOW);
+        upgrade.run(); // Preserve the original V252 owner when installing the additive V253 store.
+        var members = new java.util.ArrayList<org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member>();
+        String scopeSha = "c".repeat(64);
+        for (String name : List.of("a.parquet", "b.parquet")) {
+            String uri = root + "/" + name;
+            var detail = org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
+                    .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET)
+                    .setIceberg(org.pangrova.protocol.v2.IcebergSplitDetail.newBuilder()
+                            .setReadMode(org.pangrova.protocol.v2.IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                            .setSnapshotId(42).setDataFileSizeBytes(200)).build();
+            var raw = org.pangrova.protocol.source.DataSplitProtoCodec.buildFileSplit(
+                    new org.pangrova.protocol.source.DataSplitProtoCodec.FileSplitInput(
+                            "iceberg", source.id(), source.snapshot(), uri, uri, 0, 200, Map.of(), detail))
+                    .toBuilder().setCatalog(catalog).build();
+            var revision = new org.pangrova.common.file.ExactObjectRevision(
+                    org.pangrova.common.enums.StorageType.S3, scopeSha, "table/" + name, "v1", 200);
+            var descriptor = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(raw, revision, root);
+            byte[] bytes = descriptor.toByteArray();
+            var member = Sha256Digests.sha256();
+            frame(member, "dataset-physical-member-v2", manifest, "S3", scopeSha,
+                    revision.objectKey(), revision.versionId(), "200");
+            member.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
+            member.update(bytes);
+            members.add(new org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member(
+                    java.util.HexFormat.of().formatHex(member.digest()),
+                    org.pangrova.generation.api.page.GenerationSplit.of(uri, bytes)));
+        }
+        members.sort(java.util.Comparator.comparing(org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member::memberId));
+        var plan = Sha256Digests.sha256();
+        frame(plan, "dataset-physical-plan-v2", "physical-locator-asc-v1", manifest,
+                definition.outputSchemaSha256(), logical.normalizedPlanSha256(), source.id(), source.snapshot(),
+                hold.readIdentity(), catalogSha, scopeSha, "2");
+        members.forEach(member -> Sha256Digests.updateUtf8Frame(plan, member.memberId()));
+        String planSha = java.util.HexFormat.of().formatHex(plan.digest());
+        var header = new org.pangrova.ai.control.feature.DatasetPhysicalManifest.Header(planSha, manifest, scopeSha, 2);
+        var first = org.pangrova.ai.control.feature.DatasetPhysicalManifest.Page.of(
+                planSha, 0, "", List.of(members.get(0)));
+        var second = org.pangrova.ai.control.feature.DatasetPhysicalManifest.Page.of(
+                planSha, 1, first.lastMemberId(), List.of(members.get(1)));
+        assertThat(store.physicalManifests().seal(key, intent, header,
+                visitor -> List.of(first, second).forEach(visitor), NOW)).isEqualTo(header);
+        var reopened = store(db);
+        assertThat(reopened.physicalManifests().find(key, intent, NOW)).contains(header);
+        assertThat(reopened.physicalManifests().page(key, intent, planSha, "", NOW)).contains(first);
+        assertThat(reopened.physicalManifests().page(key, intent, planSha, first.lastMemberId(), NOW)).contains(second);
+        assertThat(reopened.physicalManifests().page(key, intent, planSha, second.lastMemberId(), NOW)).isEmpty();
+        assertThat(reopened.physicalManifests().seal(key, intent, header,
+                visitor -> List.of(first, second).forEach(visitor), NOW)).isEqualTo(header);
+        reopened.retire(key, NOW);
+        Instant expired = NOW.plusSeconds(61);
+        var claim = reopened.claimSourceReleases(key, expired).get(0);
+        try (var c = db.getConnection(); var statement = c.createStatement();
+                var result = statement.executeQuery("SELECT count(*) FROM dataset_physical_split_pages")) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getLong(1)).isEqualTo(2);
+        }
+        assertThat(reopened.acknowledgeSourceRelease(claim, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
+        try (var c = db.getConnection(); var statement = c.createStatement();
+                var result = statement.executeQuery("SELECT count(*) FROM dataset_physical_split_pages")) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getLong(1)).isZero();
+        }
+    }
+
+    private static void frame(java.security.MessageDigest digest, String... fields) {
+        for (String field : fields) Sha256Digests.updateUtf8Frame(digest, field);
+    }
+
     private static Definition definition(Key key, Source first) {
         var old = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
         String digest = Sha256Digests.sha256Hex(

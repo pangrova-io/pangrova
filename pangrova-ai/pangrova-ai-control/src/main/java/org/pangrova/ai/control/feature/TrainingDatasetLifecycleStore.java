@@ -420,6 +420,10 @@ public interface TrainingDatasetLifecycleStore {
         boolean reconcileQualification(ReadRequest request, Instant now);
     }
 
+    default DatasetPhysicalManifest.Store physicalManifests() {
+        throw new UnsupportedOperationException("Physical Dataset manifests are unavailable");
+    }
+
     default SnapshotQualifications snapshotQualifications() {
         throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
     }

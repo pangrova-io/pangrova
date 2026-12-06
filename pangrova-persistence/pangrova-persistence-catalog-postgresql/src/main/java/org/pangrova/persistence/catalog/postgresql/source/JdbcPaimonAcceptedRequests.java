@@ -10,6 +10,7 @@ import java.util.UUID;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
 
@@ -118,7 +119,37 @@ final class JdbcPaimonAcceptedRequests {
     }
 
 
-    static PaimonCatalogProposal original(Connection c, PaimonRetainedPublication proof) throws SQLException {
+    /** Restore the typed owner only through the accepted inventory projection, never through owner identity alone. */
+    static PaimonAcceptedRequest accepted(Connection c, PaimonRetainedPublication proof) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT o.write_fingerprint IS NOT NULL AS ordinary,
+                       o.compaction_fingerprint IS NOT NULL AS compact
+                  FROM paimon_accepted_publication_inventory p JOIN paimon_catalog_owners o
+                    ON o.fingerprint=p.fingerprint
+                 WHERE p.fingerprint=? AND p.table_uuid=? AND p.branch=?
+                   AND p.selected_revision=? AND p.selected_snapshot=?
+                   AND p.request_digest=? AND p.membership_digest=? AND p.member_count=?
+                """)) {
+            query.setString(1, proof.fingerprint());
+            query.setObject(2, proof.root().tableUuid());
+            query.setString(3, proof.root().branch());
+            query.setObject(4, proof.revision());
+            query.setLong(5, proof.snapshot());
+            query.setBytes(6, HexFormat.of().parseHex(proof.requestSha256()));
+            query.setBytes(7, HexFormat.of().parseHex(proof.membershipSha256()));
+            query.setLong(8, proof.memberCount());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || row.getBoolean("ordinary") == row.getBoolean("compact")) {
+                    throw new IllegalStateException("No typed accepted Paimon publication owner");
+                }
+                var kind = row.getBoolean("ordinary") ? PaimonAcceptedRequest.Kind.APPEND
+                        : PaimonAcceptedRequest.Kind.COMPACT;
+                return new PaimonAcceptedRequest(proof, original(c, proof), kind);
+            }
+        }
+    }
+
+    private static PaimonCatalogProposal original(Connection c, PaimonRetainedPublication proof) throws SQLException {
         try (var query = c.prepareStatement("SELECT parent_revision,parent_snapshot,request_wire "
                 + "FROM paimon_catalog_preparations WHERE fingerprint=? AND table_uuid=? AND branch=?")) {
             var root = proof.root();

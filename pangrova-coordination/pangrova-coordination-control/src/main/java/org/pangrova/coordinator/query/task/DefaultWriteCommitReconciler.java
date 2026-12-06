@@ -253,7 +253,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
                         new CatalogDeploymentResponse(
                                 descriptor.name(), descriptor.provider(),
                                 descriptor.incarnationId(), descriptor.revision(),
-                                descriptor.properties(), descriptor.allowedTenants()))) {
+                                descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract()))) {
             throw new IllegalArgumentException("Catalog deployment differs from durable write binding");
         }
     }

@@ -35,8 +35,10 @@ final class JournalEventSql {
     static final String TASK_COLUMNS =
             "event_id, query_id, task_id, worker_id, state, stage_id, report_sequence, timestamp_ms, coordinator_id, "
                     + "worker_host, worker_http_port, owner_incarnation, owner_fencing_token, admission_seal, "
-                    + "physical_write_allocation, managed_source_reads, canonical_drain_identity";
-    static final int TASK_PARAMETERS = 17;
+                    + "physical_write_allocation, managed_source_reads, canonical_drain_identity, "
+                    + "compaction_stage_output";
+    static final int TASK_PARAMETERS = 18;
+    private static final int CANONICAL_DRAIN_IDENTITY_PARAMETER = 17;
     private static final int MANAGED_SOURCE_READS_PARAMETER = 16;
     private static final int PHYSICAL_WRITE_PARAMETER = 15;
     private static final int ADMISSION_SEAL_PARAMETER = 14;
@@ -69,14 +71,14 @@ final class JournalEventSql {
             """ + FENCED_INSERT_OUTCOME;
     private static final int FENCE_PARAMETERS = 4;
     private static final String TASK_INSERT = "INSERT INTO task_state_journal (" + TASK_COLUMNS
-            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb)"
+            + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb)"
             + " ON CONFLICT (event_id) DO NOTHING";
     private static final String FENCED_TASK_REPORT_INSERT = LOCK_ACTIVE_GRANT + """
             , inserted AS (
                 INSERT INTO task_state_journal (
             """ + TASK_COLUMNS + """
                 )
-                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb FROM authorized
+                SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?::jsonb, ?::jsonb FROM authorized
                 ON CONFLICT (event_id) DO NOTHING RETURNING 1
             )
             """ + FENCED_INSERT_OUTCOME;
@@ -386,8 +388,11 @@ final class JournalEventSql {
         statement.setString(offset + MANAGED_SOURCE_READS_PARAMETER,
                 issuance == null || issuance.managedSourceReads() == null ? null
                         : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.managedSourceReads()));
-        statement.setString(offset + TASK_PARAMETERS, issuance == null || issuance.drainIdentity() == null ? null
+        statement.setString(offset + CANONICAL_DRAIN_IDENTITY_PARAMETER,
+                issuance == null || issuance.drainIdentity() == null ? null
                 : CanonicalJsonMapper.writeValueAsStringUnchecked(issuance.drainIdentity()));
+        statement.setString(offset + TASK_PARAMETERS, report == null || report.compactionOutput() == null ? null
+                : CanonicalJsonMapper.writeValueAsStringUnchecked(report.compactionOutput()));
     }
 
     static QueryStateEvent readQuery(ResultSet rows) throws SQLException {
@@ -432,10 +437,21 @@ final class JournalEventSql {
                         readPhysicalWrite(rows), readManagedSourceReads(rows), readDrainIdentity(rows));
         String incarnation = rows.getString("owner_incarnation");
         var report = seal == null && incarnation != null
-                ? new TaskStateEvent.ReportAuthority(incarnation, rows.getLong("owner_fencing_token")) : null;
+                ? new TaskStateEvent.ReportAuthority(incarnation, rows.getLong("owner_fencing_token"),
+                        readCompactionOutput(rows)) : null;
         return new TaskStateEvent(context(rows), rows.getString("query_id"), rows.getString("task_id"),
                 rows.getString("worker_id"), rows.getString("state"), rows.getInt("stage_id"),
                 rows.getLong("report_sequence"), issuance, report);
+    }
+
+    private static TaskStateEvent.CompactionOutput readCompactionOutput(ResultSet rows) throws SQLException {
+        byte[] json = rows.getBytes("compaction_stage_output");
+        if (json == null) return null;
+        try {
+            return CanonicalJsonMapper.readValue(json, TaskStateEvent.CompactionOutput.class);
+        } catch (IOException failure) {
+            throw new SQLException("Invalid journaled compaction stage output", failure);
+        }
     }
 
     private static TaskIssuance.DrainIdentity readDrainIdentity(ResultSet rows) throws SQLException {

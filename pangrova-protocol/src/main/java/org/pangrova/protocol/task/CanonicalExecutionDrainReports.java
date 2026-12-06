@@ -107,7 +107,7 @@ public final class CanonicalExecutionDrainReports {
     private static boolean hasExecutionPayload(TaskReport status) {
         return status.hasCoverage() || status.hasUsage() || status.hasApproximation() || status.hasArtifactWork()
                 || status.hasNativeTaskStats() || status.hasNativeObjectReads() || status.hasNativeResultDelivery()
-                || status.hasCdcEventTime() || status.hasOutputManifestChecksum()
+                || status.hasCdcEventTime() || status.hasCompactionStageReceipt() || status.hasOutputManifestChecksum()
                 || !status.getWinningAttemptId().isEmpty()
                 || status.getError().getFailedPartitionIdsCount() != 0;
     }

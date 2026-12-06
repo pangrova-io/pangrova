@@ -22,6 +22,16 @@ final class JournalRetainedExecutionDrains {
             statement.setBytes(6, receipt);
             statement.execute();
         }
+        try (var statement = connection.prepareStatement(
+                "SELECT record_compaction_task_drain(?,?,?,?,?,?,'LOCAL')")) {
+            statement.setString(1, executionId);
+            statement.setString(2, taskId);
+            statement.setString(3, ownerIncarnation);
+            statement.setLong(4, fencingToken);
+            statement.setString(5, attemptSha256);
+            statement.setBytes(6, receipt);
+            statement.execute();
+        }
     }
 
     static void terminal(Connection connection, ExecutionAnchor grant, UUID eventId, boolean recovered)

@@ -139,6 +139,11 @@ final class TaskSubmissionHandler {
     private TaskAdmissionRegistry.Reservation reserveSubmission(SubmitTaskRequest request) {
         var canonical = request.taskRequest();
         owner.verifyExecutionOwnerForAdmission(request);
+        // The stage wire contract alone does not establish durable dispatch and drain ownership.
+        if (canonical.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE) {
+            throw new TaskAdmissionException(TaskAdmissionReason.CLOSED,
+                    "Distributed compaction staging is not qualified for Worker admission");
+        }
         if (canonical.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST
                 && !owner.cdcIngestSupported()) {
             throw new TaskAdmissionException(TaskAdmissionReason.CLOSED,

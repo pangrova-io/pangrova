@@ -234,7 +234,7 @@ final class TaskIdentityRegistry {
         var scheduled = scope.scheduled.get(taskId);
         if (scheduled == null) {
             scheduled = new org.pangrova.query.api.journal.TaskStateEvent(
-                    TaskJournalEventContext.create(canonicalAttempt, 0L, System.currentTimeMillis()),
+                    TaskJournalEventContext.scheduled(request.taskRequest(), System.currentTimeMillis()),
                     canonicalAttempt.getQueryOrJobId(), taskId, null, "SCHEDULED", canonicalAttempt.getStageId(), 0L);
         }
         if (!identities.containsKey(taskId) && identities.size()

@@ -26,6 +26,7 @@ build="$cache/build-$sha"
 sdk_archive="$build/lib/libalibabacloud-oss-cpp-sdk.a"
 "${CXX:-c++}" -std=c++20 -O1 -Wall -Wextra -Werror -I"$worker/src" -I"$source/sdk/include" \
     "$here/sdk_lifetime.cc" "$worker/src/engine/resource/oss/OssSdkLease.cc" \
+    "$worker/src/engine/resource/oss/OssSdkSigner.cc" \
     "$sdk_archive" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-sdk-lifetime-probe"
 "$cache/oss-sdk-lifetime-probe"
 # Compile the actual shared SPI and exact current canonical schemas. This
@@ -56,6 +57,7 @@ cxx_flags=(-std=c++20 -O1 -Wall -Wextra -Werror -I"$worker/src" -I"$generated"
 common_sources=(
     "$worker/src/engine/resource/oss/OssScopedVersionReader.cc"
     "$worker/src/engine/resource/oss/OssSdkLease.cc"
+    "$worker/src/engine/resource/oss/OssSdkSigner.cc"
     "$worker/src/engine/resource/ExactObjectRoute.cpp"
     "$worker/src/engine/resource/FileContentIdentity.cpp"
     "$worker/src/engine/split/ExactSourceIdentity.cpp"

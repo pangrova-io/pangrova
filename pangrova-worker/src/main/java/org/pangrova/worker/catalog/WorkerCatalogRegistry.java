@@ -262,14 +262,16 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         var factory = plugins.registry().find(deployment.connectorProvider()).orElseThrow(
                 () -> new IllegalStateException(
                         "Connector plugin is not installed: " + deployment.connectorProvider()));
-        var storage = plugins.registry().storageContract(deployment.connectorProvider());
+        var storage = CatalogStorageRoutingContract.requireInstalledIdentity(
+                plugins.registry().storageContract(deployment.connectorProvider()), deployment.storageContract());
         CatalogStorageRoutingContract.validateRaw(storage, deployment.properties());
         Map<String, String> resolved = resolveSecrets(deployment.properties(), tenantId);
         CatalogStorageRoutingContract.validateResolved(storage, deployment.properties(), resolved);
         var identity = new SourceCatalogDeployment(deployment.catalogName(),
                 deployment.catalogIncarnationId(), deployment.catalogRevision());
         var declaration = new SourceCatalogDeclaration(identity,
-                deployment.connectorProvider(), deployment.properties(), deployment.allowedTenants());
+                deployment.connectorProvider(), deployment.properties(), deployment.allowedTenants(),
+                deployment.storageContract());
         return new ResolvedDeclaration(declaration, resolved, factory, storage);
     }
 

@@ -147,6 +147,13 @@ public final class ExactSourceReadContract {
             }
         }
 
+        /** Restore the same narrow physical-locator cohort from an immutable retained logical source. */
+        public static PhysicalLocatorPublication forSelectedSource(String format, String tableRoot,
+                String scopeSha256) {
+            return new PhysicalLocatorPublication(ConnectorFormat.fromFormatName(format), StorageType.S3,
+                    ICEBERG_REVISION_PROFILE, tableRoot, scopeSha256);
+        }
+
         /** Resolve the original immutable revision and publication before a member is committed. */
         public ExactObjectRevision requireReceipt(DataSplit split) {
             var revision = require(split);

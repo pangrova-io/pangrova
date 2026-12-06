@@ -81,7 +81,7 @@ class PaimonStagedFileIOTest {
             fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(), new byte[(int) entry.getValue().size()]);
         }
         var second = append(catalog, schema, location, fixture, root, next,
-                Optional.of(new PaimonAcceptedRequest(published, first.proposal)),
+                Optional.of(new PaimonAcceptedRequest(published, first.proposal, PaimonAcceptedRequest.Kind.APPEND)),
                 Optional.of(first.acceptedInventory(root.scope())), 202L);
         var previousData = first.receipts.stream().filter(r -> r.uri().endsWith(".parquet")).toList();
         var currentData = second.receipts.stream().filter(r -> r.uri().endsWith(".parquet")).toList();
@@ -108,7 +108,7 @@ class PaimonStagedFileIOTest {
             PaimonSharedObjectFileIOTest.Owner fixture, PaimonRetainedPublication.Root root,
             PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication receipt, Capture captured) throws Exception {
         var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(),
-                Optional.of(new PaimonAcceptedRequest(receipt, captured.proposal)));
+                Optional.of(new PaimonAcceptedRequest(receipt, captured.proposal, PaimonAcceptedRequest.Kind.APPEND)));
         try (var io = PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
                 new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
                 captured.acceptedInventory(root.scope()), loader)) {
@@ -249,7 +249,8 @@ class PaimonStagedFileIOTest {
                 @Override public void close() { }
             };
             try (var callback = new PaimonPreparedAppendCommit(new PaimonPreparedAppendCommit.Plan(
-                    head, parent.snapshotUuid(), root.schemaFingerprint(), fingerprint, closure), sdk -> {
+                    head, parent.snapshotUuid(), root.schemaFingerprint(), fingerprint, closure,
+                    parent.compactionHistory()), sdk -> {
                         capture.inventory = staged.freezeStagedMembers();
                         return PaimonSharedObjectFileIO.retained(root.scope().tableRoot(), location,
                                 new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),

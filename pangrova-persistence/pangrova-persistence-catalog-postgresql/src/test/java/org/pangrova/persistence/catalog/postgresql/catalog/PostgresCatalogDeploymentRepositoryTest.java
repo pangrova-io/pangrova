@@ -1,6 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.catalog;
 
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.junit.jupiter.api.BeforeAll;
@@ -92,6 +93,36 @@ class PostgresCatalogDeploymentRepositoryTest {
         assertThatThrownBy(() -> store.seedCatalog(proposed)).hasMessageContaining("belongs to SQL");
         assertThat(store.findStartupSeed(original.name())).isEmpty();
         assertThat(store.getCatalogDescriptor(original.name())).isEmpty();
+    }
+
+    @Test
+    void sealedSuccessorAndStartupSeedPreserveExactHistoricalIdentity() {
+        verifySealedRevisions(store);
+    }
+
+    static void verifySealedRevisions(PostgresCatalogDeploymentRepository repository) {
+        var original = seed("sealed_successor", "warehouse");
+        repository.saveCatalogDescriptor(original);
+        var contract = new ConnectorStorageContract(original.provider(), 1, Map.of(
+                ConnectorStorageContract.WarehouseRoute.S3,
+                ConnectorStorageContract.RoutePolicy.REQUIRE_STANDARD_BINDING,
+                ConnectorStorageContract.WarehouseRoute.OSS, ConnectorStorageContract.RoutePolicy.VALIDATE_ONLY,
+                ConnectorStorageContract.WarehouseRoute.OTHER, ConnectorStorageContract.RoutePolicy.VALIDATE_ONLY));
+        var successor = new CatalogDescriptor(original.name(), original.type(), original.provider(), original.state(),
+                original.properties(), original.comment(), original.allowedTenants(), original.incarnationId(), 2)
+                .withStorageContract(contract);
+        repository.saveCatalogDescriptor(successor);
+        assertThat(repository.getCatalogDescriptor(original.name())).contains(successor);
+        assertThat(repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 1))
+                .contains(original);
+        assertThat(repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 2))
+                .contains(successor);
+
+        var startup = seed("sealed_startup", "warehouse").withStorageContract(contract);
+        assertThat(repository.seedCatalog(startup)).isTrue();
+        assertThat(repository.findStartupSeed(startup.name())).contains(startup);
+        assertThat(repository.getCatalogDescriptor(startup.name())).contains(startup);
+        assertThat(repository.seedCatalog(startup)).isFalse();
     }
 
     private static CatalogDescriptor seed(String name, String location) {

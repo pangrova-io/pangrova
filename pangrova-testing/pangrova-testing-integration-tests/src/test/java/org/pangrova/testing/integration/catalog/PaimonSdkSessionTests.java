@@ -204,6 +204,12 @@ final class PaimonSdkSessionTests {
 
     /** Establish an actual SDK-published serving head before inspecting its original maintenance run. */
     static void exerciseCompactionAdmission(DataSource db, Path scratch, StorageType provider) throws Exception {
+        exerciseCompactionAdmission(db, scratch, provider, () -> {});
+    }
+
+    /** Permit migration regression to upgrade a real already accepted SDK publication. */
+    static void exerciseCompactionAdmission(DataSource db, Path scratch, StorageType provider,
+            Runnable afterFirstPublication) throws Exception {
         var objects = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(scratch.resolve("objects")));
         String warehouse = provider.name().toLowerCase(java.util.Locale.ROOT) + "://session-test/wh";
         String uri = warehouse + "/db/docs";
@@ -261,7 +267,9 @@ final class PaimonSdkSessionTests {
         assertThat(currentRevision(db, root.tableUuid())).isEqualTo(publicationRevision);
         assertThat(objects.puts()).isEqualTo(beforeReplayPuts);
         assertThat(objects.ranges()).isEqualTo(beforeReplayReads);
-        inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen), objects, seed,
+        afterFirstPublication.run();
+        inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen,
+                PaimonAcceptedRequest.Kind.APPEND), objects, seed,
                 resumed, schema, location, drafts);
     }
 
@@ -315,6 +323,7 @@ final class PaimonSdkSessionTests {
             var admission = maintenance.inspect(key, "alice", context);
             assertThat(admission.publication()).isEqualTo(retained).isEqualTo(selected.publication());
             assertThat(admission.source()).isEqualTo(original);
+            assertThat(admission.source().kind()).isEqualTo(PaimonAcceptedRequest.Kind.APPEND);
             assertThat(admission.source().original().requestWire()).containsExactly(original.original().requestWire());
             assertThat(admission.seed()).isEqualTo(selected.seed()).isEqualTo(seed);
             assertThat(admission.declaration()).isEqualTo(declaration);
@@ -324,6 +333,26 @@ final class PaimonSdkSessionTests {
             assertThat(objects.puts()).isEqualTo(puts);
             assertThat(objects.ranges()).isEqualTo(ranges);
             assertThat(maintenance.reopen(key, "alice", context)).isEqualTo(admission);
+            var recorded = maintenance.admit(key, "alice", context);
+            assertThat(recorded.admission()).isEqualTo(admission);
+            assertThat(maintenance.admit(key, "alice", context)).isEqualTo(recorded);
+            assertThat(maintenance.reopenRecorded(key, "alice", context)).isEqualTo(recorded);
+            assertUnissuedCompletion(db, context.runId());
+            var originalMembers = new ArrayList<CatalogObjectMembership.Receipt>();
+            while (originalMembers.size() < retained.memberCount()) {
+                var page = maintenance.originalMembers(recorded, originalMembers.size(), 2);
+                assertThat(page).isNotEmpty().hasSizeLessThanOrEqualTo(2);
+                originalMembers.addAll(page);
+            }
+            assertThat(maintenance.originalMembers(recorded, retained.memberCount(), 2)).isEmpty();
+            assertThat(CatalogObjectMembership.retained(root.scope(), originalMembers.iterator()).digest(root.scope()))
+                    .isEqualTo(retained.membershipSha256());
+            assertThat(objects.puts()).isEqualTo(puts);
+            assertThat(objects.ranges()).isEqualTo(ranges);
+            assertOwner(db, retained.fingerprint(), false);
+            assertOwner(db, admission.fingerprint(), true);
+            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(selected);
+            assertThat(runs.listRuns(table.tableId(), 1).get(0).state()).isEqualTo(MaintenanceRunState.RUNNING);
 
             var successor = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
                     root.scope().tableRoot(), root.scope().namespaceId(), retained.revision(), retained.snapshot());
@@ -343,12 +372,66 @@ final class PaimonSdkSessionTests {
             int afterAppendRanges = objects.ranges();
             assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).reopen(key, "alice", context))
                     .isEqualTo(admission);
+            var recoveredMaintenance = new JdbcPaimonCompactionAuthority(db, root.deployment());
+            var recovered = recoveredMaintenance.reopenRecorded(key, "alice", context);
+            assertThat(recovered).isEqualTo(recorded);
+            var recoveredMembers = new ArrayList<CatalogObjectMembership.Receipt>();
+            while (recoveredMembers.size() < retained.memberCount()) {
+                recoveredMembers.addAll(recoveredMaintenance.originalMembers(recovered, recoveredMembers.size(), 2));
+            }
+            assertThat(recoveredMembers).containsExactlyElementsOf(originalMembers);
+            assertOwner(db, latest.publication().fingerprint(), false);
+            assertOwner(db, admission.fingerprint(), true);
             assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(latest);
             assertThat(runs.listRuns(table.tableId(), 1).get(0).state()).isEqualTo(MaintenanceRunState.RUNNING);
             assertThat(objects.puts()).isEqualTo(afterAppendPuts);
             assertThat(objects.ranges()).isEqualTo(afterAppendRanges);
         } finally {
             leaseStore.release(leaseKey, lease.holderId(), lease.epoch());
+        }
+    }
+
+    private static void assertUnissuedCompletion(DataSource db, UUID runId) throws SQLException {
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT paimon_compaction_worker_completion(a)
+                FROM paimon_compaction_admissions a WHERE a.run_id=?
+                """)) {
+            query.setObject(1, runId);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getBoolean(1)).isFalse();
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static void assertOwner(DataSource db, String fingerprint, boolean maintenance) throws Exception {
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT write_fingerprint,compaction_fingerprint,
+                       (SELECT count(*) FROM paimon_catalog_preparations p WHERE p.fingerprint=o.fingerprint),
+                       (SELECT count(*) FROM paimon_reserved_append_objects s WHERE s.fingerprint=o.fingerprint),
+                       (SELECT count(*) FROM paimon_catalog_publications p WHERE p.fingerprint=o.fingerprint),
+                       (SELECT count(*) FROM paimon_accepted_publication_inventory a WHERE a.fingerprint=o.fingerprint)
+                  FROM paimon_catalog_owners o WHERE fingerprint=?
+                """)) {
+            query.setString(1, fingerprint);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo(maintenance ? null : fingerprint);
+                assertThat(row.getString(2)).isEqualTo(maintenance ? fingerprint : null);
+                if (maintenance) {
+                    assertThat(row.getLong(3)).isZero();
+                    assertThat(row.getLong(4)).isZero();
+                    assertThat(row.getLong(5)).isZero();
+                    assertThat(row.getLong(6)).isZero();
+                } else {
+                    assertThat(row.getLong(3)).isEqualTo(1);
+                    assertThat(row.getLong(4)).isPositive();
+                    assertThat(row.getLong(5)).isEqualTo(1);
+                    assertThat(row.getLong(6)).isEqualTo(1);
+                }
+                assertThat(row.next()).isFalse();
+            }
         }
     }
 

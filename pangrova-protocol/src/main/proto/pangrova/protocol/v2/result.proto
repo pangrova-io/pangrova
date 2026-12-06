@@ -402,6 +402,8 @@ message TaskReport {
   // A successful Native OUTPUT reader reports this once at committed Flight close.
   NativeResultDeliveryStats native_result_delivery = 14;
   CdcEventTimeReport cdc_event_time = 15;
+  // Immutable stage-only output; neither a publication nor a physical drain receipt.
+  CompactionStageReceipt compaction_stage_receipt = 16;
 }
 
 message ExecutionEnvelope {

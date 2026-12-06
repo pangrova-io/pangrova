@@ -70,14 +70,28 @@ facebook::velox::RowTypePtr readDatasetType(LanceCReader* reader) {
   return rowType;
 }
 
+// The ordinary accepted Dataset scanner already exposes a catalog-pinned
+// visible-row position projection; use it as a cheap row-count carrier when
+// no actual user column is needed. The independent physical FILE path has no
+// such projection. Preserve the ordinary carrier for colliding schema names.
+facebook::velox::RowTypePtr rowCountCarrier(
+    const facebook::velox::RowTypePtr& datasetType, bool exactPhysicalFile) {
+  if (!exactPhysicalFile && !datasetType->containsChild(kDatasetRowPosition) &&
+      !datasetType->containsChild("_rowaddr")) {
+    return facebook::velox::ROW(
+        {std::string(kDatasetRowPosition)}, {facebook::velox::BIGINT()});
+  }
+  return facebook::velox::ROW(
+      {datasetType->nameOf(0)}, {datasetType->childAt(0)});
+}
+
 facebook::velox::RowTypePtr resolvePhysicalProjection(
     const facebook::velox::RowTypePtr& requestedType,
     const facebook::velox::RowTypePtr& datasetType,
     const std::vector<std::string>& projectedColumns, bool exactPhysicalFile) {
   if (projectedColumns.empty()) {
     if (requestedType->size() == 0) {
-      return facebook::velox::ROW(
-          {datasetType->nameOf(0)}, {datasetType->childAt(0)});
+      return rowCountCarrier(datasetType, exactPhysicalFile);
     }
     return datasetType;
   }
@@ -117,12 +131,10 @@ facebook::velox::RowTypePtr resolvePhysicalProjection(
     types.push_back(actualType);
   }
 
-  // A scan that only requests partition or newly-added columns still needs a
-  // physical column to establish the dataset row count. The connector drops
-  // this carrier column while materializing the planned logical schema.
+  // The connector drops this internal carrier when materializing its
+  // logical schema, preserving the count of actually visible SDK rows.
   if (names.empty()) {
-    names.push_back(datasetType->nameOf(0));
-    types.push_back(datasetType->childAt(0));
+    return rowCountCarrier(datasetType, exactPhysicalFile);
   }
   return facebook::velox::ROW(std::move(names), std::move(types));
 }

@@ -1,12 +1,11 @@
 package org.pangrova.connector.paimon;
 
-import org.pangrova.protocol.catalog.PaimonAppendAuthority;
-
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.io.IOException;
@@ -17,12 +16,12 @@ import java.util.Objects;
 /** Private writer for the actual SDK-generated names. All durable actions are bound to one original execution. */
 final class PaimonReservedObjectWriter {
     private final PaimonStagedObject.Plan plan;
-    private final PaimonAppendAuthority.Reservations ledger;
+    private final PaimonObjectReservationAuthority ledger;
     private final ObjectStoreAccessor storage;
     private final ObjectLocation location;
     private final String tableRoot;
 
-    PaimonReservedObjectWriter(PaimonStagedObject.Plan plan, PaimonAppendAuthority.Reservations ledger,
+    PaimonReservedObjectWriter(PaimonStagedObject.Plan plan, PaimonObjectReservationAuthority ledger,
             ObjectStoreAccessor storage,
             ObjectLocation location) {
         this.plan = Objects.requireNonNull(plan);

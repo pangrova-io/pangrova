@@ -2,7 +2,6 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.file.ExactObjectRevision;
 
 import java.util.List;
 import java.util.Objects;
@@ -35,14 +34,9 @@ public record PaimonAppendAuthority(Parent parent, Reservations reservations, Pr
         }
     }
 
-    public interface Reservations {
+    public interface Reservations extends PaimonObjectReservationAuthority {
         void requireUnissuedRows(PaimonStagedObject.Plan plan);
         List<IssuedObject> adoptOriginalWorkers(PaimonStagedObject.Plan plan);
-        PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha256);
-        void start(PaimonStagedObject slot);
-        void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision);
-        ExactObjectRevision observed(PaimonStagedObject slot);
-        CatalogObjectMembership.Receipt confirm(PaimonStagedObject slot, ExactObjectRevision revision, String digest);
     }
 
     public interface Preparations {

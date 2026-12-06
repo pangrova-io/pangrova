@@ -58,7 +58,7 @@ final class JdbcCatalogWriteGuard {
     static SourceCatalogDeclaration currentDeclaration(Connection connection, SourceCatalogDeployment deployment)
             throws SQLException {
         try (var read = connection.prepareStatement(
-                "SELECT provider,properties,allowed_tenants FROM catalog_definitions "
+                "SELECT provider,properties,allowed_tenants,storage_contract FROM catalog_definitions "
                     + "WHERE name=? AND incarnation_id=? AND revision=?")) {
             read.setString(1, deployment.catalog());
             read.setString(2, deployment.incarnation());
@@ -71,7 +71,10 @@ final class JdbcCatalogWriteGuard {
                 var tenants = allowed == null ? java.util.Set.<String>of()
                         : CanonicalJsonMapper.readValue(allowed,
                             new com.fasterxml.jackson.core.type.TypeReference<java.util.Set<String>>() {});
-                return new SourceCatalogDeclaration(deployment, row.getString(1), properties, tenants);
+                String storageJson = row.getString(4);
+                var storage = storageJson == null ? null : CanonicalJsonMapper.readValue(storageJson,
+                        org.pangrova.connector.api.plugin.ConnectorStorageContract.class);
+                return new SourceCatalogDeclaration(deployment, row.getString(1), properties, tenants, storage);
             } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
                 throw new IllegalStateException("Invalid stored catalog deployment declaration", failure);
             }

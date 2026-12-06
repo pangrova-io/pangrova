@@ -112,7 +112,12 @@ public final class PaimonAuthoritativeCatalogFactory {
                 return serving.create(descriptor);
             }
 
+            @Override public CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
+                return serving.sealForPublication(descriptor);
+            }
+
             @Override public void verifyPrivateMetadata(CatalogDescriptor descriptor) {
+                if (descriptor.storageContract() != null) serving.sealForPublication(descriptor);
                 authoritative.orElseThrow(() -> new IllegalStateException("No installed Paimon metadata authority"))
                         .verifyPrivateMetadata(descriptor);
             }
@@ -388,7 +393,7 @@ public final class PaimonAuthoritativeCatalogFactory {
             requireDeployment(planned.root().deployment());
             var descriptor = current(deployment);
             var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
-                    descriptor.allowedTenants());
+                    descriptor.allowedTenants(), descriptor.storageContract());
             if (!planned.root().tenant().equals(request.getSecurity().getTenantId())
                     || (!declaration.allowedTenants().isEmpty()
                             && !declaration.allowedTenants().contains(planned.root().tenant()))

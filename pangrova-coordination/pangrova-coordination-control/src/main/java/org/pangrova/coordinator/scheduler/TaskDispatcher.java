@@ -10,6 +10,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.v2.RuntimeFilterBinding;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.query.api.journal.TaskStateEvent;
 
 /**
  * Dispatches a task to a target worker.
@@ -72,6 +73,12 @@ public interface TaskDispatcher {
             RuntimeFilterBinding update, WorkerInfo worker) {
         return CompletableFuture.failedFuture(
                 new UnsupportedOperationException("Runtime filter delivery is unavailable"));
+    }
+
+    /** Recovers exit-only evidence for an original durable issuance, not a new task. */
+    default CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {
+        return CompletableFuture.completedFuture(
+                SchedulerCancelResult.failed("Original task recovery is unavailable", false));
     }
 
     /**

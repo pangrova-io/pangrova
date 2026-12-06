@@ -42,6 +42,7 @@ public final class CatalogDeploymentResource {
                 catalog, incarnation, revision).orElseThrow(NotFoundException::new);
         return new CatalogDeploymentResponse(
                 descriptor.name(), descriptor.provider(), descriptor.incarnationId(),
-                descriptor.revision(), descriptor.properties(), descriptor.allowedTenants());
+                descriptor.revision(), descriptor.properties(), descriptor.allowedTenants(),
+                descriptor.storageContract());
     }
 }

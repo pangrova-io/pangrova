@@ -8,6 +8,7 @@ add_executable(pangrova_oss_range_probe EXCLUDE_FROM_ALL
   "${_oss_tools}/stable_range.cc"
   "${_oss_fixture}/oss/OssScopedVersionReader.cc"
   "${_oss_fixture}/oss/OssSdkLease.cc"
+  "${_oss_fixture}/oss/OssSdkSigner.cc"
   "${_oss_fixture}/ExactObjectRoute.cpp"
   "${_oss_fixture}/FileContentIdentity.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/split/ExactSourceIdentity.cpp"
@@ -23,7 +24,8 @@ target_link_libraries(pangrova_oss_range_probe PRIVATE pangrova_oss_qualified_sd
 target_link_options(pangrova_oss_range_probe PRIVATE "-Wl,-Map,${_oss_map}")
 
 add_executable(pangrova_oss_sdk_lifetime EXCLUDE_FROM_ALL
-  "${_oss_tools}/sdk_lifetime.cc" "${_oss_fixture}/oss/OssSdkLease.cc")
+  "${_oss_tools}/sdk_lifetime.cc" "${_oss_fixture}/oss/OssSdkLease.cc"
+  "${_oss_fixture}/oss/OssSdkSigner.cc")
 target_include_directories(pangrova_oss_sdk_lifetime PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src" "${_oss_source}/sdk/include")
 target_compile_options(pangrova_oss_sdk_lifetime PRIVATE -Wall -Wextra -Werror)

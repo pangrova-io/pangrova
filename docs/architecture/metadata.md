@@ -942,6 +942,18 @@ insert commit in one metadata PostgreSQL transaction. V35 backfills the current 
 every existing catalog; revisions overwritten before V35 cannot be reconstructed and
 exact requests for them fail closed.
 
+New connector catalog revisions seal the installed connector's typed storage-routing
+contract in the same current/historical transaction. Registration, a new startup
+seed and property alteration derive the seal from the Coordinator's installed
+plugin, never from a user property. The sealed deployment fingerprint commits
+the original declaration plus the provider, contract revision and complete
+warehouse route policies. The Worker receives the seal from the immutable
+deployment endpoint and requires it to match its installed role before using the
+connector. Older unsealed revisions preserve their original wire fingerprint and
+remain limited to the original qualified policy; the migration does not rewrite
+them. This identity seal does not itself enable a Native backend or storage
+operation.
+
 Catalog `DROP` deletes only the current row. `DROP`/re-`CREATE` gets a new incarnation,
 so old and new snapshots remain distinguishable. Historical rows are not deleted
 automatically; this is intentional capacity debt. Operators should monitor total

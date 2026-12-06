@@ -2,8 +2,8 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
-import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -85,23 +85,26 @@ final class PaimonWriteStage {
         }
     }
 
-    void admitIssued(PaimonAppendAuthority.IssuedObject original) throws IOException {
-        var slot = original.slot();
-        synchronized (this) {
-            if (sealed || failed || active != 0 || !slot.plan().equals(plan) || exact.containsKey(slot.uri())) {
-                throw new IOException("Paimon original Worker belongs to another staging generation");
-            }
+    /**
+     * Admit an original operation-owned ACK only after re-reading its exact version through the same ledger.
+     * This phase precedes SDK drafts and holds the stage lock so freeze cannot race receipt verification.
+     */
+    synchronized void admitVerified(PaimonStagedObject slot, CatalogObjectMembership.ExactReceipt original)
+            throws IOException {
+        if (sealed || failed || active != 0 || !slot.plan().equals(plan) || exact.containsKey(slot.uri())) {
+            throw new IOException("Paimon original object belongs to another staging generation");
         }
         try {
+            var expected = slot.verified(original.revision(), original.sha256());
+            if (!expected.equals(original.toMembershipReceipt(plan.root().scope()))) {
+                throw new IOException("Paimon original object differs from its immutable reservation");
+            }
             var receipt = writer.verify(slot);
-            var expected = original.receipt().object();
-            if (!expected.toMembershipReceipt(plan.root().scope()).equals(receipt)) {
-                throw new IOException("Paimon verified original Worker acknowledgement differs");
+            if (!expected.equals(receipt)) {
+                throw new IOException("Paimon verified original object acknowledgement differs");
             }
-            synchronized (this) {
-                add(slot.uri(), new PaimonRetainedObjects.Member(receipt.namespaceId(), expected.revision(),
-                        receipt.sha256()));
-            }
+            add(slot.uri(), new PaimonRetainedObjects.Member(receipt.namespaceId(), original.revision(),
+                    receipt.sha256()));
         } catch (RuntimeException | IOException | Error failure) {
             fail();
             throw failure;

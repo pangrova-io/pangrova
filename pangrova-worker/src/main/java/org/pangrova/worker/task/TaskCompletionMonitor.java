@@ -1,6 +1,8 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 
 import org.pangrova.worker.enums.NativeTaskFailureCategory;
@@ -122,6 +124,13 @@ public final class TaskCompletionMonitor {
      */
     private void captureTerminalMetadata(TaskInfo info, long handle) {
         if (info.executorHandle() == 0) {
+            if (isCompactionStage(info.request().taskRequest())) {
+                var stage = info.initialTerminalTaskEvidence();
+                if (stage == null) {
+                    throw new IllegalStateException("Compaction released without its original staged output");
+                }
+                CompactionStageCodec.requireStageReport(info.request().taskRequest(), stage.report());
+            }
             var released = requireReleasedReport(info);
             if (released.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
                 throw new IllegalStateException(
@@ -131,9 +140,14 @@ public final class TaskCompletionMonitor {
         }
         var evidence = readTerminalEvidence(info, handle);
         var parsed = evidence.report();
+        var request = info.request().taskRequest();
+        boolean compactionStage = isCompactionStage(request);
+        if (compactionStage && parsed.getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
+            CompactionStageCodec.requireStageReport(request, parsed);
+        }
         info.setTerminalTaskEvidence(evidence);
-        boolean workerExecuted = isWorkerExecuted(info.request().taskRequest());
-        if (!workerExecuted) {
+        boolean workerExecuted = isWorkerExecuted(request);
+        if (!workerExecuted && !parsed.hasCompactionStageReceipt()) {
             captureTaskStats(info, handle, parsed);
         }
         if (parsed.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
@@ -231,6 +245,10 @@ public final class TaskCompletionMonitor {
 
     private static void validateCanonicalTaskReport(org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.protocol.v2.TaskReport parsed) {
+        if (isCompactionStage(request) && parsed.hasCompactionStageReceipt()) {
+            CompactionStageCodec.requireStageReport(request, parsed);
+            return;
+        }
         if (isWorkerExecuted(request)) {
             requireWorkerExecutedReport(request, parsed);
             return;
@@ -283,6 +301,10 @@ public final class TaskCompletionMonitor {
         }
         throw new IllegalStateException(
                 "Worker-executed canonical TaskReport violates its JVM completion authority");
+    }
+
+    static boolean isCompactionStage(org.pangrova.protocol.v2.TaskRequest request) {
+        return request.getTaskKind() == TaskKind.TASK_KIND_COMPACT_STAGE;
     }
 
     static boolean isWorkerExecuted(org.pangrova.protocol.v2.TaskRequest request) {

@@ -96,6 +96,12 @@ public final class TaskStatusReceiver {
      * @return true if the report was accepted, false if rejected as stale
      */
     private volatile org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry cdcCompletions;
+    private volatile CompactionStageReports compactionStageReports;
+
+    /** Internal candidate only; production bootstrap leaves the stage-report route closed. */
+    public void setCompactionStageReports(CompactionStageReports reports) {
+        compactionStageReports = java.util.Objects.requireNonNull(reports);
+    }
 
     /** Installs the dedicated CDC terminal-report sink without changing SQL/DML completion. */
     public void setCdcCompletions(
@@ -124,6 +130,19 @@ public final class TaskStatusReceiver {
             return completions.accept(expectedRequest, report, validation.canonicalStatus());
         }
 
+        // Stage admission/report delivery remains closed until the dedicated durable handoff is installed.
+        if (expectedRequest != null
+                && expectedRequest.taskRequest().getTaskKind() == TaskKind.TASK_KIND_COMPACT_STAGE) {
+            var reports = compactionStageReports;
+            if (reports == null) return false;
+            var sequence = sequences.reserveSequence(report.taskId(), report.reportSequence());
+            if (sequence == null) return false;
+            try (sequence) {
+                boolean accepted = reports.accept(expectedRequest, report, validation.canonicalStatus());
+                if (accepted) sequence.accept();
+                return accepted;
+            }
+        }
         boolean durableWork = isBackgroundTask(expectedRequest);
 
         ReportOwnership ownership = reportOwnership(report, expectedRequest, durableWork);

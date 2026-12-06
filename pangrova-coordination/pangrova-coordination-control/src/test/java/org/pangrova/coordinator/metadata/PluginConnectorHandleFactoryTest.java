@@ -145,6 +145,29 @@ class PluginConnectorHandleFactoryTest {
     }
 
     @Test
+    void catalogRegistrySealsNewRegistrationAndAlterRevisionFromInstalledPaimonRole() {
+        var store = new MetadataBootstrapTest.InMemoryCatalogDeployments();
+        var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(memoryTableStores(), store,
+                factory, null, null);
+        var original = connectorDescriptor("sealed_lake", "paimon");
+        try {
+            registry.register(original);
+            var first = store.getCatalogDescriptor(original.name()).orElseThrow();
+            assertThat(first.storageContract()).isEqualTo(
+                    new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
+            assertThat(first.revision()).isEqualTo(1);
+            registry.alterProperties(first.name(), "tenant",
+                    Map.of("warehouse", warehouse.resolve("successor").toString()));
+            var successor = store.getCatalogDescriptor(original.name()).orElseThrow();
+            assertThat(successor.storageContract()).isEqualTo(first.storageContract());
+            assertThat(successor.incarnationId()).isEqualTo(first.incarnationId());
+            assertThat(successor.revision()).isEqualTo(2);
+        } finally {
+            registry.shutdown();
+        }
+    }
+
+    @Test
     void shutdownIsIdempotent() {
         factory.shutdown();
         factory.shutdown();

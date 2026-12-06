@@ -73,7 +73,7 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         }
         String provider = descriptor.provider();
         ConnectorFactory factory = resolveFactory(provider);
-        var storage = plugins.registry().storageContract(provider);
+        var storage = installedStorageContract(descriptor);
         Connector connector = createConnector(factory, descriptor, storage);
         LOG.info("event=connector_created connector={} provider={}", descriptor.name(), provider);
         return new ConnectorCatalogHandle(descriptor, connector, storage);
@@ -90,6 +90,17 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     @Internal
     public <T> Optional<T> bundledService(String provider, Class<T> service) {
         return plugins.bundledService(provider, service);
+    }
+
+    @Override
+    public CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
+        resolveFactory(descriptor.provider());
+        return descriptor.withStorageContract(installedStorageContract(descriptor));
+    }
+
+    private ConnectorStorageContract installedStorageContract(CatalogDescriptor descriptor) {
+        var storage = plugins.registry().storageContract(descriptor.provider());
+        return CatalogStorageRoutingContract.requireInstalledIdentity(storage, descriptor.storageContract());
     }
 
     private ConnectorFactory resolveFactory(String provider) {

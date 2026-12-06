@@ -478,8 +478,9 @@ if(PANGROVA_LINK_OSS_READER)
   set(_oss_reader "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedVersionReader.cc")
   set(_oss_artifact "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedArtifactStorage.cc")
   set(_oss_sdk_lease "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssSdkLease.cc")
-  target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}")
-  set_source_files_properties("${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}"
+  set(_oss_sdk_signer "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssSdkSigner.cc")
+  target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}" "${_oss_sdk_signer}")
+  set_source_files_properties("${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}" "${_oss_sdk_signer}"
     PROPERTIES INCLUDE_DIRECTORIES "${_oss_source}/sdk/include")
   set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedSourceReaderFactory.cpp"
     APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)

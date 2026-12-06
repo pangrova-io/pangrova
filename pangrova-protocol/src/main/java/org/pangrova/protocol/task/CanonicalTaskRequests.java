@@ -175,13 +175,25 @@ public final class CanonicalTaskRequests {
         requireSecurityContext(request.getSecurity());
         request.getSplitsList().forEach(split -> org.pangrova.protocol.source.ExactSourceReadContract
                 .requireTaskReaderSupported(split, request.getTaskKind()));
-        if (request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST) {
-            validateCdcIngest(request);
+        boolean compact = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
+        if (compact) {
+            org.pangrova.protocol.maintenance.CompactionStageCodec.decodeTask(request);
         } else {
-            requireValidPlanChecksum(request);
+            if (request.hasCompactionStage()) {
+                throw new IllegalArgumentException("Compaction stage binding requires its own task kind");
+            }
+            if (request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST) {
+                validateCdcIngest(request);
+            } else {
+                requireValidPlanChecksum(request);
+            }
         }
         requireDeadline(request.getDeadlineEpochMs());
-        StageResourceGrants.validate(request.getResourceGrant());
+        if (compact) {
+            StageResourceGrants.validateSourcePreparation(request.getResourceGrant());
+        } else {
+            StageResourceGrants.validate(request.getResourceGrant());
+        }
         validateSerializedOutputGrant(request);
         validateShuffleExecution(request);
         validateUniqueBindings(request);

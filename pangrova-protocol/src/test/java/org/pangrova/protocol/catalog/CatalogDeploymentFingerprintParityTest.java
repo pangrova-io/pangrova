@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.common.json.JsonMapperFactory;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -36,5 +38,27 @@ class CatalogDeploymentFingerprintParityTest {
                         declaration.properties(), declaration.allowedTenants()))) {
             assertThat(CatalogDeploymentFingerprint.matches(digest, changed)).isFalse();
         }
+    }
+
+    @Test
+    void sealedRevisionCommitsTheTypedStorageContractAcrossTheWire() throws Exception {
+        var deployment = new SourceCatalogDeployment("lake", "revision-A", 2);
+        var contract = ConnectorStorageContract.unscoped("other");
+        var declaration = new SourceCatalogDeclaration(deployment, "other", Map.of("warehouse", "local"),
+                Set.of("tenant"), contract);
+        var transport = new CatalogDeploymentResponse("lake", "other", "revision-A", 2,
+                declaration.properties(), declaration.allowedTenants(), contract);
+        var legacy = new CatalogDeploymentResponse("lake", "other", "revision-A", 2,
+                declaration.properties(), declaration.allowedTenants());
+        var mapper = JsonMapperFactory.create();
+        var decoded = mapper.readValue(mapper.writeValueAsBytes(transport), CatalogDeploymentResponse.class);
+        assertThat(decoded.storageContract()).isEqualTo(contract);
+        var digest = CatalogDeploymentFingerprint.checksum(transport);
+        assertThat(CatalogDeploymentFingerprint.checksum(decoded)).isEqualTo(digest);
+        assertThat(CatalogDeploymentFingerprint.checksum(declaration)).isEqualTo(digest);
+        assertThat(CatalogDeploymentFingerprint.checksum(legacy)).isNotEqualTo(digest);
+        assertThat(mapper.writeValueAsString(legacy)).doesNotContain("storage_contract");
+        assertThat(mapper.readValue(mapper.writeValueAsBytes(legacy), CatalogDeploymentResponse.class)
+                .storageContract()).isNull();
     }
 }

@@ -39,6 +39,15 @@ impl SnapshotAuthority {
     }
 }
 
+/// The exact file carrier selected by the admitted manifest, together with
+/// its original provider base and physical row bound.
+#[derive(Debug, Clone)]
+pub(crate) struct DataFileLocation {
+    pub(crate) base: Option<u32>,
+    pub(crate) path: Path,
+    pub(crate) physical_rows: u64,
+}
+
 #[derive(Clone)]
 pub(crate) struct AcceptedObjects {
     pub(crate) authority: SnapshotAuthority,

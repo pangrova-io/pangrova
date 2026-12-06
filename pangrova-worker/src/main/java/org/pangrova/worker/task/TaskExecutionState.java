@@ -249,6 +249,10 @@ final class TaskExecutionState {
         return initialTerminalReport.get();
     }
 
+    TaskReportEvidence initialTerminalTaskEvidence() {
+        return initialTerminalReport.get();
+    }
+
     void setTerminalTaskEvidence(TaskReportEvidence status) {
         initialTerminalReport.compareAndSet(null, status);
     }

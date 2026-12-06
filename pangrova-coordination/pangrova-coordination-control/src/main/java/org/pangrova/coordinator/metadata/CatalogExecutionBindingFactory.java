@@ -20,7 +20,7 @@ public final class CatalogExecutionBindingFactory {
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(
                         new CatalogDeploymentResponse(descriptor.name(), descriptor.provider(),
                                 descriptor.incarnationId(), descriptor.revision(), descriptor.properties(),
-                                descriptor.allowedTenants())))
+                                descriptor.allowedTenants(), descriptor.storageContract())))
                 .build();
     }
 }

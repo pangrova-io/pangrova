@@ -27,11 +27,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -83,12 +85,20 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         requireAuthority.run();
         var plan = cursor.plan();
         var table = readTable();
-        var identity = liveIdentity(table);
-        if (!identity.equals(plan.table())) {
-            throw new IllegalStateException("Paimon table identity differs from the admitted plan");
-        }
+        requireIdentity(plan, table);
         var snapshot = requireSnapshotMatching(plan, table);
+        return planPage(cursor, table, snapshot, requireAuthority);
+    }
+
+    private CompactionPlanPage planPage(CompactionPlanPage.Cursor cursor, FileStoreTable table,
+            Snapshot snapshot, Runnable requireAuthority) {
+        var plan = cursor.plan();
+        if (cursor.ordinal() > 0 && !cursor.token().orElseThrow().equals(
+                continuationToken(plan.fingerprint(), cursor.ordinal()))) {
+            throw new IllegalArgumentException("Paimon cursor differs from its original plan position");
+        }
         var tasks = runCoordinator(table);
+        requireAuthority.run();
         var collected = new ArrayList<CompactionPlan.Group>();
         var hasMore = planGroups(table, snapshot, tasks, plan.budget(), cursor.ordinal(), collected);
         Optional<CompactionPlanPage.Cursor> next = Optional.empty();
@@ -97,7 +107,75 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             String token = continuationToken(plan.fingerprint(), nextOrdinal);
             next = Optional.of(new CompactionPlanPage.Cursor(plan, nextOrdinal, Optional.of(token)));
         }
+        requireAuthority.run();
         return new CompactionPlanPage(cursor, collected, next);
+    }
+
+    /**
+     * Reopens one settled SDK page against its independently planned original snapshot.
+     * These are structural format effects and current physical lengths, not immutable
+     * provider receipts, a durable Worker drain, or a publication decision.
+     */
+    List<PaimonCompactionStageMessage.Encoded> verifyStagedPage(CompactionPlanPage page,
+            List<CompactionStage.Attempt> issued, List<CompactionStage.Receipt> receipts,
+            Runnable requireAuthority) throws IOException {
+        requireAuthority.run();
+        var plan = page.cursor().plan();
+        var table = readTable();
+        requireIdentity(plan, table);
+        var parent = requireSnapshotMatching(plan, table);
+        if (!page.equals(planPage(page.cursor(), table, parent, requireAuthority))) {
+            throw new IOException("Paimon settled page differs from its original SDK plan");
+        }
+        var ordered = page.verifyStaged(issued, receipts);
+        var verified = new ArrayList<PaimonCompactionStageMessage.Encoded>(ordered.size());
+        var objects = new HashSet<String>();
+        for (int i = 0; i < ordered.size(); i++) {
+            requireAuthority.run();
+            var group = page.groups().get(i);
+            var receipt = ordered.get(i);
+            var inputs = decodeInputs(parent, decodeReference(group.inputReference()), group.inputInventorySha256());
+            var expected = inputs.files().stream()
+                    .map(file -> buildDataFile(table, parent, inputs.partition(), file)).toList();
+            var message = verifyStageReceipt(table, parent, expected, receipt, requireAuthority);
+            requireDisjointObjects(message.removed(), objects);
+            requireDisjointObjects(message.produced(), objects);
+            verified.add(message);
+        }
+        requireAuthority.run();
+        requireSnapshotMatching(plan, table);
+        return List.copyOf(verified);
+    }
+
+    private PaimonCompactionStageMessage.Encoded verifyStageReceipt(FileStoreTable table, Snapshot parent,
+            List<PaimonManifestClosure.DataFile> expected, CompactionStage.Receipt receipt,
+            Runnable requireAuthority) throws IOException {
+        String reference = receipt.receiptReference();
+        if (!Sha256Digests.equalSha256(receipt.outputInventorySha256(), receiptDigest(reference))) {
+            throw new IOException("Paimon compact receipt differs from its original wire digest");
+        }
+        byte[] wire = decodeReference(reference);
+        if (!reference.equals(Base64.getEncoder().encodeToString(wire))) {
+            throw new IOException("Paimon compact receipt is not canonical Base64");
+        }
+        var message = PaimonCompactionStageMessage.decode(table, parent, expected, wire);
+        budget.measureInput(table.fileIO(), message.removed(), requireAuthority);
+        var output = budget.measureOutput(table.fileIO(), message.produced(), requireAuthority);
+        if (receipt.outputFiles() != message.produced().size() || receipt.outputBytes() != output.bytes()) {
+            throw new IOException("Paimon compact receipt differs from its actual output inventory");
+        }
+        return message;
+    }
+
+    private static void requireDisjointObjects(List<PaimonManifestClosure.DataFile> files,
+            Set<String> objects) throws IOException {
+        for (var file : files) {
+            for (var member : file.alignedObjects()) {
+                if (!objects.add(member.uri())) {
+                    throw new IOException("Paimon compaction page contains repeated aligned objects");
+                }
+            }
+        }
     }
 
     @Override
@@ -167,7 +245,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     private static Snapshot requireSnapshotMatching(CompactionPlan plan, FileStoreTable table) {
         var snapshot = requireSnapshot(table);
-        if (!PaimonReadBinder.version(table, snapshot).token().equals(plan.source().token())) {
+        if (!PaimonReadBinder.version(table, snapshot).equals(plan.source())
+                || !planFingerprint(liveIdentity(table), snapshot).equals(plan.fingerprint())) {
             throw new IllegalStateException("Paimon table version differs from the admitted plan");
         }
         return snapshot;
@@ -338,12 +417,15 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                 "Paimon retained publication requires durable Worker receipts and drain evidence");
     }
 
+    private static String receiptDigest(String reference) {
+        return Sha256Digests.sha256Hex(reference.getBytes(StandardCharsets.UTF_8));
+    }
+
     private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
             PaimonAppendCompactionStage.Result result) {
         var message = result.message();
         String receiptReference = Base64.getEncoder().encodeToString(message.wire());
-        byte[] receiptBytes = receiptReference.getBytes(StandardCharsets.UTF_8);
-        String outputInventorySha256 = Sha256Digests.sha256Hex(receiptBytes);
+        String outputInventorySha256 = receiptDigest(receiptReference);
         long outputBytes = result.output().bytes();
         return new CompactionStage.Receipt(attempt.identity(), outputInventorySha256,
                 receiptReference, message.produced().size(), outputBytes);

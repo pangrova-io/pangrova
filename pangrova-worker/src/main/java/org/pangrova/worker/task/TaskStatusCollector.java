@@ -1,6 +1,9 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 
 import org.pangrova.worker.task.report.TaskStatusReporter;
 
@@ -90,6 +93,18 @@ final class TaskStatusCollector {
             org.pangrova.protocol.v2.TaskReport canonical) {
         var initial = attachActualDrain(info, canonical);
         boolean released = info.resourcesReleased();
+        if (TaskCompletionMonitor.isCompactionStage(info.request().taskRequest())) {
+            if (!released) {
+                throw new IllegalStateException("Compaction failure precedes actual resource release");
+            }
+            var drain = CanonicalExecutionDrainReports.decode(
+                    CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(initial).toByteArray(),
+                    info.request().taskRequest().getAttempt());
+            info.publishTerminalStatus(true,
+                    () -> buildReport(info, state, terminalError(drain), TaskReportEvidence.encode(drain)),
+                    reporter::report);
+            return;
+        }
         info.publishTerminalStatus(released,
                 () -> {
                     if (released && "CANCELLED".equals(state)) {
@@ -148,6 +163,11 @@ final class TaskStatusCollector {
         if (reporter == null) {
             return;
         }
+        if ("FINISHED".equals(state) && info.request() != null
+                && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest())) {
+            publishCompactionSuccess(info, info.initialTerminalTaskEvidence());
+            return;
+        }
         if ("FINISHED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state)) {
             boolean released = info.resourcesReleased();
             info.publishTerminalStatus(released,
@@ -155,6 +175,35 @@ final class TaskStatusCollector {
         } else {
             reporter.reportProgress(buildReport(info, state, error, terminalReport));
         }
+    }
+
+    /** Stage output has its own ACK before the independent actual physical exit can be published. */
+    private void publishCompactionSuccess(TaskInfo info, TaskReportEvidence stage) {
+        if (stage == null) {
+            throw new IllegalStateException("Compaction success lacks original stage evidence");
+        }
+        var request = info.request().taskRequest();
+        CompactionStageCodec.requireStageReport(request, stage.report());
+        boolean released = info.resourcesReleased();
+        var drain = released ? requireCompactionDrain(info) : null;
+        info.publishTerminalStatus(false, () -> buildReport(info, "FINISHED", null, stage), reporter::report);
+        if (released) {
+            info.publishTerminalStatus(true, () -> buildReport(info, "FINISHED", null, drain), reporter::report);
+        }
+    }
+
+    private static TaskReportEvidence requireCompactionDrain(TaskInfo info) {
+        var actual = info.executorReleaseReceipt();
+        if (actual == null || !info.resourcesReleased()) {
+            throw new IllegalStateException("Compaction publication lacks actual executor drain evidence");
+        }
+        var drain = CanonicalExecutionDrainReports.decode(
+                CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual.report()).toByteArray(),
+                info.request().taskRequest().getAttempt());
+        if (drain.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
+            throw new IllegalStateException("Successful compaction stage conflicts with actual drain state");
+        }
+        return TaskReportEvidence.encode(drain);
     }
 
     private TaskStatusReport prepareTerminalReport(
@@ -247,8 +296,12 @@ final class TaskStatusCollector {
     private TaskStatusReport buildReport(TaskInfo info, String state, ErrorDetail error, TaskReportEvidence terminal) {
         long seq = info.nextReportSequence();
         var canonical = terminal == null ? null : terminal.report();
-        var taskStats = collectTaskStats(info, state, canonical);
-        WriteResultDescriptor writeResult = collectWriteResult(info, state);
+        // The compaction envelopes carry only the typed stage inventory or independent exit.
+        // They cannot acquire synthetic Native statistics or ordinary write fragments.
+        boolean compact = info.request() != null
+                && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest());
+        var taskStats = compact ? null : collectTaskStats(info, state, canonical);
+        WriteResultDescriptor writeResult = compact ? null : collectWriteResult(info, state);
         SubmitTaskRequest req = info.request();
         if (req == null || !req.taskRequest().hasAttempt()) {
             throw new IllegalStateException(

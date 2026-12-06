@@ -1964,6 +1964,10 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
   if (request.task_kind() == proto::TASK_KIND_UNSPECIFIED) {
     throw std::runtime_error("TaskRequest task_kind is unspecified");
   }
+  if (request.task_kind() == proto::TASK_KIND_COMPACT_STAGE ||
+      request.has_compaction_stage()) {
+    throw std::runtime_error("Compaction stage requires its Worker JVM owner");
+  }
 
   executor::TaskExecutorConfig config;
   config.task_id = attempt.task_id();

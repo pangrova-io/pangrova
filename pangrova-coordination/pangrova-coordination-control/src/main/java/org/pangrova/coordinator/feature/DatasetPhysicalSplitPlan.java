@@ -3,14 +3,7 @@ package org.pangrova.coordinator.feature;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
-import com.google.protobuf.CodedOutputStream;
 import com.google.protobuf.InvalidProtocolBufferException;
-import com.google.protobuf.Message;
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -31,8 +24,8 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
-import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -49,24 +42,22 @@ import org.pangrova.query.api.session.QuerySession;
  */
 @Internal
 public final class DatasetPhysicalSplitPlan {
-    static final String ORDER = "physical-locator-asc-v1";
-    static final int MAX_SPLITS = SplitPlanningBudget.DEFAULT_MAX_SPLITS;
-    private static final int MAX_DESCRIPTOR_DEPTH = 48;
-    private static final int MAX_DESCRIPTOR_BYTES = 256 * 1024;
-    private static final int MAX_METADATA_PAGE = 256;
-    static final long MAX_PLAN_BYTES = 64L * 1024 * 1024;
+    static final String ORDER = DatasetPhysicalManifest.ORDER;
+    static final int MAX_SPLITS = DatasetPhysicalManifest.MAX_MEMBERS;
+    private static final int MAX_METADATA_PAGE = DatasetPhysicalManifest.MAX_PAGE_MEMBERS;
+    static final long MAX_PLAN_BYTES = DatasetPhysicalManifest.MAX_PLAN_BYTES;
 
     /** The admitted provider revision travels inside the canonical Native descriptor, not as a sidecar-only hint. */
     public record QualifiedFile(GenerationSplit encoded, ExactObjectRevision revision) {
         public QualifiedFile(DataSplit descriptor) {
-            this(GenerationSplit.of(descriptor.getDataObjectId(), canonical(descriptor)),
+            this(GenerationSplit.of(descriptor.getDataObjectId(), DatasetPhysicalManifest.canonical(descriptor)),
                     ExactSourceReadContract.require(descriptor));
         }
 
         public QualifiedFile {
             Objects.requireNonNull(encoded);
             Objects.requireNonNull(revision);
-            if (encoded.canonicalSplitBase64().length() > MAX_DESCRIPTOR_BYTES * Character.BYTES) {
+            if (encoded.canonicalSplitBase64().length() > DatasetPhysicalManifest.MAX_ENCODED_DESCRIPTOR_CHARS) {
                 throw new IllegalArgumentException("Oversized encoded physical split");
             }
             DataSplit descriptor = parse(encoded);
@@ -76,7 +67,7 @@ public final class DatasetPhysicalSplitPlan {
                 throw new IllegalArgumentException("Physical split receipt differs from its retained revision");
             }
             if (!encoded.dataObjectId().equals(descriptor.getDataObjectId())
-                    || !Arrays.equals(encoded.canonicalSplitBytes(), canonical(descriptor))) {
+                    || !Arrays.equals(encoded.canonicalSplitBytes(), DatasetPhysicalManifest.canonical(descriptor))) {
                 throw new IllegalArgumentException("Physical split bytes are not canonical");
             }
         }
@@ -288,21 +279,11 @@ public final class DatasetPhysicalSplitPlan {
     }
 
     static long retainedBytes(QualifiedFile file) {
-        return (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
-                + utf8(file.revision().objectKey()).length + utf8(file.revision().versionId()).length;
+        return DatasetPhysicalManifest.retainedBytes(file.revision(), file.encoded());
     }
 
     static String memberId(Context context, QualifiedFile file) {
-        var hash = Sha256Digests.sha256();
-        field(hash, "dataset-physical-member-v2");
-        field(hash, context.manifestSha256());
-        field(hash, file.revision().provider().name());
-        field(hash, file.revision().scopeSha256());
-        field(hash, file.revision().objectKey());
-        field(hash, file.revision().versionId());
-        field(hash, Long.toString(file.revision().sizeBytes()));
-        field(hash, file.encoded().canonicalSplitBytes());
-        return hex(hash);
+        return DatasetPhysicalManifest.memberId(context.manifestSha256(), file.revision(), file.encoded());
     }
 
     private static final class Accumulator {
@@ -359,19 +340,15 @@ public final class DatasetPhysicalSplitPlan {
 
         DatasetPhysicalSplitPlan finish() {
             if (failed) throw new IllegalStateException("Physical split plan has a failed qualification");
-            var hash = Sha256Digests.sha256();
-            for (String value : List.of("dataset-physical-plan-v2", ORDER, context.manifestSha256(),
-                    context.schemaSha256(), context.planSha256(), context.qualifiedSource(), context.snapshot(),
-                    context.sourceIdentity(), context.catalogSha256(), context.storageScopeSha256(),
-                    Integer.toString(ordered.size()))) {
-                field(hash, value);
-            }
+            var hash = new DatasetPhysicalManifest.PlanIdentity(context.manifestSha256(), context.schemaSha256(),
+                    context.planSha256(), context.qualifiedSource(), context.snapshot(), context.sourceIdentity(),
+                    context.catalogSha256(), context.storageScopeSha256()).begin(ordered.size());
             var members = new ArrayList<Member>(ordered.size());
             ordered.forEach((id, file) -> {
-                field(hash, id);
+                Sha256Digests.updateUtf8Frame(hash, id);
                 members.add(new Member(id, file));
             });
-            return new DatasetPhysicalSplitPlan(context, hex(hash), members);
+            return new DatasetPhysicalSplitPlan(context, HexFormat.of().formatHex(hash.digest()), members);
         }
     }
 
@@ -471,43 +448,4 @@ public final class DatasetPhysicalSplitPlan {
         }
     }
 
-    private static byte[] canonical(DataSplit split) {
-        if (split.getSerializedSize() > MAX_DESCRIPTOR_BYTES || !known(split, 0)) {
-            throw new IllegalArgumentException("Unsupported physical split descriptor bytes");
-        }
-        byte[] bytes = new byte[split.getSerializedSize()];
-        var out = CodedOutputStream.newInstance(bytes);
-        out.useDeterministicSerialization();
-        try {
-            split.writeTo(out);
-            out.checkNoSpaceLeft();
-        } catch (IOException failure) {
-            throw new UncheckedIOException(failure);
-        }
-        return bytes;
-    }
-
-    private static boolean known(Message value, int depth) {
-        if (depth > MAX_DESCRIPTOR_DEPTH || !value.getUnknownFields().asMap().isEmpty()) return false;
-        for (Object field : value.getAllFields().values()) {
-            if (field instanceof Message nested && !known(nested, depth + 1)) return false;
-            if (field instanceof List<?> entries) {
-                for (Object entry : entries) {
-                    if (entry instanceof Message nested && !known(nested, depth + 1)) return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    private static void field(MessageDigest hash, String value) {
-        field(hash, utf8(value));
-    }
-    private static byte[] utf8(String value) { return value.getBytes(StandardCharsets.UTF_8); }
-
-    private static void field(MessageDigest hash, byte[] bytes) {
-        hash.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
-        hash.update(bytes);
-    }
-    private static String hex(MessageDigest hash) { return HexFormat.of().formatHex(hash.digest()); }
 }

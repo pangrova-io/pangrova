@@ -3461,6 +3461,7 @@ artifacts:
     mainPackages:
       - org.pangrova.persistence.workflow.api.exception
       - org.pangrova.persistence.workflow.api.file
+      - org.pangrova.persistence.workflow.api.maintenance
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     pomDependencies:
@@ -3469,6 +3470,7 @@ artifacts:
       pangrova-metadata-api: compile
       pangrova-persistence-catalog-api: compile
       pangrova-persistence-file-api: compile
+      pangrova-query: compile
       pangrova-security-api: compile
       pangrova-table: compile
     imports:
@@ -3478,6 +3480,7 @@ artifacts:
         - pangrova-metadata-api
         - pangrova-persistence-catalog-api
         - pangrova-persistence-file-api
+        - pangrova-query
         - pangrova-security-api
         - pangrova-table
       test:
@@ -3485,6 +3488,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.persistence.workflow.api.exception
       - org.pangrova.persistence.workflow.api.file
+      - org.pangrova.persistence.workflow.api.maintenance
       - org.pangrova.persistence.workflow.api.projection
       - org.pangrova.persistence.workflow.api.security
     providers:
@@ -3494,6 +3498,7 @@ artifacts:
     mainPackages:
       - org.pangrova.persistence.workflow.postgresql.file
       - org.pangrova.persistence.workflow.postgresql.generation
+      - org.pangrova.persistence.workflow.postgresql.maintenance
       - org.pangrova.persistence.workflow.postgresql.projection
       - org.pangrova.persistence.workflow.postgresql.security
     pomDependencies:
@@ -3518,6 +3523,7 @@ artifacts:
       pangrova-persistence-table-postgresql: compile
       pangrova-persistence-workflow-api: compile
       pangrova-protocol: compile
+      pangrova-query: compile
       pangrova-security-access: compile
       pangrova-security-api: compile
       pangrova-table: compile
@@ -3545,16 +3551,23 @@ artifacts:
         - pangrova-persistence-table-postgresql
         - pangrova-persistence-workflow-api
         - pangrova-protocol
+        - pangrova-query
         - pangrova-security-access
         - pangrova-security-api
         - pangrova-table
       test:
+        - pangrova-common
+        - pangrova-connector-api
         - pangrova-metadata-api
         - pangrova-persistence-catalog-api
         - pangrova-persistence-catalog-postgresql
+        - pangrova-persistence-query-api
+        - pangrova-persistence-query-postgresql
         - pangrova-persistence-security-postgresql
         - pangrova-persistence-table-postgresql
         - pangrova-persistence-workflow-api
+        - pangrova-protocol
+        - pangrova-query
         - pangrova-security-api
         - pangrova-table
         - pangrova-testing-kit
@@ -3722,6 +3735,7 @@ artifacts:
       - org.pangrova.protocol.function.selection
       - org.pangrova.protocol.generation
       - org.pangrova.protocol.index
+      - org.pangrova.protocol.maintenance
       - org.pangrova.protocol.resource
       - org.pangrova.protocol.rest.catalog
       - org.pangrova.protocol.rest.config
@@ -3782,6 +3796,7 @@ artifacts:
       - org.pangrova.protocol.function.declaration
       - org.pangrova.protocol.generation
       - org.pangrova.protocol.index
+      - org.pangrova.protocol.maintenance
       - org.pangrova.protocol.resource
       - org.pangrova.protocol.rest.catalog
       - org.pangrova.protocol.rest.config
@@ -5521,6 +5536,7 @@ artifacts:
       - org.pangrova.worker.http
       - org.pangrova.worker.http.endpoint
       - org.pangrova.worker.jni
+      - org.pangrova.worker.maintenance
       - org.pangrova.worker.memory
       - org.pangrova.worker.resource
       - org.pangrova.worker.resource.guard

@@ -1,0 +1,65 @@
+package org.pangrova.persistence.workflow.api.maintenance;
+
+import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.query.api.journal.TaskStateEvent;
+
+import java.util.Arrays;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/** Cross-domain point lookups and association with the sole durable task journal. */
+@Experimental
+public interface CompactionWorkerTaskAuthority {
+    int MAX_STAGE_REQUEST_BYTES = 65_536;
+
+    /** One stable journal event and task identity per maintenance group attempt. */
+    static String taskId(UUID groupAttemptId) {
+        return "compact-" + Objects.requireNonNull(groupAttemptId);
+    }
+
+    /** Binds the exact original journal event and bounded, canonical stage-only request bytes.
+     * Only first enrollment authorizes dispatch; a replay must recover the original ownership. */
+    boolean bind(UUID eventId, String workerId, byte[] canonicalRequest);
+
+    /** Reads only this group's original issuance, including its pre-binding crash gap. */
+    Optional<Original> original(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId);
+
+    /** Reads the original frozen stage report and request from their respective durable journal association. */
+    Optional<StageEvidence> stageEvidence(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId);
+
+    /** Exact bytes are retained for replay, not synthesized from the current maintenance owner. */
+    record StageEvidence(byte[] canonicalRequest, TaskStateEvent.CompactionOutput output) {
+        public StageEvidence {
+            Objects.requireNonNull(canonicalRequest);
+            Objects.requireNonNull(output);
+            if (canonicalRequest.length == 0 || canonicalRequest.length > MAX_STAGE_REQUEST_BYTES) {
+                throw new IllegalArgumentException("Original stage request exceeds its bounded envelope");
+            }
+            canonicalRequest = canonicalRequest.clone();
+        }
+        @Override public byte[] canonicalRequest() { return canonicalRequest.clone(); }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof StageEvidence evidence && output.equals(evidence.output)
+                    && Arrays.equals(canonicalRequest, evidence.canonicalRequest);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(output, Arrays.hashCode(canonicalRequest));
+        }
+    }
+
+    /** An original journal event cannot retire before its independent physical drain and settlement. */
+    record Original(long rowId, Optional<TaskStateEvent> issuance, boolean bound, boolean drained) {
+        public Original {
+            Objects.requireNonNull(issuance, "issuance");
+            if (drained && !bound || !drained && issuance.isEmpty()
+                    || issuance.isPresent() != (rowId > 0)) {
+                throw new IllegalArgumentException("Original compaction task is missing required journal evidence");
+            }
+        }
+    }
+}

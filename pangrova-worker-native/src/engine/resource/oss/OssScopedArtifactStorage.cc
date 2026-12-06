@@ -1,10 +1,9 @@
 #include "engine/resource/oss/OssScopedArtifactStorage.h"
-#include "engine/resource/oss/OssSdkLease.h"
+#include "engine/resource/oss/OssSdkSigner.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
 
 #include <alibabacloud/oss/OssClient.h>
-#include <alibabacloud/oss/http/HttpClient.h>
 #include <curl/curl.h>
 
 #include <algorithm>
@@ -12,7 +11,6 @@
 #include <charconv>
 #include <cstring>
 #include <ctime>
-#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -101,15 +99,6 @@ std::string exactOrigin(std::string_view endpoint, std::string_view bucket,
   return pathStyle || cname ? bare
       : "https://" + std::string(bucket) + "." + std::string(host_port);
 }
-
-// The upstream C++ SDK may only sign. No SDK retry, ambient metadata
-// fetch, or private HTTP path can issue a second backend call.
-class LocalSigningOnly final : public sdk::HttpClient {
- public:
-  std::shared_ptr<sdk::HttpResponse> makeRequest(const std::shared_ptr<sdk::HttpRequest>&) override {
-    throw std::logic_error("Private OSS artifact signer cannot perform transport I/O");
-  }
-};
 
 bool equalHeader(std::string_view value, std::string_view lower) {
   if (value.size() != lower.size()) return false;
@@ -287,16 +276,9 @@ OssConnectionSettings parseConnectionSettings(const std::string& binding) {
 class OssScopedArtifactStorage final : public ScopedArtifactStorage {
  public:
   explicit OssScopedArtifactStorage(const std::string& binding)
-      : settings_(parseConnectionSettings(binding)) {
-    sdk::ClientConfiguration config;
-    config.scheme = sdk::Http::HTTPS;
-    config.isPathStyle = settings_.pathStyle;
-    config.isCname = settings_.cname;
-    config.signatureVersion = sdk::SignatureVersionType::V4;
-    config.httpClient = std::make_shared<LocalSigningOnly>();
-    signer_ = std::make_unique<sdk::OssClient>(settings_.endpoint, settings_.accessKey,
-        settings_.secretKey, settings_.securityToken, config);
-    signer_->SetRegion(settings_.region);
+      : settings_(parseConnectionSettings(binding)),
+        signer_(settings_.endpoint, settings_.region, settings_.accessKey, settings_.secretKey,
+            settings_.securityToken, settings_.pathStyle, settings_.cname) {
   }
 
   ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::OSS; }
@@ -312,9 +294,7 @@ class OssScopedArtifactStorage final : public ScopedArtifactStorage {
       const std::string& version, sdk::Http::Method method, int expiresSeconds) const;
 
   const OssConnectionSettings settings_;
-  OssSdkLease sdkLease_;
-  mutable std::mutex signing_;
-  std::unique_ptr<sdk::OssClient> signer_;
+  const OssSdkSigner signer_;
 };
 
 std::string OssScopedArtifactStorage::signUrl(const std::string& bucket,
@@ -324,16 +304,11 @@ std::string OssScopedArtifactStorage::signUrl(const std::string& bucket,
   sdk::GeneratePresignedUrlRequest request(bucket, objectKey, method);
   if (!version.empty()) request.setVersionId(version);
   request.setExpires(std::time(nullptr) + expiresSeconds);
-  std::string signedUrl;
-  {
-    std::lock_guard lock(signing_);
-    const auto result = signer_->GeneratePresignedUrl(request);
-    if (!result.isSuccess() || !result.result().starts_with(origin + "/")) {
-      throw std::runtime_error("OSS artifact signing failed or origin mismatch");
-    }
-    signedUrl = result.result();
+  const auto result = signer_.sign(request);
+  if (!result || !result->starts_with(origin + "/")) {
+    throw std::runtime_error("OSS artifact signing failed or origin mismatch");
   }
-  return signedUrl;
+  return *result;
 }
 
 ArtifactObjectRevision OssScopedArtifactStorage::putPreparedVersion(

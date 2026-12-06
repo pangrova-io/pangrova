@@ -530,6 +530,20 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void uninstalledDistributedRouteKeepsEstablishedGuardedConnectorCompaction() {
+        var record = registerManagedOrders();
+        // The connector declares an experimental page SPI, but the Worker route is not installed.
+        var candidate = new PagedCompaction(3, ordinal -> 500);
+        metadata.compaction = Optional.of(candidate);
+        assertThat(compactOrders()).singleElement().satisfies(row ->
+                assertThat(row.getString("result")).isEqualTo("compact succeeded"));
+        assertThat(metadata.compactionCalls).isZero();
+        assertThat(candidate.stages).isZero();
+        assertThat(candidate.published).isNull();
+        assertConfirmedSuccess(record);
+    }
+
+    @Test
     void compactionPublishesEveryDurablePageExactlyOnce() {
         var record = registerManagedOrders();
         var fixture = registerPagedCompaction(66, ordinal -> 500);
@@ -727,6 +741,7 @@ class ControlledTableMaintenanceTest {
                 Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff());
         private Runnable onExecute = () -> { };
         private Optional<CompactionMaintenance> compaction = Optional.empty();
+        private int compactionCalls;
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
 
@@ -809,6 +824,7 @@ class ControlledTableMaintenanceTest {
         @Override
         public Optional<CompactionMaintenance> compactionMaintenance(ConnectorSession session,
                 ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+            compactionCalls++;
             return compaction;
         }
 

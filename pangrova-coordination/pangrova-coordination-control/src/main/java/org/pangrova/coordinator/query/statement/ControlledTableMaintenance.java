@@ -129,8 +129,11 @@ public final class ControlledTableMaintenance {
         reclusterDispatcher = java.util.Objects.requireNonNull(dispatcher, "dispatcher");
     }
 
-    /** Provides the durable compaction page authority for distributed COMPACT execution. */
-    public void setCompactionPageAuthority(
+    /**
+     * Explicit synchronous candidate composition. Production bootstrap must not wire
+     * this local-stage path to the durable Worker authority before qualification.
+     */
+    void setCompactionPageAuthority(
             CompactionPageAuthority authority) {
         this.compactionAuthority = java.util.Objects.requireNonNull(authority, "compaction authority");
     }
@@ -605,11 +608,14 @@ public final class ControlledTableMaintenance {
         List<TypedRow> rows;
         if (operation.isCompaction()) {
             var authority = this.compactionAuthority;
-            var connector = metadata.compactionMaintenance(session, handle, run);
-            if (authority != null && connector.isPresent()) {
+            var connector = authority == null ? Optional.<CompactionMaintenance>empty()
+                    : metadata.compactionMaintenance(session, handle, run);
+            if (connector.isPresent()) {
                 rows = executeDistributedCompaction(connector.orElseThrow(), authority, run,
                         admittedIdentity, requireAuthority);
             } else {
+                // The established guarded connector operation remains the only installed
+                // path. A partial distributed qualification is not a fallback after dispatch.
                 rows = metadata.executeCompaction(session, args, run);
             }
         } else if (operation.isOrphanCleanup()) {

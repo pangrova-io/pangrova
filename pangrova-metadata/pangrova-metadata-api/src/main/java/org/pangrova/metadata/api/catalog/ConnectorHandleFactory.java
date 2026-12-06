@@ -11,6 +11,12 @@ import org.pangrova.common.api.annotation.Internal;
 public interface ConnectorHandleFactory {
     CatalogHandle create(CatalogDescriptor descriptor);
 
+    /** Derives a new durable declaration from the installed role before publication. */
+    @Internal
+    default CatalogDescriptor sealForPublication(CatalogDescriptor descriptor) {
+        return descriptor;
+    }
+
     /** Validates a nonserving declaration only through its installed authoritative format owner. */
     @Internal
     default void verifyPrivateMetadata(CatalogDescriptor descriptor) {

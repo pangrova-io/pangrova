@@ -1,0 +1,460 @@
+package org.pangrova.coordinator.query.statement;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
+import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.query.api.journal.TaskStateEvent;
+
+import java.lang.reflect.Proxy;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class WorkerCompactionStageDispatcherTest {
+    @Test
+    void exactOriginalIssuancePrecedesDispatchAndRecoveryRetainsOnlyDrain() throws Exception {
+        var f = new Fixture();
+        assertEquals(WorkerCompactionStageDispatcher.Status.DISPATCH_ACKNOWLEDGED,
+                f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertEquals(List.of("journal", "association", "dispatch"), f.calls);
+        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
+                f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertEquals(3, f.calls.size());
+        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
+                f.adapter.recover(f.work, f.successor()));
+        assertEquals(List.of("journal", "association", "dispatch", "recover", "retain"), f.calls);
+        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
+                f.adapter.recover(f.work, f.successor()));
+        assertEquals(5, f.calls.size());
+    }
+
+    @Test
+    void interruptedJournalBeforeAssociationKeepsOriginalOwnership() {
+        var f = new Fixture();
+        f.holdAssociation = true;
+        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
+                f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertEquals(List.of("journal", "association"), f.calls);
+        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
+                f.adapter.recover(f.work, f.successor()));
+        assertEquals(2, f.calls.size());
+    }
+
+    @Test
+    void recoversThePersistedOriginalWithoutSelectingAnotherWorker() {
+        var f = new Fixture();
+        var seal = CanonicalTaskAdmissionSeals.create(f.request.taskRequest());
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
+                f.adapter.recover(f.work, f.successor()));
+        assertEquals(List.of("recover", "retain"), f.calls);
+        // An exit-only recovery is not proof of a staged output inventory.
+        assertEquals(Optional.empty(), f.adapter.advanceOwned(f.work, f.successor(), () -> {
+            throw new AssertionError("A drained attempt must not select another Worker");
+        }, () -> {
+            throw new AssertionError("A retained drain must not be requested again");
+        }, () -> {}));
+        assertEquals(List.of("recover", "retain"), f.calls);
+    }
+
+    @Test
+    void originalStageReportReplaysWithoutReassigningWorkerOrImplyingDrain() {
+        var f = new Fixture();
+        var request = f.request.taskRequest();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
+        var report = CompactionStageCodec.stageReport(request, receipt);
+        assertEquals(Optional.empty(), f.adapter.recoverStageReceipt(f.work));
+        f.adapter.retainStageReport(request, f.original.workerId(), 1, f.now.toEpochMilli(), report.toByteArray());
+        var reopened = new WorkerCompactionStageDispatcher(f, f.journal, f.recovered, f, f.tracker);
+        assertEquals(Optional.of(receipt), reopened.recoverStageReceipt(f.work));
+        assertEquals(List.of("stage-output"), f.calls);
+        assertTrue(!f.drained);
+    }
+
+    @Test
+    void deferredPageWaitsForOriginalReportAndSeparatePhysicalDrainThenReopensWithoutPlacement() {
+        var f = new Fixture();
+        var request = f.request.taskRequest();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(f.work.attempt().plan()),
+                List.of(f.work.attempt().group()), Optional.empty());
+        var issued = new CompactionPageAuthority.Issued(page, List.of(f.work.attempt()));
+        var original = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.anchor, work -> {
+                    throw new AssertionError("Owned attempt must not select another Worker");
+                }, 1);
+        assertEquals(Optional.empty(), original.stageOrReplayAvailable(issued, () -> {}));
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
+        var report = CompactionStageCodec.stageReport(request, receipt);
+        f.adapter.retainStageReport(request, f.original.workerId(), 1, f.now.toEpochMilli(), report.toByteArray());
+        assertEquals(Optional.empty(), original.stageOrReplayAvailable(issued, () -> {}));
+
+        var resumed = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.successor(), work -> {
+                    throw new AssertionError("Recovery must use the original Worker");
+                }, 1);
+        assertEquals(Optional.of(List.of(receipt)), resumed.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(Optional.of(List.of(receipt)), resumed.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(List.of("stage-output", "recover", "retain"), f.calls);
+    }
+
+    @Test
+    void workerRunSchedulerVisitsOriginalAuthorityUntilStageAndDrainAreSettled() {
+        var f = new Fixture();
+        var request = f.request.taskRequest();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        var plan = f.work.attempt().plan();
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        var page = new CompactionPlanPage(cursor, List.of(f.work.attempt().group()), Optional.empty());
+        var fixture = new SchedulerPage(new CompactionPageAuthority.Issued(page, List.of(f.work.attempt())));
+        var originalStage = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.anchor, work -> {
+                    throw new AssertionError("Original attempt does not select a replacement Worker");
+                }, 1);
+        var scheduler = new WorkerCompactionRunScheduler(plan, fixture, fixture, originalStage);
+        var first = scheduler.visit(cursor, 4, java.time.Duration.ofSeconds(30), () -> {});
+        assertTrue(first.pending());
+        assertEquals(Optional.of(cursor), first.next());
+        assertEquals(0, first.completedPages());
+
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
+        f.adapter.retainStageReport(request, f.original.workerId(), 1, f.now.toEpochMilli(),
+                CompactionStageCodec.stageReport(request, receipt).toByteArray());
+        assertTrue(scheduler.visit(cursor, 4, java.time.Duration.ofSeconds(30), () -> {}).pending());
+        var successorStage = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.successor(), work -> {
+                    throw new AssertionError("Recovery does not select a replacement Worker");
+                }, 1);
+        var recovered = new WorkerCompactionRunScheduler(plan, fixture, fixture, successorStage);
+        var completed = recovered.visit(cursor, 4, java.time.Duration.ofSeconds(30), () -> {});
+        assertTrue(!completed.pending());
+        assertEquals(Optional.empty(), completed.next());
+        assertEquals(1, completed.completedPages());
+        assertEquals(Optional.of(List.of(receipt)), fixture.state.settled());
+        assertEquals(1, fixture.settlements);
+        assertEquals(completed, recovered.visit(cursor, 4, java.time.Duration.ofSeconds(30), () -> {}));
+        assertEquals(1, fixture.settlements);
+        assertEquals(List.of("stage-output", "recover", "retain"), f.calls);
+    }
+
+    private static final class SchedulerPage implements CompactionMaintenance, CompactionPageAuthority {
+        private State state;
+        private int settlements;
+
+        private SchedulerPage(Issued issued) {
+            this.state = new State(issued, Optional.empty());
+        }
+
+        @Override
+        public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity identity,
+                CompactionPlan.Budget budget, Runnable fence) {
+            throw new AssertionError("Recovery must retain the admitted plan");
+        }
+
+        @Override
+        public CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable fence) {
+            throw new AssertionError("Recovery must retain the issued page");
+        }
+
+        @Override
+        public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable fence) {
+            throw new AssertionError("Worker candidate must not execute the coordinator-local stage");
+        }
+
+        @Override
+        public Optional<State> load(CompactionPlanPage.Cursor cursor) {
+            assertEquals(state.issued().page().cursor(), cursor);
+            return Optional.of(state);
+        }
+
+        @Override
+        public State issue(CompactionPlanPage page) {
+            throw new AssertionError("Recovery must not issue another page");
+        }
+
+        @Override
+        public State settleAfterDrains(Issued issued, List<CompactionStage.Receipt> receipts) {
+            assertEquals(state.issued(), issued);
+            settlements++;
+            return state = new State(issued, Optional.of(receipts));
+        }
+    }
+
+    @Test
+    void deferredPageBoundsQualifiedPlacementAttemptsWithoutInventingWork() {
+        var f = new Fixture();
+        f.anyUnissued = true;
+        var plan = f.work.attempt().plan();
+        var attempts = new ArrayList<CompactionStage.Attempt>();
+        for (int i = 0; i < 3; i++) {
+            var group = new CompactionPlan.Group(i, f.work.attempt().group().scope(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex("input-" + i), "inventory-" + i,
+                    1, 10, 4096);
+            attempts.add(new CompactionStage.Attempt(plan, group, UUID.randomUUID()));
+        }
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
+                attempts.stream().map(CompactionStage.Attempt::group).toList(), Optional.empty());
+        var issued = new CompactionPageAuthority.Issued(page, attempts);
+        var selected = new AtomicInteger();
+        var executor = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.anchor, work -> {
+                    selected.incrementAndGet();
+                    return Optional.empty();
+                }, 2);
+        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(2, selected.get());
+        assertTrue(f.calls.isEmpty());
+    }
+
+    @Test
+    void trackedStageOutputAndPhysicalDrainUseSeparateOrdinaryReportPublication() {
+        var f = new Fixture();
+        var request = f.request.taskRequest();
+        var attempt = request.getAttempt();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        var scheduled = org.pangrova.coordinator.task.TaskJournalEventContext.scheduled(request, f.now.toEpochMilli());
+        assertEquals(f.work.attempt().attemptId(), scheduled.eventId());
+        f.original = new TaskStateEvent(scheduled, f.anchor.executionId(), attempt.getTaskId(), "w-1",
+                "SCHEDULED", 0, 0, new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        // Local tracker metadata fixture only; no Worker admission or Native capability is advertised.
+        f.tracker.registerTask(attempt.getQueryOrJobId(), attempt.getTaskId());
+        f.tracker.registerTaskRequest(attempt.getTaskId(), f.request);
+        f.tracker.assignWorker(attempt.getTaskId(), f.original.workerId());
+        f.tracker.markScheduled(attempt.getQueryOrJobId(), attempt.getTaskId());
+        var receiver = new org.pangrova.coordinator.query.task.CompactionStageReports(f.tracker, f.adapter);
+        var validator = new org.pangrova.coordinator.query.task.report.CanonicalTaskReportValidator();
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
+        var output = CompactionStageCodec.stageReport(request, receipt);
+        var stage = org.pangrova.protocol.rest.task.TaskStatusReport.fromAttempt(attempt, "COMPACT_STAGE",
+                f.original.workerId(), "FINISHED", null, null, null, 1, f.now.toEpochMilli(), output.toByteArray());
+        assertTrue(receiver.accept(f.request, stage, validator.validate(stage, f.request)));
+        assertTrue(f.tracker.acknowledgesReportPublication(stage));
+        assertEquals(Optional.of(receipt), f.adapter.recoverStageReceipt(f.work));
+        assertTrue(f.tracker.executionDrainReceipt(attempt.getTaskId()).isEmpty());
+        assertEquals("SCHEDULED", f.tracker.getTaskState(attempt.getQueryOrJobId(), attempt.getTaskId()).name());
+
+        var physical = TaskReport.newBuilder().setAttempt(attempt).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+        var drain = org.pangrova.protocol.rest.task.TaskStatusReport.fromAttempt(attempt, "COMPACT_STAGE",
+                f.original.workerId(), "FINISHED", null, null, null, 2, f.now.toEpochMilli(), physical.toByteArray());
+        var observed = new java.util.ArrayList<TaskReport>();
+        f.tracker.addExecutionDrainListener(observed::add);
+        assertTrue(receiver.accept(f.request, drain, validator.validate(drain, f.request)));
+        assertEquals(List.of(physical), observed);
+        assertTrue(f.tracker.acknowledgesReportPublication(drain));
+        assertEquals(Optional.of(physical), f.tracker.executionDrainReceipt(attempt.getTaskId()));
+        assertEquals("FINISHED", f.tracker.getTaskState(attempt.getQueryOrJobId(), attempt.getTaskId()).name());
+        assertEquals(List.of("stage-output"), f.calls);
+    }
+
+    private static final class Fixture implements CompactionWorkerTaskAuthority, TaskDispatcher {
+        @Override
+        public Optional<StageEvidence> stageEvidence(UUID runId, long pageOrdinal, long groupOrdinal,
+                UUID groupAttemptId) {
+            return Optional.ofNullable(stageOutput).map(output ->
+                    new StageEvidence(request.taskRequest().toByteArray(),
+                            output.reportAuthority().compactionOutput()));
+        }
+
+        private final List<String> calls = new ArrayList<>();
+        private final CompactionStageCodec.Work work = work();
+        private final Instant now = Instant.now();
+        private final ExecutionAnchor anchor = new ExecutionAnchor(work.attempt().plan().run().runId().toString(),
+                "leader", "leader-instance", 1, now, now.plusSeconds(600));
+        private final org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerIdentity =
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        UUID.randomUUID().toString(), UUID.randomUUID().toString());
+        private final SubmitTaskRequest request = request();
+        private TaskStateEvent original;
+        private TaskStateEvent stageOutput;
+        private boolean bound;
+        private boolean drained;
+        private boolean holdAssociation;
+        private boolean anyUnissued;
+        private final QueryStateJournal journal = (QueryStateJournal) Proxy.newProxyInstance(
+                QueryStateJournal.class.getClassLoader(), new Class<?>[] {QueryStateJournal.class},
+                (proxy, method, args) -> {
+                    if (method.getName().equals("appendTaskEventSync")) {
+                        stageOutput = (TaskStateEvent) args[0];
+                        calls.add("stage-output");
+                        return null;
+                    }
+                    if (!method.getName().equals("appendTaskIssuancesSync")) throw new AssertionError(method);
+                    original = (TaskStateEvent) ((List<?>) args[0]).get(0);
+                    calls.add("journal");
+                    return null;
+                });
+        private final RecoveredTaskDrainJournal recovered = (RecoveredTaskDrainJournal) Proxy.newProxyInstance(
+                RecoveredTaskDrainJournal.class.getClassLoader(), new Class<?>[] {RecoveredTaskDrainJournal.class},
+                (proxy, method, args) -> {
+                    if (!method.getName().equals("retainTaskDrains")) throw new AssertionError(method);
+                    assertEquals(successor(), args[0]);
+                    var receipt = (RecoveredTaskDrainJournal.DrainReceipt) ((List<?>) args[1]).get(0);
+                    assertEquals(17, receipt.rowId());
+                    drained = true;
+                    calls.add("retain");
+                    return true;
+                });
+        private final org.pangrova.coordinator.task.CoordinatorTaskTracker tracker =
+                new org.pangrova.coordinator.task.CoordinatorTaskTracker();
+        private final WorkerCompactionStageDispatcher adapter = new WorkerCompactionStageDispatcher(
+                this, journal, recovered, this, tracker);
+
+        @Override
+        public boolean bind(UUID eventId, String workerId, byte[] canonicalRequest) {
+            assertEquals(original.context().eventId(), eventId);
+            assertEquals(original.workerId(), workerId);
+            try {
+                var seal = CanonicalTaskAdmissionSeals.create(TaskRequest.parseFrom(canonicalRequest));
+                assertTrue(java.util.Arrays.equals(original.issuance().admissionSeal(), seal.toByteArray()));
+            } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+                throw new AssertionError(failure);
+            }
+            calls.add("association");
+            bound = !holdAssociation;
+            return bound;
+        }
+
+        @Override
+        public Optional<Original> original(UUID runId, long pageOrdinal, long groupOrdinal, UUID attemptId) {
+            if (anyUnissued) return Optional.empty();
+            assertEquals(work.attempt().attemptId(), attemptId);
+            return Optional.ofNullable(original).map(event -> new Original(17, Optional.of(event), bound, drained));
+        }
+
+        @Override
+        public DispatchResult dispatch(SubmitTaskRequest submitted, WorkerInfo selected) {
+            throw new AssertionError("The original request must already be bound");
+        }
+
+        @Override
+        public DispatchResult dispatchBound(SubmitTaskRequest submitted, WorkerInfo selected) {
+            assertTrue(bound);
+            assertEquals(original.workerId(), selected.workerId());
+            calls.add("dispatch");
+            return new DispatchResult(selected.host(), submitted.taskRequest().getAttempt().getTaskId(), null);
+        }
+
+        @Override
+        public CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {
+            assertEquals(original, issued);
+            calls.add("recover");
+            var report = TaskReport.newBuilder().setAttempt(request.taskRequest().getAttempt())
+                    .setState(TaskState.TASK_STATE_FINISHED)
+                    .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+            return CompletableFuture.completedFuture(SchedulerCancelResult.drained(
+                    CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report)));
+        }
+
+        private ExecutionAnchor successor() {
+            return new ExecutionAnchor(anchor.executionId(), "new-leader", "new-instance",
+                    2, now, now.plusSeconds(600));
+        }
+
+        private SubmitTaskRequest request() {
+            var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(anchor.executionId())
+                    .setTaskId(CompactionWorkerTaskAuthority.taskId(work.attempt().attemptId()))
+                    .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                    .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                            .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()))
+                    .setWorkerExecutionIdentity(workerIdentity.toProto());
+            return SubmitTaskRequest.from(TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                    .setAttempt(attempt).setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
+                    .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("actor"))
+                    .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
+                            .setJvmHeapBytes(4096).setObjectStoreReadBytes(4096).setObjectStoreWriteBytes(4096))
+                    .setDeadlineEpochMs(now.plusSeconds(600).toEpochMilli())
+                    .setCompactionStage(CompactionStageCodec.encode(work)).build());
+        }
+
+        private static CompactionStageCodec.Work work() {
+            var source = new TableVersionToken("fixture", "1");
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
+            var plan = new CompactionPlan(run, new TableIdentity("fixture", "physical", "/tmp/fixture", "schema"),
+                    source, "a".repeat(64), new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096));
+            var group = new CompactionPlan.Group(0,
+                    new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), OptionalInt.of(0)),
+                    "d".repeat(64), "inventory", 1, 10, 4096);
+            return new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
+                    .setCatalogName("catalog").setConnectorProvider("fixture")
+                    .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)
+                    .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[] {1})).build(),
+                    "schema", "table", 0, new CompactionStage.Attempt(plan, group, UUID.randomUUID()));
+        }
+
+        private WorkerInfo worker() {
+            return new WorkerInfo("w-1", "localhost", 8080, 0, 0,
+                    org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
+                    0.1, 0, 4096, Instant.now(), 0.9, null, 2, null, List.of(), null,
+                    TestWorkerInfoBuilder.canonicalInventory(), 0, workerIdentity,
+                    null, false);
+        }
+    }
+}

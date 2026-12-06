@@ -381,6 +381,10 @@ public final class TaskInfo {
         return execution.terminalTaskEvidence();
     }
 
+    TaskReportEvidence initialTerminalTaskEvidence() {
+        return execution.initialTerminalTaskEvidence();
+    }
+
     void setTerminalTaskEvidence(TaskReportEvidence status) {
         execution.setTerminalTaskEvidence(status);
     }

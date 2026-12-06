@@ -1,5 +1,5 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
-#include "engine/resource/oss/OssSdkLease.h"
+#include "engine/resource/oss/OssSdkSigner.h"
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/ExactRangePlan.h"
@@ -7,7 +7,6 @@
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <alibabacloud/oss/OssClient.h>
-#include <alibabacloud/oss/http/HttpClient.h>
 #include <curl/curl.h>
 
 #include <algorithm>
@@ -15,7 +14,6 @@
 #include <charconv>
 #include <cstring>
 #include <ctime>
-#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -82,14 +80,6 @@ std::string exactOrigin(std::string_view endpoint, std::string_view bucket,
       : "https://" + std::string(bucket) + "." + std::string(endpoint);
 }
 
-// The upstream C++ SDK may only sign. No SDK retry, ambient metadata
-// fetch, or private HTTP path can issue a second backend call.
-class LocalSigningOnly final : public sdk::HttpClient {
- public:
-  std::shared_ptr<sdk::HttpResponse> makeRequest(const std::shared_ptr<sdk::HttpRequest>&) override {
-    throw std::logic_error("Private OSS signer cannot perform transport I/O");
-  }
-};
 bool equalHeader(std::string_view value, std::string_view lower) {
   if (value.size() != lower.size()) return false;
   for (size_t i = 0; i < value.size(); ++i) {
@@ -241,17 +231,10 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
       std::string workerCaBundle)
       : bucket_(std::move(route.bucket)), objectKey_(std::move(objectKey)),
         version_(std::move(version)), size_(size),
+        signer_(route.endpoint, route.region, settings.access_key(), settings.secret_key(),
+            settings.security_token(), route.pathStyle(), route.cname()),
         origin_(exactOrigin(route.endpoint, bucket_, route)),
         workerCaBundle_(std::move(workerCaBundle)) {
-    sdk::ClientConfiguration config;
-    config.scheme = sdk::Http::HTTPS;
-    config.isPathStyle = route.pathStyle();
-    config.isCname = route.cname();
-    config.signatureVersion = sdk::SignatureVersionType::V4;
-    config.httpClient = std::make_shared<LocalSigningOnly>();
-    signer_ = std::make_unique<sdk::OssClient>(route.endpoint, settings.access_key(),
-        settings.secret_key(), settings.security_token(), config);
-    signer_->SetRegion(route.region);
   }
 
   void readRange(uint64_t offset, uint64_t count, char* destination,
@@ -301,15 +284,11 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     if (!metadata) request.HttpMetaData()["x-oss-range-behavior"] = "standard";
     // Official SDK owns the signing algorithm. Presigned URL is an in-process
     // bearer for the original version; never log, return, or expose it.
-    std::string signedUrl;
-    {
-      std::lock_guard lock(signing_);
-      const auto result = signer_->GeneratePresignedUrl(request);
-      if (!result.isSuccess() || !result.result().starts_with(origin_ + "/")) {
-        throw ScopedRangeReadError(RangeStatus::SIGNING);
-      }
-      signedUrl = result.result();
+    const auto signedResult = signer_.sign(request);
+    if (!signedResult || !signedResult->starts_with(origin_ + "/")) {
+      throw ScopedRangeReadError(RangeStatus::SIGNING);
     }
+    const auto& signedUrl = *signedResult;
     using Curl = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
     using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
     Curl curl(curl_easy_init(), curl_easy_cleanup);
@@ -376,13 +355,11 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     throw ScopedRangeReadError(result == CURLE_OPERATION_TIMEDOUT ? RangeStatus::DEADLINE : transfer.failure);
   }
 
-  // Release the SDK after the signer and all reader-owned transport state.
-  OssSdkLease sdkLease_;
   const std::string bucket_, objectKey_, version_;
   const uint64_t size_;
+  // Construct the SDK owner before using libcurl to normalize the route.
+  const OssSdkSigner signer_;
   const std::string origin_, workerCaBundle_;
-  mutable std::mutex signing_;
-  std::unique_ptr<sdk::OssClient> signer_;
 };
 
 std::unique_ptr<ScopedObjectVersionReader> openOssReader(std::string objectKey,

@@ -20,7 +20,7 @@ use lance_core::{
 use object_store::path::Path;
 
 use crate::{
-    accepted_objects::AcceptedObjects, exact_object::ExactObject, row_lineage::SnapshotRow,
+    accepted_objects::{AcceptedObjects, DataFileLocation}, exact_object::ExactObject, row_lineage::SnapshotRow,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,13 +138,6 @@ pub(crate) fn decode(
         }
     };
     Ok(Some(descriptor))
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct DataFileLocation {
-    pub(crate) base: Option<u32>,
-    pub(crate) path: Path,
-    pub(crate) physical_rows: u64,
 }
 
 /// Positive receipt inventory for the scope, supplied by the caller. An

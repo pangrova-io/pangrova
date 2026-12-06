@@ -76,14 +76,15 @@ class ExternalCatalogRolesIntegrationTest {
     @Test
     void bundledPaimonRolesAgreeOnInstalledLocalStorageRequirementAndExactBinding() throws Exception {
         var warehouse = Files.createDirectory(root.resolve("warehouse")).toString();
-        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon",
+        var original = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon",
                 CatalogState.ACTIVE, Map.of("warehouse", warehouse, "metastore", "filesystem"),
                 "", Set.of("tenant"));
-        var server = deploymentServer(descriptor);
         ClassLoader host = getClass().getClassLoader();
+        var control = new PluginConnectorHandleFactory(host, new SecretResolverRegistry(),
+                ignored -> Optional.empty());
+        var descriptor = control.sealForPublication(original);
+        var server = deploymentServer(descriptor);
         try {
-            var control = new PluginConnectorHandleFactory(host, new SecretResolverRegistry(),
-                    ignored -> Optional.empty());
             try (var runtime = WorkerCatalogRuntime.discover("http://127.0.0.1:" + server.getAddress().getPort(),
                     "role-test-secret", host, Optional.empty())) {
                 var handle = control.create(descriptor);
@@ -91,9 +92,11 @@ class ExternalCatalogRolesIntegrationTest {
                     var storage = handle.getStorageContract().orElseThrow();
                     assertThat(storage).isEqualTo(
                             new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
+                    assertThat(descriptor.storageContract()).isEqualTo(storage);
                     assertThat(storage.policyFor(descriptor.properties()))
                             .isEqualTo(ConnectorStorageContract.RoutePolicy.REQUIRE_STANDARD_BINDING);
                     var binding = CatalogExecutionBindingFactory.from(descriptor);
+                    assertThat(binding).isNotEqualTo(CatalogExecutionBindingFactory.from(original));
                     var security = SecurityContext.newBuilder().setPrincipal("user").setTenantId("tenant").build();
                     try (var lease = runtime.leaseControl(binding, security, Optional.empty())) {
                         assertThat(lease.storageBinding().getCatalog()).isEqualTo(binding);
@@ -115,7 +118,8 @@ class ExternalCatalogRolesIntegrationTest {
 
     private HttpServer deploymentServer(CatalogDescriptor descriptor) throws IOException {
         var deployment = new CatalogDeploymentResponse(descriptor.name(), descriptor.provider(),
-                descriptor.incarnationId(), descriptor.revision(), descriptor.properties(), descriptor.allowedTenants());
+                descriptor.incarnationId(), descriptor.revision(), descriptor.properties(), descriptor.allowedTenants(),
+                descriptor.storageContract());
         byte[] payload = JsonMapperFactory.create().writeValueAsBytes(deployment);
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/internal/catalog-deployments/" + descriptor.name(), exchange -> {

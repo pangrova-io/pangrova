@@ -1,9 +1,5 @@
 package org.pangrova.connector.paimon;
 
-import org.pangrova.connector.paimon.enums.PaimonFileIoState;
-import org.pangrova.connector.paimon.enums.PaimonFileIoMode;
-import org.pangrova.protocol.catalog.PaimonAppendAuthority;
-
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.FileStatus;
@@ -15,13 +11,18 @@ import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.paimon.enums.PaimonFileIoMode;
+import org.pangrova.connector.paimon.enums.PaimonFileIoState;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ExactObjectRangeWindow;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -107,10 +108,10 @@ final class PaimonSharedObjectFileIO implements FileIO {
                 PaimonFileIoMode.RETAINED);
     }
 
-    /** Exclusive private SDK append view: no provider listing, current-key lookup, mutable snapshot file or rename. */
-    static PaimonSharedObjectFileIO staging(org.pangrova.protocol.catalog.PaimonStagedObject.Plan plan,
+    /** Exclusive private SDK staging view: no provider listing, current-key lookup, mutable snapshot file or rename. */
+    static PaimonSharedObjectFileIO staging(PaimonStagedObject.Plan plan,
             PaimonOriginalAppendParent parent, java.util.Optional<PaimonRetainedObjects> previous,
-            PaimonAppendAuthority.Reservations ledger, ObjectLocation location, ObjectStoreAccessorProvider owner,
+            PaimonObjectReservationAuthority ledger, ObjectLocation location, ObjectStoreAccessorProvider owner,
             java.nio.file.Path drafts, long fileLimit, long spoolLimit) throws IOException {
         String tableRoot = plan.root().scope().tableRoot();
         boolean hasParent = parent.requirePlan(plan);
@@ -124,10 +125,10 @@ final class PaimonSharedObjectFileIO implements FileIO {
                 null, file, config, PaimonFileIoMode.STAGED);
     }
 
-    void admitIssued(PaimonAppendAuthority.IssuedObject original) throws IOException {
+    void admitVerified(PaimonStagedObject slot, CatalogObjectMembership.ExactReceipt original) throws IOException {
         if (stage == null) throw new IllegalStateException("Not an original Paimon SDK staging view");
         try (Lease ignored = acquire()) {
-            stage.admitIssued(original);
+            stage.admitVerified(slot, original);
         }
     }
 
@@ -171,8 +172,8 @@ final class PaimonSharedObjectFileIO implements FileIO {
                 config.admitted(), config.spoolLimit());
     }
 
-    private record StageConfiguration(org.pangrova.protocol.catalog.PaimonStagedObject.Plan plan,
-            PaimonAppendAuthority.Reservations ledger, Map<String, PaimonRetainedObjects.Member> admitted,
+    private record StageConfiguration(PaimonStagedObject.Plan plan,
+            PaimonObjectReservationAuthority ledger, Map<String, PaimonRetainedObjects.Member> admitted,
             long spoolLimit) {}
 
     @Override public boolean isObjectStore() { return true; }
