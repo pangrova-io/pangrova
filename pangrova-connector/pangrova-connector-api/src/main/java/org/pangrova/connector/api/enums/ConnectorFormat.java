@@ -32,6 +32,13 @@ public enum ConnectorFormat {
         return name();
     }
 
+    /**
+     * Resolves the canonical format from its upper-case format name.
+     *
+     * @param format upper-case format name (e.g. {@code "ICEBERG"})
+     * @return matching format
+     * @throws IllegalArgumentException if the format is not admitted
+     */
     public static ConnectorFormat fromFormatName(String format) {
         var resolved = BY_FORMAT.get(format);
         if (resolved == null) {
@@ -40,6 +47,13 @@ public enum ConnectorFormat {
         return resolved;
     }
 
+    /**
+     * Resolves the canonical format from its lower-case connector identifier.
+     *
+     * @param connectorId lower-case connector identifier (e.g. {@code "iceberg"})
+     * @return matching format
+     * @throws IllegalArgumentException if the connector is not admitted
+     */
     public static ConnectorFormat fromConnectorId(String connectorId) {
         var resolved = BY_CONNECTOR.get(connectorId);
         if (resolved == null) {
@@ -56,6 +70,13 @@ public enum ConnectorFormat {
         return BY_CONNECTOR.containsKey(connectorId);
     }
 
+    /**
+     * Case-insensitive format or connector identifier resolution.
+     *
+     * @param value format or connector identifier in any case
+     * @return matching format
+     * @throws IllegalArgumentException if the value is null or not admitted
+     */
     public static ConnectorFormat parseLenient(String value) {
         if (value == null) {
             throw new IllegalArgumentException("Missing connector format");
