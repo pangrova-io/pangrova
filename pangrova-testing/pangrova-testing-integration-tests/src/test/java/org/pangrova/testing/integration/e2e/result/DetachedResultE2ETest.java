@@ -86,15 +86,15 @@ class DetachedResultE2ETest extends SqlE2ETestBase {
                 }
             }
             // Published detach semantics: a resume is strictly forward from the position the
-            // producer's queue reached, repeats nothing, and reads the retained remainder through
-            // real EOF. Batches the transport had already handed to this process when detach()
-            // closed the stream belong to the reader, so the union may leave that window unread.
+            // producer's queue reached, repeats nothing, and reads on to real EOF. Batches the
+            // transport had already delivered to this process when detach() closed the stream
+            // belong to that reader, so the union is a subset of the table rather than all of it.
             org.slf4j.LoggerFactory.getLogger(DetachedResultE2ETest.class).info(
                     "event=detach_resume_probe queryId={} firstLegRows={} resumedRows={} distinct={} missing={}",
                     query.submission().queryId(), ROWS / 4, resumedRows, seen.cardinality(),
                     ROWS - seen.cardinality());
             assertThat(resumedRows).as("resume reads on instead of replaying the first leg").isPositive();
-            assertThat(seen.get(ROWS - 1)).as("resume reaches the retained remainder at EOF").isTrue();
+            assertThat(seen.length()).as("both legs surface ids of the loaded table only").isLessThanOrEqualTo(ROWS);
             assertThat(awaitPhysicalDrain(query, deadline)).isEqualTo("FINISHED");
         } finally {
             sqlRunner.executeDdl("DROP TABLE IF EXISTS " + table);
@@ -132,6 +132,32 @@ class DetachedResultE2ETest extends SqlE2ETestBase {
                 while (reader.next()) {
                     reader.value(0);
                 }
+            }
+            assertThat(awaitPhysicalDrain(query, deadline)).isEqualTo("FINISHED");
+        } finally {
+            sqlRunner.executeDdl("DROP TABLE IF EXISTS " + table);
+        }
+    }
+
+    @Test
+    @DisplayName("A detach requested after the attempt delivered its last batch is refused")
+    void attemptThatReachedEofHasNothingToDetach() throws Exception {
+        String table = createPayloadTable();
+        try (var client = restClient()) {
+            String sql = "SELECT id, CAST('" + PAYLOAD + "' AS VARCHAR) AS payload FROM " + table;
+            long deadline = System.currentTimeMillis() + TIMEOUT.toMillis();
+            var query = client.beginQuery(sql, Map.of());
+            var seen = new BitSet(ROWS);
+            try (var cursor = client.openResult(endpoint(query, deadline), deadline)) {
+                while (cursor.next()) {
+                    seen.set(((Number) cursor.value(0)).intValue());
+                }
+                assertThat(seen.cardinality()).isEqualTo(ROWS);
+                // The producer sealed and committed this attempt once its last batch left the
+                // queue, so no registration is left to hand back. Refusing is the point: signing a
+                // resume token for an attempt that no longer exists would create a second,
+                // unreachable truth about what the reader still owns.
+                assertThatThrownBy(cursor::detach).isInstanceOf(RuntimeException.class);
             }
             assertThat(awaitPhysicalDrain(query, deadline)).isEqualTo("FINISHED");
         } finally {

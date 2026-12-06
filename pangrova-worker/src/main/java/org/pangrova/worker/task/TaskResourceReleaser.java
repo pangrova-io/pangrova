@@ -113,14 +113,17 @@ final class TaskResourceReleaser {
                 return;
             }
             byte[] receipt = releaseActualExecutor(info, handle);
-            var evidence = validateFinalReceipt(info, receipt);
-            var report = evidence.report();
-            info.setReleasedTaskStats(
-                    report.hasNativeTaskStats() ? report.getNativeTaskStats() : null);
+            // The Native owner stops being tracked the instant the release returns, so retire the
+            // cached handle before validating its receipt. A rejected receipt must not leave a
+            // cancellation path pointing at a handle that JNI no longer tracks.
             if (!info.compareAndSetExecutorHandle(handle, 0)) {
                 throw new IllegalStateException(
                         "Executor handle changed during release: task=" + info.taskId());
             }
+            var evidence = validateFinalReceipt(info, receipt);
+            var report = evidence.report();
+            info.setReleasedTaskStats(
+                    report.hasNativeTaskStats() ? report.getNativeTaskStats() : null);
             release.complete(evidence);
             info.stageExecutorReleaseReceipt(null);
             LOG.debug("event=executor_released taskId={} handle={}", info.taskId(), handle);
