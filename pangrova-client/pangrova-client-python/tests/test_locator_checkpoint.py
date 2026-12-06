@@ -3,7 +3,7 @@ import importlib.util
 import unittest
 from time import monotonic
 
-from qualification.dataset_locator import LocatorCheckpoint, verify_locator_page
+from pangrova._dataset_locator import LocatorCheckpoint, verify_locator_page
 from pangrova.client import QueryBatchStream
 from pangrova.dataset import DatasetReadError
 from pangrova.errors import PangrovaError

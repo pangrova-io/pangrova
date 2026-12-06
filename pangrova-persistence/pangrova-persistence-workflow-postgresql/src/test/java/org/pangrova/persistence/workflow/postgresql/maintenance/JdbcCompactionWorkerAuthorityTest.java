@@ -127,6 +127,10 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             assertTrue(original.rowId() > 0);
             assertEquals(event, original.issuance().orElseThrow());
             assertTrue(original.bound());
+            var originalRequest = authority.originalRequest(run.runId(), 0, 0, work.attempt().attemptId());
+            assertEquals(request, TaskRequest.parseFrom(originalRequest.orElseThrow().bytes()));
+            assertEquals(originalRequest, new JdbcCompactionWorkerAuthority(dataSource)
+                    .originalRequest(run.runId(), 0, 0, work.attempt().attemptId()));
             assertFalse(new JdbcCompactionWorkerAuthority(dataSource).enroll(event, request.toByteArray()));
             var enrolled = authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow();
             assertTrue(enrolled.bound());

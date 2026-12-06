@@ -73,6 +73,26 @@ class TrainingDatasetReadServiceTest {
     }
 
     @Test
+    void physicalReceiptRetainsTheExactActivatedReadAndPageScope() {
+        var now = REQUEST.expiresAt();
+        var lease = TrainingDatasetLifecycleStore.ReadRequest.snapshot(REQUEST.key(), MANIFEST, REQUEST.principal(),
+                REQUEST.readId(), REQUEST.columns(), REQUEST.ownerId(), REQUEST.ownerIncarnation(),
+                REQUEST.ownerFence(), now);
+        var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), 7);
+        var scope = TrainingDatasetReadService.PhysicalPageScope.of(lease, "d".repeat(64), checkpoint, 64);
+        var endpoint = new org.pangrova.common.client.result.ResultEndpoint("worker", 9000, "ticket", "grpc");
+        var opened = new TrainingDatasetReadService.OpenedSnapshot(MANIFEST, REQUEST.readId(), endpoint,
+                now.toEpochMilli());
+        var receipt = scope.receipt(opened, lease);
+        assertThat(receipt.read()).isEqualTo(opened);
+        assertThat(receipt.scope().checkpointToken()).isEqualTo(checkpoint.token());
+        assertThat(receipt.scope().schemaSha256()).isEqualTo("d".repeat(64));
+        assertThat(receipt.scope().columns()).containsExactlyElementsOf(REQUEST.columns());
+        assertThat(receipt.scope().maxRows()).isEqualTo(64);
+        assertThat(receipt.scope().version()).isEqualTo(REQUEST.key().version());
+    }
+
+    @Test
     void immutableRangeRejectsLatestAliasUnknownSplitOrEmptyProjection() {
         assertThatCode(() -> new TrainingDatasetReadService.Range("cat", "db", "dataset", 1, MANIFEST,
                 "all", 0, TrainingDatasetLifecycleStore.ORDER_VERSION, 0, 10, List.of("id")))

@@ -8,7 +8,11 @@ import unittest
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from qualification.dataset_locator import LocatorCheckpoint, POSITION, verify_locator_page
+from pangrova._dataset_locator import LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page
+from pangrova.dataset import SnapshotDatasetManifest
+from test_dataset_client import FixtureRest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from pangrova._flight import FlightBatchStream
 from pangrova.client import QueryBatchStream
 from pangrova.dataset import DatasetReadError
@@ -59,7 +63,7 @@ class LocatorPageTest(unittest.TestCase):
             raw = FlightBatchStream(endpoint, timeout=5, allow_insecure=True, root_certificates=None,
                                     certificate_chain=None, private_key=None, on_close=lambda _: None)
             query = QueryBatchStream(_Query(terminal), raw, monotonic() + 5, None)
-            return verify_locator_page(query, checkpoint, SCHEMA, rows, size)
+            return verify_locator_page(query, checkpoint, SCHEMA, rows, size, read_id=_Query.query_id)
         finally:
             server.shutdown()
             thread.join(5)
@@ -86,6 +90,55 @@ class LocatorPageTest(unittest.TestCase):
         self.assertTrue(empty.exhausted)
         self.assertEqual(empty.candidate.confirmed_position, first.candidate.confirmed_position)
         self.assertTrue(LocatorCheckpoint.from_token(empty.candidate.to_token()).exhausted)
+
+    def test_actual_http_flight_consumption_commits_only_after_exact_query_and_read_close(self):
+        server = _Flight([_batch([2]), _batch([5])], WIRE)
+        thread = Thread(target=server.serve, daemon=True)
+        thread.start()
+        rest = FixtureRest(server)
+        try:
+            manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
+                                               "c" * 64, ("body",), rest.retention)
+            receipt = {"read": {
+                "manifestSha256": manifest.manifest_sha256, "readId": "fixture-snapshot",
+                "admissionDeadlineEpochMs": rest.read_expiry,
+                "resultEndpoint": {"host": "127.0.0.1", "port": server.port,
+                                   "ticket": "admitted", "protocol": "grpc"}},
+                "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                          "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+                          "columns": list(manifest.columns), "checkpointToken": INITIAL.to_token(),
+                          "maxRows": 3}}
+            with rest.client() as client, TemporaryDirectory() as directory:
+                persisted = Path(directory) / "checkpoint"
+                persisted.write_text(INITIAL.to_token())
+                delivered = []
+                def commit(batches, candidate):
+                    self.assertTrue(any(method == "GET" and path.startswith("/v1/query/fixture-snapshot/state")
+                                        for method, path in rest.events))
+                    self.assertIn(("DELETE", "/v1/training-datasets/reads/fixture-snapshot"), rest.events)
+                    delivered.extend(value for batch in batches for value in batch.column(0).to_pylist())
+                    persisted.write_text(candidate.to_token())
+                confirmed = consume_locator_page(client, receipt, manifest, INITIAL, SCHEMA, 3, 4096, commit)
+                self.assertEqual(delivered, ["row-2", "row-5"])
+                self.assertEqual(confirmed.confirmed_position, 5)
+                self.assertTrue(confirmed.exhausted)
+                self.assertEqual(LocatorCheckpoint.from_token(persisted.read_text()), confirmed)
+                self.assertEqual(INITIAL.confirmed_position, -1)
+
+                # A subsequent independent fixture page with an application
+                # transaction failure cannot confirm or persist its candidate.
+                saved = LocatorCheckpoint.from_token(persisted.read_text())
+                persisted.write_text(INITIAL.to_token())
+                def rejected_commit(batches, candidate):
+                    self.assertEqual(candidate, saved)
+                    raise RuntimeError("application transaction was not committed")
+                with self.assertRaisesRegex(RuntimeError, "not committed"):
+                    consume_locator_page(client, receipt, manifest, INITIAL, SCHEMA, 3, 4096, rejected_commit)
+                self.assertEqual(LocatorCheckpoint.from_token(persisted.read_text()), INITIAL)
+        finally:
+            rest.close()
+            server.shutdown()
+            thread.join(5)
 
     def test_large_sparse_stream_preserves_order_across_bounded_flight_pages(self):
         page_rows = 4096

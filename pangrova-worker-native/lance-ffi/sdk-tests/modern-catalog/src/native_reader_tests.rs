@@ -1451,6 +1451,44 @@ fn official_declared_index_files_resolve_their_selected_exact_receipts() {
     });
 }
 
+#[cfg(feature = "managed-dataset-abi")]
+#[test]
+fn exact_selected_sdk_scalar_count_consumes_real_index_receipts() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT");
+        let fixtures: Value = serde_json::from_slice(
+            &std::fs::read(root.join("index-inventory-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = &fixtures[1];
+        let digest = hash(&fixture["manifest"]["sha256"]);
+        let directory = root.join(fixture["root"].as_str().unwrap());
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let declarations = open(input(&root, fixture, &store).await).await.unwrap();
+        let page = declarations.index_inventory_page(digest, 0, 1).await.unwrap();
+        let segment = &page.segments[0];
+        let field_id = segment.fields[0];
+        assert_eq!(page.total_segments, 1);
+        assert_eq!(segment.name, "key_idx");
+        let mut accepted = input(&root, fixture, &store).await;
+        // Test-only observations of actual SDK-declared file locations;
+        // the production query consumes already accepted original receipts.
+        for file in segment.files.as_ref().unwrap() {
+            let location = Path::from_absolute_path(directory.join("_indices")
+                .join(segment.uuid.to_string()).join(&file.path)).unwrap();
+            let observed = observe(store.as_ref(), &location, None).await.unwrap();
+            assert_eq!(observed.size, file.size_bytes);
+            let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
+            assert!(accepted.objects.insert((None, location), exact).is_none());
+        }
+        let exact = open(accepted).await.unwrap();
+        // Independent fixture input is key=0..511 once each; both queries
+        // cross the actual official index execution path, not a flat scan.
+        assert_eq!(exact.count_indexed_i64(digest, field_id, 123).await.unwrap(), 1);
+        assert_eq!(exact.count_indexed_i64(digest, field_id, 456).await.unwrap(), 1);
+        assert!(exact.stable_rows.get().is_none());
+    });
+}
+
 #[test]
 fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carriers() {
     runtime().block_on(async {

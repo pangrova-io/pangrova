@@ -107,6 +107,42 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
     }
 
     @Override
+    public Optional<CanonicalRequest> originalRequest(UUID runId, long pageOrdinal, long groupOrdinal,
+            UUID groupAttemptId) {
+        try (Connection connection = dataSource.getConnection();
+                var select = connection.prepareStatement("""
+                SELECT i.canonical_request,i.seal_sha256,t.admission_seal
+                FROM compaction_group_worker_issuances i
+                JOIN task_state_journal t ON t.event_id=i.issuance_event_id
+                WHERE i.run_id=? AND i.page_ordinal=? AND i.group_ordinal=? AND i.issuance_event_id=?
+                    AND i.drained_at IS NULL
+                """)) {
+            select.setObject(1, runId);
+            select.setLong(2, pageOrdinal);
+            select.setLong(3, groupOrdinal);
+            select.setObject(4, groupAttemptId);
+            try (var rows = select.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                byte[] bytes = rows.getBytes("canonical_request");
+                var request = TaskRequest.parseFrom(bytes);
+                var work = CompactionStageCodec.decodeTask(request);
+                var seal = CanonicalTaskAdmissionSeals.create(request);
+                if (!runId.equals(work.attempt().plan().run().runId())
+                        || pageOrdinal != work.pageOrdinal()
+                        || groupOrdinal != work.attempt().group().ordinal()
+                        || !groupAttemptId.equals(work.attempt().attemptId())
+                        || !rows.getString("seal_sha256").equals(Sha256Digests.sha256Hex(seal.toByteArray()))
+                        || !java.util.Arrays.equals(rows.getBytes("admission_seal"), seal.toByteArray())) {
+                    throw stale();
+                }
+                return Optional.of(new CanonicalRequest(bytes));
+            }
+        } catch (SQLException | InvalidProtocolBufferException failure) {
+            throw new TableControlException("Cannot reopen original compaction task request", failure);
+        }
+    }
+
+    @Override
     public Optional<StageEvidence> stageEvidence(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId) {
         try (Connection connection = dataSource.getConnection();
                 var select = connection.prepareStatement("""

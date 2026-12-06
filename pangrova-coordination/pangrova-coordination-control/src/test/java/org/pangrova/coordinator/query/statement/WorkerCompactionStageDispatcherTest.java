@@ -83,6 +83,44 @@ class WorkerCompactionStageDispatcherTest {
     }
 
     @Test
+    void sameOwnerReopensExactPersistedRequestAndRetriesOnlyUnacknowledgedDispatch() {
+        var f = new Fixture();
+        f.originalWorkerAvailable = true;
+        f.loseAcknowledgement = true;
+        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
+                f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertEquals(List.of("atomic-enrollment", "dispatch"), f.calls);
+        var reopened = new WorkerCompactionStageDispatcher(f, f.journal, f.recovered, f, f.tracker);
+        for (int i = 0; i < 2; i++) {
+            assertEquals(Optional.empty(), reopened.advanceOwned(f.work, f.anchor, () -> {
+                throw new AssertionError("Original cannot select another Worker");
+            }, () -> true, () -> {}));
+        }
+        assertEquals(List.of("atomic-enrollment", "dispatch", "dispatch"), f.calls);
+        assertTrue(f.tracker.originalDispatchAcknowledged(f.request.taskRequest().getAttempt().getTaskId()));
+        assertEquals(1, f.tracker.placementLoad(f.worker()));
+    }
+
+    @Test
+    void firstTransportReopensFromDurableRequestAfterInterruptedEnrollmentHandoff() {
+        var f = new Fixture();
+        var seal = CanonicalTaskAdmissionSeals.create(f.request.taskRequest());
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        f.originalWorkerAvailable = true;
+        assertEquals(Optional.empty(), f.adapter.advanceOwned(f.work, f.anchor, () -> {
+            throw new AssertionError("Persisted original must not create another admission");
+        }, () -> true, () -> {}));
+        assertEquals(List.of("dispatch"), f.calls);
+        assertEquals(f.request, f.tracker.getTaskRequest(seal.getAttempt().getTaskId()));
+        assertTrue(f.tracker.originalDispatchAcknowledged(seal.getAttempt().getTaskId()));
+    }
+
+    @Test
     void recoversThePersistedOriginalWithoutSelectingAnotherWorker() {
         var f = new Fixture();
         var seal = CanonicalTaskAdmissionSeals.create(f.request.taskRequest());
@@ -332,6 +370,12 @@ class WorkerCompactionStageDispatcherTest {
 
     private static final class Fixture implements CompactionWorkerTaskAuthority, TaskDispatcher {
         @Override
+        public Optional<CanonicalRequest> originalRequest(UUID runId, long pageOrdinal, long groupOrdinal,
+                UUID groupAttemptId) {
+            return bound && !drained ? Optional.of(new CanonicalRequest(request.canonicalBytes())) : Optional.empty();
+        }
+
+        @Override
         public Optional<StageEvidence> stageEvidence(UUID runId, long pageOrdinal, long groupOrdinal,
                 UUID groupAttemptId) {
             return Optional.ofNullable(stageOutput).map(output ->
@@ -355,6 +399,8 @@ class WorkerCompactionStageDispatcherTest {
         private boolean holdAssociation;
         private boolean holdDrain;
         private boolean anyUnissued;
+        private boolean originalWorkerAvailable;
+        private boolean loseAcknowledgement;
         private final QueryStateJournal journal = (QueryStateJournal) Proxy.newProxyInstance(
                 QueryStateJournal.class.getClassLoader(), new Class<?>[] {QueryStateJournal.class},
                 (proxy, method, args) -> {
@@ -421,10 +467,23 @@ class WorkerCompactionStageDispatcherTest {
         }
 
         @Override
+        public Optional<WorkerInfo> originalWorker(TaskStateEvent issued) {
+            assertEquals(original, issued);
+            return originalWorkerAvailable ? Optional.of(worker()) : Optional.empty();
+        }
+
+        @Override
         public DispatchResult dispatchBound(SubmitTaskRequest submitted, WorkerInfo selected) {
             assertTrue(bound);
             assertEquals(original.workerId(), selected.workerId());
+            assertEquals(request, submitted);
             calls.add("dispatch");
+            if (loseAcknowledgement) {
+                loseAcknowledgement = false;
+                throw new org.pangrova.scheduler.api.exception.TaskDispatchException(
+                        org.pangrova.scheduler.api.enums.ErrorCategory.NETWORK, selected.host(),
+                        "Fixture interrupted before acknowledgement");
+            }
             return new DispatchResult(selected.host(), submitted.taskRequest().getAttempt().getTaskId(), null);
         }
 

@@ -17,6 +17,11 @@ final class JdbcPaimonStagedObjects {
 
     static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes, String sha)
             throws SQLException {
+        return reserve(c, plan, uri, bytes, sha, null);
+    }
+
+    static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
+            String sha, UUID compactionEvent) throws SQLException {
         var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha);
         try (var query = c.prepareStatement("SELECT 1 FROM paimon_catalog_members WHERE md5(uri)=md5(?) AND uri=?")) {
             query.setString(1, uri);
@@ -28,8 +33,8 @@ final class JdbcPaimonStagedObjects {
         try (var insert = c.prepareStatement("""
                 INSERT INTO paimon_reserved_append_objects
                 (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,
-                 provider,storage_scope,uri,object_key,bytes,sha256)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                 provider,storage_scope,uri,object_key,bytes,sha256,compaction_issuance_event)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """)) {
             int i = 1;
             insert.setObject(i++, slot.reservation());
@@ -43,7 +48,8 @@ final class JdbcPaimonStagedObjects {
             insert.setString(i++, slot.uri());
             insert.setString(i++, slot.objectKey());
             insert.setLong(i++, slot.bytes());
-            insert.setBytes(i, HexFormat.of().parseHex(slot.sha256()));
+            insert.setBytes(i++, HexFormat.of().parseHex(slot.sha256()));
+            insert.setObject(i, compactionEvent);
             insert.executeUpdate();
         }
         return slot;

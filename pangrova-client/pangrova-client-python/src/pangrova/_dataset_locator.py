@@ -1,16 +1,24 @@
-"""Test-only ordered-physical-page qualification; not a public Dataset SDK capability."""
+"""Private exact physical-page consumption, not a public stable Dataset serving capability.
+
+The caller obtains the server's actual internally admitted page receipt. Neither the
+checkpoint token nor this module authorizes a read or advertises a qualified format.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from re import fullmatch
 from typing import TYPE_CHECKING
 
-from pangrova.dataset import DatasetReadError
+from .dataset import DatasetReadError, SnapshotDatasetManifest, _check_expiry, _epoch_ms
+from .dataset_client import _component, _open_dataset_query_stream
+from .errors import ProtocolError
+from .models import integer, object_value, text
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch, Schema
-    from pangrova.client import QueryBatchStream
+    from .client import Client, QueryBatchStream
 
 POSITION = "$pangrova$row_position"
 MAX_PAGE_ROWS = 4096
@@ -66,7 +74,7 @@ class VerifiedLocatorPage:
 
 def verify_locator_page(
     stream: QueryBatchStream, checkpoint: LocatorCheckpoint,
-    expected_schema: Schema, max_rows: int, max_bytes: int,
+    expected_schema: Schema, max_rows: int, max_bytes: int, *, read_id: str,
 ) -> VerifiedLocatorPage:
     """Verify and retain only one bounded page; reject partial, failed and reordered results.
 
@@ -111,8 +119,68 @@ def verify_locator_page(
             # Strip locator before external application processing. No row is delivered before whole-page validation.
             batches.append(batch.select(range(1, batch.num_columns)))
         terminal = stream.terminal_status
-        if terminal is None or terminal.state != "FINISHED":
+        if terminal is None or terminal.state != "FINISHED" or terminal.query_id != read_id:
             raise DatasetReadError("Locator page lacks confirmed successful terminal EOF")
     # A full page may still have a successor. Only a short (possibly empty) successful page proves exhaustion.
     candidate = LocatorCheckpoint(checkpoint.plan_sha256, checkpoint.member_id, previous, rows < max_rows)
     return VerifiedLocatorPage(tuple(batches), candidate)
+
+
+def consume_locator_page(
+    client: Client, receipt: dict, manifest: SnapshotDatasetManifest,
+    checkpoint: LocatorCheckpoint, expected_schema: Schema, max_rows: int, max_bytes: int,
+    commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None],
+) -> LocatorCheckpoint:
+    """Consume an actual internally admitted Flight page and confirm application progress.
+
+    A successful Worker dispatch is not a consumer acknowledgement. This helper requires
+    the exact server receipt, actual ordered Flight data, successful terminal status for
+    that query and close intent for its retained read. Only then does it invoke the
+    application callback. The callback must commit its payload and candidate checkpoint
+    together under the application's durable owner; success returns that checkpoint.
+    A failed callback cannot advance the returned position. Never retry or persist a
+    candidate automatically: application transaction recovery controls replay.
+    """
+    response = object_value(receipt, "physical Dataset page receipt")
+    opened = object_value(response.get("read"), "physical Dataset read receipt")
+    read_id = text(opened.get("readId"), "physical Dataset read ID")
+    close_path = "/v1/training-datasets/reads/" + _component(read_id)
+    primary = None
+    try:
+        scope = object_value(response.get("scope"), "physical Dataset page scope")
+        expected = {
+            "catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+            "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+            "columns": list(manifest.columns), "checkpointToken": checkpoint.to_token(),
+            "maxRows": max_rows,
+        }
+        if scope != expected or type(scope.get("version")) is not int or type(scope.get("maxRows")) is not int:
+            raise ProtocolError("Physical Dataset receipt differs from the exact admitted page scope")
+        if opened.get("manifestSha256") != manifest.manifest_sha256:
+            raise ProtocolError("Physical Dataset receipt differs from its immutable manifest")
+        if tuple(expected_schema.names) != manifest.columns:
+            raise ProtocolError("Physical Dataset schema differs from the immutable projection")
+        _check_expiry(manifest.retention_until)
+        try:
+            expires = _epoch_ms(integer(opened.get("admissionDeadlineEpochMs"), "physical read deadline"),
+                                "physical read deadline")
+        except ValueError as exc:
+            raise ProtocolError("Invalid physical Dataset read deadline") from exc
+        if expires > manifest.retention_until:
+            raise ProtocolError("Physical Dataset read exceeds immutable retention")
+        with _open_dataset_query_stream(client, read_id, opened.get("resultEndpoint"), expires) as stream:
+            page = verify_locator_page(stream, checkpoint, expected_schema, max_rows, max_bytes, read_id=read_id)
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        try:
+            client._request_json("DELETE", close_path, accepted=(204,))
+        except Exception as cleanup:
+            if primary is None or isinstance(primary, GeneratorExit):
+                raise
+            raise primary from cleanup
+    # The query owner has acknowledged close intent; this is still not a GC drain
+    # proof. The application owns its independent checkpoint transaction.
+    commit(page.batches, page.candidate)
+    return page.candidate

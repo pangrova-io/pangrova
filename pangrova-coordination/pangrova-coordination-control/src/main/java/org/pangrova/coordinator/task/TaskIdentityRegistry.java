@@ -403,6 +403,59 @@ final class TaskIdentityRegistry {
                 new Identity(existing.attempt(), existing.request(), existing.drainReceipt(), existing.worker(), true));
     }
 
+    synchronized boolean originalDispatchAcknowledged(String taskId) {
+        Identity identity = identities.get(taskId);
+        if (identity == null) return false;
+        if (identity.drainReceipt() != null) return true;
+        if (identity.request() == null) return false;
+        Scope scope = scopes.get(identity.request().taskRequest().getAttempt().getQueryOrJobId());
+        return scope != null && scope.acknowledgedOriginalDispatches.contains(taskId);
+    }
+
+    /** Replays the same entered task without acquiring another placement grant or concurrent transport owner. */
+    synchronized boolean beginOriginalDispatch(SubmitTaskRequest request, WorkerInfo worker) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        String queryId = request.taskRequest().getAttempt().getQueryOrJobId();
+        Identity current = identities.get(taskId);
+        if (current != null && current.drainReceipt() != null) {
+            if (!request.taskRequest().getAttempt().equals(current.drainReceipt().getAttempt())) {
+                throw new IllegalStateException("Replay changed the already drained attempt");
+            }
+            return false;
+        }
+        Identity existing = requireIdentity(request);
+        requireOpenQuery(queryId);
+        if (existing.worker() == null || !existing.worker().workerId().equals(worker.workerId())
+                || !existing.worker().host().equals(worker.host())
+                || existing.worker().httpPort() != worker.httpPort()
+                || !existing.worker().workerExecutionIdentity().equals(worker.workerExecutionIdentity())) {
+            throw new IllegalStateException("Replay target differs from the original physical Worker");
+        }
+        Scope scope = scopes.get(queryId);
+        if (existing.drainReceipt() != null || scope.acknowledgedOriginalDispatches.contains(taskId)
+                || scope.originalDispatches.contains(taskId)) {
+            return false;
+        }
+        if (!existing.entered()) enterDispatch(request);
+        scope.originalDispatches.add(taskId);
+        scope.operations++;
+        return true;
+    }
+
+    synchronized void finishOriginalDispatch(SubmitTaskRequest request, boolean acknowledged) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        String queryId = request.taskRequest().getAttempt().getQueryOrJobId();
+        Scope scope = scopes.get(queryId);
+        if (scope == null || !scope.originalDispatches.remove(taskId) || scope.operations <= 0) {
+            throw new IllegalStateException("Original transport operation lost its retained ownership");
+        }
+        scope.operations--;
+        Identity identity = identities.get(taskId);
+        if (acknowledged && identity != null && identity.drainReceipt() == null) {
+            scope.acknowledgedOriginalDispatches.add(taskId);
+        }
+    }
+
     private static PreparedWorkerGrants.Attempt preparedAttempt(SubmitTaskRequest request, WorkerInfo worker) {
         return PreparedWorkerGrants.Attempt.observe(request.taskRequest().getAttempt(),
                 worker.workerExecutionIdentity());
@@ -714,6 +767,7 @@ final class TaskIdentityRegistry {
             // cancellation receipts that have no report publication fact.
             releaseWorkerLoad(existing);
             scope.pendingDrainNotifications.put(taskId, report);
+            scope.acknowledgedOriginalDispatches.remove(taskId);
             return drained;
         });
     }
@@ -795,6 +849,8 @@ final class TaskIdentityRegistry {
         // normal task compaction keeps only its physical exit identity.
         private final HashMap<String, org.pangrova.protocol.v2.TaskReport> pendingDrainNotifications = new HashMap<>();
         private final Set<String> notifyingDrains = new HashSet<>();
+        private final Set<String> originalDispatches = new HashSet<>();
+        private final Set<String> acknowledgedOriginalDispatches = new HashSet<>();
 
         private Scope(String queryId) {
             connectorAuthority = new IssuedConnectorAuthority(queryId, this);

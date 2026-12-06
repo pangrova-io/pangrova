@@ -75,6 +75,11 @@ public interface TaskDispatcher {
                 new UnsupportedOperationException("Runtime filter delivery is unavailable"));
     }
 
+    /** Resolves only the exact currently registered original Worker, never an alternate placement. */
+    default java.util.Optional<WorkerInfo> originalWorker(TaskStateEvent issued) {
+        return java.util.Optional.empty();
+    }
+
     /** Recovers exit-only evidence for an original durable issuance, not a new task. */
     default CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {
         return CompletableFuture.completedFuture(

@@ -19,6 +19,7 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.scheduler.api.exception.TaskDispatchException;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 import java.util.List;
@@ -66,12 +67,12 @@ public final class WorkerCompactionStageDispatcher {
 
     /**
      * Visits one original attempt without waiting for execution completion. Transport admission and
-     * explicit successor drain recovery retain their existing request deadlines. The scheduler
+     * same-owner admission replay or successor drain recovery retain their existing request deadlines. The scheduler
      * controls the number of such operations; a pending original must never be replaced.
      */
     public Optional<CompactionStage.Receipt> advanceOwned(CompactionStageCodec.Work work,
             ExecutionAnchor anchor, Supplier<Optional<Admission>> admission,
-            BooleanSupplier permitDrainRecovery, Runnable requireAuthority) {
+            BooleanSupplier permitOriginalAction, Runnable requireAuthority) {
         requireRun(work, anchor);
         requireAuthority.run();
         var original = find(work);
@@ -87,11 +88,19 @@ public final class WorkerCompactionStageDispatcher {
             }
         } else {
             var owned = original.orElseThrow();
-            if (owned.bound() && !owned.drained()
-                    && owned.issuance().orElseThrow().issuance().fencingToken() < anchor.fencingToken()
-                    && permitDrainRecovery.getAsBoolean()) {
-                requireAuthority.run();
-                recover(work, anchor);
+            if (owned.bound() && !owned.drained()) {
+                var issued = owned.issuance().orElseThrow();
+                if (issued.issuance().fencingToken() < anchor.fencingToken()
+                        && permitOriginalAction.getAsBoolean()) {
+                    requireAuthority.run();
+                    recover(work, anchor);
+                } else if (sameOwner(issued, anchor)
+                        && !tracker.originalDispatchAcknowledged(issued.taskId())
+                        && recoverStageReceipt(work).isEmpty()
+                        && permitOriginalAction.getAsBoolean()) {
+                    requireAuthority.run();
+                    replayOriginal(work, anchor, owned);
+                }
             }
         }
         requireAuthority.run();
@@ -147,18 +156,82 @@ public final class WorkerCompactionStageDispatcher {
                     || recorded.drained()) {
                 throw new IllegalStateException("Atomic compaction enrollment lost its exact original authority");
             }
-            tracker.enterTaskDispatch(frozen);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure,
                     () -> tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId()));
             throw failure;
         }
-        // Transport entry is owned: an ambiguous response cannot retire local or durable ownership.
-        var response = dispatcher.dispatchBound(frozen, worker);
-        if (response == null || !attempt.getTaskId().equals(response.taskId())) {
-            throw new IllegalStateException("Compaction Worker acknowledgement changed the original task");
+        return sendOriginal(frozen, worker);
+    }
+
+    /** Reopens an interrupted same-grant handoff without selecting a new Worker or recreating its request. */
+    private Status replayOriginal(CompactionStageCodec.Work work, ExecutionAnchor anchor,
+            CompactionWorkerTaskAuthority.Original original) {
+        var issued = original.issuance().orElseThrow();
+        if (!sameOwner(issued, anchor)) return Status.ORIGINAL_REMAINS_OWNED;
+        try {
+            var attempt = work.attempt();
+            var retainedRequest = authority.originalRequest(attempt.plan().run().runId(),
+                    work.pageOrdinal(), attempt.group().ordinal(), attempt.attemptId());
+            if (retainedRequest.isEmpty()) return Status.ORIGINAL_REMAINS_OWNED;
+            var request = SubmitTaskRequest.from(TaskRequest.parseFrom(retainedRequest.orElseThrow().bytes()));
+            var canonical = request.taskRequest();
+            var seal = CanonicalTaskAdmissionSeals.create(canonical);
+            var owner = seal.getAttempt().getExecutionOwner();
+            if (!owner.getOwnerId().equals(anchor.ownerId())
+                    || !owner.getOwnerIncarnation().equals(anchor.ownerIncarnation())
+                    || owner.getFencingToken() != anchor.fencingToken()
+                    || !issued.queryId().equals(seal.getAttempt().getQueryOrJobId())
+                    || issued.stageId() != seal.getAttempt().getStageId()
+                    || !work.equals(CompactionStageCodec.decodeTask(canonical))
+                    || !java.util.Arrays.equals(seal.toByteArray(), issued.issuance().admissionSeal())
+                    || !issued.taskId().equals(seal.getAttempt().getTaskId())) {
+                throw new IllegalStateException("Stored original compaction request differs from its issuance");
+            }
+            if (canonical.getDeadlineEpochMs() <= System.currentTimeMillis()) {
+                return Status.ORIGINAL_REMAINS_OWNED;
+            }
+            var current = dispatcher.originalWorker(issued);
+            if (current.isEmpty()) return Status.ORIGINAL_REMAINS_OWNED;
+            var worker = current.orElseThrow();
+            if (!issued.workerId().equals(worker.workerId())
+                    || !issued.issuance().workerHost().equals(worker.host())
+                    || issued.issuance().workerHttpPort() != worker.httpPort()
+                    || !seal.getAttempt().getWorkerExecutionIdentity().equals(worker.workerExecutionIdentity().toProto())) {
+                throw new IllegalStateException("Original compaction Worker authority changed");
+            }
+            return sendOriginal(request, worker);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalStateException("Original compaction request cannot be decoded", malformed);
         }
-        return Status.DISPATCH_ACKNOWLEDGED;
+    }
+
+    private Status sendOriginal(SubmitTaskRequest request, WorkerInfo worker) {
+        if (!tracker.beginOriginalDispatch(request, worker)) return Status.ORIGINAL_REMAINS_OWNED;
+        boolean acknowledged = false;
+        try {
+            // Worker admission deduplicates the exact canonical digest until its original deadline.
+            // Transport entry remains owned even if the HTTP response was lost.
+            var response = dispatcher.dispatchBound(request, worker);
+            if (response == null || !request.taskRequest().getAttempt().getTaskId().equals(response.taskId())) {
+                throw new IllegalStateException("Compaction Worker acknowledgement changed the original task");
+            }
+            acknowledged = true;
+            return Status.DISPATCH_ACKNOWLEDGED;
+        } catch (TaskDispatchException failure) {
+            return switch (failure.getCategory()) {
+                case NETWORK, RPC_TIMEOUT, WORKER_BUSY, CONTROL_FENCED -> Status.ORIGINAL_REMAINS_OWNED;
+                case WORKER_FATAL -> throw failure;
+            };
+        } finally {
+            tracker.finishOriginalDispatch(request, acknowledged);
+        }
+    }
+
+    private static boolean sameOwner(TaskStateEvent issued, ExecutionAnchor anchor) {
+        return issued.context().coordinatorId().equals(anchor.ownerId())
+                && issued.issuance().ownerIncarnation().equals(anchor.ownerIncarnation())
+                && issued.issuance().fencingToken() == anchor.fencingToken();
     }
 
     /**

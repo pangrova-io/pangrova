@@ -3575,6 +3575,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.persistence.workflow.postgresql.file
       - org.pangrova.persistence.workflow.postgresql.generation
+      - org.pangrova.persistence.workflow.postgresql.maintenance
       - org.pangrova.persistence.workflow.postgresql.projection
       - org.pangrova.persistence.workflow.postgresql.security
     providers:

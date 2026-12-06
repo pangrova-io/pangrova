@@ -707,6 +707,38 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         @Override public void onComplete() { delegate.onComplete(); }
     }
 
+    /** Unlike exit recovery, admission replay must target the very same registered physical incarnation. */
+    @Override
+    public java.util.Optional<WorkerInfo> originalWorker(TaskStateEvent issued) {
+        var inventory = recoveryWorkers;
+        if (inventory == null) return java.util.Optional.empty();
+        try {
+            var fact = java.util.Objects.requireNonNull(issued.issuance());
+            var seal = TaskAdmissionSealRequest.parseFrom(fact.admissionSeal());
+            CanonicalTaskAdmissionSeals.validate(seal, issued.taskId());
+            var attempt = seal.getAttempt();
+            var owner = attempt.getExecutionOwner();
+            if (!attempt.hasWorkerExecutionIdentity() || !issued.queryId().equals(attempt.getQueryOrJobId())
+                    || issued.stageId() != attempt.getStageId()
+                    || !issued.context().coordinatorId().equals(owner.getOwnerId())
+                    || !fact.ownerIncarnation().equals(owner.getOwnerIncarnation())
+                    || fact.fencingToken() != owner.getFencingToken()) {
+                throw new IllegalArgumentException("Stored original task changed its execution authority");
+            }
+            var original = attempt.getWorkerExecutionIdentity();
+            var candidates = inventory.get().stream()
+                    .filter(worker -> worker.workerExecutionIdentity().toProto().equals(original))
+                    .toList();
+            if (candidates.size() != 1) return java.util.Optional.empty();
+            WorkerInfo worker = candidates.get(0);
+            return worker.workerId().equals(issued.workerId()) && worker.host().equals(fact.workerHost())
+                    && worker.httpPort() == fact.workerHttpPort() ? java.util.Optional.of(worker)
+                            : java.util.Optional.empty();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored original task seal is malformed", malformed);
+        }
+    }
+
     /** Sends the original canonical seal and validates an exit-only response for that exact attempt. */
     @Override
     public CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {

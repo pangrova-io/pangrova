@@ -107,7 +107,8 @@ def generate(root: Path) -> None:
     indexed = lance.write_dataset(pa.table({
         "key": pa.array(range(512), type=pa.int64()),
         "category": pa.array(["a", "b"] * 256),
-    }), directory, data_storage_version="2.2", max_rows_per_file=256)
+    }), directory, data_storage_version="2.2", enable_stable_row_ids=False,
+        max_rows_per_file=256)
     before = snapshot_entry(root, "no-indices", indexed, directory,
                             ["key", "category"], include_lineage=False, include_rows=False)
     indexed.create_scalar_index("key", "BTREE")

@@ -285,6 +285,14 @@ final class PaimonSharedObjectFileIO implements FileIO {
         if (retained == null) throw unsupported("Historical Paimon input requires frozen version membership");
     }
 
+    /** Borrow the same complete immutable parent inventory for a dedicated Worker staging view. */
+    PaimonRetainedObjects retainedInventory() throws IOException {
+        requireRetainedInput();
+        try (Lease ignored = acquire()) {
+            return retained;
+        }
+    }
+
     PaimonRetainedObjects.Member admittedMember(String uri) throws IOException {
         requireRetainedInput();
         var path = new Path(uri);

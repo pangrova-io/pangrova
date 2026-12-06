@@ -19,8 +19,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -221,15 +223,107 @@ class PaimonStagedFileIOTest {
                             .containsExactlyInAnyOrderElementsOf(second.receipts.stream().filter(row ->
                                     row.uri().endsWith(".parquet") || row.uri().endsWith(
                                             DataFilePathFactory.INDEX_PATH_SUFFIX)).toList());
+                    var attempt = new CompactionStage.Attempt(plan, page.groups().get(0), UUID.randomUUID());
+                    var stageOwner = new OriginalStageReservations(authority, recorded, attempt);
+                    var output = planning.stage(page, attempt, stageOwner, scratch,
+                            scratch.resolve("compact-spill"), 16_000_000, 128_000_000, () -> {});
+                    assertThat(output.receipt().identity()).isEqualTo(attempt.identity());
+                    assertThat(output.receipt().outputFiles()).isOne();
+                    assertThat(output.outputs()).hasSize(2);
+                    assertThat(output.outputs().stream().filter(r -> r.uri().endsWith(
+                            DataFilePathFactory.INDEX_PATH_SUFFIX))).hasSize(1);
+                    assertThat(output.outputs().stream().mapToLong(r -> r.revision().sizeBytes()).sum())
+                            .isEqualTo(output.receipt().outputBytes());
+                    assertThat(output.outputs().stream().map(CatalogObjectMembership.ExactReceipt::uri).toList())
+                            .doesNotContainAnyElementsOf(second.receipts.stream()
+                                    .map(CatalogObjectMembership.Receipt::uri).toList());
+                    assertThat(stageOwner.sealed).isEqualTo(output.receipt());
+                    int actualPuts = fixture.store.reservedPuts;
+                    assertThat(actualPuts).isEqualTo(putsBefore + 2);
+                    assertThatThrownBy(() -> planning.stage(page, attempt, stageOwner, scratch,
+                            scratch.resolve("compact-spill"), 16_000_000, 128_000_000, () -> {}))
+                            .hasMessageContaining("already started");
+                    assertThat(fixture.store.reservedPuts).isEqualTo(actualPuts);
                     authority.active = false;
                     assertThatThrownBy(() -> planning.nextPage(cursor, () -> {}))
                             .hasMessageContaining("Original maintenance lease");
                 }
                 assertThat(fixture.store.heads).isZero();
                 assertThat(fixture.store.lists).isZero();
-                assertThat(fixture.store.reservedPuts).isEqualTo(putsBefore);
+                assertThat(fixture.store.reservedPuts).isEqualTo(putsBefore + 2);
                 assertThat(authority.membersOpened).isPositive();
             }
+        }
+    }
+
+    /** Fixture for the still-independent Worker-owned durable session port, not a production JDBC grant. */
+    private static final class OriginalStageReservations implements PaimonCompactionAuthority.StageReservations {
+        private final OriginalCompactionOwner owner;
+        private final PaimonCompactionAuthority.Recorded recorded;
+        private final CompactionStage.Attempt attempt;
+        private final PaimonSharedObjectFileIOTest.StageJournal slots = new PaimonSharedObjectFileIOTest.StageJournal();
+        private final java.util.Map<String, CatalogObjectMembership.ExactReceipt> verified = new java.util.HashMap<>();
+        private boolean started;
+        private CompactionStage.Receipt sealed;
+
+        OriginalStageReservations(OriginalCompactionOwner owner, PaimonCompactionAuthority.Recorded recorded,
+                CompactionStage.Attempt attempt) {
+            this.owner = owner;
+            this.recorded = recorded;
+            this.attempt = attempt;
+        }
+
+        @Override public PaimonCompactionAuthority.Recorded recorded() { return recorded; }
+
+        @Override public CompactionStage.Attempt attempt() { return attempt; }
+
+        @Override public void requireActive() {
+            var admission = recorded.admission();
+            owner.reopenRecorded(admission.key(), admission.principal(), admission.run());
+        }
+
+        @Override public void beginStage() {
+            requireActive();
+            if (started) throw new IllegalStateException("Original Worker stage already started");
+            started = true;
+        }
+
+        @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String digest) {
+            requireActive();
+            assertThat(started).isTrue();
+            assertThat(sealed).isNull();
+            assertThat(plan.fingerprint()).isEqualTo(recorded.admission().fingerprint());
+            return slots.reserve(plan, uri, bytes, digest);
+        }
+
+        @Override public void start(PaimonStagedObject slot) { requireActive(); slots.start(slot); }
+
+        @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision) {
+            requireActive();
+            slots.acknowledge(slot, revision);
+        }
+
+        @Override public ExactObjectRevision observed(PaimonStagedObject slot) {
+            requireActive();
+            return slots.observed(slot);
+        }
+
+        @Override public CatalogObjectMembership.Receipt confirm(PaimonStagedObject slot, ExactObjectRevision revision,
+                String digest) {
+            requireActive();
+            var receipt = slots.confirm(slot, revision, digest);
+            verified.put(slot.uri(), new CatalogObjectMembership.ExactReceipt(slot.uri(), revision, digest));
+            return receipt;
+        }
+
+        @Override public void sealOutputs(CompactionStage.Receipt receipt,
+                List<CatalogObjectMembership.ExactReceipt> outputs) {
+            requireActive();
+            assertThat(started).isTrue();
+            assertThat(sealed).isNull();
+            assertThat(receipt.identity()).isEqualTo(attempt.identity());
+            assertThat(outputs).containsExactlyInAnyOrderElementsOf(verified.values());
+            sealed = receipt;
         }
     }
 

@@ -614,6 +614,32 @@ public class CoordinatorTaskTracker {
     /** Conservative entered boundary: a throw after this point still requires Worker seal/drain evidence. */
     public void enterTaskDispatch(SubmitTaskRequest request) { taskIdentityStore.enterDispatch(request); }
 
+    /** True when the exact original transport was already acknowledged or physically drained. */
+    public boolean originalDispatchAcknowledged(String taskId) {
+        return taskIdentityStore.originalDispatchAcknowledged(taskId);
+    }
+
+    /** Reopens the exact retained task and enters transport without double placement grants. */
+    public boolean beginOriginalDispatch(SubmitTaskRequest request, WorkerInfo worker) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        synchronized (drainRetirementLock) {
+            if (taskIdentityStore.originalDispatchAcknowledged(taskId)) return false;
+            var retained = getTaskRequest(taskId);
+            if (retained == null) {
+                prepareTaskDispatch(request, worker);
+            } else if (!retained.equals(request)) {
+                throw new IllegalStateException("Local original task differs from its durable request");
+            }
+            return taskIdentityStore.beginOriginalDispatch(request, worker);
+        }
+    }
+
+    /** Only an exact positive acknowledgement settles transport admission, never stage output or physical exit. */
+    public void finishOriginalDispatch(SubmitTaskRequest request, boolean acknowledged) {
+        taskIdentityStore.finishOriginalDispatch(request, acknowledged);
+        notifyQueryDrainProgress(request.taskRequest().getAttempt().getQueryOrJobId());
+    }
+
     public List<IssuedTask> sealQueryIssuance(String queryId) { return taskIdentityStore.sealQuery(queryId); }
 
     /** Seals issuance and claims cleanup after local operations and issued tasks have drained. */

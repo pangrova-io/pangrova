@@ -54,6 +54,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.function.BiFunction;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -238,11 +240,47 @@ public final class TrainingDatasetReadService {
     /** Opens an admitted ordinary SQL query against the exact retained source. */
     public CompletionStage<OpenedSnapshot> openSnapshot(Key key, String manifestSha256, QuerySession caller) {
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET SNAPSHOT READ",
-                (state, read, request) -> dispatchSnapshot.dispatch(state, read.sql(), read.session()));
+                (state, read, request) -> dispatchSnapshot.dispatch(state, read.sql(), read.session()),
+                (result, request) -> result);
+    }
+
+    /** Exact immutable page identity. This is an execution receipt, not an application checkpoint. */
+    record PhysicalPageScope(String catalog, String schema, String name, long version,
+            String schemaSha256, List<String> columns, String checkpointToken, int maxRows) {
+        PhysicalPageScope {
+            columns = List.copyOf(columns);
+            if (version <= 0 || !Sha256Digests.isSha256Hex(schemaSha256)
+                    || DatasetPhysicalSplitPlan.Checkpoint.fromToken(checkpointToken).exhausted()
+                    || maxRows <= 0 || maxRows > PhysicalLocatorPagePlan.MAX_PAGE_ROWS) {
+                throw new IllegalArgumentException("Invalid immutable physical page scope");
+            }
+        }
+
+        static PhysicalPageScope of(ReadRequest request, String schemaSha256,
+                DatasetPhysicalSplitPlan.Checkpoint from, int maxRows) {
+            var key = request.key();
+            if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
+                throw new IllegalArgumentException("Physical page requires an exact snapshot read");
+            }
+            return new PhysicalPageScope(key.id().catalogName(), key.id().schemaName(), key.id().datasetName(),
+                    key.version(), schemaSha256, request.columns(), from.token(), maxRows);
+        }
+
+        /** Ensure that the actual activated durable read remains the source of this scope. */
+        OpenedPhysicalPage receipt(OpenedSnapshot opened, ReadRequest request) {
+            if (!equals(of(request, schemaSha256, DatasetPhysicalSplitPlan.Checkpoint.fromToken(checkpointToken),
+                    maxRows))
+                    || !opened.readId().equals(request.readId())
+                    || !opened.manifestSha256().equals(request.manifestSha256())
+                    || opened.admissionDeadlineEpochMs() != request.expiresAt().toEpochMilli()) {
+                throw new IllegalStateException("Physical page receipt differs from its exact durable read");
+            }
+            return new OpenedPhysicalPage(opened, this);
+        }
     }
 
     /** Private physical page serving; the application must confirm consumed positions separately. */
-    record OpenedPhysicalPage(OpenedSnapshot read, DatasetPhysicalSplitPlan.Checkpoint from) { }
+    record OpenedPhysicalPage(OpenedSnapshot read, PhysicalPageScope scope) { }
 
     /**
      * Internal qualification path through the real Native task and Flight owners. It does not
@@ -254,13 +292,20 @@ public final class TrainingDatasetReadService {
         if (from.exhausted() || maxRows <= 0 || maxRows > PhysicalLocatorPagePlan.MAX_PAGE_ROWS) {
             throw new IllegalArgumentException("Invalid physical Dataset page bounds");
         }
+        var scope = new AtomicReference<PhysicalPageScope>();
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET PHYSICAL PAGE",
-                (state, read, request) -> dispatchPhysicalPage(state, read, request, from, maxRows))
-                .thenApply(result -> new OpenedPhysicalPage(result, from));
+                (state, read, request) -> dispatchPhysicalPage(state, read, request, from, maxRows, value -> {
+                    if (!scope.compareAndSet(null, value)) {
+                        throw new IllegalStateException("Physical page preparation repeated");
+                    }
+                }),
+                (opened, request) -> Objects.requireNonNull(scope.get(), "Missing admitted physical page scope")
+                        .receipt(opened, request));
     }
 
-    private CompletionStage<OpenedSnapshot> openRetainedSnapshot(Key key, String manifestSha256,
-            QuerySession caller, String label, RetainedReadDispatch dispatch) {
+    private <T> CompletionStage<T> openRetainedSnapshot(Key key, String manifestSha256,
+            QuerySession caller, String label, RetainedReadDispatch dispatch,
+            BiFunction<OpenedSnapshot, ReadRequest, T> receipt) {
         if (!key.id().tenantId().equals(caller.tenantId()) || manifestSha256 == null
                 || !manifestSha256.matches("[0-9a-f]{64}")) {
             throw new IllegalArgumentException("Invalid Dataset snapshot read identity");
@@ -285,8 +330,8 @@ public final class TrainingDatasetReadService {
                             || !lifecycle.activateRead(request, clock.instant())) {
                         throw new IllegalStateException("Dataset snapshot read lost its exact admission");
                     }
-                    return new OpenedSnapshot(manifestSha256, readId, result.resultEndpoint(),
-                            request.expiresAt().toEpochMilli());
+                    return receipt.apply(new OpenedSnapshot(manifestSha256, readId, result.resultEndpoint(),
+                            request.expiresAt().toEpochMilli()), request);
                 }).whenComplete((result, failure) -> {
                     if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(readId));
                 });
@@ -328,10 +373,12 @@ public final class TrainingDatasetReadService {
 
     private CompletionStage<QueryDispatchOutcome> dispatchPhysicalPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
-            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows) {
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> admittedScope) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.preparePhysicalManifest(read);
         var page = plan.preparePage(from, read.relation(), maxRows);
+        admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
+                page.from(), maxRows));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
         var worker = selector.selectMatching(read.session().tenantId(),
                 candidate -> PhysicalLocatorPagePlan.supportsPage(candidate.capabilityInventory()));

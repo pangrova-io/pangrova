@@ -1,19 +1,26 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -22,20 +29,27 @@ import java.util.function.Supplier;
  * dispatch grant, Worker drain, or publication. The caller must retain the host's
  * maintenance lease until all subsequent durable ownership steps complete.
  */
-final class PaimonRetainedCompactionPlanning implements AutoCloseable {
+final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompactionSession {
     private final PaimonCompactionAuthority authority;
     private final PaimonCompactionAuthority.Recorded recorded;
     private final PaimonCatalogAppendSession.AcceptedInput input;
     private final PaimonCompactionMaintenance maintenance;
+    private final ObjectLocation location;
+    private final Supplier<ObjectStoreAccessorProvider> stores;
+    private final TableSchema schema;
     private boolean closed;
 
     private PaimonRetainedCompactionPlanning(PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, PaimonCatalogAppendSession.AcceptedInput input,
-            PaimonCompactionMaintenance maintenance) {
+            PaimonCompactionMaintenance maintenance, ObjectLocation location,
+            Supplier<ObjectStoreAccessorProvider> stores, TableSchema schema) {
         this.authority = authority;
         this.recorded = recorded;
         this.input = input;
         this.maintenance = maintenance;
+        this.location = location;
+        this.stores = stores;
+        this.schema = schema;
     }
 
     static PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority authority,
@@ -57,7 +71,7 @@ final class PaimonRetainedCompactionPlanning implements AutoCloseable {
             requireRecorded(authority, recorded);
             checkpoint.run();
             return new PaimonRetainedCompactionPlanning(authority, recorded, input,
-                    new PaimonCompactionMaintenance(table, groupBudget, admission));
+                    new PaimonCompactionMaintenance(table, groupBudget, admission), location, stores, bound.schema());
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 input.close();
@@ -68,7 +82,8 @@ final class PaimonRetainedCompactionPlanning implements AutoCloseable {
         }
     }
 
-    synchronized CompactionPlan plan(CompactionPlan.Budget budget, Runnable checkpoint) {
+    @Override
+    public synchronized CompactionPlan plan(CompactionPlan.Budget budget, Runnable checkpoint) {
         requireActive(checkpoint);
         var admission = recorded.admission();
         var root = admission.publication().root();
@@ -79,19 +94,120 @@ final class PaimonRetainedCompactionPlanning implements AutoCloseable {
         return result;
     }
 
-    synchronized CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable checkpoint) {
+    @Override
+    public synchronized CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable checkpoint) {
         requireActive(checkpoint);
         var result = maintenance.nextPage(cursor, checkpoint);
         requireActive(checkpoint);
         return result;
     }
 
-    synchronized List<CatalogObjectMembership.ExactReceipt> retainedInputs(CompactionPlanPage page,
+    @Override
+    public synchronized List<CatalogObjectMembership.ExactReceipt> retainedInputs(CompactionPlanPage page,
             CompactionPlan.Group group, Runnable checkpoint) throws IOException {
         requireActive(checkpoint);
         var result = maintenance.retainedInputs(page, group, checkpoint);
         requireActive(checkpoint);
         return result;
+    }
+
+    /**
+     * Executes exactly one original Worker group with the supplied host-fenced
+     * physical reservation session. Returns exact immutable output evidence only
+     * after SDK writers, executor and provider resources close successfully.
+     * Neither this result nor the session implies durable Worker drain or publication.
+     */
+    @Override
+    public synchronized StageResult stage(CompactionPlanPage page, CompactionStage.Attempt attempt,
+            PaimonCompactionAuthority.StageReservations reservations, java.nio.file.Path drafts,
+            java.nio.file.Path spill, long fileBytes, long spoolBytes, Runnable checkpoint) throws IOException {
+        Objects.requireNonNull(reservations);
+        if (!attempt.plan().equals(page.cursor().plan()) || !recorded.equals(reservations.recorded())
+                || !attempt.equals(reservations.attempt())) {
+            throw new IllegalArgumentException("Paimon compaction stage differs from its original Worker attempt");
+        }
+        Runnable active = () -> {
+            checkpoint.run();
+            reservations.requireActive();
+        };
+        requireActive(active);
+        // Re-open the official original plan and verify the exact selected input receipts
+        // before opening a write-capable provider or allocating a draft.
+        maintenance.retainedInputs(page, attempt.group(), active);
+        var source = recorded.admission().publication();
+        var stagedPlan = new PaimonStagedObject.Plan(source.root(), source.revision(), source.snapshot(),
+                recorded.admission().fingerprint());
+        var prior = input.io().retainedInventory();
+        // A restart or a lost reply must not produce another set of SDK names for this attempt.
+        reservations.beginStage();
+        active.run();
+        StageResult result;
+        try (var io = openStage(stagedPlan, prior, reservations, drafts, fileBytes, spoolBytes)) {
+            var table = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()), schema,
+                    PaimonCatalogAppendSession.environment(input.loader(), null));
+            var executed = maintenance.retainedStage(table, attempt, spill, active);
+            active.run();
+            var physical = exactOutputs(source.root().scope(), prior, io.freezeStagedMembers(), executed, active);
+            var receipt = PaimonCompactionMaintenance.receiptFor(attempt, executed);
+            if (receipt.outputFiles() > attempt.plan().budget().maxOutputFilesPerGroup()
+                    || receipt.outputBytes() > attempt.plan().budget().maxOutputBytesPerGroup()) {
+                throw new IOException("Retained Paimon stage output exceeds its admitted Worker budget");
+            }
+            result = new StageResult(receipt, physical);
+        }
+        requireActive(active);
+        reservations.sealOutputs(result.receipt(), result.outputs());
+        requireActive(active);
+        return result;
+    }
+
+    private PaimonSharedObjectFileIO openStage(PaimonStagedObject.Plan plan, PaimonRetainedObjects prior,
+            PaimonCompactionAuthority.StageReservations reservations, java.nio.file.Path drafts,
+            long fileBytes, long spoolBytes) throws IOException {
+        var owner = Objects.requireNonNull(stores.get());
+        try {
+            return PaimonSharedObjectFileIO.staging(plan, input.loader(), Optional.of(prior), reservations,
+                    location, owner, drafts, fileBytes, spoolBytes);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                owner.close();
+            } catch (RuntimeException | Error close) {
+                failure.addSuppressed(close);
+            }
+            throw failure;
+        }
+    }
+
+    private static List<CatalogObjectMembership.ExactReceipt> exactOutputs(CatalogObjectMembership.Scope scope,
+            PaimonRetainedObjects prior, PaimonRetainedObjects staged, PaimonAppendCompactionStage.Result executed,
+            Runnable active) throws IOException {
+        staged.requireScope(scope);
+        var original = prior.members();
+        var inventory = staged.members();
+        var seen = new HashSet<String>();
+        var receipts = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+        long bytes = 0;
+        for (var output : executed.message().produced()) {
+            for (var object : output.alignedObjects()) {
+                active.run();
+                var member = inventory.get(object.uri());
+                if (original.containsKey(object.uri()) || member == null || !seen.add(object.uri())) {
+                    throw new IOException("Retained Paimon stage output is not a fresh exact acknowledged object");
+                }
+                var receipt = new CatalogObjectMembership.ExactReceipt(object.uri(), member.revision(), member.sha256());
+                var row = receipt.toMembershipReceipt(scope);
+                if (object.expectedBytes() >= 0 && object.expectedBytes() != row.bytes()) {
+                    throw new IOException("Retained Paimon stage output differs from the SDK physical size");
+                }
+                bytes = Math.addExact(bytes, row.bytes());
+                receipts.add(receipt);
+            }
+        }
+        if (inventory.size() - original.size() != receipts.size()
+                || executed.output().physicalObjects() != receipts.size() || executed.output().bytes() != bytes) {
+            throw new IOException("Retained Paimon stage has an unaccounted physical output");
+        }
+        return List.copyOf(receipts);
     }
 
     private void requireActive(Runnable checkpoint) {

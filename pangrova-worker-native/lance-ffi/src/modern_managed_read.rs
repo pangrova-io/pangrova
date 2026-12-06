@@ -38,12 +38,16 @@ const TRANSACTION_BOUND: usize = 256 * 1024 * 1024;
 /// The accepted membership is the only manifest location for this reader.
 /// No SDK latest-version discovery/list-based fallback is involved.
 #[derive(Debug)]
-struct CatalogReadResolver {
+pub(crate) struct CatalogReadResolver {
     base: Path,
     location: ManifestLocation,
 }
 
 impl CatalogReadResolver {
+    pub(crate) fn new(base: Path, location: ManifestLocation) -> Self {
+        Self { base, location }
+    }
+
     fn location(&self, base: &Path, version: u64) -> Result<ManifestLocation> {
         if base != &self.base || version != self.location.version {
             return Err(Error::invalid_input("Read does not match its accepted catalog manifest"));

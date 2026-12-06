@@ -2,19 +2,20 @@ package org.pangrova.testing.integration.catalog;
 
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -22,8 +23,8 @@ import org.pangrova.connector.paimon.PaimonCatalogAppendSession;
 import org.pangrova.connector.paimon.PaimonCatalogSystemTables;
 import org.pangrova.connector.paimon.PaimonRetainedFileScan;
 import org.pangrova.connector.paimon.PaimonSdkCatalogFormat;
-import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.pangrova.connector.paimon.PaimonSnapshotCommitPolicy;
+import org.pangrova.connector.paimon.enums.PaimonSystemTableView;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -37,21 +38,43 @@ import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthorit
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCatalogAuthority;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonServingCatalog;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
-import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
-import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
+import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
+import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
+import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
-import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.enums.OwnershipMode;
@@ -59,18 +82,14 @@ import org.pangrova.table.api.enums.TableControlProvenance;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.ownership.TableControlRecord;
-import org.pangrova.protocol.catalog.PaimonStagedObject;
-import org.pangrova.protocol.source.DataSplitProtoCodec;
-import org.pangrova.protocol.source.ExactSourceReadContract;
-import org.pangrova.protocol.v2.DataSplit;
-
 import org.pangrova.types.enums.PangrovaType;
 
 import javax.sql.DataSource;
-import java.sql.Connection;
-import java.sql.SQLException;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -362,7 +381,7 @@ final class PaimonSdkSessionTests {
                     nextIntent.fingerprint());
             try (var http = new PaimonCatalogWireHarness(writer, nextIntent.owner())) {
                 PaimonCatalogAppendSession.append(nextPlan, schema,
-                        List.<InternalRow>of(GenericRow.of(202L, BinaryString.fromString("east"))).iterator(),
+                        List.<InternalRow>of(GenericRow.of(202L, BinaryString.fromString("west"))).iterator(),
                         writer.session(nextIntent.owner()), location, objects::provider, drafts, LIMITS,
                         () -> http.transport(root.tableUuid()));
             }
@@ -389,6 +408,124 @@ final class PaimonSdkSessionTests {
         } finally {
             leaseStore.release(leaseKey, lease.holderId(), lease.epoch());
         }
+
+        // Separate original lease and exact current accepted source for a real SDK
+        // physical stage, not the historical earlier admission.
+        var servingLatest = new JdbcPaimonServingCatalog(db, root.deployment());
+        int minimum = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()))
+                .compactionMinFileNum();
+        assertThat(minimum).isBetween(2, 16);
+        // Populate the actual SDK's default bounded compaction group without inventing
+        // a format receipt or extending the serving CREATE option contract.
+        for (int i = 2; i < minimum; i++) {
+            var previous = servingLatest.select(key, OptionalLong.empty()).orElseThrow().publication();
+            var parent = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
+                    root.scope().tableRoot(), root.scope().namespaceId(), previous.revision(), previous.snapshot());
+            var intent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, declaration, parent,
+                    root.schemaFingerprint(), schema.partitionKeys());
+            var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), intent.fingerprint());
+            try (var http = new PaimonCatalogWireHarness(writer, intent.owner())) {
+                PaimonCatalogAppendSession.append(plan, schema,
+                        List.<InternalRow>of(GenericRow.of(300L + i, BinaryString.fromString("west"))).iterator(),
+                        writer.session(intent.owner()), location, objects::provider, drafts, LIMITS,
+                        () -> http.transport(root.tableUuid()));
+            }
+        }
+        var latest = servingLatest.select(key, OptionalLong.empty()).orElseThrow();
+        var stageLease = leaseStore.tryAcquire(leaseKey, "stage-owner", Duration.ofMinutes(5)).orElseThrow();
+        try {
+            var latestVersion = PaimonCompactionAuthority.version(latest.publication()).token();
+            var run = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", latestVersion,
+                    "alice", Instant.now(), ConnectorMaintenanceRun.admission(root.tenant(),
+                    stageLease.holderId(), stageLease.epoch()));
+            new JdbcTableControlMaintenanceStore(db).createRun(run);
+            var context = new ConnectorMaintenanceRun(table.tableId(), run.runId(), stageLease.holderId(),
+                    stageLease.epoch(), latestVersion);
+            var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
+            var originalStage = authority.admit(key, "alice", context);
+            int before = objects.puts();
+            PaimonRetainedCompactionStageProbe.execute(authority, originalStage, location, objects::provider, drafts,
+                    page -> {
+                        var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
+                        var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
+                                .setCatalogName(root.deployment().catalog()).setConnectorProvider("paimon")
+                                .setCatalogIncarnationId(root.deployment().incarnation())
+                                .setCatalogRevision(root.deployment().revision())
+                                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint.checksum(declaration)).build(),
+                                root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
+                        var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(run.runId().toString(),
+                                "leader", "coordinator-incarnation", Duration.ofMinutes(5)).orElseThrow();
+                        var worker = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
+                                .setIncarnationId(UUID.randomUUID().toString()).build();
+                        String workerId = UUID.randomUUID().toString();
+                        registerCompactionWorker(db, workerId, worker);
+                        var request = compactionRequest(work, worker, anchor.fencingToken(), root.tenant());
+                        var seal = CanonicalTaskAdmissionSeals.create(request);
+                        var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
+                                System.currentTimeMillis(), "leader"), run.runId().toString(), request.getAttempt().getTaskId(),
+                                workerId, "SCHEDULED", 0, 0, new TaskIssuance("worker", 8081,
+                                "coordinator-incarnation", anchor.fencingToken(), seal.toByteArray(), null, null,
+                                new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
+                        assertThat(new JdbcCompactionWorkerAuthority(db).enroll(event, request.toByteArray())).isTrue();
+                        return authority.openStage(originalStage, request);
+                    });
+            assertThat(objects.puts()).isGreaterThan(before);
+            try (var c = db.getConnection(); var q = c.prepareStatement("""
+                    SELECT output_object_count,output_file_count,output_bytes,sealed_at
+                      FROM paimon_compaction_stage_executions WHERE fingerprint=?
+                    """)) {
+                q.setString(1, originalStage.admission().fingerprint());
+                try (var rows = q.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isPositive();
+                    assertThat(rows.getInt(2)).isOne();
+                    assertThat(rows.getLong(3)).isPositive();
+                    assertThat(rows.getTimestamp(4)).isNotNull();
+                    assertThat(rows.next()).isFalse();
+                }
+            }
+            assertThat(new JdbcPaimonServingCatalog(db, root.deployment()).select(key, OptionalLong.empty()).orElseThrow())
+                    .isEqualTo(latest);
+            // Physical output exists; independent Worker drain and terminal publication still do not.
+            assertUnissuedCompletion(db, context.runId());
+        } finally {
+            leaseStore.release(leaseKey, stageLease.holderId(), stageLease.epoch());
+        }
+    }
+
+    private static void registerCompactionWorker(DataSource db, String workerId, WorkerExecutionIdentity worker)
+            throws SQLException {
+        try (var c = db.getConnection(); var insert = c.prepareStatement("""
+                INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,registered_at_ms,
+                    admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,'worker',8081,8082,?,?,?,?,?)
+                """)) {
+            insert.setString(1, workerId);
+            insert.setLong(2, System.currentTimeMillis());
+            insert.setLong(3, System.currentTimeMillis());
+            insert.setString(4, worker.getAdmissionDomainId());
+            insert.setString(5, worker.getIncarnationId());
+            insert.setString(6, "CjIIAhogRdVbleB2e7KyN0ENsyhXMAxZ2xaezSU0lUC4Od3Gd8giDGFpLW5hdGl2ZS1y"
+                    + "MigBMhZtZXRhZGF0YS1yZWdpc3RyeS10ZXN0");
+            insert.executeUpdate();
+        }
+    }
+
+    private static TaskRequest compactionRequest(CompactionStageCodec.Work work, WorkerExecutionIdentity worker,
+            long token, String tenant) {
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(work.attempt().plan().run().runId().toString())
+                .setTaskId(CompactionWorkerTaskAuthority.taskId(work.attempt().attemptId()))
+                .setPlanEpoch(1).setFencingToken(token).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("leader")
+                        .setOwnerIncarnation("coordinator-incarnation").setFencingToken(token))
+                .setWorkerExecutionIdentity(worker);
+        return TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current()).setAttempt(attempt)
+                .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
+                .setSecurity(SecurityContext.newBuilder().setTenantId(tenant).setPrincipal("alice"))
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
+                        .setJvmHeapBytes(16_000_000_000L).setObjectStoreReadBytes(16_000_000)
+                        .setObjectStoreWriteBytes(16_000_000))
+                .setDeadlineEpochMs(Instant.now().plusSeconds(600).toEpochMilli())
+                .setCompactionStage(CompactionStageCodec.encode(work)).build();
     }
 
     private static void assertUnissuedCompletion(DataSource db, UUID runId) throws SQLException {

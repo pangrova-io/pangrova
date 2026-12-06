@@ -206,6 +206,10 @@ pub(crate) struct SnapshotReadSession {
 #[path = "modern/row_delete.rs"]
 mod row_delete;
 
+#[cfg(feature = "managed-dataset-abi")]
+#[path = "modern/index_query.rs"]
+mod index_query;
+
 /// Actual physical partition metadata from the immutable accepted manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManifestPartition {

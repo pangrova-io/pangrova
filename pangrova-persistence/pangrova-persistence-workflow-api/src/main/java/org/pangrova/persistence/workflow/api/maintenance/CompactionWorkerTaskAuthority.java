@@ -28,6 +28,9 @@ public interface CompactionWorkerTaskAuthority {
     /** Reads only this group's original issuance, without materializing other run tasks. */
     Optional<Original> original(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId);
 
+    /** Reopens only the exact admitted request when a same-owner transport replay is needed. */
+    Optional<CanonicalRequest> originalRequest(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId);
+
     /** Reads the original frozen stage report and request from their respective durable journal association. */
     Optional<StageEvidence> stageEvidence(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId);
 
@@ -53,6 +56,22 @@ public interface CompactionWorkerTaskAuthority {
         public int hashCode() {
             return Objects.hash(output, Arrays.hashCode(canonicalRequest));
         }
+    }
+
+    /** Immutable canonical request retained by atomic issuance before its first transport entry. */
+    record CanonicalRequest(byte[] bytes) {
+        public CanonicalRequest {
+            Objects.requireNonNull(bytes, "request");
+            if (bytes.length == 0 || bytes.length > MAX_STAGE_REQUEST_BYTES) {
+                throw new IllegalArgumentException("Original compaction request exceeds its bounded envelope");
+            }
+            bytes = bytes.clone();
+        }
+        @Override public byte[] bytes() { return bytes.clone(); }
+        @Override public boolean equals(Object value) {
+            return value instanceof CanonicalRequest other && Arrays.equals(bytes, other.bytes);
+        }
+        @Override public int hashCode() { return Arrays.hashCode(bytes); }
     }
 
     /** An original journal event cannot retire before its independent physical drain and settlement. */

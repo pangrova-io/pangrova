@@ -251,6 +251,22 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (retained != null) {
             throw new UnsupportedOperationException("Retained COMPACT requires original Worker reservation authority");
         }
+        try {
+            return receiptFor(attempt, executeStage(readTable(), attempt, spillDirectory.get(), requireActive));
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Paimon compaction stage failed", failure);
+        }
+    }
+
+    /** Stage-only retained SDK rewrite in the caller's independently granted private exact FileIO. */
+    PaimonAppendCompactionStage.Result retainedStage(FileStoreTable table, CompactionStage.Attempt attempt,
+            Path spill, Runnable requireActive) throws IOException {
+        if (retained == null) throw new IllegalStateException("Expected a retained Paimon planning session");
+        return executeStage(table, attempt, spill, requireActive);
+    }
+
+    private PaimonAppendCompactionStage.Result executeStage(FileStoreTable table, CompactionStage.Attempt attempt,
+            Path spill, Runnable requireActive) throws IOException {
         requireActive.run();
         var plan = attempt.plan();
         var group = attempt.group();
@@ -258,7 +274,6 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (!Sha256Digests.equalSha256(group.inputInventorySha256(), Sha256Digests.sha256Hex(wire))) {
             throw new IllegalStateException("Paimon compaction group metadata digest mismatch");
         }
-        var table = readTable();
         requireIdentity(plan, table);
         var snapshot = requireSnapshotMatching(plan, table);
         var inputs = decodeInputs(snapshot, wire, group.inputInventorySha256());
@@ -268,12 +283,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         String commitUser = table.coreOptions().createCommitUser()
                 + "_compact_" + plan.run().runId();
         try (var stage = new PaimonAppendCompactionStage(table, snapshot, expected, inputs.partition(),
-                inputs.files(), commitUser, spillDirectory.get().resolve(attempt.attemptId().toString()),
-                budget)) {
-            var result = stage.execute(requireActive);
-            return receiptFor(attempt, result);
-        } catch (IOException failure) {
-            throw new UncheckedIOException("Paimon compaction stage failed", failure);
+                inputs.files(), commitUser, spill.resolve(attempt.attemptId().toString()), budget)) {
+            return stage.execute(requireActive);
         }
     }
 
@@ -522,7 +533,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return Sha256Digests.sha256Hex(reference.getBytes(StandardCharsets.UTF_8));
     }
 
-    private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
+    static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
             PaimonAppendCompactionStage.Result result) {
         var message = result.message();
         String receiptReference = Base64.getEncoder().encodeToString(message.wire());

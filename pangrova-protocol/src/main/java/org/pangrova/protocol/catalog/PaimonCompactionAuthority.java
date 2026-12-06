@@ -2,10 +2,12 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +51,29 @@ public interface PaimonCompactionAuthority {
      * inventory; they grant neither a provider read/write lease nor publication rights.
      */
     List<CatalogObjectMembership.Receipt> originalMembers(Recorded recorded, long start, int limit);
+
+    /** Open only for the authenticated, canonically issued Worker task, not a generic maintenance observation. */
+    default StageReservations openStage(Recorded recorded, TaskRequest request) {
+        throw new UnsupportedOperationException("Paimon physical stage authority is unavailable");
+    }
+
+    /**
+     * Private host-owned reservation session for one durable original physical
+     * compaction attempt. Implementations must fence each lifecycle mutation by
+     * the exact original Worker issuance and live maintenance/task ownership.
+     * An ordinary APPEND reservation session is not a compaction session.
+     */
+    interface StageReservations extends PaimonObjectReservationAuthority {
+        Recorded recorded();
+        CompactionStage.Attempt attempt();
+        void requireActive();
+
+        /** One durable physical stage start; an uncertain or prior start must not be re-executed. */
+        void beginStage();
+
+        /** Retain only the exact independently verified output of this original attempt, not a drain proof. */
+        void sealOutputs(CompactionStage.Receipt receipt, List<CatalogObjectMembership.ExactReceipt> outputs);
+    }
 
     /** Compare only the observed accepted publication; never a mutable filesystem latest snapshot. */
     static TableVersionToken version(PaimonRetainedPublication publication) {
