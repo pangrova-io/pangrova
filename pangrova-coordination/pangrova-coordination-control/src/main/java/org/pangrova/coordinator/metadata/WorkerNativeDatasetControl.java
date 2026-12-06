@@ -85,6 +85,7 @@ import org.slf4j.LoggerFactory;
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
 public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
+    private static final int MAX_BATCH_SELECTION_SIZE = 4096;
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
     public record Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
@@ -423,7 +424,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
             throw new SecurityException("Row deletion tenant differs from snapshot authority");
         }
-        if (stableRowIds.isEmpty() || stableRowIds.size() > 4096) {
+        if (stableRowIds.isEmpty() || stableRowIds.size() > MAX_BATCH_SELECTION_SIZE) {
             throw new IllegalArgumentException("Row deletion requires a bounded non-empty selection");
         }
         long deadline = deadline();
@@ -462,7 +463,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
             throw new SecurityException("Schema evolution tenant differs from snapshot authority");
         }
-        if (columnNames.isEmpty() || columnNames.size() > 4096) {
+        if (columnNames.isEmpty() || columnNames.size() > MAX_BATCH_SELECTION_SIZE) {
             throw new IllegalArgumentException(
                     "Schema evolution requires a bounded non-empty column selection");
         }
