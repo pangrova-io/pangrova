@@ -232,21 +232,21 @@ impl StorageContext {
     }
 
     // The profile and its root are fixed by the original receipt authority.
-    // Initially qualify only literal path-style S3 origins. The custom SDK's
-    // virtual-host endpoint semantics and Native OSS need independent proof.
+    // Qualify literal path-style object storage origins for both S3 and OSS.
     pub(crate) fn require_file_revision_scope(&self, uri: &str, scope: &[u8], publication: Option<(PublishedFormat, &str)>)
             -> Result<(), String> {
         self.require_uri(uri, None)?;
-        if scope.len() != 32 || uri.contains('%') || !uri.starts_with("s3://")
+        if scope.len() != 32 || uri.contains('%')
+            || !(uri.starts_with("s3://") || uri.starts_with("oss://"))
             || self.options.get("aws_virtual_hosted_style_request").map(String::as_str) != Some("false") {
-            return Err("Ordinary exact read requires its canonical path-style S3 route".into());
+            return Err("Ordinary exact read requires its canonical path-style object storage route".into());
         }
         let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact source endpoint")?;
         let origin = url::Url::parse(endpoint).map_err(|_| "Invalid exact source endpoint")?;
         if origin.path() != "/" || endpoint.ends_with('/') || origin.host().is_none()
             || !origin.username().is_empty() || origin.password().is_some()
             || origin.query().is_some() || origin.fragment().is_some() {
-            return Err("Ordinary exact read requires a literal S3 origin".into());
+            return Err("Ordinary exact read requires a literal object storage origin".into());
         }
         match publication {
             Some((format, root)) => {
