@@ -5,25 +5,70 @@ import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.iceberg.IcebergConnector;
+import org.pangrova.indexing.api.data.HashIndexData;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.codec.data.IndexSerializer;
 import org.pangrova.indexing.codec.data.TypeSerializerRegistry;
 import org.pangrova.indexing.strategies.hash.provider.HashStrategyProvider;
 import org.pangrova.indexing.strategies.hash.serializer.HashSerializer;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.LongStream;
+import java.util.zip.CRC32;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
 class IndexStorageManagerTest {
     @TempDir Path directory;
+
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void preparedEnvelopePreservesWireBytesAndWritesBoundedChunks(boolean checksum) throws Exception {
+        var codec = new HashSerializer();
+        var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
+                .register(IndexType.HASH, codec).build(), checksum);
+        var rows = LongStream.range(0, 6_000).mapToObj(value -> List.<Comparable<?>>of(value)).iterator();
+        var data = (HashIndexData) new HashStrategyProvider().build(rows, Map.of());
+        byte[] payload = codec.serialize(data);
+        assertThat(payload.length).isGreaterThan(64 * 1024);
+
+        // Independently assemble the existing V1 wire layout.
+        var expected = ByteBuffer.allocate(16 + payload.length + (checksum ? 4 : 0));
+        expected.putInt(0x41455448).putShort((short) 1).putShort((short) IndexType.HASH.getStableId())
+                .putInt(0).putInt(payload.length).put(payload);
+        if (checksum) {
+            var crc = new CRC32();
+            crc.update(expected.array(), 0, expected.position());
+            expected.putInt((int) crc.getValue());
+        }
+
+        var prepared = serializer.prepare(data);
+        var output = new ByteArrayOutputStream() {
+            @Override
+            public synchronized void write(byte[] bytes, int offset, int length) {
+                assertThat(length).isLessThanOrEqualTo(64 * 1024);
+                super.write(bytes, offset, length);
+            }
+        };
+        prepared.writeTo(output);
+        assertThat(prepared.sizeBytes()).isEqualTo(expected.capacity());
+        assertThat(output.toByteArray()).containsExactly(expected.array());
+        assertThat(serializer.serialize(data)).containsExactly(expected.array());
+        assertThat(serializer.deserialize(output.toByteArray())).isPresent();
+    }
 
     @Test
     void actualHashArtifactRoundTripsThroughBorrowedIcebergFileIo() throws Exception {
@@ -31,8 +76,10 @@ class IndexStorageManagerTest {
         var serializer = new IndexSerializer(TypeSerializerRegistry.builder()
                 .register(IndexType.HASH, new HashSerializer()).build());
         var storage = new IndexStorageManager();
-        byte[] expected = serializer.serialize(strategy.build(
-                List.<List<Comparable<?>>>of(List.of(17L), List.of(23L)).iterator(), Map.of()));
+        var data = strategy.build(
+                List.<List<Comparable<?>>>of(List.of(17L), List.of(23L)).iterator(), Map.of());
+        byte[] expected = serializer.serialize(data);
+        var prepared = serializer.prepare(data);
         Path artifacts = Files.createDirectory(directory.resolve("index"));
         String path = artifacts.resolve("index.bin").toString();
         Files.createDirectory(artifacts.resolve("nested"));
@@ -44,7 +91,9 @@ class IndexStorageManagerTest {
         try {
             var support = connector.getMetadata(null).getIndexSupport().orElseThrow();
             try (var writer = support.getFileSystemAccessor().orElseThrow()) {
-                storage.writeIndex(writer, path, expected);
+                var receipt = storage.writeIndex(writer, path, prepared);
+                assertThat(receipt.sizeBytes()).isEqualTo(expected.length);
+                assertThat(receipt.checksum()).isEqualTo(Sha256Digests.sha256Hex(expected));
             }
             try (var reader = support.getFileSystemAccessor().orElseThrow()) {
                 assertThat(reader.exists(path)).isTrue();
@@ -54,9 +103,13 @@ class IndexStorageManagerTest {
                 var read = storage.readIndexResult(reader, path);
                 assertThat(read.isPresent()).isTrue();
                 assertThat(read.bytes()).containsExactly(expected);
-                var data = serializer.deserialize(read.bytes()).orElseThrow();
-                assertThat(strategy.evaluate(data, new EqualTo("id", 17L))).isEqualTo(IndexEvalResult.KEEP);
-                assertThat(strategy.evaluate(data, new EqualTo("id", 19L))).isEqualTo(IndexEvalResult.SKIP);
+                var exactBudget = new IndexStorageManager(expected.length);
+                assertThat(exactBudget.readIndexResult(reader, path).bytes()).containsExactly(expected);
+                assertThat(new IndexStorageManager(expected.length - 1).readIndexResult(reader, path).isError())
+                        .isTrue();
+                var restored = serializer.deserialize(read.bytes()).orElseThrow();
+                assertThat(strategy.evaluate(restored, new EqualTo("id", 17L))).isEqualTo(IndexEvalResult.KEEP);
+                assertThat(strategy.evaluate(restored, new EqualTo("id", 19L))).isEqualTo(IndexEvalResult.SKIP);
                 assertThat(storage.readIndexResult(reader, artifacts.resolve("absent.bin").toString()).isMissing())
                         .isTrue();
             }

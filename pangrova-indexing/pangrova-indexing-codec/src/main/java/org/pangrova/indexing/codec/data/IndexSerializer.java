@@ -8,6 +8,8 @@ import org.pangrova.indexing.api.data.IndexData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.Optional;
@@ -58,33 +60,71 @@ public final class IndexSerializer {
      * @return serialized bytes
      */
     public byte[] serialize(IndexData data) {
+        return prepare(data).toBytes();
+    }
+
+    /**
+     * Prepares the versioned artifact before storage ownership is acquired.
+     * The type codec still produces one payload array, but the envelope does
+     * not require a second full-size array on the production write path.
+     */
+    public PreparedArtifact prepare(IndexData data) {
         TypeSerializer<?> serializer = registry.get(data.indexType());
         byte[] payload = serializePayload(serializer, data);
+        ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN);
+        header.putInt(MAGIC);
+        header.putShort(CURRENT_FORMAT_VERSION);
+        header.putShort((short) data.indexType().getStableId());
+        header.putInt(0); // reserved
+        header.putInt(payload.length);
 
-        int totalSize = checksumEnabled
-                ? HEADER_SIZE + payload.length + CRC_SIZE
-                : HEADER_SIZE + payload.length;
-        ByteBuffer buf = ByteBuffer.allocate(totalSize).order(ByteOrder.BIG_ENDIAN);
-        buf.putInt(MAGIC);
-        buf.putShort(CURRENT_FORMAT_VERSION);
-        buf.putShort((short) data.indexType().getStableId());
-        buf.putInt(0); // reserved
-        buf.putInt(payload.length);
-        buf.put(payload);
-
+        byte[] trailer = new byte[0];
         if (checksumEnabled) {
-            // CRC32 covers BOTH the header and the payload so that any bit
-            // flip in the magic/version/typeId/length fields is detected on
-            // read instead of producing a misinterpreted (and potentially
-            // crashing) deserialization. Previously only the payload was
-            // checksummed.
             CRC32 crc = new CRC32();
-            crc.update(buf.array(), 0, HEADER_SIZE + payload.length);
-            // CRC32.getValue() returns unsigned 32-bit value as long; narrowing is lossless
-            buf.putInt((int) crc.getValue());
+            crc.update(header.array());
+            crc.update(payload);
+            trailer = ByteBuffer.allocate(CRC_SIZE).order(ByteOrder.BIG_ENDIAN)
+                    .putInt((int) crc.getValue()).array();
+        }
+        return new PreparedArtifact(header.array(), payload, trailer);
+    }
+
+    /** Codec-owned artifact segments; the caller owns the destination stream. */
+    public static final class PreparedArtifact {
+        private static final int WRITE_CHUNK_BYTES = 64 * 1024;
+
+        private final byte[] header;
+        private final byte[] payload;
+        private final byte[] trailer;
+
+        private PreparedArtifact(byte[] header, byte[] payload, byte[] trailer) {
+            this.header = header;
+            this.payload = payload;
+            this.trailer = trailer;
         }
 
-        return buf.array();
+        public long sizeBytes() {
+            return (long) header.length + payload.length + trailer.length;
+        }
+
+        /** Writes the prepared wire-format envelope without closing the caller-owned stream. */
+        public void writeTo(OutputStream out) throws IOException {
+            out.write(header);
+            int offset = 0;
+            while (offset < payload.length) {
+                int length = Math.min(WRITE_CHUNK_BYTES, payload.length - offset);
+                out.write(payload, offset, length);
+                offset += length;
+            }
+            if (trailer.length != 0) {
+                out.write(trailer);
+            }
+        }
+
+        private byte[] toBytes() {
+            ByteBuffer buffer = ByteBuffer.allocate(Math.toIntExact(sizeBytes()));
+            return buffer.put(header).put(payload).put(trailer).array();
+        }
     }
 
     /**

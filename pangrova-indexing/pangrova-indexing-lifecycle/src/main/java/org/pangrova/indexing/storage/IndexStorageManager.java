@@ -1,6 +1,8 @@
 package org.pangrova.indexing.storage;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.index.FileSystemAccessor;
+import org.pangrova.indexing.codec.data.IndexSerializer.PreparedArtifact;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -8,6 +10,8 @@ import java.io.BufferedInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.DigestOutputStream;
+import java.util.HexFormat;
 import java.util.Optional;
 
 /**
@@ -15,7 +19,8 @@ import java.util.Optional;
  *
  * <p>Data integrity is guaranteed by the CRC32 trailer embedded in the
  * {@link org.pangrova.indexing.codec.data.IndexSerializer} wire format. This class
- * is a thin I/O layer — no redundant checksum computation.</p>
+ * does not duplicate CRC computation. Completed writes return the SHA-256 of
+ * the actual serialized bytes after the owned output stream closes.</p>
  */
 public final class IndexStorageManager {
 
@@ -43,19 +48,19 @@ public final class IndexStorageManager {
     }
 
     /**
-     * Writes serialized index data to the given path.
-     *
-     * @param fsAccessor    file system accessor
-     * @param indexFilePath path to write the index file
-     * @param data          serialized index data (already contains CRC32 trailer)
-     * @throws IOException if writing fails
+     * Streams the prepared index envelope to an owned output stream.
+     * No write receipt is returned until the stream closes successfully.
      */
-    public void writeIndex(FileSystemAccessor fsAccessor, String indexFilePath, byte[] data)
+    public WrittenIndex writeIndex(FileSystemAccessor fsAccessor, String indexFilePath, PreparedArtifact artifact)
             throws IOException {
-        try (OutputStream out = fsAccessor.openOutputStream(indexFilePath)) {
-            out.write(data);
+        var digest = Sha256Digests.sha256();
+        try (OutputStream out = new DigestOutputStream(fsAccessor.openOutputStream(indexFilePath), digest)) {
+            artifact.writeTo(out);
         }
+        return new WrittenIndex(artifact.sizeBytes(), HexFormat.of().formatHex(digest.digest()));
     }
+
+    public record WrittenIndex(long sizeBytes, String checksum) {}
 
     /**
      * Reads serialized index data from the given path, distinguishing a normal
@@ -78,14 +83,21 @@ public final class IndexStorageManager {
                 return IndexFileReadResult.missing();
             }
             long fileSize = fsAccessor.fileSize(indexFilePath);
-            if (fileSize > maxIndexFileBytes) {
+            if (fileSize < 0 || fileSize > maxIndexFileBytes || fileSize > Integer.MAX_VALUE - 8L) {
                 LOG.warn("event=index_file_too_large file={} sizeBytes={} maxBytes={} action=skip",
                         indexFilePath, fileSize, maxIndexFileBytes);
                 return IndexFileReadResult.error();
             }
             try (InputStream in = new BufferedInputStream(
                     fsAccessor.openInputStream(indexFilePath), READ_BUFFER_SIZE_BYTES)) {
-                return IndexFileReadResult.present(in.readAllBytes());
+                // The provider size bounds the allocation, not just an optimistic
+                // preflight. A changing object cannot grow our JVM buffer.
+                byte[] bytes = new byte[(int) fileSize];
+                if (in.readNBytes(bytes, 0, bytes.length) != bytes.length || in.read() != -1) {
+                    LOG.warn("event=index_file_length_changed file={} expectedBytes={}", indexFilePath, fileSize);
+                    return IndexFileReadResult.error();
+                }
+                return IndexFileReadResult.fromOwnedBytes(bytes);
             }
         } catch (IOException e) {
             LOG.warn("event=read_index_failed file={} error={}", indexFilePath, e.getMessage());

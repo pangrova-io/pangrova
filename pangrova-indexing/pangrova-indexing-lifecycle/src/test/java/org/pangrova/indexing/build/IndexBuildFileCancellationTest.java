@@ -1,5 +1,6 @@
 package org.pangrova.indexing.build;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.indexing.enums.IndexBuildOutcome;
 
 import org.junit.jupiter.api.io.TempDir;
@@ -110,6 +111,11 @@ class IndexBuildFileCancellationTest {
             if (point == Point.READ) assertThat(rowsRead.get()).isZero();
             if (point == Point.ROW_ITERATION) assertThat(rowsRead.get()).isEqualTo(1);
             for (Path file : fs.files) assertThat(serializer.deserialize(Files.readAllBytes(file))).isPresent();
+            for (BuildFileMapping mapping : mappings) {
+                byte[] artifactBytes = Files.readAllBytes(Path.of(mapping.indexFilePath()));
+                assertThat(mapping.indexSizeBytes()).isEqualTo(artifactBytes.length);
+                assertThat(mapping.checksum()).isEqualTo(Sha256Digests.sha256Hex(artifactBytes));
+            }
         }
     }
 
