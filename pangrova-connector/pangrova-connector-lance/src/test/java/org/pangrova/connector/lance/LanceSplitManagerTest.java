@@ -102,6 +102,8 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         var metadata = connector.getMetadata(actor);
         var selected = metadata.bindRead(actor, historical.table());
         assertThat(selected.statistics().sourceWorkUnits()).isEqualTo(43);
+        assertThat(metadata.retainedSnapshotUses(actor, selected)).containsExactly(
+                org.pangrova.connector.api.enums.RetainedSnapshotUse.DIRECT_READ);
         int before = calls.get();
         var historicalSplits = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(), actor,
                 metadata, selected, DynamicFilter.ALL, Constraint.EMPTY,

@@ -1,6 +1,8 @@
 package org.pangrova.connector.lance;
 
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -29,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -122,6 +125,18 @@ public final class LanceMetadata implements ConnectorMetadata {
         var live = requireDefinition(session, table);
         return java.util.Optional.of(new org.pangrova.connector.api.metadata.table.TableIdentity(
                 "LANCE", live.tableId(), live.datasetUri(), LanceTableHandle.hex(live.schemaFence())));
+    }
+
+    @Override
+    public Set<RetainedSnapshotUse> retainedSnapshotUses(ConnectorSession session, ConnectorReadSelection selected) {
+        // The exact manifest identity is owned by Lance. A general snapshot capability
+        // or table UUID would not prove a retained Lance publication.
+        if (controlPlane.isPresent() && selected.handle() instanceof LanceTableHandle
+                && selected.state() == ReadSnapshotState.SNAPSHOT
+                && selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}")) {
+            return Set.of(RetainedSnapshotUse.DIRECT_READ);
+        }
+        return Set.of();
     }
 
     @Override

@@ -1,15 +1,18 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 /**
  * Snapshot-related metadata operations for a connector.
@@ -20,6 +23,16 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
  */
 @Experimental
 public interface ConnectorSnapshotMetadata {
+
+    /**
+     * Positive connector declaration for an already selected immutable read. The default is empty.
+     * This is not snapshot ownership, a read fence, physical split qualification or dispatch authority.
+     * Callers must independently validate the read selection and the durable hold.
+     */
+    default Set<RetainedSnapshotUse> retainedSnapshotUses(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        return Set.of();
+    }
 
     /**
      * Declares the positional argument semantics of governed snapshot expiration

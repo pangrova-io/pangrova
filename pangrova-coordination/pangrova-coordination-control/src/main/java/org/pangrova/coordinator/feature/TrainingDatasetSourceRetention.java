@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -158,11 +159,10 @@ final class TrainingDatasetSourceRetention {
         var identity = selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
                 .or(() -> selected.handle().tableIdentity()).orElseThrow(
                         () -> new IllegalStateException("Dataset selection lacks exact physical table identity"));
-        requireSupported(strategy, identity.format());
-        if (!identity.hasFormatUuid() || ("LANCE".equals(identity.format())
-                && !selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}"))) {
-            throw new IllegalStateException("Dataset source lacks accepted incarnation or manifest evidence");
+        if (!identity.hasFormatUuid()) {
+            throw new IllegalStateException("Dataset source lacks accepted incarnation evidence");
         }
+        requireRetainedSnapshotUse(metadata, session, selected, strategy);
         requireOrdinaryRetentionCapability(metadata, session, selected.handle());
         deployment.verifyCurrent();
         return new Source(name.toString(), snapshot, identity.format(), identity.formatTableUuid(),
@@ -171,7 +171,7 @@ final class TrainingDatasetSourceRetention {
 
     /**
      * Ordinary Dataset enrollment requires a positive declaration from the selected
-     * connector, independently of the product's current qualified format cohort.
+     * connector, independently of its qualified use of the selected snapshot.
      * The dedicated authoritative metadata path does not borrow ordinary capabilities.
      */
     static void requireOrdinaryRetentionCapability(ConnectorMetadata metadata, ConnectorSession session,
@@ -183,11 +183,25 @@ final class TrainingDatasetSourceRetention {
         provider(metadata, session);
     }
 
-    static void requireSupported(TrainingDatasetReadStrategy strategy, String format) {
-        if (!"ICEBERG".equals(format) && !"PAIMON".equals(format)
-                && !(strategy == TrainingDatasetReadStrategy.SNAPSHOT && "LANCE".equals(format))) {
-            throw new IllegalStateException("Dataset retained read strategy is not qualified for this source format");
+    static void requireRetainedSnapshotUse(ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorReadSelection selected, TrainingDatasetReadStrategy strategy) {
+        var use = switch (strategy) {
+            case SNAPSHOT -> RetainedSnapshotUse.DIRECT_READ;
+            case MATERIALIZED -> RetainedSnapshotUse.MATERIALIZATION_INPUT;
+        };
+        if (!metadata.retainedSnapshotUses(session, selected).contains(use)) {
+            throw new IllegalStateException(
+                    "Dataset retained read strategy is not qualified for this selected snapshot");
         }
+    }
+
+    /** Recheck the selected use during metadata inspection against the original deployment. */
+    void requireQualifiedReadUse(Version version, DatasetSourceHold hold, ConnectorReadSelection selected) {
+        var session = retainedSession(version, hold.source());
+        var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
+        requireRetainedSnapshotUse(deployment.serving().getMetadata(session), session, selected,
+                version.definition().strategy());
+        deployment.verifyCurrent();
     }
 
     private TrainingDatasetStatementService.PaimonSourceAuthority requirePaimonAuthority() {

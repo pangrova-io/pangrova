@@ -423,12 +423,6 @@ public final class DatasetRetainedSourceAuthority {
     private static CandidatePlan inspectLocked(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
             QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs,
             TrainingDatasetSourceRetention retention) {
-        receipt.members().forEach(member -> {
-            if (!"PAIMON".equals(member.hold().source().format())) {
-                TrainingDatasetSourceRetention.requireSupported(TrainingDatasetReadStrategy.SNAPSHOT,
-                    member.hold().source().format());
-            }
-        });
         var validateOwner = retention.ownerValidator(receipt.version(), receipt.members());
         verifyPlanningSchemas(receipt, relation);
         var fence = pinnedFence(receipt.version(), receipt.logical(), receipt.members(), relation, validateOwner);
@@ -461,6 +455,10 @@ public final class DatasetRetainedSourceAuthority {
         };
         var ordinary = relation.sources().stream().filter(scan ->
                 !"PAIMON".equals(members.get(scan.qualifiedName()).source().format())).toList();
+        for (var scan : ordinary) {
+            retention.requireQualifiedReadUse(receipt.version(), members.get(scan.qualifiedName()),
+                    scan.readBinding().orElseThrow());
+        }
         SplitFetcher.visitRawConnectorSplits(ordinary, catalogs, selectors, relation.outputNames(), guarded,
                 FileGranularity.WHOLE_OBJECT,
                 split -> visit.accept(CanonicalConnectorSplit.from(split)));

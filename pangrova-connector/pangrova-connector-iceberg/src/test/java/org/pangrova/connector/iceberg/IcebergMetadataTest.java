@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.connector.api.enums.SnapshotReferenceType;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergSystemTableHandle;
@@ -103,6 +104,21 @@ class IcebergMetadataTest {
         assertThat(metadata.getTableCapabilities(SESSION, handle)).isEqualTo(IcebergTableHandle.CAPABILITIES);
         metadata.addColumn(SESSION, handle, "region", PangrovaType.VARCHAR);
         assertThat(catalog.loadTable(tableId).schema().findField("region")).isNotNull();
+    }
+
+    @Test
+    void retainedSnapshotUsesFollowTheActualSdkSelection() {
+        createNamespace("db");
+        var table = catalog.createTable(TableIdentifier.of("db", "dataset_input"), TEST_SCHEMA);
+        var name = new SchemaTableName("db", "dataset_input");
+        var empty = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION, name));
+        assertThat(metadata.retainedSnapshotUses(SESSION, empty)).isEmpty();
+        appendSyntheticFile(table, "first.parquet");
+        var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION, name));
+        metadata.validateReadBinding(SESSION, selected);
+        assertThat(selected.snapshotId()).hasValue(table.currentSnapshot().snapshotId());
+        assertThat(metadata.retainedSnapshotUses(SESSION, selected)).containsExactlyInAnyOrder(
+                RetainedSnapshotUse.DIRECT_READ, RetainedSnapshotUse.MATERIALIZATION_INPUT);
     }
 
     @Test

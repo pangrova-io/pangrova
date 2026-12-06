@@ -23,6 +23,9 @@ import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.DeleteFilter;
 import org.pangrova.connector.api.enums.DeletionMode;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
 import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
@@ -510,6 +513,15 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public Optional<ConnectorIndexCapabilities> getIndexSupport() {
         return Optional.of(indexAccessors);
+    }
+
+    @Override
+    public Set<RetainedSnapshotUse> retainedSnapshotUses(ConnectorSession session, ConnectorReadSelection selected) {
+        if (selected.handle() instanceof IcebergTableHandle && selected.state() == ReadSnapshotState.SNAPSHOT
+                && selected.handle().incrementalRange().isEmpty()) {
+            return Set.of(RetainedSnapshotUse.DIRECT_READ, RetainedSnapshotUse.MATERIALIZATION_INPUT);
+        }
+        return Set.of();
     }
 
     @Override
