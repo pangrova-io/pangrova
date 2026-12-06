@@ -1,0 +1,124 @@
+package org.pangrova.coordinator.feature;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.IcebergReadMode;
+import org.pangrova.protocol.v2.IcebergSplitDetail;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class DatasetPhysicalSplitPlanTest {
+    private static final String TABLE_ROOT = "s3://bucket/warehouse/table";
+    private static final String SOURCE = "lake.db.records";
+    private static final long SIZE = 200;
+    private static final CatalogExecutionBinding CATALOG = CatalogExecutionBinding.newBuilder()
+            .setCatalogName("lake").setCatalogIncarnationId("instance").setCatalogRevision(1)
+            .setConnectorProvider("iceberg")
+            .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32])).build();
+    private final ObjectLocation route = ObjectLocation.forRoot(ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
+            StorageType.S3, TABLE_ROOT, "", "us-east-1", Map.of(), Map.of());
+
+    @Test
+    void retainedConnectorReceiptSurvivesCanonicalPagingAndConsumption() {
+        var a = exactFile("a.parquet", "v1");
+        var b = exactFile("b.parquet", "v2");
+        var c = exactFile("c.parquet", "v3");
+        var plan = plan(List.of(a, b, c));
+        var reconstructed = plan(List.of(c, a, b));
+
+        assertThat(reconstructed.sha256()).isEqualTo(plan.sha256());
+        var memberIds = new ArrayList<String>();
+        var page = plan.metadataPage(Optional.empty(), 2);
+        memberIds.addAll(page.memberIds());
+        assertThat(page.memberIds()).hasSize(2);
+        var last = reconstructed.metadataPage(page.next(), 2);
+        memberIds.addAll(last.memberIds());
+        assertThat(last.next()).isEmpty();
+        assertThat(last.memberIds()).hasSize(1);
+        assertThat(memberIds).containsExactlyElementsOf(plan.members().stream()
+                .map(DatasetPhysicalSplitPlan.Member::id).toList());
+
+        var first = plan.begin().orElseThrow();
+        var firstMember = reconstructed.requireCheckpoint(first);
+        assertThat(List.of(a, b, c)).contains(firstMember.file().descriptor());
+        assertThat(firstMember.file().descriptor().getIcebergExactTableRoot()).isEqualTo(TABLE_ROOT);
+        assertThat(ExactSourceReadContract.require(firstMember.file().descriptor()))
+                .isEqualTo(firstMember.file().revision());
+
+        var confirmed = new DatasetPhysicalSplitPlan.Checkpoint(first.planSha256(), first.memberId(), 17);
+        var saved = DatasetPhysicalSplitPlan.Checkpoint.fromToken(confirmed.token());
+        assertThat(reconstructed.resume(saved)).contains(confirmed);
+        for (String member : memberIds) {
+            var checkpoint = reconstructed.resume(new DatasetPhysicalSplitPlan.Checkpoint(
+                    plan.sha256(), member, 17, false)).orElseThrow();
+            assertThat(checkpoint.memberId()).isEqualTo(member);
+            var exhausted = new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), member, 17, true);
+            int next = memberIds.indexOf(member) + 1;
+            if (next == memberIds.size()) {
+                assertThat(reconstructed.resume(exhausted)).isEmpty();
+            } else {
+                assertThat(reconstructed.resume(exhausted).orElseThrow().memberId())
+                        .isEqualTo(memberIds.get(next));
+            }
+        }
+    }
+
+    @Test
+    void fullMetadataPageCarriesOnlyOpaqueMemberIds() {
+        var files = new ArrayList<DataSplit>();
+        for (int i = 0; i < 257; i++) {
+            files.add(exactFile("member-" + i + ".parquet", "revision-" + i));
+        }
+        var plan = plan(files);
+        var full = plan.metadataPage(Optional.empty(), 256);
+        assertThat(full.memberIds()).hasSize(256);
+        var tail = plan.metadataPage(full.next(), 256);
+        assertThat(tail.memberIds()).hasSize(1);
+        assertThat(tail.next()).isEmpty();
+        assertThat(full.memberIds()).doesNotContainAnyElementsOf(tail.memberIds());
+    }
+
+    @Test
+    void emptyPublicationHasNoMetadataOrConsumptionWork() {
+        var plan = plan(List.of());
+        assertThat(plan.metadataPage(Optional.empty(), 256).memberIds()).isEmpty();
+        assertThat(plan.metadataPage(Optional.empty(), 256).next()).isEmpty();
+        assertThat(plan.begin()).isEmpty();
+    }
+
+    private DatasetPhysicalSplitPlan plan(List<DataSplit> splits) {
+        var context = new DatasetPhysicalSplitPlan.Context("a".repeat(64), "b".repeat(64), "c".repeat(64),
+                SOURCE, "1", "selected", Sha256Digests.sha256Hex(CATALOG.toByteArray()),
+                route.revisionScopeSha256(), ConnectorFormat.ICEBERG);
+        return DatasetPhysicalSplitPlan.prepareIncrementally(context, route, 1024 * 1024,
+                visitor -> splits.forEach(split -> visitor.accept((CanonicalConnectorSplit) () -> split)));
+    }
+
+    private DataSplit exactFile(String name, String version) {
+        String file = TABLE_ROOT + "/" + name;
+        var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", SOURCE, "1", file, file, 0, SIZE, Map.of(),
+                FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                        .setIceberg(IcebergSplitDetail.newBuilder()
+                                .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                                .setSnapshotId(1).setDataFileSizeBytes(SIZE)).build()))
+                .toBuilder().setCatalog(CATALOG).build();
+        return ExactSourceReadContract.attachIceberg(raw, route.exactRevision(name, version, SIZE), TABLE_ROOT);
+    }
+}

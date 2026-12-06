@@ -226,7 +226,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         var declaration = selected.declaration();
         boolean nativeStorage = CatalogStorageRoutingContract.requiresNativeExecutionBinding(
                 selected.storageContract(), declaration.properties());
-        var storage = nativeStorage ? NativeObjectStoreBindingFactory.create(binding, tenantId, resolved) : null;
+        var storage = nativeStorage ? NativeStorageScopeResolver.create(binding, tenantId, resolved) : null;
         return new CatalogRuntime(connector, storage);
     }
 

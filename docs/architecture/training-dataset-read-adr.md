@@ -176,18 +176,24 @@ Lance manifest counter or estimated row count as a provider version.
 
 The complete candidate split plan is content-addressed from the immutable
 Dataset manifest/schema/protected plan, selected catalog/source, exact object
-versions and full deterministic typed split bytes. The coordinator embeds the
-accepted revision in the shared exact-source descriptor before committing the
-plan. Its version-scoped split identity cannot be restored as a path-only
+versions and full deterministic typed split bytes. The retained connector
+supplies the shared exact-source descriptor with its original publication
+receipt and table root already attached. The coordinator
+validates and preserves that descriptor against the admitted table-root route
+before committing the plan. The planner cannot mint a revision from a current
+object lookup. Its version-scoped split identity cannot be restored as a path-only
 descriptor or change to another revision. Candidate plan commitments created
 before this typed identity are not reusable checkpoints. It reuses ordinary guarded
 whole-object enumeration; list order cannot change identity, while a changed
 version, schema mapping, split descriptor or source selection changes it. It
 has explicit descriptor, member count and metadata byte budgets. Preparation
-visits admitted connector splits in bounded batches, qualifying and charging each
-exact receipt before retaining it. The plan is sealed only after enumeration
-and connector close succeed; exceeding the budget cannot trigger resolution of
-the remaining source receipts or publish a partial plan.
+visits admitted connector splits in bounded batches, validating and charging each
+exact receipt before retaining it. Internal metadata discovery pages expose at
+most 256 opaque ordered member identities and an exact-plan continuation; these
+are distinct from application-confirmed row checkpoints. The plan is sealed only
+after enumeration and connector close succeed; exceeding the budget cannot
+continue qualification of the remaining source receipts or publish a partial
+plan.
 
 Within one exact admitted object, the private plan prepends the Native physical
 locator, applies an exclusive keyset predicate, and requests an ascending

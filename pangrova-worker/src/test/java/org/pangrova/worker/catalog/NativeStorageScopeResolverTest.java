@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-class NativeObjectStoreBindingFactoryTest {
+class NativeStorageScopeResolverTest {
     private static final CatalogExecutionBinding CATALOG = CatalogExecutionBinding.newBuilder()
             .setCatalogName("lake").setCatalogRevision(3).setCatalogIncarnationId("deployment-a")
             .setConnectorProvider("lance").build();
@@ -19,44 +19,44 @@ class NativeObjectStoreBindingFactoryTest {
     @Test void rawLocalNamesAndEncodedFileUrisResolveToTheSameScopedPath() {
         String root = "/data/warehouse 中文\"";
         String location = root + "/Orders.中文\"; select/tag/tag-release";
-        var binding = NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", Map.of("warehouse", root));
-        NativeObjectStoreBindingFactory.requireLocation(binding, location);
-        NativeObjectStoreBindingFactory.requireLocation(binding, java.nio.file.Path.of(location).toUri().toString());
-        var uriBinding = NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a",
+        var binding = NativeStorageScopeResolver.create(CATALOG, "tenant-a", Map.of("warehouse", root));
+        NativeStorageScopeResolver.requireLocation(binding, location);
+        NativeStorageScopeResolver.requireLocation(binding, java.nio.file.Path.of(location).toUri().toString());
+        var uriBinding = NativeStorageScopeResolver.create(CATALOG, "tenant-a",
                 Map.of("warehouse", java.nio.file.Path.of(root).toUri().toString()));
-        NativeObjectStoreBindingFactory.requireLocation(uriBinding, location);
+        NativeStorageScopeResolver.requireLocation(uriBinding, location);
         assertThrows(SecurityException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, root + "-other/table"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, root + "-other/table"));
         assertThrows(IllegalArgumentException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, root + "/../outside/tag"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, root + "/../outside/tag"));
     }
 
     @Test void localWarehouseRequiresAnExactNormalizedDescendant() {
-        var binding = NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", Map.of("warehouse", "/data/foo"));
-        NativeObjectStoreBindingFactory.requireLocation(binding, "/data/foo/table.lance");
+        var binding = NativeStorageScopeResolver.create(CATALOG, "tenant-a", Map.of("warehouse", "/data/foo"));
+        NativeStorageScopeResolver.requireLocation(binding, "/data/foo/table.lance");
         assertFalse(binding.hasS3());
         assertThrows(SecurityException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, "/data/foobar/table.lance"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, "/data/foobar/table.lance"));
         assertThrows(SecurityException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, "/data/foo"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, "/data/foo"));
         assertThrows(IllegalArgumentException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, "/data/foo/../other/table.lance"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, "/data/foo/../other/table.lance"));
         assertThrows(IllegalArgumentException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, "/data/foo/%2e%2e/table.lance"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, "/data/foo/%2e%2e/table.lance"));
         assertThrows(IllegalArgumentException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, "file://remote/data/foo/table.lance"));
-        NativeObjectStoreBindingFactory.requireLocation(binding, "file:/data/foo/table.lance");
-        NativeObjectStoreBindingFactory.requireLocation(binding, "file:///data/foo/table.lance");
-        var fileBinding = NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", Map.of("warehouse", "file:/data/foo"));
-        NativeObjectStoreBindingFactory.requireLocation(fileBinding, "/data/foo/table.lance");
+                () -> NativeStorageScopeResolver.requireLocation(binding, "file://remote/data/foo/table.lance"));
+        NativeStorageScopeResolver.requireLocation(binding, "file:/data/foo/table.lance");
+        NativeStorageScopeResolver.requireLocation(binding, "file:///data/foo/table.lance");
+        var fileBinding = NativeStorageScopeResolver.create(CATALOG, "tenant-a", Map.of("warehouse", "file:/data/foo"));
+        NativeStorageScopeResolver.requireLocation(fileBinding, "/data/foo/table.lance");
         assertThrows(IllegalArgumentException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, "file:/data/foo/%2fescape"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, "file:/data/foo/%2fescape"));
     }
 
     @Test void s3SettingsComeOnlyFromResolvedCatalogAndFailClosed() {
         var properties = s3Properties();
-        var binding = NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", properties);
-        NativeObjectStoreBindingFactory.requireLocation(binding, "s3://bucket/warehouse/table.lance");
+        var binding = NativeStorageScopeResolver.create(CATALOG, "tenant-a", properties);
+        NativeStorageScopeResolver.requireLocation(binding, "s3://bucket/warehouse/table.lance");
         assertEquals(CATALOG, binding.getCatalog());
         assertEquals("tenant-a", binding.getTenantId());
         assertEquals("http://minio.example.invalid:9000", binding.getS3().getEndpoint());
@@ -65,15 +65,15 @@ class NativeObjectStoreBindingFactoryTest {
         assertTrue(binding.getS3().getPathStyleAccess());
         assertFalse(binding.getS3().getTlsEnabled());
         assertThrows(SecurityException.class,
-                () -> NativeObjectStoreBindingFactory.requireLocation(binding, "s3://other/warehouse/table.lance"));
+                () -> NativeStorageScopeResolver.requireLocation(binding, "s3://other/warehouse/table.lance"));
         var missing = s3Properties();
         missing.remove("native.storage.s3.secret-key");
         assertThrows(IllegalArgumentException.class,
-                () -> NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", missing));
+                () -> NativeStorageScopeResolver.create(CATALOG, "tenant-a", missing));
         var inconsistent = s3Properties();
         inconsistent.put("native.storage.s3.tls-enabled", "true");
         assertThrows(IllegalArgumentException.class,
-                () -> NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a", inconsistent));
+                () -> NativeStorageScopeResolver.create(CATALOG, "tenant-a", inconsistent));
     }
 
     @Test void ossCandidateRetainsProviderIdentityAndCannotEnterUnqualifiedDispatch() throws Exception {
@@ -85,25 +85,25 @@ class NativeObjectStoreBindingFactoryTest {
                 "native.storage.oss.access-key", "oss-access",
                 "native.storage.oss.secret-key", "oss-secret",
                 "native.storage.oss.security-token", "oss-token"));
-        var candidate = NativeObjectStoreBindingFactory.createOssCandidate(CATALOG, "tenant-a", properties);
+        var candidate = NativeStorageScopeResolver.createOssCandidate(CATALOG, "tenant-a", properties);
         var roundTrip = ObjectStoreExecutionBinding.parseFrom(candidate.toByteArray());
         assertEquals(candidate, roundTrip);
         assertTrue(roundTrip.hasOss());
         assertFalse(roundTrip.hasS3());
         assertEquals("cn-hangzhou", roundTrip.getOss().getRegion());
         assertEquals("oss-token", roundTrip.getOss().getSecurityToken());
-        NativeObjectStoreBindingFactory.requireLocation(roundTrip, "oss://bucket/warehouse/table.lance");
-        assertThrows(SecurityException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+        NativeStorageScopeResolver.requireLocation(roundTrip, "oss://bucket/warehouse/table.lance");
+        assertThrows(SecurityException.class, () -> NativeStorageScopeResolver.requireLocation(
                 roundTrip, "s3://bucket/warehouse/table.lance"));
-        assertThrows(SecurityException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
+        assertThrows(SecurityException.class, () -> NativeStorageScopeResolver.requireLocation(
                 roundTrip, "oss://other/warehouse/table.lance"));
-        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.create(
+        assertThrows(IllegalArgumentException.class, () -> NativeStorageScopeResolver.create(
                 CATALOG, "tenant-a", properties));
-        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.requireLocation(
-                roundTrip.toBuilder().setS3(NativeObjectStoreBindingFactory.create(CATALOG, "tenant-a",
+        assertThrows(IllegalArgumentException.class, () -> NativeStorageScopeResolver.requireLocation(
+                roundTrip.toBuilder().setS3(NativeStorageScopeResolver.create(CATALOG, "tenant-a",
                         s3Properties()).getS3()).build(), "oss://bucket/warehouse/table.lance"));
         properties.remove("native.storage.oss.secret-key");
-        assertThrows(IllegalArgumentException.class, () -> NativeObjectStoreBindingFactory.createOssCandidate(
+        assertThrows(IllegalArgumentException.class, () -> NativeStorageScopeResolver.createOssCandidate(
                 CATALOG, "tenant-a", properties));
     }
 

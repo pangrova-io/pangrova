@@ -34,19 +34,19 @@ class OssAddressingCandidateTest {
                 "native.storage.oss.tls-enabled", "true",
                 "native.storage.oss.access-key", "fixture-access",
                 "native.storage.oss.secret-key", "fixture-secret"));
-        var legacy = NativeObjectStoreBindingFactory.createOssCandidate(catalog, "tenant", properties);
+        var legacy = NativeStorageScopeResolver.createOssCandidate(catalog, "tenant", properties);
         assertThat(legacy.getOss().getAddressingMode())
                 .isEqualTo(OssExecutionSettings.AddressingMode.ADDRESSING_MODE_UNSPECIFIED);
         assertThat(CatalogStorageRoutingContract.ossAddressing(legacy.getOss()))
                 .isEqualTo(StorageAddressingMode.VIRTUAL_HOSTED);
         properties.put("native.storage.oss.addressing-mode", "cname");
-        var candidate = NativeObjectStoreBindingFactory.createOssCandidate(catalog, "tenant", properties);
+        var candidate = NativeStorageScopeResolver.createOssCandidate(catalog, "tenant", properties);
         var roundTrip = ObjectStoreExecutionBinding.parseFrom(candidate.toByteArray());
         assertThat(roundTrip.getOss().getAddressingMode())
                 .isEqualTo(OssExecutionSettings.AddressingMode.ADDRESSING_MODE_CNAME);
         assertThat(CatalogStorageRoutingContract.ossAddressing(roundTrip.getOss()))
                 .isEqualTo(StorageAddressingMode.CNAME);
-        assertThatThrownBy(() -> NativeObjectStoreBindingFactory.create(catalog, "tenant", properties))
+        assertThatThrownBy(() -> NativeStorageScopeResolver.create(catalog, "tenant", properties))
                 .hasMessageContaining("not qualified");
         var drift = roundTrip.getOss().toBuilder().setPathStyleAccess(true).build();
         assertThatThrownBy(() -> CatalogStorageRoutingContract.ossAddressing(drift))

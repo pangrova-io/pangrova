@@ -11,12 +11,15 @@ import java.net.URISyntaxException;
 import java.nio.file.Path;
 import java.util.Map;
 
-/** Builds scoped JNI-only storage settings from an already authorized, locally resolved deployment. */
-final class NativeObjectStoreBindingFactory {
+/**
+ * Resolves the JNI storage scope from an authorized catalog deployment and validates
+ * that dataset locations belong to that warehouse. Does not grant provider capabilities.
+ */
+final class NativeStorageScopeResolver {
     private static final int MAX_PROPERTY_LENGTH = 4096;
     private static final int MAX_URI_LENGTH = 8192;
 
-    private NativeObjectStoreBindingFactory() {}
+    private NativeStorageScopeResolver() {}
 
     static ObjectStoreExecutionBinding create(CatalogExecutionBinding catalog, String tenant,
             Map<String, String> resolved) {

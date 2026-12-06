@@ -4,7 +4,7 @@ package org.pangrova.indexing.config;
  * Configuration for index evaluation operations.
  *
  * @param parallelism   max parallel evaluations (default 8)
- * @param evalTimeoutMs per-split evaluation timeout in ms (default 5000)
+ * @param evalTimeoutMs per-call asynchronous L1 evaluation deadline in ms (default 5000)
  */
 public record EvalConfig(
         int parallelism,

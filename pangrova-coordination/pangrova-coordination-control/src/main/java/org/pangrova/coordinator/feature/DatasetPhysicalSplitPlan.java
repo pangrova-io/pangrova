@@ -21,7 +21,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
 import java.util.TreeMap;
-import java.util.function.Function;
 import java.util.function.Consumer;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.enums.ConnectorFormat;
@@ -36,6 +35,7 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -46,8 +46,8 @@ import org.pangrova.query.api.session.QuerySession;
 /**
  * Content-addressed preparation of a narrow stable physical plan. A content commitment is not a
  * provider lease: dispatch must independently enforce every exact object revision in the actual reader.
- * The public stable-split capability is registered through the content-addressed plan identity,
- * canonical checkpoint tokens and the deterministic member ordering across Iceberg, Paimon and Lance.
+ * The internal plan consumes original retained Iceberg publications on S3. It does not
+ * advertise a stable-split read capability or admit a Native execution.
  */
 @Internal
 public final class DatasetPhysicalSplitPlan {
@@ -55,12 +55,14 @@ public final class DatasetPhysicalSplitPlan {
     private static final int MAX_SPLITS = SplitPlanningBudget.DEFAULT_MAX_SPLITS;
     private static final int MAX_DESCRIPTOR_DEPTH = 48;
     private static final int MAX_DESCRIPTOR_BYTES = 256 * 1024;
+    private static final int MAX_METADATA_PAGE = 256;
     private static final long MAX_PLAN_BYTES = 64L * 1024 * 1024;
 
     /** The admitted provider revision travels inside the canonical Native descriptor, not as a sidecar-only hint. */
     public record QualifiedFile(GenerationSplit encoded, ExactObjectRevision revision) {
-        public QualifiedFile(DataSplit descriptor, ExactObjectRevision revision) {
-            this(qualify(descriptor, revision), revision);
+        public QualifiedFile(DataSplit descriptor) {
+            this(GenerationSplit.of(descriptor.getDataObjectId(), canonical(descriptor)),
+                    ExactSourceReadContract.require(descriptor));
         }
 
         public QualifiedFile {
@@ -79,11 +81,6 @@ public final class DatasetPhysicalSplitPlan {
                     || !Arrays.equals(encoded.canonicalSplitBytes(), canonical(descriptor))) {
                 throw new IllegalArgumentException("Physical split bytes are not canonical");
             }
-        }
-
-        private static GenerationSplit qualify(DataSplit descriptor, ExactObjectRevision revision) {
-            var exact = ExactSourceReadContract.attach(descriptor, revision);
-            return GenerationSplit.of(exact.getDataObjectId(), canonical(exact));
         }
 
         /** Decode independent immutable execution bytes; the plan owns no live plugin or builder. */
@@ -169,13 +166,13 @@ public final class DatasetPhysicalSplitPlan {
     public List<Member> members() { return members; }
 
     /**
-     * Reuse the ordinary guarded split enumeration; the exact revision resolver must return independently
-     * admitted immutable membership receipts, never infer versions from a current object HEAD.
+     * Reuse the ordinary guarded split enumeration. Its retained source must itself have attached the
+     * original publication receipt; no independent current-object lookup may invent a version.
      * This prepares descriptors only; the normal Dataset read lifetime still owns any future dispatch.
      */
     public static DatasetPhysicalSplitPlan prepare(TrainingDatasetLifecycleStore.Version version,
             QuerySession guarded, AuthorizedRelation relation, CatalogRegistry registry, ObjectLocation route,
-            Function<DataSplit, ExactObjectRevision> acceptedRevision, Instant now) {
+            Instant now) {
         var fence = guarded.snapshotReadFence().orElseThrow(
                 () -> new IllegalStateException("Dataset split plan requires its admitted query fence"));
         var context = context(version, fence, route, now);
@@ -183,7 +180,7 @@ public final class DatasetPhysicalSplitPlan {
         requireCompilation(context, relation);
         return prepareIncrementally(context, route, MAX_PLAN_BYTES, visitor ->
                 SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
-                        relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor), acceptedRevision);
+                        relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor));
     }
 
     private static Context context(TrainingDatasetLifecycleStore.Version version,
@@ -249,15 +246,14 @@ public final class DatasetPhysicalSplitPlan {
 
     /** Own one bounded accumulator; a failed visit/close cannot expose even a partial plan. */
     static DatasetPhysicalSplitPlan prepareIncrementally(Context context, ObjectLocation route, long maxBytes,
-            SplitEnumeration enumeration, Function<DataSplit, ExactObjectRevision> acceptedRevision) {
+            SplitEnumeration enumeration) {
         Objects.requireNonNull(enumeration, "split enumeration");
-        Objects.requireNonNull(acceptedRevision, "accepted revision resolver");
         var plan = new Accumulator(context, route, maxBytes);
         enumeration.visit(file -> {
             try {
                 plan.requireCapacity();
                 var descriptor = CanonicalConnectorSplit.from(file);
-                plan.add(new QualifiedFile(descriptor, acceptedRevision.apply(descriptor)));
+                plan.add(new QualifiedFile(descriptor));
             } catch (RuntimeException | Error failure) {
                 plan.fail();
                 throw failure;
@@ -283,9 +279,13 @@ public final class DatasetPhysicalSplitPlan {
         private boolean failed;
 
         private Accumulator(Context context, ObjectLocation route, long limit) {
-            if (!ExactSourceReadContract.REVISION_PROFILE.equals(route.profile().name())
+            if (context.format() != ConnectorFormat.ICEBERG || route.profile().type() != StorageType.S3
+                    || !ExactSourceReadContract.ICEBERG_REVISION_PROFILE.equals(route.profile().name())
+                    || !route.profile().prefix().equals(route.baseKey())
+                    || route.baseKey().isEmpty()
                     || !context.storageScopeSha256().equals(route.revisionScopeSha256())) {
-                throw new IllegalArgumentException("Physical split route differs from its ordinary exact source scope");
+                throw new IllegalArgumentException(
+                        "Physical split plan requires its qualified S3 Iceberg publication root");
             }
             if (limit <= 0 || limit > MAX_PLAN_BYTES) {
                 throw new IllegalArgumentException("Invalid physical split plan byte bound");
@@ -344,6 +344,38 @@ public final class DatasetPhysicalSplitPlan {
         }
     }
 
+    /** Metadata-only continuation; independent of application-confirmed physical row progress. */
+    public record MetadataCursor(String planSha256, String lastMemberId) {
+        public MetadataCursor {
+            if (!Sha256Digests.isSha256Hex(planSha256) || !Sha256Digests.isSha256Hex(lastMemberId)) {
+                throw new IllegalArgumentException("Invalid exact Dataset metadata cursor");
+            }
+        }
+    }
+
+    /** Bounded opaque member identities; storage descriptors and provider receipts stay server-side. */
+    public record MetadataPage(List<String> memberIds, Optional<MetadataCursor> next) {
+        public MetadataPage {
+            memberIds = List.copyOf(memberIds);
+            Objects.requireNonNull(next);
+        }
+    }
+
+    /** Page an already sealed bounded plan without copying its complete descriptor inventory. */
+    public MetadataPage metadataPage(Optional<MetadataCursor> after, int limit) {
+        Objects.requireNonNull(after);
+        if (limit <= 0 || limit > MAX_METADATA_PAGE) {
+            throw new IllegalArgumentException("Invalid Dataset metadata page limit");
+        }
+        int begin = after.map(cursor -> requireMemberIndex(cursor.planSha256(), cursor.lastMemberId()) + 1)
+                .orElse(0);
+        int end = Math.min(members.size(), begin + limit);
+        var ids = members.subList(begin, end).stream().map(Member::id).toList();
+        var next = end < members.size()
+                ? Optional.of(new MetadataCursor(sha256, members.get(end - 1).id())) : Optional.<MetadataCursor>empty();
+        return new MetadataPage(ids, next);
+    }
+
     /** The first canonical member, or no work for a completely empty exact plan. */
     public Optional<Checkpoint> begin() {
         return initialMember(0);
@@ -355,7 +387,7 @@ public final class DatasetPhysicalSplitPlan {
      * This performs no I/O and never authorizes a source or asserts prior member consumption.
      */
     public Optional<Checkpoint> resume(Checkpoint checkpoint) {
-        int index = requireMemberIndex(checkpoint);
+        int index = requireMemberIndex(checkpoint.planSha256(), checkpoint.memberId());
         return checkpoint.exhausted() ? initialMember(index + 1) : Optional.of(checkpoint);
     }
 
@@ -366,11 +398,11 @@ public final class DatasetPhysicalSplitPlan {
 
     /** Resolve an opaque member only inside the exact complete plan carried by the checkpoint. */
     public Member requireCheckpoint(Checkpoint checkpoint) {
-        return members.get(requireMemberIndex(checkpoint));
+        return members.get(requireMemberIndex(checkpoint.planSha256(), checkpoint.memberId()));
     }
 
-    private int requireMemberIndex(Checkpoint checkpoint) {
-        if (!sha256.equals(checkpoint.planSha256())) {
+    private int requireMemberIndex(String planSha256, String memberId) {
+        if (!sha256.equals(planSha256)) {
             throw new IllegalStateException("Checkpoint belongs to another Dataset plan");
         }
         int low = 0;
@@ -378,7 +410,7 @@ public final class DatasetPhysicalSplitPlan {
         while (low <= high) {
             int mid = low + (high - low) / 2;
             var member = members.get(mid);
-            int order = member.id().compareTo(checkpoint.memberId());
+            int order = member.id().compareTo(memberId);
             if (order == 0) return mid;
             if (order < 0) {
                 low = mid + 1;
@@ -402,6 +434,11 @@ public final class DatasetPhysicalSplitPlan {
                 || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))
                 || !context.storageScopeSha256().equals(revision.scopeSha256())) {
             throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");
+        }
+        // The retained connector, not this planner, attaches the exact receipt and its table root.
+        String tableRoot = "s3://" + route.profile().bucket() + "/" + route.baseKey();
+        if (!ExactSourceReadContract.publicationRoot(split).filter(tableRoot::equals).isPresent()) {
+            throw new IllegalArgumentException("Physical split differs from its retained table root");
         }
         // Shape, snapshot mode and immutable object length are already enforced
         // by the shared protocol contract in QualifiedFile.

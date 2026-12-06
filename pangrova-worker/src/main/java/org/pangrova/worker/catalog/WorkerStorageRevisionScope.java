@@ -55,7 +55,7 @@ public final class WorkerStorageRevisionScope {
     /** Private source-file qualification uses the same pure route, never a new provider client or latest HEAD. */
     static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
         if ("paimon".equals(split.getConnectorId()) && split.hasPaimonExactTableRoot()) {
-            NativeObjectStoreBindingFactory.requireLocation(storage, split.getPaimonExactTableRoot());
+            NativeStorageScopeResolver.requireLocation(storage, split.getPaimonExactTableRoot());
             return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE,
                     split.getPaimonExactTableRoot());
         }
@@ -63,7 +63,7 @@ public final class WorkerStorageRevisionScope {
             throw new IllegalArgumentException("Paimon exact file requires its original retained publication route");
         }
         if (split.hasIcebergExactTableRoot()) {
-            NativeObjectStoreBindingFactory.requireLocation(storage, split.getIcebergExactTableRoot());
+            NativeStorageScopeResolver.requireLocation(storage, split.getIcebergExactTableRoot());
             return sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
                     split.getIcebergExactTableRoot());
         }
@@ -79,7 +79,7 @@ public final class WorkerStorageRevisionScope {
             throw new SecurityException("Paimon file differs from its retained publication or tenant");
         }
         String tableRoot = root.scope().tableRoot();
-        NativeObjectStoreBindingFactory.requireLocation(storage, tableRoot);
+        NativeStorageScopeResolver.requireLocation(storage, tableRoot);
         return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE, tableRoot);
     }
 
@@ -90,7 +90,7 @@ public final class WorkerStorageRevisionScope {
                 || storage.hasS3() == storage.hasOss() || !storage.getUnknownFields().asMap().isEmpty()) {
             throw new SecurityException("Exact source-file receipt differs from its admitted Worker deployment");
         }
-        NativeObjectStoreBindingFactory.requireLocation(storage, split.getOpaqueLocation());
+        NativeStorageScopeResolver.requireLocation(storage, split.getOpaqueLocation());
         ObjectLocation route;
         if (revision.provider() == StorageType.S3 && storage.hasS3()) {
             var settings = storage.getS3();
