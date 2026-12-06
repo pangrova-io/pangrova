@@ -189,7 +189,7 @@ class MaterializationRecoverySchedulerTest {
         }
 
         @Override
-        public ExecutionFence issueExecutionFence(MaterializationObject object,
+        public ExecutionFence issueExecutionFence(MaterializationId object,
                 Duration leaseDuration) {
             issued++;
             return new ExecutionFence("recovery-anchor-" + issued, 9,
