@@ -16,6 +16,7 @@ import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.SourceRecord;
 import org.pangrova.streaming.exception.CdcIngestCancelledException;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Optional;
@@ -26,6 +27,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Executes one bounded CDC range without committing source offsets or publishing the target.
@@ -47,6 +49,7 @@ public final class CdcRangeIngestor {
     private final CdcRecordConverter converter;
     private final CdcRangeBatchWriter writer;
     private final BooleanSupplier cancelled;
+    private final LongSupplier nanoTime;
 
     /** Creates a one-shot ingestor over the exact admitted ranges and caller-owned resources. */
     public CdcRangeIngestor(
@@ -55,11 +58,17 @@ public final class CdcRangeIngestor {
             CdcRecordConverter converter,
             CdcRangeBatchWriter writer,
             BooleanSupplier cancelled) {
+        this(spec, reader, converter, writer, cancelled, System::nanoTime);
+    }
+
+    CdcRangeIngestor(CdcRangeIngestSpec spec, CdcSourceReader reader, CdcRecordConverter converter,
+            CdcRangeBatchWriter writer, BooleanSupplier cancelled, LongSupplier nanoTime) {
         this.spec = Objects.requireNonNull(spec, "spec");
         this.reader = Objects.requireNonNull(reader, "reader");
         this.converter = Objects.requireNonNull(converter, "converter");
         this.writer = Objects.requireNonNull(writer, "writer");
         this.cancelled = Objects.requireNonNull(cancelled, "cancelled");
+        this.nanoTime = Objects.requireNonNull(nanoTime, "nanoTime");
     }
 
     /** Reads through every admitted interval and stages the decoded batches without publishing. */
@@ -91,13 +100,13 @@ public final class CdcRangeIngestor {
 
         Set<Cursor> completed = new HashSet<>();
         Map<TopicPartitionOffset, Long> provenPositions = new HashMap<>();
-        long lastProgress = System.nanoTime();
+        long lastProgress = nanoTime.getAsLong();
         long idleNanos = spec.idleTimeout().toNanos();
 
         while (completed.size() < orderedCursors.size()) {
             requireNotCancelled();
             List<SourceRecord> batch = reader.pollBatch(
-                    spec.maxRecordsPerPoll(), spec.pollTimeout());
+                    spec.maxRecordsPerPoll(), remainingPollTimeout(lastProgress, idleNanos));
             if (batch == null) {
                 throw new IllegalStateException("CDC source returned a null batch");
             }
@@ -115,10 +124,9 @@ public final class CdcRangeIngestor {
                 }
             }
             if (progressed) {
-                lastProgress = System.nanoTime();
-            } else if (System.nanoTime() - lastProgress >= idleNanos) {
-                throw traversalFailure("CDC source produced no admitted records or proven traversal before the idle "
-                        + "deadline");
+                lastProgress = nanoTime.getAsLong();
+            } else if (nanoTime.getAsLong() - lastProgress >= idleNanos) {
+                throw idleDeadline();
             }
         }
         requireNotCancelled();
@@ -136,6 +144,19 @@ public final class CdcRangeIngestor {
         requireNotCancelled();
         return new CdcRangeIngestResult(consumed, decoded, staging.fragments,
                 new CdcCommitEventTimeEvidence(converter.formatId(), evidence), observed);
+    }
+
+    private Duration remainingPollTimeout(long lastProgress, long idleNanos) {
+        long remaining = idleNanos - (nanoTime.getAsLong() - lastProgress);
+        if (remaining <= 0) {
+            throw idleDeadline();
+        }
+        Duration idleBudget = Duration.ofNanos(remaining);
+        return spec.pollTimeout().compareTo(idleBudget) < 0 ? spec.pollTimeout() : idleBudget;
+    }
+
+    private SourceUnavailableException idleDeadline() {
+        return traversalFailure("CDC source produced no admitted records or proven traversal before the idle deadline");
     }
 
     private CdcSourceIncarnation requireObservedSource() {

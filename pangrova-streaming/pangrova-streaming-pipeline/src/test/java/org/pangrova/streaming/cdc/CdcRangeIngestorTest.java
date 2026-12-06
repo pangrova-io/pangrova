@@ -25,6 +25,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -115,6 +116,41 @@ class CdcRangeIngestorTest {
         assertThat(ingestor.ingest(true).commitFragments()).containsExactly(new byte[]{1});
         assertThat(staged).singleElement().satisfies(batch -> assertThat(batch)
                 .extracting(envelope -> envelope.after().getString("payload")).containsExactly("10", "11"));
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void pollWaitIsBoundedByRemainingIdleTimeAndResetOnlyOnProgress() {
+        var clock = new AtomicLong();
+        var reader = new BatchReader(List.of(List.of(), List.of(record("orders", 0, 10)),
+                List.of(), List.of(record("orders", 0, 13))));
+        reader.pollObserver = timeout -> clock.addAndGet(Math.min(timeout.toNanos(), Duration.ofMillis(6).toNanos()));
+        var spec = new CdcRangeIngestSpec("stream", "epoch", SOURCE,
+                List.of(new CdcTaskRange("orders", 0, 10, 14)),
+                10, Duration.ofMillis(50), Duration.ofMillis(10));
+        var result = new CdcRangeIngestor(spec, reader, CONVERTER, rows -> List.of(new byte[]{1}),
+                () -> false, clock::get).ingest();
+
+        assertThat(result.consumedRecordCount()).isEqualTo(2);
+        assertThat(reader.pollTimeouts).containsExactly(Duration.ofMillis(10), Duration.ofMillis(4),
+                Duration.ofMillis(10), Duration.ofMillis(4));
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void smallerConfiguredPollTimeoutIsPreserved() {
+        var clock = new AtomicLong();
+        var reader = new BatchReader(List.of(List.of(), List.of(), List.of()));
+        reader.pollObserver = timeout -> clock.addAndGet(timeout.toNanos());
+        var spec = new CdcRangeIngestSpec("stream", "epoch", SOURCE,
+                List.of(new CdcTaskRange("orders", 0, 10, 14)),
+                10, Duration.ofMillis(4), Duration.ofMillis(10));
+        assertThatThrownBy(() -> new CdcRangeIngestor(spec, reader, CONVERTER,
+                rows -> { throw new AssertionError("No completed range"); },
+                () -> false, clock::get).ingest())
+                .isInstanceOf(SourceUnavailableException.class).hasMessageContaining("idle deadline");
+        assertThat(reader.pollTimeouts).containsExactly(Duration.ofMillis(4), Duration.ofMillis(4),
+                Duration.ofMillis(2));
         assertThat(reader.commits).isZero();
     }
 
@@ -352,6 +388,8 @@ class CdcRangeIngestorTest {
         private final List<List<SourceRecord>> batches;
         private final List<Map<TopicPartitionOffset, CdcTraversedPosition>> traversals;
         private int nextBatch;
+        private final List<Duration> pollTimeouts = new ArrayList<>();
+        private java.util.function.Consumer<Duration> pollObserver = ignored -> {};
         private Map<TopicPartitionOffset, Long> seeks = Map.of();
         private int commits;
         private int observations;
@@ -386,6 +424,8 @@ class CdcRangeIngestorTest {
             if (nextBatch >= batches.size()) {
                 throw new AssertionError("Ingestor polled beyond the fixture batches");
             }
+            pollTimeouts.add(timeout);
+            pollObserver.accept(timeout);
             return batches.get(nextBatch++);
         }
 
