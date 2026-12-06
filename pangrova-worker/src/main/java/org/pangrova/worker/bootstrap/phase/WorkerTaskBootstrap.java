@@ -56,12 +56,11 @@ public final class WorkerTaskBootstrap {
                         org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
             nativeExecutor.setCatalogRuntime(catalogs);
         }
-        var workerBackend = refs.workerExecutedTaskBackend();
-        if (workerBackend != null) {
-            var composite = new org.pangrova.worker.execution.CompositeTaskExecutor(
-                    executor, java.util.List.of(workerBackend));
+        var workerBackends = refs.workerExecutedTaskBackends();
+        if (!workerBackends.isEmpty()) {
+            var composite = new org.pangrova.worker.execution.CompositeTaskExecutor(executor, workerBackends);
             ownership.retain(composite);
-            refs.setWorkerExecutedTaskBackend(null);
+            workerBackends.forEach(refs::removeWorkerExecutedTaskBackend);
             executor = composite;
         }
         injectShuffleHmacKey(refs);

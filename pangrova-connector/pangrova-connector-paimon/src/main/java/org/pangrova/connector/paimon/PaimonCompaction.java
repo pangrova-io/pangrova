@@ -6,6 +6,7 @@ import org.apache.paimon.append.AppendCompactCoordinator;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
 import org.apache.paimon.table.BucketMode;
@@ -20,12 +21,14 @@ import org.apache.paimon.table.source.Split;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.paimon.enums.PaimonCompactionObservation;
 import org.pangrova.types.value.TypedRow;
 
 import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -38,6 +41,9 @@ import java.util.Set;
 final class PaimonCompaction {
     private static final Logger LOG = LoggerFactory.getLogger(PaimonCompaction.class);
     private static final long MAX_RECEIPT_SNAPSHOTS = 64;
+    private static final String SOURCE_UUID = "pangrova.compaction.source-uuid";
+    private static final String PLANNED_BUCKETS = "pangrova.compaction.planned-buckets";
+    private static final String EMPTY_EFFECT = "pangrova.compaction.empty-effect";
 
     private PaimonCompaction() {}
 
@@ -70,16 +76,23 @@ final class PaimonCompaction {
 
     static Result execute(FileStoreTable table, String tempDir, Optional<ConnectorMaintenanceRun> run)
             throws Exception {
-        var before = table.snapshotManager().latestSnapshot();
-        run.ifPresent(value -> requireOriginal(table, before, value));
+        var manager = table.snapshotManager();
+        manager.invalidateCache();
+        var before = manager.latestSnapshot();
+        if (run.isPresent() && !PaimonReadBinder.version(table, before).token()
+                .equals(run.orElseThrow().versionBefore())) {
+            // A retry never rewrites a different head. It must recover this run's
+            // original source and exact SDK receipt, or remain unconfirmed.
+            return recover(table, run.orElseThrow());
+        }
         if (before == null) return noWork(0, Optional.empty());
         FileStoreTable compactTable = resolveTableForCompact(table);
-        // Use the SDK's own commit-user generator (including the configured prefix).
-        // Carry the coordinator run in the unique SDK attempt for exact observation.
-        String commitUser = compactTable.coreOptions().createCommitUser()
-                + run.map(value -> "_compact_" + value.runId()).orElse("_compact");
+        // Controlled operations have a stable run identity: replay must not
+        // generate a second SDK commit user. Uncontrolled calls remain independent.
+        String commitUser = run.map(PaimonCompaction::commitUser)
+                .orElseGet(() -> compactTable.coreOptions().createCommitUser() + "_compact");
         if (compactTable.bucketMode() == BucketMode.BUCKET_UNAWARE) {
-            return compactUnbucketed(compactTable, before, commitUser, tempDir);
+            return compactUnbucketed(compactTable, before, commitUser, tempDir, run.isPresent());
         }
 
         // The existing ordinary SDK fixed-bucket compaction semantics are preserved.
@@ -109,14 +122,14 @@ final class PaimonCompaction {
             var messages = writer.prepareCommit();
             noDataChange = messages.stream().allMatch(
                     message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
-            commit.commit(messages);
+            publish(commit, messages, before, planned.size(), noDataChange, run.isPresent());
         }
 
         // The SDK call already acknowledged. A later observation failure is not
         // an opposite write outcome and must not turn a committed rewrite into
         // a failed procedure. Read only the uniquely owned snapshot, never a
         // concurrent writer's latest snapshot.
-        return observeAcknowledged(compactTable, before, commitUser, planned.size(), noDataChange);
+        return observeAcknowledged(compactTable, before, commitUser, planned.size(), noDataChange, run.isPresent());
     }
 
     /**
@@ -124,7 +137,7 @@ final class PaimonCompaction {
      * implement this layout's maintenance. Use the official dedicated append planner and tasks.
      */
     private static Result compactUnbucketed(FileStoreTable table, Snapshot before, String commitUser,
-            String tempDir) throws Exception {
+            String tempDir, boolean controlled) throws Exception {
         if (!PaimonManifestClosure.ordinaryCompaction(table.coreOptions())
                 || !PaimonManifestClosure.ordinaryStorage(table.coreOptions())) {
             throw new UnsupportedOperationException("Unbucketed COMPACT requires ordinary append files");
@@ -158,9 +171,9 @@ final class PaimonCompaction {
                 partitions.add(task.partition().copy());
                 messages.add(task.doCompact(table, (BaseAppendFileStoreWrite) writer.getWrite()));
             }
-            commit.commit(messages);
+            publish(commit, messages, before, partitions.size(), false, controlled);
         }
-        return observeAcknowledged(table, before, commitUser, partitions.size(), false);
+        return observeAcknowledged(table, before, commitUser, partitions.size(), false, controlled);
     }
 
     /** Compaction publishes its data-file effect, never the SDK's automatic expiration side effects. */
@@ -171,10 +184,36 @@ final class PaimonCompaction {
                 .withOverwrite(null).ignoreEmptyCommit(ignoreEmpty);
     }
 
-    private static void requireOriginal(FileStoreTable table, Snapshot snapshot, ConnectorMaintenanceRun run) {
-        if (!PaimonReadBinder.version(table, snapshot).token().equals(run.versionBefore())) {
-            throw new IllegalStateException("Paimon compaction source differs from the admitted table version");
+    private static String commitUser(ConnectorMaintenanceRun run) {
+        var digest = Sha256Digests.sha256();
+        for (String part : List.of("pangrova-ordinary-compaction-v1", run.tableId().toString(),
+                run.runId().toString(), run.versionBefore())) {
+            Sha256Digests.updateUtf8Frame(digest, part);
         }
+        return HexFormat.of().formatHex(digest.digest()) + "_compact_" + run.runId();
+    }
+
+    private static void publish(TableCommitImpl commit, List<CommitMessage> messages,
+            Snapshot source, int plannedBuckets, boolean noDataChange, boolean controlled) {
+        if (!controlled) {
+            commit.commit(messages);
+            return;
+        }
+        // Use the SDK's own commit-user/identifier filter and atomic publication.
+        // Record immutable source and stage outcome evidence on its snapshot.
+        // This is ordinary catalog reconciliation, not a retained-head CAS fence.
+        var request = new ManifestCommittable(BatchWriteBuilder.COMMIT_IDENTIFIER, null, messages,
+                Map.of(SOURCE_UUID, source.uuid(), PLANNED_BUCKETS, Integer.toString(plannedBuckets),
+                        EMPTY_EFFECT, Boolean.toString(noDataChange)));
+        commit.filterAndCommitMultiple(List.of(request));
+    }
+
+    private static Result recover(FileStoreTable table, ConnectorMaintenanceRun run) {
+        var source = PaimonReadBinder.reopenVersion(table, run.versionBefore());
+        String commitUser = commitUser(run);
+        Snapshot own = findOwnedSnapshot(table, source, commitUser).orElseThrow(() ->
+                new IllegalStateException("Paimon compaction source changed without a confirmed run receipt"));
+        return recoveredResult(table, source, own, commitUser);
     }
 
     private static FileStoreTable resolveTableForCompact(FileStoreTable table) {
@@ -186,33 +225,19 @@ final class PaimonCompaction {
     /** Observe an already acknowledged SDK operation without opening a writer or replaying a commit. */
     static Result observeAcknowledged(FileStoreTable table, Snapshot before, String commitUser,
             int plannedBuckets, boolean noDataChange) {
+        return observeAcknowledged(table, before, commitUser, plannedBuckets, noDataChange, false);
+    }
+
+    private static Result observeAcknowledged(FileStoreTable table, Snapshot before, String commitUser,
+            int plannedBuckets, boolean noDataChange, boolean controlled) {
         try {
-            var manager = table.snapshotManager();
-            manager.invalidateCache();
-            Long latest = manager.latestSnapshotId();
-            long minimum = before == null ? Snapshot.FIRST_SNAPSHOT_ID : Math.addExact(before.id(), 1);
-            if (latest != null && latest >= minimum) {
-                long lower = Math.max(minimum, latest - MAX_RECEIPT_SNAPSHOTS + 1);
-                Optional<Snapshot> selected = manager.latestSnapshotOfUser(commitUser, latest, lower);
-                if (selected.isEmpty() && minimum < lower) {
-                    // Under heavy concurrent writes our own immediate successor can already be outside
-                    // the recent window. Inspect exactly that snapshot, not the intervening history.
-                    selected = manager.latestSnapshotOfUser(commitUser, minimum, minimum);
+            Optional<Snapshot> selected = findOwnedSnapshot(table, before, commitUser);
+            if (selected.isPresent()) {
+                Snapshot own = selected.orElseThrow();
+                if (controlled) {
+                    return recoveredResult(table, before, own, commitUser);
                 }
-                if (selected.isPresent()) {
-                    Snapshot own = selected.orElseThrow();
-                    if (own.commitIdentifier() == BatchWriteBuilder.COMMIT_IDENTIFIER
-                            && commitUser.equals(own.commitUser())) {
-                        var receipt = Optional.of(new Receipt(own.id(), own.uuid(), own.commitUser()));
-                        if (own.commitKind() == Snapshot.CommitKind.COMPACT) {
-                            return new Result(plannedBuckets, PaimonCompactionObservation.COMMITTED, receipt,
-                                    PaimonCompactionMetrics.observe(table, own));
-                        }
-                        if (noDataChange && own.commitKind() == Snapshot.CommitKind.APPEND) {
-                            return noWork(plannedBuckets, receipt);
-                        }
-                    }
-                }
+                return resultForSnapshot(table, own, commitUser, plannedBuckets, noDataChange);
             }
             if (noDataChange) {
                 return noWork(plannedBuckets, Optional.empty());
@@ -222,6 +247,50 @@ final class PaimonCompaction {
         }
         return new Result(plannedBuckets, PaimonCompactionObservation.ACKNOWLEDGED_UNOBSERVED,
                 Optional.empty(), Optional.empty());
+    }
+
+    private static Optional<Snapshot> findOwnedSnapshot(FileStoreTable table, Snapshot before, String commitUser) {
+        var manager = table.snapshotManager();
+        manager.invalidateCache();
+        Long latest = manager.latestSnapshotId();
+        long minimum = before == null ? Snapshot.FIRST_SNAPSHOT_ID : Math.addExact(before.id(), 1);
+        if (latest == null || latest < minimum) return Optional.empty();
+        long lower = Math.max(minimum, latest - MAX_RECEIPT_SNAPSHOTS + 1);
+        var selected = manager.latestSnapshotOfUser(commitUser, latest, lower);
+        if (selected.isEmpty() && minimum < lower) {
+            // The immediate successor might already be outside the recent window.
+            selected = manager.latestSnapshotOfUser(commitUser, minimum, minimum);
+        }
+        return selected;
+    }
+
+    private static Result recoveredResult(FileStoreTable table, Snapshot source, Snapshot own, String commitUser) {
+        var properties = own.properties();
+        if (properties == null || !source.uuid().equals(properties.get(SOURCE_UUID))) {
+            throw new IllegalStateException("Paimon compaction receipt differs from the original snapshot");
+        }
+        int planned = Integer.parseInt(properties.get(PLANNED_BUCKETS));
+        String emptyEffect = properties.get(EMPTY_EFFECT);
+        if (planned < 0 || (!"true".equals(emptyEffect) && !"false".equals(emptyEffect))) {
+            throw new IllegalStateException("Paimon compaction receipt lacks the exact operation effect");
+        }
+        return resultForSnapshot(table, own, commitUser, planned, Boolean.parseBoolean(emptyEffect));
+    }
+
+    private static Result resultForSnapshot(FileStoreTable table, Snapshot own, String commitUser,
+            int plannedBuckets, boolean noDataChange) {
+        if (own.commitIdentifier() != BatchWriteBuilder.COMMIT_IDENTIFIER || !commitUser.equals(own.commitUser())) {
+            throw new IllegalStateException("Paimon compaction receipt does not identify this SDK operation");
+        }
+        var receipt = Optional.of(new Receipt(own.id(), own.uuid(), own.commitUser()));
+        if (own.commitKind() == Snapshot.CommitKind.COMPACT) {
+            return new Result(plannedBuckets, PaimonCompactionObservation.COMMITTED, receipt,
+                    PaimonCompactionMetrics.observe(table, own));
+        }
+        if (noDataChange && own.commitKind() == Snapshot.CommitKind.APPEND) {
+            return noWork(plannedBuckets, receipt);
+        }
+        throw new IllegalStateException("Paimon compaction receipt does not prove its operation outcome");
     }
 
     private static Result noWork(int plannedBuckets, Optional<Receipt> receipt) {

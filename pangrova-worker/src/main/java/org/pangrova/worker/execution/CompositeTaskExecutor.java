@@ -22,6 +22,8 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
     private final TaskExecutor nativeExecutor;
     private final java.util.Map<org.pangrova.protocol.v2.TaskKind, WorkerExecutedTaskBackend> backendsByKind;
     private final java.util.List<WorkerExecutedTaskBackend> workerBackends;
+    private final java.util.Set<WorkerExecutedTaskBackend> closedBackends =
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final ConcurrentHashMap<Long, BackendHandle> workerHandles = new ConcurrentHashMap<>();
     private final AtomicLong nextWorkerHandle = new AtomicLong(Long.MAX_VALUE / 2);
 
@@ -199,21 +201,28 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
     }
 
     @Override
-    public void close() {
-        RuntimeException firstFailure = null;
+    public synchronized void close() {
+        Throwable firstFailure = null;
         for (WorkerExecutedTaskBackend backend : workerBackends) {
+            if (closedBackends.contains(backend)) {
+                continue;
+            }
             try {
                 backend.close();
-            } catch (RuntimeException failure) {
+                closedBackends.add(backend);
+            } catch (RuntimeException | Error failure) {
                 if (firstFailure == null) {
                     firstFailure = failure;
-                } else {
+                } else if (firstFailure != failure) {
                     firstFailure.addSuppressed(failure);
                 }
             }
         }
-        if (firstFailure != null) {
-            throw firstFailure;
+        if (firstFailure instanceof RuntimeException runtime) {
+            throw runtime;
+        }
+        if (firstFailure instanceof Error error) {
+            throw error;
         }
     }
 

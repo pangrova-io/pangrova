@@ -244,16 +244,12 @@ public final class WorkerBootstrap {
         }
     }
 
-    /** Installs the exact Worker-JVM execution backend before task manager startup. */
-    public void setWorkerExecutedTaskBackend(
+    /** Installs a Worker-JVM execution backend before task manager startup. Task kinds must not overlap. */
+    public void registerWorkerExecutedTaskBackend(
             org.pangrova.worker.execution.WorkerExecutedTaskBackend backend) {
         lifecycle.beginConfiguration();
         try {
-            if (refs.workerExecutedTaskBackend() != null) {
-                throw new IllegalStateException("Worker-executed task backend already installed");
-            }
-            refs.setWorkerExecutedTaskBackend(
-                    checkNotNull(backend, "backend must not be null"));
+            refs.addWorkerExecutedTaskBackend(checkNotNull(backend, "backend must not be null"));
         } finally {
             lifecycle.configured();
         }

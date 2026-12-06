@@ -51,7 +51,7 @@ public final class CdcWorkerRuntimeBootstrap {
         var provider = new ConfiguredCdcWorkerTaskResourcesProvider(
                 sources, converters, catalogResolver,
                 request -> sourceProperties(request, bootstrapServers.trim(), configured));
-        bootstrap.setWorkerExecutedTaskBackend(new CdcWorkerTaskBackend(
+        bootstrap.registerWorkerExecutedTaskBackend(new CdcWorkerTaskBackend(
                 provider, new CdcWorkerTaskOptions(
                         MAX_RECORDS_PER_POLL, POLL_TIMEOUT, IDLE_TIMEOUT)));
         LOG.info("event=worker_cdc_backend_installed provider=kafka");

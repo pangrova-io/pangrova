@@ -110,6 +110,8 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                     "Qualified FULL requires its actual exact SDK source hold");
         }
         var provider = catalogs.getCatalog(held.source().catalog()).getMaterializationSourceProvider().orElseThrow();
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                held.source(), held.snapshot(), provider);
         return Optional.of(new MaterializationRetainedAdmission(catalogs, runtime, request, requester, held,
                 provider, Optional.empty(), requireOriginalFullHold(request, held, runtime)));
     }

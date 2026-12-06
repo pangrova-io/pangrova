@@ -7,6 +7,7 @@ import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.resource.tenant.TenantResourceTracker;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
 import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.worker.PangrovaWorker;
 import org.pangrova.worker.bootstrap.registration.WorkerRegistrationClient;
@@ -16,9 +17,13 @@ import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.write.NativeWriteExecutor;
 import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 
 /**
@@ -59,7 +64,7 @@ public final class WorkerComponentRefs {
     private org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics;
     private ShuffleBufferManager shuffleBufferManager;
     private AutoCloseable cdcConsumer;
-    private org.pangrova.worker.execution.WorkerExecutedTaskBackend workerExecutedTaskBackend;
+    private final List<WorkerExecutedTaskBackend> workerExecutedTaskBackends = new ArrayList<>();
     private volatile int resultServerPort = -1;
 
     // -- Accessors --
@@ -221,14 +226,31 @@ public final class WorkerComponentRefs {
         this.cdcConsumer = v;
     }
 
-    /** Returns the pending JVM backend until task bootstrap takes ownership. */
-    public org.pangrova.worker.execution.WorkerExecutedTaskBackend workerExecutedTaskBackend() {
-        return workerExecutedTaskBackend;
+    /** Returns the pending JVM backends until task bootstrap takes ownership. */
+    public List<WorkerExecutedTaskBackend> workerExecutedTaskBackends() {
+        return List.copyOf(workerExecutedTaskBackends);
     }
 
-    public void setWorkerExecutedTaskBackend(
-            org.pangrova.worker.execution.WorkerExecutedTaskBackend v) {
-        this.workerExecutedTaskBackend = v;
+    /** Accepts a distinct backend owner only when all of its task-kind claims are disjoint. */
+    public void addWorkerExecutedTaskBackend(WorkerExecutedTaskBackend backend) {
+        Objects.requireNonNull(backend, "backend");
+        for (var existing : workerExecutedTaskBackends) {
+            if (existing == backend) {
+                throw new IllegalStateException("Worker-executed task backend already installed");
+            }
+            for (var kind : TaskKind.values()) {
+                if (existing.supports(kind) && backend.supports(kind)) {
+                    throw new IllegalStateException("Multiple Worker backends claim task kind " + kind
+                            + "; exactly one owner is required");
+                }
+            }
+        }
+        workerExecutedTaskBackends.add(backend);
+    }
+
+    /** Forget only the exact owner that was transferred or successfully closed. */
+    public void removeWorkerExecutedTaskBackend(WorkerExecutedTaskBackend backend) {
+        workerExecutedTaskBackends.removeIf(candidate -> candidate == backend);
     }
 
     public int resultServerPort() {

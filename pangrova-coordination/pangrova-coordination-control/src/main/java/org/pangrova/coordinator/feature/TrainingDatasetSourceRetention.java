@@ -25,6 +25,7 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
@@ -162,10 +163,24 @@ final class TrainingDatasetSourceRetention {
                 && !selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}"))) {
             throw new IllegalStateException("Dataset source lacks accepted incarnation or manifest evidence");
         }
-        provider(metadata, session);
+        requireOrdinaryRetentionCapability(metadata, session, selected.handle());
         deployment.verifyCurrent();
         return new Source(name.toString(), snapshot, identity.format(), identity.formatTableUuid(),
                 identity.location(), identity.schemaFingerprint());
+    }
+
+    /**
+     * Ordinary Dataset enrollment requires a positive declaration from the selected
+     * connector, independently of the product's current qualified format cohort.
+     * The dedicated authoritative metadata path does not borrow ordinary capabilities.
+     */
+    static void requireOrdinaryRetentionCapability(ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorTableHandle selected) {
+        if (!metadata.getTableCapabilities(session, selected).supportsSnapshotIsolation()) {
+            throw new IllegalStateException(
+                    "Dataset connector does not declare snapshot isolation for the selected table");
+        }
+        provider(metadata, session);
     }
 
     static void requireSupported(TrainingDatasetReadStrategy strategy, String format) {
@@ -181,12 +196,22 @@ final class TrainingDatasetSourceRetention {
     }
 
     void pin(DatasetSourceHold hold, SourceContext context) {
-        if (!"PAIMON".equals(hold.source().format())) {
+        if (!context.selector().name().equals(name(hold.source()))
+                || !context.selector().snapshot().equals(hold.source().snapshot())) {
+            throw new IllegalStateException("Dataset retained member differs from the selected source context");
+        }
+        context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
+        // The captured publication observation selects its own owner authority. A stored
+        // format name is only a cohort/identity fence and cannot select an ordinary pin.
+        var observed = context.paimon();
+        if (observed.isEmpty()) {
+            if ("PAIMON".equals(hold.source().format())) {
+                throw new IllegalStateException("Authoritative Paimon Dataset observation is unavailable");
+            }
             pin(hold.source(), hold.owner(), context.connector(), hold.catalogSha256());
             return;
         }
-        context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
-        var observation = context.paimon().orElseThrow();
+        var observation = observed.orElseThrow();
         var publication = observation.publication();
         var actual = observePaimon(context.selector().name(), context.selector().snapshot(),
                 TrainingDatasetReadStrategy.SNAPSHOT,

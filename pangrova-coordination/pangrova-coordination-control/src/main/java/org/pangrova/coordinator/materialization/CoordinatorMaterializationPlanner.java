@@ -359,7 +359,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                         "connector " + connectorId + " returned an inconsistent snapshot identity for "
                                 + source.canonicalName());
             }
-            MaterializationSourceReadAdmission.requireNativeCtas(source, described);
+            MaterializationSourceReadAdmission.requireSource(source, described);
             snapshots.put(source, described);
         }
     }
@@ -371,14 +371,17 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             var retained = provider.describeOriginalRetainedFull(source, tenant.value(), selected, policy);
             if (retained.isPresent()) {
                 var snapshot = retained.orElseThrow();
-                if (!snapshot.pinnable() || !provider.recognizesExactReadToken(snapshot)) {
-                    throw MaterializationException.capabilityUnavailable(
-                            "Original retained FULL requires an exact releasable source");
-                }
+                MaterializationSourceReadAdmission.requireOriginalRetainedCtas(source, snapshot, provider);
                 return snapshot;
             }
         }
-        return provider.describeSelected(source, tenant.value(), selected, policy);
+        var ordinary = provider.describeSelected(source, tenant.value(), selected, policy);
+        long snapshot = MaterializationSourceReadAdmission.requireNumericCtas(source, ordinary);
+        if (selected.snapshotId().isEmpty() || selected.snapshotId().getAsLong() != snapshot) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Ordinary materialization snapshot differs from the selected source " + source.canonicalName());
+        }
+        return ordinary;
     }
 
     private static boolean originalFullShape(PlannedQuery planned, PlanningRequest request,

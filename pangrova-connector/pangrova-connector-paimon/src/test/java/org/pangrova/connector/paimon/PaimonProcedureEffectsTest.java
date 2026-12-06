@@ -187,6 +187,37 @@ class PaimonProcedureEffectsTest {
     }
 
     @Test
+    void ordinaryControlledCompactionReconcilesTheSameRunAfterReopenAndLaterAppend() throws Exception {
+        var id = Identifier.create("db", "unbucketed");
+        var table = unbucketed(id);
+        appendUnbucketed(table, 1, "east");
+        appendUnbucketed(table, 2, "east");
+        table = reload(id);
+        var parent = table.latestSnapshot().orElseThrow();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(table, parent).token());
+        var original = metadata.executeCompaction(null, Map.of("arg0", "db.unbucketed"), run).get(0);
+        var after = reload(id);
+        assertThat(original.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(original.getLong("committed_snapshot_id")).isEqualTo(parent.id() + 1);
+
+        appendUnbucketed(after, 3, "west");
+        var reopened = reload(id);
+        var later = reopened.latestSnapshot().orElseThrow();
+        var recreatedMetadata = new PaimonMetadata(catalog, "procedure_effects", new PaimonSplitRegistry());
+        var replay = recreatedMetadata.executeCompaction(null, Map.of("arg0", "db.unbucketed"), run).get(0);
+        assertThat(replay.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(replay.getString("committed_snapshot_uuid"))
+                .isEqualTo(original.getString("committed_snapshot_uuid"));
+        assertThat(replay.getString("commit_user")).isEqualTo(original.getString("commit_user"));
+        assertThat(replay.getLong("planned_buckets")).isEqualTo(original.getLong("planned_buckets"));
+        assertThat(replay.getLong("files_compacted")).isEqualTo(original.getLong("files_compacted"));
+        assertThat(replay.getLong("files_produced")).isEqualTo(original.getLong("files_produced"));
+        assertThat(reload(id).latestSnapshot().orElseThrow().uuid()).isEqualTo(later.uuid());
+        assertThat(rows(reload(id))).isEqualTo(Map.of(1L, "east", 2L, "east", 3L, "west"));
+    }
+
+    @Test
     void reportsNoWorkForUnbucketedAppendBelowCompactionThreshold() throws Exception {
         var id = Identifier.create("db", "unbucketed");
         var table = unbucketed(id);
@@ -223,6 +254,11 @@ class PaimonProcedureEffectsTest {
         for (long id = 10; id < 75; id++) write(id, "next");
         long headBeforeObservation = snapshotId();
         assertThat(headBeforeObservation - originalId).isGreaterThanOrEqualTo(65);
+        var replay = metadata.executeCompaction(null, Map.of("arg0", TABLE_NAME), run).get(0);
+        assertThat(replay.getString("committed_snapshot_uuid"))
+                .isEqualTo(acknowledged.getString("committed_snapshot_uuid"));
+        assertThat(replay.getLong("planned_buckets")).isEqualTo(acknowledged.getLong("planned_buckets"));
+        assertThat(snapshotId()).isEqualTo(headBeforeObservation);
         var observed = PaimonCompaction.observeAcknowledged(freshTable(), parent,
                 acknowledged.getString("commit_user"), 1, false);
         var receipt = observed.receipt().orElseThrow();

@@ -86,10 +86,14 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         request.capability().requireValidAt(now);
         request.capability().requireCandidate(request.attempt().candidateTable());
         // Revalidate durable attempts as well as newly planned definitions before any Native dispatch.
-        request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireNativeCtas);
+        request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireSource);
         String catalog = request.attempt().candidateTable().catalog();
         var qualified = MaterializationRetainedAdmission.selectFull(
                 request, context.session(), catalogs, admissionAuthority);
+        if (qualified.isEmpty()) {
+            request.attempt().sourceVector().snapshots()
+                    .forEach(MaterializationSourceReadAdmission::requireNumericCtas);
+        }
         StatementExecutionContext scoped = scopedContext(request, qualified);
         ensureInternalSchema(catalog);
         RefreshPlan plan = request.plan().orElseThrow(() -> MaterializationException.requestRejected(
@@ -191,7 +195,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             if (rangedSources.contains(source)) {
                 continue;
             }
-            long snapshot = snapshotId(source, entry.getValue().snapshotToken());
+            long snapshot = MaterializationSourceReadAdmission.requireNumericCtas(source, entry.getValue());
             requireOwningProvider(source);
             String key = PlanningSnapshotSelectors.tableKey(
                     source.catalog(), source.schema(), source.table());
@@ -209,8 +213,8 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         for (Map.Entry<SourceRef, ChangeSetPlan> entry : changeSets.entrySet()) {
             SourceRef source = entry.getKey();
             ChangeSetPlan changeSet = entry.getValue();
-            MaterializationSourceReadAdmission.requireNativeCtas(source, changeSet.fromSnapshot());
-            MaterializationSourceReadAdmission.requireNativeCtas(source, changeSet.toSnapshot());
+            long from = MaterializationSourceReadAdmission.requireNumericCtas(source, changeSet.fromSnapshot());
+            long to = MaterializationSourceReadAdmission.requireNumericCtas(source, changeSet.toSnapshot());
             if (!changeSet.source().equals(source)) {
                 throw MaterializationException.capabilityUnavailable(
                         "change set does not belong to " + source.canonicalName());
@@ -221,8 +225,6 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
                 continue;
             }
             requireOwningProvider(source);
-            long from = snapshotId(source, changeSet.fromSnapshot().snapshotToken());
-            long to = snapshotId(source, changeSet.toSnapshot().snapshotToken());
             SnapshotRange range;
             try {
                 range = new SnapshotRange(from, to);
@@ -240,23 +242,6 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             }
         }
         return ranges;
-    }
-
-    private long snapshotId(SourceRef source, String token) {
-        long snapshot;
-        try {
-            snapshot = Long.parseLong(token);
-        } catch (NumberFormatException invalid) {
-            throw MaterializationException.capabilityUnavailable(
-                    "source " + source.canonicalName()
-                            + " has no exact numeric snapshot for CTAS: " + token);
-        }
-        if (snapshot <= 0) {
-            throw MaterializationException.capabilityUnavailable(
-                    "source " + source.canonicalName()
-                            + " has no positive snapshot for CTAS: " + snapshot);
-        }
-        return snapshot;
     }
 
     private void requireOwningProvider(SourceRef source) {

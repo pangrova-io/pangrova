@@ -78,6 +78,33 @@ final class PaimonReadBinder {
                 Long.toString(table.schema().id()), Sha256Digests.sha256Hex(table.location().toString()));
     }
 
+    /** Reopens the original ordinary SDK snapshot of our own canonical version token. */
+    static Snapshot reopenVersion(FileStoreTable table, String token) {
+        String prefix = table.uuid() + ":";
+        String suffix = ":" + table.schema().id() + ":" + Sha256Digests.sha256Hex(table.location().toString());
+        if (token.length() <= prefix.length() + suffix.length()
+                || !token.startsWith(prefix) || !token.endsWith(suffix)) {
+            throw new IllegalStateException("Paimon compaction source differs from the admitted table version");
+        }
+        String selector = token.substring(prefix.length(), token.length() - suffix.length());
+        long id;
+        try {
+            id = Long.parseLong(selector);
+        } catch (NumberFormatException failure) {
+            throw new IllegalStateException("Paimon compaction original snapshot cannot be reopened", failure);
+        }
+        var manager = table.snapshotManager();
+        manager.invalidateCache();
+        if (id < Snapshot.FIRST_SNAPSHOT_ID || !manager.snapshotExists(id)) {
+            throw new IllegalStateException("Paimon compaction original snapshot cannot be reopened");
+        }
+        Snapshot source = manager.snapshot(id);
+        if (!version(table, source).token().equals(token)) {
+            throw new IllegalStateException("Paimon compaction source differs from the admitted table version");
+        }
+        return source;
+    }
+
     static void validate(Catalog catalog, ConnectorReadSelection binding) {
         if (!(binding.handle() instanceof PaimonTableHandle handle)) {
             throw new IllegalArgumentException("Ordinary Paimon reads require a catalog-selected SDK handle");

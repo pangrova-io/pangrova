@@ -42,6 +42,41 @@ class CompositeTaskExecutorTest {
     }
 
     @Test
+    void distinctWorkerBackendsRouteToTheirOwnHandlesAndCloseExactlyOnce() {
+        var nativeExecutor = new RecordingNative();
+        var cdc = new RecordingBackend();
+        var validation = new RecordingBackend(TaskKind.TASK_KIND_BACKGROUND_VALIDATE);
+        var executor = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(cdc, validation));
+
+        long cdcHandle = executor.createTask(cdcRequest());
+        long validationHandle = executor.createTask(TaskRequest.newBuilder()
+                .setAttempt(attempt())
+                .setTaskKind(TaskKind.TASK_KIND_BACKGROUND_VALIDATE)
+                .build());
+
+        assertThat(validationHandle).isNotEqualTo(cdcHandle);
+        assertThat(cdc.created).isEqualTo(1);
+        assertThat(validation.created).isEqualTo(1);
+        assertThat(nativeExecutor.created).isZero();
+        executor.startTask(cdcHandle);
+        executor.startTask(validationHandle);
+        assertThat(cdc.started).isEqualTo(1);
+        assertThat(validation.started).isEqualTo(1);
+        assertThat(executor.releaseTask(cdcHandle)).contains(new byte[]{7});
+        assertThat(executor.releaseTask(validationHandle)).contains(new byte[]{7});
+
+        cdc.failClose = true;
+        assertThatThrownBy(executor::close).hasMessageContaining("backend has not drained");
+        assertThat(cdc.closeCalls).isEqualTo(1);
+        assertThat(validation.closeCalls).isEqualTo(1);
+        cdc.failClose = false;
+        executor.close();
+        executor.close();
+        assertThat(cdc.closeCalls).isEqualTo(2);
+        assertThat(validation.closeCalls).isEqualTo(1);
+    }
+
+    @Test
     void duplicateKindRegistrationIsRejectedAtConstruction() {
         assertThatThrownBy(() -> new CompositeTaskExecutor(new RecordingNative(),
                 java.util.List.of(new RecordingBackend(), new RecordingBackend())))
@@ -94,10 +129,21 @@ class CompositeTaskExecutorTest {
         private int created;
         private int started;
         private boolean closed;
+        private boolean failClose;
+        private int closeCalls;
+        private final TaskKind kind;
+
+        private RecordingBackend() {
+            this(TaskKind.TASK_KIND_CDC_INGEST);
+        }
+
+        private RecordingBackend(TaskKind kind) {
+            this.kind = kind;
+        }
 
         @Override
         public boolean supports(TaskKind taskKind) {
-            return taskKind == TaskKind.TASK_KIND_CDC_INGEST;
+            return taskKind == kind;
         }
 
         @Override
@@ -142,6 +188,10 @@ class CompositeTaskExecutorTest {
 
         @Override
         public void close() {
+            closeCalls++;
+            if (failClose) {
+                throw new IllegalStateException("backend has not drained");
+            }
             closed = true;
         }
     }
