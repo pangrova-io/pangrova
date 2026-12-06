@@ -40,6 +40,8 @@ import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
 import org.pangrova.connector.lance.LanceHistoricalReadFixture;
 import org.pangrova.coordinator.feature.DatasetRetainedSourceAuthorityIntegrationTest.FixtureCatalog;
 import org.pangrova.coordinator.feature.DatasetRetainedSourceAuthorityIntegrationTest.Selected;
+import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
+import org.pangrova.coordinator.query.execution.split.SplitPlacementWeight;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
@@ -56,6 +58,8 @@ import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
@@ -190,6 +194,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                 retention.pin(hold.source(), hold.owner(), iceSession, hold.catalogSha256()), now);
         store.confirmSourceHold(key, intent, b, hold ->
                 retention.pin(hold.source(), hold.owner(), lanceSession, hold.catalogSha256()), now);
+        verifyLanceTrainingAllocation(registry, lanceSession, second);
         var anchors = new JdbcExecutionAnchorStore(db);
         var anchor = anchors.tryAcquireLimitedQuery(context.queryId(), "coordinator", "qualification-process",
                 Duration.ofMinutes(2), context.tenantId(), 4).orElseThrow().anchor();
@@ -262,6 +267,30 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                 .isPresent();
         verifyUnacknowledgedAcquisition(db, relation, definition, a, b, retention, iceSession, lanceSession, true);
         verifyUnacknowledgedAcquisition(db, relation, definition, a, b, retention, iceSession, lanceSession, false);
+    }
+
+    /** Real historical SDK fragment membership, with an independently persisted source hold. */
+    private static void verifyLanceTrainingAllocation(CatalogRegistry registry, ConnectorSession session,
+            Selected selected) throws Exception {
+        var deployment = RetainedCatalogDeployment.open(registry, "lance_schema", "tenant-a");
+        var splits = new SnapshotGenerationSplitPlanner(registry).enumerateSelected(
+                new QualifiedTableName("lance_schema", "db", "records"), "1", session,
+                selected.selection(), deployment);
+        assertThat(splits).hasSize(3);
+        for (var split : splits) {
+            var data = DataSplit.parseFrom(split.canonicalSplitBytes());
+            assertThat(data.getLength()).isZero();
+            assertThat(data.getFileDetail().getScanPartition().getPhysicalRows()).isEqualTo(1);
+            assertThat(SplitPlacementWeight.forBoundSplit(data)).isGreaterThan(1L);
+            // Membership of an accepted snapshot is not an exact object byte range or a row locator.
+            assertThat(ExactSourceReadContract.publicationScope(data)).isEmpty();
+        }
+        var planned = TrainingExportPartitionPlanner.allocate(2, splits);
+        var reversed = new ArrayList<>(splits);
+        java.util.Collections.reverse(reversed);
+        assertThat(TrainingExportPartitionPlanner.allocate(2, reversed)).isEqualTo(planned);
+        assertThat(planned.pages()).hasSize(2);
+        assertThat(planned.pages().stream().flatMap(List::stream)).containsExactlyInAnyOrderElementsOf(splits);
     }
 
     /** Actual connector-side acquisition succeeded, but its independent lifecycle transaction did not. */
