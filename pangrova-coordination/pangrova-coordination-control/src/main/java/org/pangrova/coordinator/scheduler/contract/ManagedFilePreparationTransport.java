@@ -1,6 +1,5 @@
 package org.pangrova.coordinator.scheduler.contract;
 
-
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest;
