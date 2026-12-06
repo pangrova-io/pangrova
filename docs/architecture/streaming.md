@@ -399,7 +399,7 @@ The materialization kernel provides a complementary `MaterializationRecoverySche
 that wraps the `MaterializationReconciler` with periodic execution and cross-node
 Worker failure detection. It identifies BUILDING attempts whose execution anchor
 is no longer live and forces their reconciliation. See
-[materialization recovery](#materialization-recovery) below.
+[materialization recovery](#26-distributed-stream-recovery) below.
 
 ### 2.9 TableMaintenance
 

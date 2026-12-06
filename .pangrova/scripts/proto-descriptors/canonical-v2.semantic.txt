@@ -3379,8 +3379,10 @@ file {
     field { name: "exact_source_revision" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "exactSourceRevision" }
     field { name: "iceberg_exact_table_root" number: 14 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 0 json_name: "icebergExactTableRoot" proto3_optional: true }
     field { name: "paimon_exact_table_root" number: 15 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 1 json_name: "paimonExactTableRoot" proto3_optional: true }
+    field { name: "lance_exact_table_root" number: 16 label: LABEL_OPTIONAL type: TYPE_STRING oneof_index: 2 json_name: "lanceExactTableRoot" proto3_optional: true }
     oneof_decl { name: "_iceberg_exact_table_root" }
     oneof_decl { name: "_paimon_exact_table_root" }
+    oneof_decl { name: "_lance_exact_table_root" }
     reserved_range { start: 10 end: 11 }
     reserved_name: "connector_detail"
   }

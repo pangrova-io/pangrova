@@ -67,9 +67,11 @@ public final class ExactSourceReadContract {
         DataSplitProtoCodec.requireStableSplitId(split);
         var builder = split.toBuilder().setExactSourceRevision(ObjectRevisionCodec.encode(revision));
         if (tableRoot.isPresent()) {
-            if ("paimon".equals(split.getConnectorId())) builder.setPaimonExactTableRoot(tableRoot.get());
-            else if ("lance".equals(split.getConnectorId())) builder.setLanceExactTableRoot(tableRoot.get());
-            else builder.setIcebergExactTableRoot(tableRoot.get());
+            switch (org.pangrova.connector.api.enums.ConnectorFormat.fromConnectorId(split.getConnectorId())) {
+                case PAIMON -> builder.setPaimonExactTableRoot(tableRoot.get());
+                case LANCE -> builder.setLanceExactTableRoot(tableRoot.get());
+                case ICEBERG -> builder.setIcebergExactTableRoot(tableRoot.get());
+            }
         }
         var candidate = builder.build();
         requireShape(candidate, revision);
