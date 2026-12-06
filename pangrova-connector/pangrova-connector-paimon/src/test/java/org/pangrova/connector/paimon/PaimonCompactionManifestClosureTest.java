@@ -64,6 +64,11 @@ class PaimonCompactionManifestClosureTest {
                     table, parent, originalGroup, BinaryRow.EMPTY_ROW, files);
             var decodedInputs = PaimonCompactionGroupCodec.decode(
                     table, parent, originalGroup, encodedInputs.bytes(), encodedInputs.sha256());
+            // The distributed stage uses the same metadata parser as the independent group check.
+            var stageInputs = PaimonCompactionGroupCodec.decodeMetadata(
+                    parent, encodedInputs.bytes(), encodedInputs.sha256());
+            assertThat(stageInputs.partition()).isEqualTo(decodedInputs.partition());
+            assertThat(stageInputs.files()).containsExactlyElementsOf(decodedInputs.files());
             assertThat(decodedInputs.partition()).isEqualTo(BinaryRow.EMPTY_ROW);
             assertThat(decodedInputs.files()).extracting(file -> file.fileName())
                     .containsExactlyElementsOf(files.stream().map(file -> file.fileName()).toList());

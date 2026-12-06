@@ -83,6 +83,15 @@ final class PaimonCompactionGroupCodec {
 
     static Inputs decode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
             byte[] wire, String expectedSha256) throws IOException {
+        var decoded = decodeMetadata(parent, wire, expectedSha256);
+        PaimonCompactionStageMessage.requireOriginalInputs(
+                table, parent, expected, decoded.partition(), 0, -1, decoded.files());
+        return decoded;
+    }
+
+    // Decode the admitted wire once. The caller still establishes original input membership
+    // before opening a stage; this method confers no storage or publication authority.
+    static Inputs decodeMetadata(Snapshot parent, byte[] wire, String expectedSha256) throws IOException {
         if (wire.length <= HEADER_BYTES || wire.length > MAX_WIRE_BYTES
                 || !Sha256Digests.equalSha256(expectedSha256, Sha256Digests.sha256Hex(wire))) {
             throw new IOException("Paimon compaction group differs from its original immutable metadata");
@@ -92,14 +101,12 @@ final class PaimonCompactionGroupCodec {
                 throw new IOException("Paimon compaction metadata differs from its original snapshot and schema");
             }
             int count = in.readInt();
-            if (count <= 0 || count > PaimonCompactionStageMessage.MAX_FILES || count != expected.size()
+            if (count <= 0 || count > PaimonCompactionStageMessage.MAX_FILES
                     || count > in.available() / (Integer.BYTES + 1)) {
                 throw new IOException("Paimon compaction metadata differs from its original group count");
             }
             var decoded = readInputs(in, count);
             if (in.available() != 0) throw new IOException("Paimon compaction group has extra metadata");
-            PaimonCompactionStageMessage.requireOriginalInputs(
-                    table, parent, expected, decoded.partition(), 0, -1, decoded.files());
             return decoded;
         }
     }

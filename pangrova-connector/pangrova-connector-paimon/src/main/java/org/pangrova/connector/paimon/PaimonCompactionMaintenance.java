@@ -7,7 +7,6 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
-import org.apache.paimon.manifest.ManifestEntrySerializer;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.pangrova.common.api.annotation.Internal;
@@ -112,7 +111,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         var table = readTable();
         requireIdentity(plan, table);
         var snapshot = requireSnapshotMatching(plan, table);
-        var inputs = decodeInputs(table, snapshot, wire, group.inputInventorySha256());
+        var inputs = decodeInputs(snapshot, wire, group.inputInventorySha256());
         var expected = inputs.files().stream()
                 .map(file -> buildDataFile(table, snapshot, inputs.partition(), file))
                 .toList();
@@ -269,54 +268,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
-    private static PaimonCompactionGroupCodec.Inputs decodeInputs(FileStoreTable table, Snapshot snapshot,
+    private static PaimonCompactionGroupCodec.Inputs decodeInputs(Snapshot snapshot,
             byte[] wire, String expectedSha256) {
         try {
-            var expected = expectedFromWire(table, snapshot, wire);
-            return PaimonCompactionGroupCodec.decode(table, snapshot, expected, wire, expectedSha256);
+            return PaimonCompactionGroupCodec.decodeMetadata(snapshot, wire, expectedSha256);
         } catch (IOException failure) {
             throw new UncheckedIOException("Paimon compaction group metadata decode failed", failure);
         }
-    }
-
-    private static List<PaimonManifestClosure.DataFile> expectedFromWire(FileStoreTable table,
-            Snapshot snapshot, byte[] wire) {
-        var header = Integer.BYTES + 2 * Long.BYTES;
-        if (wire.length <= header) {
-            throw new IllegalStateException("Paimon compaction wire is too short");
-        }
-        var serializer = new ManifestEntrySerializer();
-        int offset = header;
-        int count = java.nio.ByteBuffer.wrap(wire, offset - Integer.BYTES, Integer.BYTES).getInt();
-        if (count <= 0 || count > PaimonCompactionStageMessage.MAX_FILES) {
-            throw new IllegalStateException("Paimon compaction wire count is out of range");
-        }
-        var expected = new ArrayList<PaimonManifestClosure.DataFile>(count);
-        BinaryRow partition = null;
-        for (int i = 0; i < count; i++) {
-            if (offset + Integer.BYTES > wire.length) {
-                throw new IllegalStateException("Paimon compaction wire is truncated");
-            }
-            int length = java.nio.ByteBuffer.wrap(wire, offset, Integer.BYTES).getInt();
-            offset += Integer.BYTES;
-            if (length <= 0 || offset + length > wire.length) {
-                throw new IllegalStateException("Paimon compaction wire entry is truncated");
-            }
-            ManifestEntry entry;
-            try {
-                entry = serializer.deserializeFromBytes(java.util.Arrays.copyOfRange(wire, offset, offset + length));
-            } catch (RuntimeException | IOException failure) {
-                throw new IllegalStateException("Cannot decode Paimon compaction wire entry", failure);
-            }
-            offset += length;
-            if (entry.kind() != FileKind.ADD || entry.bucket() != 0 || entry.totalBuckets() != -1
-                    || (partition != null && !partition.equals(entry.partition()))) {
-                throw new IllegalStateException("Paimon compaction wire differs from its original plain layout");
-            }
-            if (partition == null) partition = entry.partition().copy();
-            expected.add(buildDataFile(table, snapshot, entry.partition(), entry.file()));
-        }
-        return expected;
     }
 
     private static String layoutFingerprint(FileStoreTable table) {
