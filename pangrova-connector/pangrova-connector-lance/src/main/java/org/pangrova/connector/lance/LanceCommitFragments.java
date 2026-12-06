@@ -121,6 +121,7 @@ final class LanceCommitFragments {
                 || reference.getSha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || reference.getSha256().getDigest().size() != 32
                 || (!reference.getS3VersionId().isEmpty() && (!allocation.datasetUri().startsWith("s3://")
+                        && !allocation.datasetUri().startsWith("oss://")
                         || reference.getS3VersionId().equals("null") || reference.getS3VersionIdBytes().size() > 1024))
                 || !reference.getRelativeObjectKey().equals(expected)) {
             throw new IllegalArgumentException("Lance fragment reference location or bounds are invalid");
