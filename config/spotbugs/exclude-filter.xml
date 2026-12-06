@@ -2585,7 +2585,7 @@
     </Match>
     <!-- The namespace response deep-copies each inner list; Java Stream.toList returns an unmodifiable outer list. -->
     <Match>
-        <Class name="org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse$ListNamespacesResponse" />
+        <Class name="org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse$ListNamespacesResponse" />
         <Field name="namespaces" type="java.util.List" />
         <Bug pattern="EI_EXPOSE_REP" />
     </Match>
