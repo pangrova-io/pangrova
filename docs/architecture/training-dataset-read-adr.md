@@ -197,6 +197,31 @@ after enumeration and connector close succeed; exceeding the budget cannot
 continue qualification of the remaining source receipts or publish a partial
 plan.
 
+The private descriptor manifest contract uses the same canonical GenerationSplit
+bytes and member identities, not another export generation. Sealed plans can
+emit exact ordered pages of at most 256 members and 1 MiB of retained descriptor
+metadata. Pages carry the plan digest, ordinal, previous member identity and a
+content digest; reopening checks the entire sequence, exact member descriptors,
+total count and original plan commitment under a previously admitted source.
+This is a storage-neutral in-process candidate: it still observes the existing
+64 MiB total planning budget and does not make durable storage or stable public
+read claims.
+
+A future durable implementation must bind the header to the existing exact
+Dataset version and retained source owner before exposing any page. The
+persistence design is one immutable plan header (owner/version, context and
+plan digests, member count, state) plus indexed members/pages keyed by the same
+owner and canonical member identity. Preparation is private until a single
+transaction proves the complete ordered commitment and transitions to a sealed
+header. Reopen uses an exact sealed header and bounded keyset pages instead of
+a whole inventory; interrupted preparations remain invisible. No page can
+outlive its source owner, and reclaim waits for the existing durable read/drain
+proof. The V193 qualification receipt stores a coverage commitment, not the
+physical descriptor inventory, and artifact generation pages belong to export
+jobs; neither alone is a durable physical manifest owner. Persistence schema,
+bounded distributed planning and recovery require separate implementation and
+real end-to-end acceptance.
+
 Within one exact admitted object, the private plan prepends the Native physical
 locator, applies an exclusive keyset predicate, and requests an ascending
 bounded TopN page (no global ordinal or OFFSET). This first strategy may reread the

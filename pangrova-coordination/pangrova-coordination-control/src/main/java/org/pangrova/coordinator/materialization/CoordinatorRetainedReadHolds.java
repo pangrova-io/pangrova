@@ -60,6 +60,7 @@ final class CoordinatorRetainedReadHolds {
                 RefreshKind.FULL, Optional.empty(), attempt.object().tenant().value());
         var deployment = RetainedCatalogDeployment.open(catalogs, member.getKey().catalog(), scope.tenant());
         var provider = provider(deployment, member.getKey());
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(member.getKey(), member.getValue(), provider);
         var selected = provider.observeExactSnapshot(member.getKey(), scope.tenant(), member.getValue());
         var original = new MaterializationRetainedReadHolds(scope, List.of(
                 capture(scope, RetainedReadRole.TARGET, member.getKey(), member.getValue(), selected, deployment,
@@ -71,6 +72,7 @@ final class CoordinatorRetainedReadHolds {
 
     private static Selection capture(Scope scope, RetainedReadRole role, SourceRef source, SourceSnapshotRef expected,
             ConnectorReadSelection selected, RetainedCatalogDeployment deployment, SourceProvider provider) {
+        MaterializationSourceReadAdmission.requireOriginalReadContract(source, provider);
         if (!provider.recognizesExactReadToken(expected)) {
             throw new IllegalArgumentException("Retained reads cannot reinterpret legacy snapshot tokens");
         }
@@ -107,6 +109,7 @@ final class CoordinatorRetainedReadHolds {
         var deployment = RetainedCatalogDeployment.open(catalogs, selected.source().catalog(), scope.tenant())
                 .requireExpected(selected.identity().catalogSha256());
         var provider = provider(deployment, selected.source());
+        MaterializationSourceReadAdmission.requireOriginalReadContract(selected.source(), provider);
         if (!provider.recognizesExactReadToken(selected.snapshot())) {
             throw new IllegalStateException("Durable retained read cannot be resolved by its original connector");
         }

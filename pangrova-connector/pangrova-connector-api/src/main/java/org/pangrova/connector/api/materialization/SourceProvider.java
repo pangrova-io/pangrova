@@ -2,6 +2,7 @@ package org.pangrova.connector.api.materialization;
 
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.connector.api.enums.RetainedReadContract;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
@@ -158,6 +159,16 @@ public interface SourceProvider {
             ConnectorReadSelection selected, String policyFingerprint) {
         throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
                 "Connector cannot describe an exact materialization endpoint");
+    }
+
+    /**
+     * Declares the connector's supported original retained-read execution representation.
+     * This does not qualify an individual table or token; the original source description,
+     * durable hold, and read admission are still required. Default implementations cannot
+     * participate in the original retained execution path.
+     */
+    default java.util.Optional<RetainedReadContract> originalRetainedReadContract() {
+        return java.util.Optional.empty();
     }
 
     /**

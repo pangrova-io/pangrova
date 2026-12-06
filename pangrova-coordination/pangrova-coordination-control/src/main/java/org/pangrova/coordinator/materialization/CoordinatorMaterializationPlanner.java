@@ -367,7 +367,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
     private SourceSnapshotRef describeSource(PlannedQuery planned, PlanningRequest request,
             SplitSourceDescriptor descriptor, SourceRef source, SourceProvider provider,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, String policy) {
-        if (originalFullShape(planned, request, descriptor, source, selected)) {
+        if (originalFullShape(planned, request, descriptor, source, selected)
+                && MaterializationSourceReadAdmission.supportsOriginalReadContract(source, provider)) {
             var retained = provider.describeOriginalRetainedFull(source, tenant.value(), selected, policy);
             if (retained.isPresent()) {
                 var snapshot = retained.orElseThrow();
@@ -388,7 +389,7 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
             SplitSourceDescriptor descriptor, SourceRef source,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
         return request.kind() == MaterializationKind.DYNAMIC_TABLE && request.refreshMode() == RefreshMode.FULL
-                && "iceberg".equals(source.connectorId()) && !InternalNamespace.SCHEMA_NAME.equals(source.schema())
+                && !InternalNamespace.SCHEMA_NAME.equals(source.schema())
                 && planned.splitSources().size() == 1 && planned.physicalToLogicalDynamicTables().isEmpty()
                 && planned.isAppendOnlyScanCompatible() && planned.isResultCacheSafe()
                 && descriptor.relationAuthority().relation().metadataKind().isEmpty()

@@ -92,12 +92,52 @@ class DatasetPhysicalSplitPlanTest {
         assertThat(tail.memberIds()).hasSize(1);
         assertThat(tail.next()).isEmpty();
         assertThat(full.memberIds()).doesNotContainAnyElementsOf(tail.memberIds());
+        var pages = new ArrayList<DatasetPhysicalSplitManifest.Page>();
+        DatasetPhysicalSplitManifest.visit(plan, pages::add);
+        assertThat(pages).hasSize(2);
+        assertThat(pages.get(0).members()).hasSize(256);
+        assertThat(pages.get(1).previousMemberId()).contains(pages.get(0).lastMemberId());
+        var restored = DatasetPhysicalSplitManifest.reopen(
+                DatasetPhysicalSplitManifest.header(plan), context(), route, visitor -> pages.forEach(visitor));
+        assertThat(restored.sha256()).isEqualTo(plan.sha256());
+        assertThat(restored.members()).isEqualTo(plan.members());
+        var checkpoint = plan.begin().orElseThrow();
+        assertThat(restored.resume(checkpoint)).contains(checkpoint);
+    }
+
+    @Test
+    void descriptorManifestPagesAlsoRespectByteBudget() {
+        var files = new ArrayList<DataSplit>();
+        var partition = Map.of("region", "r".repeat(32 * 1024));
+        for (int i = 0; i < 25; i++) {
+            files.add(exactFile("large-" + i + ".parquet", "revision-" + i, partition));
+        }
+        var plan = DatasetPhysicalSplitPlan.prepareIncrementally(context(), route, 4L * 1024 * 1024,
+                visitor -> files.forEach(split -> visitor.accept((CanonicalConnectorSplit) () -> split)));
+        var pages = new ArrayList<DatasetPhysicalSplitManifest.Page>();
+        DatasetPhysicalSplitManifest.visit(plan, pages::add);
+        assertThat(pages).hasSizeGreaterThan(1).allSatisfy(page -> {
+            assertThat(page.members().size()).isLessThan(256);
+            assertThat(page.members().stream().mapToLong(member ->
+                    DatasetPhysicalSplitPlan.retainedBytes(member.file())).sum())
+                    .isLessThanOrEqualTo(DatasetPhysicalSplitManifest.MAX_PAGE_BYTES);
+        });
+        var restored = DatasetPhysicalSplitManifest.reopen(
+                DatasetPhysicalSplitManifest.header(plan), context(), route, visitor -> pages.forEach(visitor));
+        assertThat(restored.members()).isEqualTo(plan.members());
+        var repeated = new ArrayList<DatasetPhysicalSplitManifest.Page>();
+        DatasetPhysicalSplitManifest.visit(restored, repeated::add);
+        assertThat(repeated).isEqualTo(pages);
     }
 
     @Test
     void emptyPublicationHasNoMetadataOrConsumptionWork() {
         var plan = plan(List.of());
-        var reopened = plan(List.of());
+        var pages = new ArrayList<DatasetPhysicalSplitManifest.Page>();
+        DatasetPhysicalSplitManifest.visit(plan, pages::add);
+        assertThat(pages).isEmpty();
+        var reopened = DatasetPhysicalSplitManifest.reopen(
+                DatasetPhysicalSplitManifest.header(plan), context(), route, visitor -> {});
         assertThat(reopened.sha256()).isEqualTo(plan.sha256());
         assertThat(plan.metadataPage(Optional.empty(), 256).memberIds()).isEmpty();
         assertThat(plan.metadataPage(Optional.empty(), 256).next()).isEmpty();
@@ -115,18 +155,25 @@ class DatasetPhysicalSplitPlanTest {
         assertThat(other.sha256()).isNotEqualTo(plan.sha256());
     }
 
-    private DatasetPhysicalSplitPlan plan(List<DataSplit> splits) {
-        var context = new DatasetPhysicalSplitPlan.Context("a".repeat(64), "b".repeat(64), "c".repeat(64),
+    private DatasetPhysicalSplitPlan.Context context() {
+        return new DatasetPhysicalSplitPlan.Context("a".repeat(64), "b".repeat(64), "c".repeat(64),
                 SOURCE, "1", "selected", Sha256Digests.sha256Hex(CATALOG.toByteArray()),
                 route.revisionScopeSha256(), ConnectorFormat.ICEBERG, TABLE_ROOT);
-        return DatasetPhysicalSplitPlan.prepareIncrementally(context, route, 1024 * 1024,
+    }
+
+    private DatasetPhysicalSplitPlan plan(List<DataSplit> splits) {
+        return DatasetPhysicalSplitPlan.prepareIncrementally(context(), route, 1024 * 1024,
                 visitor -> splits.forEach(split -> visitor.accept((CanonicalConnectorSplit) () -> split)));
     }
 
     private DataSplit exactFile(String name, String version) {
+        return exactFile(name, version, Map.of());
+    }
+
+    private DataSplit exactFile(String name, String version, Map<String, String> partition) {
         String file = TABLE_ROOT + "/" + name;
         var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
-                "iceberg", SOURCE, "1", file, file, 0, SIZE, Map.of(),
+                "iceberg", SOURCE, "1", file, file, 0, SIZE, partition,
                 FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                         .setIceberg(IcebergSplitDetail.newBuilder()
                                 .setReadMode(IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)

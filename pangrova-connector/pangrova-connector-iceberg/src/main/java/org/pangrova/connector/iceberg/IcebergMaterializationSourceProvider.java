@@ -30,6 +30,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
 import org.pangrova.connector.api.materialization.ChangeProof;
 import org.pangrova.connector.api.enums.ChangeSetMode;
+import org.pangrova.connector.api.enums.RetainedReadContract;
 import org.pangrova.connector.api.materialization.ChangeSetPlan;
 import org.pangrova.connector.api.materialization.MaterializationCapabilities;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
@@ -400,6 +401,11 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         Table table = load(source);
         return IcebergMaterializationSnapshotIdentity.describeSelected(table, source, selected, policyFingerprint,
                 schemaFingerprint(table), physicalTableUuid(table));
+    }
+
+    @Override
+    public Optional<RetainedReadContract> originalRetainedReadContract() {
+        return Optional.of(RetainedReadContract.ORIGINAL_ICEBERG_ROLE_HOLDS_V1);
     }
 
     @Override

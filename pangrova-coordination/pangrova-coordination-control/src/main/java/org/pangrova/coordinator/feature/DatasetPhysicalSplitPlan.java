@@ -50,11 +50,11 @@ import org.pangrova.query.api.session.QuerySession;
 @Internal
 public final class DatasetPhysicalSplitPlan {
     static final String ORDER = "physical-locator-asc-v1";
-    private static final int MAX_SPLITS = SplitPlanningBudget.DEFAULT_MAX_SPLITS;
+    static final int MAX_SPLITS = SplitPlanningBudget.DEFAULT_MAX_SPLITS;
     private static final int MAX_DESCRIPTOR_DEPTH = 48;
     private static final int MAX_DESCRIPTOR_BYTES = 256 * 1024;
     private static final int MAX_METADATA_PAGE = 256;
-    private static final long MAX_PLAN_BYTES = 64L * 1024 * 1024;
+    static final long MAX_PLAN_BYTES = 64L * 1024 * 1024;
 
     /** The admitted provider revision travels inside the canonical Native descriptor, not as a sidecar-only hint. */
     public record QualifiedFile(GenerationSplit encoded, ExactObjectRevision revision) {
@@ -264,9 +264,45 @@ public final class DatasetPhysicalSplitPlan {
 
     static DatasetPhysicalSplitPlan prepare(Context context, ObjectLocation route, List<QualifiedFile> files) {
         if (files.size() > MAX_SPLITS) throw new IllegalArgumentException("Physical split plan exceeds its bound");
+        return replayQualified(context, route, visitor -> files.forEach(visitor));
+    }
+
+    @FunctionalInterface
+    interface QualifiedEnumeration {
+        void visit(Consumer<QualifiedFile> visitor);
+    }
+
+    /** Revalidate every saved descriptor under the exact current source context before exposing a plan. */
+    static DatasetPhysicalSplitPlan replayQualified(Context context, ObjectLocation route,
+            QualifiedEnumeration enumeration) {
         var plan = new Accumulator(context, route, MAX_PLAN_BYTES);
-        for (var file : files) plan.add(file);
+        enumeration.visit(file -> {
+            try {
+                plan.add(file);
+            } catch (RuntimeException | Error failure) {
+                plan.fail();
+                throw failure;
+            }
+        });
         return plan.finish();
+    }
+
+    static long retainedBytes(QualifiedFile file) {
+        return (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
+                + utf8(file.revision().objectKey()).length + utf8(file.revision().versionId()).length;
+    }
+
+    static String memberId(Context context, QualifiedFile file) {
+        var hash = Sha256Digests.sha256();
+        field(hash, "dataset-physical-member-v2");
+        field(hash, context.manifestSha256());
+        field(hash, file.revision().provider().name());
+        field(hash, file.revision().scopeSha256());
+        field(hash, file.revision().objectKey());
+        field(hash, file.revision().versionId());
+        field(hash, Long.toString(file.revision().sizeBytes()));
+        field(hash, file.encoded().canonicalSplitBytes());
+        return hex(hash);
     }
 
     private static final class Accumulator {
@@ -310,23 +346,15 @@ public final class DatasetPhysicalSplitPlan {
         void add(QualifiedFile file) {
             requireCapacity();
             requireQualified(context, route, publication, file);
-            long cost = (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
-                    + utf8(file.revision().objectKey()).length + utf8(file.revision().versionId()).length;
+            long cost = retainedBytes(file);
             String dedupKey = file.revision().objectKey() + "\0" + file.revision().versionId();
             if (cost > limit - bytes || !keys.add(dedupKey)) {
                 throw new IllegalArgumentException("Physical split plan is oversized or repeats an object");
             }
             bytes += cost;
-            var hash = Sha256Digests.sha256();
-            field(hash, "dataset-physical-member-v2");
-            field(hash, context.manifestSha256());
-            field(hash, file.revision().provider().name());
-            field(hash, file.revision().scopeSha256());
-            field(hash, file.revision().objectKey());
-            field(hash, file.revision().versionId());
-            field(hash, Long.toString(file.revision().sizeBytes()));
-            field(hash, file.encoded().canonicalSplitBytes());
-            if (ordered.put(hex(hash), file) != null) throw new IllegalArgumentException("Duplicate physical split");
+            if (ordered.put(memberId(context, file), file) != null) {
+                throw new IllegalArgumentException("Duplicate physical split");
+            }
         }
 
         DatasetPhysicalSplitPlan finish() {

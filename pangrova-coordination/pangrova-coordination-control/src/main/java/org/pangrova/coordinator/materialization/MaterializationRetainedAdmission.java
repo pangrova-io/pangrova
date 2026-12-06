@@ -104,8 +104,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         requireDefiner(request, requester);
         var selected = exact.get(0);
         var held = request.heldSources().get(0);
-        if (!held.source().equals(selected.getKey()) || !held.snapshot().equals(selected.getValue())
-                || !"iceberg".equals(held.source().connectorId())) {
+        if (!held.source().equals(selected.getKey()) || !held.snapshot().equals(selected.getValue())) {
             throw MaterializationException.capabilityUnavailable(
                     "Qualified FULL requires its actual exact SDK source hold");
         }
@@ -147,8 +146,8 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         var selected = request.attempt().sourceVector().snapshots().entrySet().iterator().next();
         var provider = catalogs.getCatalog(selected.getKey().catalog())
                 .getMaterializationSourceProvider().orElseThrow();
-        if (!"iceberg".equals(selected.getKey().connectorId())
-                || !provider.recognizesExactReadToken(selected.getValue())
+        MaterializationSourceReadAdmission.requireOriginalReadContract(selected.getKey(), provider);
+        if (!provider.recognizesExactReadToken(selected.getValue())
                 || !provider.recognizesExactReadToken(base.before().snapshot())
                 || !provider.recognizesExactReadToken(base.physical().snapshot())) {
             throw MaterializationException.capabilityUnavailable("Affected-key requires original exact SDK tokens");
@@ -191,9 +190,10 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         var target = reservation.selection(RetainedReadRole.TARGET).expectedPin(reservation.scope());
         var provider = catalogs.getCatalog(target.source().catalog())
                 .getMaterializationSourceProvider().orElseThrow();
-        if (!"iceberg".equals(provider.connectorId())
-                || reservation.selections().stream().anyMatch(member -> !provider.recognizesExactReadToken(
-                        member.snapshot()))) {
+        MaterializationSourceReadAdmission.requireOriginalReadContract(target.source(), provider);
+        if (reservation.selections().stream().anyMatch(member ->
+                !MaterializationSourceReadAdmission.supportsOriginalReadContract(member.source(), provider)
+                        || !provider.recognizesExactReadToken(member.snapshot()))) {
             throw MaterializationException.capabilityUnavailable(
                     "Connector interval admission requires original exact SDK tokens");
         }

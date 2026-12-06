@@ -53,11 +53,13 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         if (!exact) return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
         if (originalFull.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
                 || attempt.baseGeneration().isPresent() || members.size() != 1
-                || !attempt.requesting().equals(attempt.definer())
-                || !"iceberg".equals(members.keySet().iterator().next().connectorId())) {
+                || !attempt.requesting().equals(attempt.definer())) {
             throw MaterializationException.capabilityUnavailable(
                     "Exact source requires a qualified original retained FULL");
         }
+        var selected = members.entrySet().iterator().next();
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                selected.getKey(), selected.getValue(), provider(selected.getKey()));
         return SourceRetentionMode.ORIGINAL_FULL_TARGET;
     }
 

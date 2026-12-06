@@ -7,6 +7,7 @@ import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.DataSplit;
@@ -54,18 +55,21 @@ public final class WorkerStorageRevisionScope {
 
     /** Private source-file qualification uses the same pure route, never a new provider client or latest HEAD. */
     static ObjectLocation sourceFileLocation(DataSplit split, ObjectStoreExecutionBinding storage) {
-        if ("paimon".equals(split.getConnectorId()) && split.hasPaimonExactTableRoot()) {
-            NativeStorageScopeResolver.requireLocation(storage, split.getPaimonExactTableRoot());
-            return sourceFileLocation(split, storage, ExactSourceReadContract.PAIMON_REVISION_PROFILE,
-                    split.getPaimonExactTableRoot());
-        }
-        if (!"iceberg".equals(split.getConnectorId())) {
+        var format = ConnectorFormat.fromConnectorId(split.getConnectorId());
+        var publication = ExactSourceReadContract.publicationScope(split);
+        // Publication metadata alone cannot add a reader to this private
+        // ordinary-file cohort. Lance retains its separate partition reader.
+        if (format != ConnectorFormat.ICEBERG
+                && (format != ConnectorFormat.PAIMON || publication.isEmpty())) {
             throw new IllegalArgumentException("Paimon exact file requires its original retained publication route");
         }
-        if (split.hasIcebergExactTableRoot()) {
-            NativeStorageScopeResolver.requireLocation(storage, split.getIcebergExactTableRoot());
-            return sourceFileLocation(split, storage, ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
-                    split.getIcebergExactTableRoot());
+        if (publication.isPresent()) {
+            var scope = publication.orElseThrow();
+            if (scope.format() != format) {
+                throw new IllegalArgumentException("Exact publication requires its original table root");
+            }
+            NativeStorageScopeResolver.requireLocation(storage, scope.tableRoot());
+            return sourceFileLocation(split, storage, scope.scopeProfile(), scope.tableRoot());
         }
         return sourceFileLocation(split, storage, ExactSourceReadContract.REVISION_PROFILE,
                 storage.getWarehouseUri());

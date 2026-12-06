@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.connector.api.enums.RetainedReadContract;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
@@ -43,13 +44,33 @@ final class MaterializationSourceReadAdmission {
         return selected;
     }
 
-    /** Only a positively qualified retained dispatch may carry a connector-owned opaque token. */
-    static void requireOriginalRetainedCtas(SourceRef source, SourceSnapshotRef snapshot, SourceProvider provider) {
-        requireSource(source, snapshot);
+    /**
+     * The durable V1 read-cohort representation remains specifically qualified.
+     * A format declaration alone neither proves a held source nor admits a token.
+     */
+    static boolean supportsOriginalReadContract(SourceRef source, SourceProvider provider) {
+        return source.connectorId().equals(provider.connectorId())
+                && provider.originalRetainedReadContract().filter(contract ->
+                        contract == RetainedReadContract.ORIGINAL_ICEBERG_ROLE_HOLDS_V1
+                                && contract.owns(source.connectorId())).isPresent();
+    }
+
+    static void requireOriginalReadContract(SourceRef source, SourceProvider provider) {
         if (!source.connectorId().equals(provider.connectorId())) {
             throw MaterializationException.capabilityUnavailable(
                     "Retained FULL provider does not own source " + source.canonicalName());
         }
+        if (!supportsOriginalReadContract(source, provider)) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Source does not declare the qualified original retained execution contract: "
+                            + source.canonicalName());
+        }
+    }
+
+    /** Only a positively qualified retained dispatch may carry a connector-owned opaque token. */
+    static void requireOriginalRetainedCtas(SourceRef source, SourceSnapshotRef snapshot, SourceProvider provider) {
+        requireSource(source, snapshot);
+        requireOriginalReadContract(source, provider);
         var capabilities = provider.capabilities(source);
         capabilities.requireCompatibleVersion();
         if (!capabilities.snapshotPin() || !provider.recognizesExactReadToken(snapshot)) {

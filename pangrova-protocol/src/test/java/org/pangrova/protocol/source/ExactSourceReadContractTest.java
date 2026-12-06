@@ -3,6 +3,7 @@ package org.pangrova.protocol.source;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -37,6 +38,28 @@ class ExactSourceReadContractTest {
     private static final String KEY = "warehouse/file.parquet";
     private static final String SCOPE = "a".repeat(64);
     private static final long SIZE = 200;
+
+    @Test
+    void typedPublicationScopeSelectsOnlyItsCanonicalProfile() {
+        var ordinary = ExactSourceReadContract.attach(split(URI), revision(StorageType.S3, "version-a"));
+        assertThat(ExactSourceReadContract.publicationScope(ordinary)).isEmpty();
+        var iceberg = ExactSourceReadContract.attachIceberg(split(URI), revision(StorageType.S3, "version-a"),
+                "s3://bucket/warehouse");
+        var paimon = ExactSourceReadContract.attachPaimon(paimonSplit(), revision(StorageType.S3, "version-a"),
+                "s3://bucket/warehouse");
+        // This helper only decodes the typed namespace; it does not qualify a Lance reader.
+        var lance = lanceSplit().toBuilder().setLanceExactTableRoot("s3://bucket/warehouse/dataset").build();
+        assertScope(iceberg, ConnectorFormat.ICEBERG, ExactSourceReadContract.ICEBERG_REVISION_PROFILE);
+        assertScope(paimon, ConnectorFormat.PAIMON, ExactSourceReadContract.PAIMON_REVISION_PROFILE);
+        assertScope(lance, ConnectorFormat.LANCE, ExactSourceReadContract.LANCE_REVISION_PROFILE);
+    }
+
+    private static void assertScope(DataSplit split, ConnectorFormat format, String profile) {
+        var scope = ExactSourceReadContract.publicationScope(split).orElseThrow();
+        assertThat(scope.format()).isEqualTo(format);
+        assertThat(scope.scopeProfile()).isEqualTo(profile);
+        assertThat(ExactSourceReadContract.publicationRoot(split)).contains(scope.tableRoot());
+    }
 
     @Test
     void exactVersionIdentityIsDisjointFromLegacyAndCannotBeReplacedOrStripped() {

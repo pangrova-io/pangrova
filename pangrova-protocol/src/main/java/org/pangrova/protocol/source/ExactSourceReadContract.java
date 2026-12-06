@@ -95,17 +95,44 @@ public final class ExactSourceReadContract {
         return receipt;
     }
 
-    /** Returns the original format-specific publication root carried by a serving split. */
-    public static Optional<String> publicationRoot(DataSplit split) {
+    /**
+     * Original, format-tagged publication namespace. This only interprets the
+     * typed descriptor; it neither proves retained membership nor qualifies a
+     * storage provider or a particular Native reader.
+     */
+    public record PublicationScope(ConnectorFormat format, String tableRoot) {
+        /** Canonical filesystem profile for this exact publication namespace. */
+        public String scopeProfile() {
+            return switch (format) {
+                case ICEBERG -> ICEBERG_REVISION_PROFILE;
+                case PAIMON -> PAIMON_REVISION_PROFILE;
+                case LANCE -> LANCE_REVISION_PROFILE;
+            };
+        }
+    }
+
+    /** Decode only the original typed publication field, if present. */
+    public static Optional<PublicationScope> publicationScope(DataSplit split) {
         int roots = (split.hasIcebergExactTableRoot() ? 1 : 0)
                 + (split.hasPaimonExactTableRoot() ? 1 : 0)
                 + (split.hasLanceExactTableRoot() ? 1 : 0);
         if (roots > 1) {
             throw new IllegalArgumentException("Exact publication has conflicting table roots");
         }
-        if (split.hasPaimonExactTableRoot()) return Optional.of(split.getPaimonExactTableRoot());
-        if (split.hasLanceExactTableRoot()) return Optional.of(split.getLanceExactTableRoot());
-        return split.hasIcebergExactTableRoot() ? Optional.of(split.getIcebergExactTableRoot()) : Optional.empty();
+        if (split.hasPaimonExactTableRoot()) {
+            return Optional.of(new PublicationScope(ConnectorFormat.PAIMON, split.getPaimonExactTableRoot()));
+        }
+        if (split.hasLanceExactTableRoot()) {
+            return Optional.of(new PublicationScope(ConnectorFormat.LANCE, split.getLanceExactTableRoot()));
+        }
+        return split.hasIcebergExactTableRoot()
+                ? Optional.of(new PublicationScope(ConnectorFormat.ICEBERG, split.getIcebergExactTableRoot()))
+                : Optional.empty();
+    }
+
+    /** Returns the original format-specific publication root carried by a serving split. */
+    public static Optional<String> publicationRoot(DataSplit split) {
+        return publicationScope(split).map(PublicationScope::tableRoot);
     }
 
     /**
@@ -164,12 +191,11 @@ public final class ExactSourceReadContract {
 
     private static void requireShape(DataSplit split, ExactObjectRevision revision) {
         requireMatchingCatalog(split);
-        var originalRoot = publicationRoot(split);
-        if (originalRoot.isPresent()) {
-            String root = originalRoot.get();
-            if (!split.getConnectorId().equals(split.hasPaimonExactTableRoot() ? "paimon"
-                    : split.hasLanceExactTableRoot() ? "lance" : "iceberg")
-                    || root.endsWith("/")) {
+        var publication = publicationScope(split);
+        if (publication.isPresent()) {
+            var scope = publication.orElseThrow();
+            String root = scope.tableRoot();
+            if (!scope.format().connectorId().equals(split.getConnectorId()) || root.endsWith("/")) {
                 throw new IllegalArgumentException("Exact publication requires its original table root");
             }
             StorageObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
