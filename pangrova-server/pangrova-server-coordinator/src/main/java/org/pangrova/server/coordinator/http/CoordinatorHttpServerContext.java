@@ -38,7 +38,7 @@ import java.util.function.LongSupplier;
  * @param tenantResolver        tenant resolution for authenticated identities (nullable)
  * @param accessControl         authorization decisions for authenticated identities (nullable)
  * @param lineageResource       optional query lineage lookup endpoint (nullable)
- * @param lanceSnapshotRegistry optional Lance snapshot registration endpoint (nullable)
+ * @param lanceSnapshotResource optional Lance snapshot registration endpoint (nullable)
  */
 public record CoordinatorHttpServerContext(
         TaskStatusReceiver receiver,

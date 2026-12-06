@@ -46,7 +46,8 @@ public final class LanceSnapshotResource {
     public Response registerSnapshot(SnapshotRegistrationRequest request) {
         if (request == null || !request.isValid()) {
             return Response.status(Response.Status.BAD_REQUEST)
-                    .entity("{\"error\":\"datasetUri, version, manifestPath, manifestSha256 and schemaSha256 are required\"}")
+                    .entity("{\"error\":\"datasetUri, version, manifestPath, "
+                            + "manifestSha256 and schemaSha256 are required\"}")
                     .build();
         }
         var snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
