@@ -39,8 +39,8 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     public void validateConfiguration(Map<String, String> config) {
         String warehouse = config.getOrDefault("warehouse", "");
         if ("pangrova".equals(config.get(METASTORE_KEY))) {
-            if (!warehouse.startsWith("s3://")) {
-                throw new IllegalArgumentException("Paimon accepted snapshot reads require an S3 warehouse");
+            if (!warehouse.startsWith("s3://") && !warehouse.startsWith("oss://")) {
+                throw new IllegalArgumentException("Paimon accepted snapshot reads require an S3 or OSS warehouse");
             }
             PaimonObjectStoreCatalog.route(config);
             return;
