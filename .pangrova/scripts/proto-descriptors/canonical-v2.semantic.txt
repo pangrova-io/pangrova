@@ -3691,6 +3691,14 @@ file {
     field { name: "expires_at_epoch_ms" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expiresAtEpochMs" }
   }
   message_type {
+    name: "ResultDetachGrant"
+    field { name: "security" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "attempt" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "attempt" }
+    field { name: "scope" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ResultReadScope" json_name: "scope" }
+    field { name: "expires_at_epoch_ms" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expiresAtEpochMs" }
+    field { name: "detach_generation" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "detachGeneration" }
+  }
+  message_type {
     name: "LanceTransactionReference"
     field { name: "relative_object_key" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativeObjectKey" }
     field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "generation" }
