@@ -25,6 +25,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
 
 /**
  * Production Worker-local connector runtime. Catalog revisions are fetched from the authenticated
@@ -58,7 +59,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     /** Opens a role-scoped inventory with separately deployed connector plugin JARs. */
     public static WorkerCatalogRuntime discover(String coordinatorUrl, String internalAuthSecret,
             ClassLoader classLoader, Optional<Path> pluginDirectory) {
-        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory, Optional.empty());
+        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory, plugins -> Optional.empty());
     }
 
     /** Explicitly trusted in-process qualification only; ordinary Worker bootstrap never installs this authority. */
@@ -67,16 +68,17 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             ClassLoader classLoader, PaimonTaskReadAccess authority,
             Path drafts, long spoolLimit) {
         return open(coordinatorUrl, internalAuthSecret, classLoader, Optional.empty(),
-                Optional.of(PaimonIssuedTaskRuntime.discover(classLoader, authority, drafts, spoolLimit)));
+                plugins -> Optional.of(PaimonIssuedTaskRuntime.discover(plugins, authority, drafts, spoolLimit)));
     }
 
     private static WorkerCatalogRuntime open(String coordinatorUrl, String internalAuthSecret,
-            ClassLoader classLoader, Optional<Path> pluginDirectory, Optional<PaimonIssuedTaskRuntime> issuedPaimon) {
+            ClassLoader classLoader, Optional<Path> pluginDirectory,
+            Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon) {
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
         var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
         try {
-            return new WorkerCatalogRuntime(client, plugins, secrets, issuedPaimon);
+            return new WorkerCatalogRuntime(client, plugins, secrets, issuedPaimon.apply(plugins));
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, plugins::close);
             throw failure;

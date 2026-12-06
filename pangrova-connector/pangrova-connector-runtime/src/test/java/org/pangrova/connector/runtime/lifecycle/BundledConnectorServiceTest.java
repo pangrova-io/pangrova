@@ -1,0 +1,129 @@
+package org.pangrova.connector.runtime.lifecycle;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.exception.ConfigurationException;
+import org.pangrova.connector.api.constants.ConnectorFactoryContract;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+
+import java.io.IOException;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class BundledConnectorServiceTest {
+    @TempDir Path root;
+
+    @Test
+    void resolvesPrivateServiceFromTheAdmittedBundledArtifactOnly() throws Exception {
+        Path jar = writeJar(root.resolve("bundled.jar"), true);
+        try (var loader = bundledLoader(jar);
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty())) {
+            var factory = plugins.registry().require("bundled-test");
+            var service = plugins.bundledService("bundled-test", Runnable.class).orElseThrow();
+            assertThat(factory.getClass().getClassLoader()).isSameAs(loader);
+            assertThat(service.getClass().getClassLoader()).isSameAs(loader);
+            assertThat(service.getClass().getProtectionDomain().getCodeSource().getLocation())
+                    .isEqualTo(factory.getClass().getProtectionDomain().getCodeSource().getLocation());
+            service.run();
+            try (var worker = ConnectorPluginInventory.open(loader, ConnectorRole.WORKER, Optional.empty())) {
+                assertThat(worker.bundledService("bundled-test", Runnable.class)).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void ordinaryIsolatedConnectorDoesNotInstallPrivateBundledService() throws Exception {
+        writeJar(Files.createDirectory(root.resolve("isolated")).resolve("connector.jar"), true);
+        try (var plugins = ConnectorPluginInventory.open(getClass().getClassLoader(),
+                ConnectorRole.COORDINATOR, Optional.of(root))) {
+            assertThat(plugins.registry().names()).contains("bundled-test");
+            assertThat(plugins.bundledService("bundled-test", Runnable.class)).isEmpty();
+        }
+    }
+
+    @Test
+    void installedBundledFactoryRequiresItsServiceDeclaration() throws Exception {
+        Path jar = writeJar(root.resolve("incomplete.jar"), false);
+        try (var loader = bundledLoader(jar);
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty())) {
+            assertThatThrownBy(() -> plugins.bundledService("bundled-test", Runnable.class))
+                    .isInstanceOf(ConfigurationException.class).hasMessageContaining("Expected one bundled");
+        }
+    }
+
+    private URLClassLoader bundledLoader(Path jar) throws IOException {
+        return new URLClassLoader(new URL[] {jar.toUri().toURL()}, getClass().getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                if (!name.equals(Factory.class.getName()) && !name.equals(Service.class.getName())) {
+                    return super.loadClass(name, resolve);
+                }
+                synchronized (getClassLoadingLock(name)) {
+                    Class<?> loaded = findLoadedClass(name);
+                    if (loaded == null) loaded = findClass(name);
+                    if (resolve) resolveClass(loaded);
+                    return loaded;
+                }
+            }
+        };
+    }
+
+    private Path writeJar(Path path, boolean service) throws IOException {
+        try (var jar = new JarOutputStream(Files.newOutputStream(path))) {
+            writeDeclaration(jar, ConnectorFactory.class, Factory.class);
+            writeClass(jar, Factory.class);
+            if (service) {
+                writeDeclaration(jar, Runnable.class, Service.class);
+                writeClass(jar, Service.class);
+            }
+        }
+        return path;
+    }
+
+    private static void writeDeclaration(JarOutputStream jar, Class<?> type, Class<?> provider) throws IOException {
+        jar.putNextEntry(new JarEntry("META-INF/services/" + type.getName()));
+        jar.write((provider.getName() + "\n").getBytes(StandardCharsets.UTF_8));
+        jar.closeEntry();
+    }
+
+    private static void writeClass(JarOutputStream jar, Class<?> type) throws IOException {
+        String name = type.getName().replace('.', '/') + ".class";
+        jar.putNextEntry(new JarEntry(name));
+        try (var bytes = java.util.Objects.requireNonNull(type.getClassLoader().getResourceAsStream(name))) {
+            bytes.transferTo(jar);
+        }
+        jar.closeEntry();
+    }
+
+    public static final class Factory implements ConnectorFactory {
+        @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
+        @Override public String getName() { return "bundled-test"; }
+        @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR); }
+        @Override public ConnectorStorageContract storageContract() {
+            return ConnectorStorageContract.unscoped(getName());
+        }
+        @Override public void validateConfiguration(Map<String, String> config) {}
+        @Override public Connector create(String catalog, Map<String, String> config, ConnectorContext context) {
+            throw new UnsupportedOperationException("discovery fixture");
+        }
+    }
+
+    public static final class Service implements Runnable {
+        @Override public void run() {}
+    }
+}

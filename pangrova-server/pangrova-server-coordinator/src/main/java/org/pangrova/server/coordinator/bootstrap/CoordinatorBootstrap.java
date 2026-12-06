@@ -369,14 +369,15 @@ public final class CoordinatorBootstrap {
             var projections = new PostgresMetadataProjectionTransactions(metadataDataSource);
             ClassLoader cl = getClass().getClassLoader();
             var tableStores = loadTableStores(cl, metadataDataSource);
-            paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.discover(metadataDataSource, secretResolver,
-                    modelAuthority, cl, tableStores.control());
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
                     () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource, modelAuthority);
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory());
+            paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,
+                    modelAuthority, connectorHandleFactory.bundledService("paimon",
+                            org.pangrova.protocol.catalog.PaimonCatalogFormat.class), tableStores.control());
             jdbc.catalogSeedDirectory().ifPresent(directory ->
                     StartupCatalogs.install(directory, deployments, connectorHandleFactory));
             var cache = jdbc.cache().open(cl);

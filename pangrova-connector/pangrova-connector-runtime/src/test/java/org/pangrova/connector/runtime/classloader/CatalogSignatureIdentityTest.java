@@ -1,0 +1,104 @@
+package org.pangrova.connector.runtime.classloader;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+
+import java.io.IOException;
+import java.lang.reflect.GenericArrayType;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
+import java.net.URL;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class CatalogSignatureIdentityTest {
+    @TempDir Path root;
+
+    @Test
+    void actualCatalogContractCopiesInPluginJarUseHostIdentity() throws Exception {
+        var parent = getClass().getClassLoader();
+        List<Class<?>> types = SharedPackagePolicy.SPI_TYPES.stream()
+                .filter(name -> name.startsWith("org.pangrova.protocol.catalog."))
+                .sorted().<Class<?>>map(name -> load(parent, name)).toList();
+        assertThat(types).contains(PaimonCatalogFormat.class, PaimonRetainedPublication.class).hasSize(22);
+        Path jar = root.resolve("catalog-signatures.jar");
+        try (var output = new JarOutputStream(Files.newOutputStream(jar))) {
+            for (var type : types) writeClass(output, type);
+            writeClass(output, CatalogStorageRoutingContract.class);
+        }
+        try (var loader = new PluginClassLoader("catalog-signatures", new URL[] {jar.toUri().toURL()},
+                parent, SharedPackagePolicy.NARROW.resolveSharedPackages(null))) {
+            for (var type : types) {
+                verifyIdentity(loader, type);
+                verifyPublicSignature(type);
+            }
+            assertThat(loader.loadClass(CatalogStorageRoutingContract.class.getName()).getClassLoader())
+                    .isSameAs(loader);
+        }
+    }
+
+    private static Class<?> load(ClassLoader loader, String name) {
+        try {
+            return loader.loadClass(name);
+        } catch (ClassNotFoundException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void verifyIdentity(PluginClassLoader loader, Class<?> type) throws ClassNotFoundException {
+        assertThat(loader.loadClass(type.getName())).isSameAs(type);
+        for (var child : type.getDeclaredClasses()) verifyIdentity(loader, child);
+    }
+
+    private static void verifyPublicSignature(Class<?> type) {
+        for (var method : type.getMethods()) {
+            verifyCatalogType(method.getGenericReturnType());
+            for (var parameter : method.getGenericParameterTypes()) verifyCatalogType(parameter);
+        }
+        for (var constructor : type.getConstructors()) {
+            for (var parameter : constructor.getGenericParameterTypes()) verifyCatalogType(parameter);
+        }
+        for (var field : type.getFields()) verifyCatalogType(field.getGenericType());
+        for (var parent : type.getGenericInterfaces()) verifyCatalogType(parent);
+        for (var child : type.getClasses()) verifyPublicSignature(child);
+    }
+
+    private static void verifyCatalogType(Type type) {
+        if (type instanceof Class<?> clazz) {
+            if (clazz.isArray()) {
+                verifyCatalogType(clazz.getComponentType());
+            } else if (clazz.getPackageName().equals("org.pangrova.protocol.catalog")) {
+                while (clazz.getEnclosingClass() != null) clazz = clazz.getEnclosingClass();
+                assertThat(SharedPackagePolicy.SPI_TYPES).contains(clazz.getName());
+            }
+        } else if (type instanceof ParameterizedType parameterized) {
+            verifyCatalogType(parameterized.getRawType());
+            for (var argument : parameterized.getActualTypeArguments()) verifyCatalogType(argument);
+        } else if (type instanceof GenericArrayType array) {
+            verifyCatalogType(array.getGenericComponentType());
+        } else if (type instanceof WildcardType wildcard) {
+            for (var bound : wildcard.getUpperBounds()) verifyCatalogType(bound);
+            for (var bound : wildcard.getLowerBounds()) verifyCatalogType(bound);
+        }
+    }
+
+    private static void writeClass(JarOutputStream output, Class<?> type) throws IOException {
+        String resource = type.getName().replace('.', '/') + ".class";
+        output.putNextEntry(new JarEntry(resource));
+        try (var source = java.util.Objects.requireNonNull(type.getClassLoader().getResourceAsStream(resource))) {
+            source.transferTo(output);
+        }
+        output.closeEntry();
+        for (var child : type.getDeclaredClasses()) writeClass(output, child);
+    }
+}

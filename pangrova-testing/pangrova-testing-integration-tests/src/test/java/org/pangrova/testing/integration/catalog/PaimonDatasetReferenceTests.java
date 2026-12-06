@@ -225,11 +225,12 @@ final class PaimonDatasetReferenceTests {
             throw new AssertionError("Unexpected fixture catalog");
         };
         var factory = explicitlyPrivate ? PaimonAuthoritativeCatalogFactory.withPrivateMetadata(serving,
-                PaimonAuthoritativeCatalogFactory.discover(db, ignored -> {
+                PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
                     throw new AssertionError("Literal fixture declaration needs no secrets");
                 }, new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(
                         new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader()),
-                        PaimonDatasetReferenceTests.class.getClassLoader(), stores.control())) : serving;
+                        BundledPaimonTestFormat.load(PaimonDatasetReferenceTests.class.getClassLoader()),
+                        stores.control())) : serving;
         var registry = new CatalogRegistry(stores, repository, factory, null, null);
         try {
             if (explicitlyPrivate) {

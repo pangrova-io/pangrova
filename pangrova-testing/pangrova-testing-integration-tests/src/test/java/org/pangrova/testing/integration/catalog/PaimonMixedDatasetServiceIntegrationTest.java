@@ -147,9 +147,10 @@ class PaimonMixedDatasetServiceIntegrationTest {
         var stores = new PostgresTableStoreFactory().create(Optional.of(db));
         var models = new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
         var tableAuthority = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
-        var factory = PaimonAuthoritativeCatalogFactory.discover(db, ignored -> {
+        var factory = PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
             throw new AssertionError("Fixture credentials are literal");
-        }, models, PaimonMixedDatasetServiceIntegrationTest.class.getClassLoader(), stores.control()).orElseThrow();
+        }, models, BundledPaimonTestFormat.load(PaimonMixedDatasetServiceIntegrationTest.class.getClassLoader()),
+                stores.control()).orElseThrow();
         var host = new JdbcManagedSourceCatalog(db, deployment, ignored -> {
             throw new AssertionError("Dataset metadata preparation cannot dispatch a write");
         }, new JdbcExecutionTransactionFence(), models, tableAuthority);

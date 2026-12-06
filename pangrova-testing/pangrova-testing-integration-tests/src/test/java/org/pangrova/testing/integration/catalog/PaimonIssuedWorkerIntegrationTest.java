@@ -365,10 +365,10 @@ public class PaimonIssuedWorkerIntegrationTest {
     }
 
     private static PaimonAuthoritativeCatalogFactory discover(DataSource db) {
-        return PaimonAuthoritativeCatalogFactory.discover(db, ignored -> {
+        return PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
             throw new AssertionError("Literal test catalog needs no secret resolution");
         }, new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
-                PaimonIssuedWorkerIntegrationTest.class.getClassLoader(),
+                BundledPaimonTestFormat.load(PaimonIssuedWorkerIntegrationTest.class.getClassLoader()),
                 new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
                         .create(Optional.of(db)).control()).orElseThrow();
     }

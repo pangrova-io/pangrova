@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -81,6 +82,12 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
      */
     public void shutdown() {
         plugins.close();
+    }
+
+    /** Borrow a qualified bundled private service from this Coordinator role inventory. */
+    @Internal
+    public <T> Optional<T> bundledService(String provider, Class<T> service) {
+        return plugins.bundledService(provider, service);
     }
 
     private ConnectorFactory resolveFactory(String provider) {

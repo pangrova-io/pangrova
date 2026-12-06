@@ -59,7 +59,6 @@ import java.util.Map;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.ServiceLoader;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -92,16 +91,14 @@ public final class PaimonAuthoritativeCatalogFactory {
         catalogs = new PostgresCatalogDeploymentRepository(data);
     }
 
-    /** Select the actual bundled format service; no required dependency for a deployment without that plugin. */
-    public static Optional<PaimonAuthoritativeCatalogFactory> discover(DataSource data, SecretResolver secrets,
-            CurrentModelAuthority models, ClassLoader loader, TableControlStore control) {
-        var installed = ServiceLoader.load(PaimonCatalogFormat.class, loader).stream().toList();
-        if (installed.size() > 1) throw new IllegalStateException("Duplicate authoritative Paimon format services");
+    /** Compose the qualified bundled format selected by the Coordinator's role inventory. */
+    public static Optional<PaimonAuthoritativeCatalogFactory> create(DataSource data, SecretResolver secrets,
+            CurrentModelAuthority models, Optional<PaimonCatalogFormat> installed, TableControlStore control) {
         if (installed.isEmpty()) return Optional.empty();
         if (!(control instanceof TableControlRegistrationTransaction registrations)) {
             throw new IllegalStateException("Authoritative Paimon requires the installed atomic table registry");
         }
-        return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.get(0).get(),
+        return Optional.of(new PaimonAuthoritativeCatalogFactory(data, secrets, models, installed.orElseThrow(),
                 registrations));
     }
 

@@ -1,13 +1,13 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.file.Path;
 import java.util.Objects;
-import java.util.ServiceLoader;
 
 /** Explicit bundled private format and borrowed host authority, never the ordinary Worker bootstrap. */
 final class PaimonIssuedTaskRuntime {
@@ -25,13 +25,11 @@ final class PaimonIssuedTaskRuntime {
         this.spoolLimit = spoolLimit;
     }
 
-    static PaimonIssuedTaskRuntime discover(ClassLoader loader, PaimonTaskReadAccess authority,
+    static PaimonIssuedTaskRuntime discover(ConnectorPluginInventory plugins, PaimonTaskReadAccess authority,
             Path drafts, long spoolLimit) {
-        var installed = ServiceLoader.load(PaimonCatalogFormat.class, loader).stream().toList();
-        if (installed.size() != 1) {
-            throw new IllegalStateException("Expected one bundled authoritative Paimon format service");
-        }
-        return new PaimonIssuedTaskRuntime(installed.get(0).get(), authority, drafts, spoolLimit);
+        var format = plugins.bundledService("paimon", PaimonCatalogFormat.class).orElseThrow(
+                () -> new IllegalStateException("Expected one bundled authoritative Paimon format service"));
+        return new PaimonIssuedTaskRuntime(format, authority, drafts, spoolLimit);
     }
 
     boolean recognizes(TaskRequest request) { return format.isIssuedWorkerAppend(request); }

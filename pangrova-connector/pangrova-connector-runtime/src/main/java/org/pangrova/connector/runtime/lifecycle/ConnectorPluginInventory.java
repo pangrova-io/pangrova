@@ -1,5 +1,6 @@
 package org.pangrova.connector.runtime.lifecycle;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.common.lifecycle.ResourceCloser;
@@ -131,6 +132,35 @@ public final class ConnectorPluginInventory implements AutoCloseable {
     public synchronized ConnectorFactoryRegistry registry() {
         if (registry == null) throw new IllegalStateException("Connector plugin inventory is closed");
         return registry;
+    }
+
+    /**
+     * Resolve a private service from the admitted bundled factory's own artifact.
+     * Isolated installations deliberately cannot borrow an unqualified private service.
+     */
+    @Internal
+    public synchronized <T> Optional<T> bundledService(String provider, Class<T> service) {
+        Objects.requireNonNull(service, "service");
+        var installed = registry().find(provider);
+        if (installed.isEmpty() || installed.get() instanceof IsolatedFactory) {
+            return Optional.empty();
+        }
+        var factory = installed.get().getClass();
+        var providers = ServiceLoader.load(service, factory.getClassLoader()).stream().toList();
+        if (providers.size() != 1 || !sameArtifact(factory, providers.get(0).type())) {
+            throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
+                    "Expected one bundled " + service.getName() + " from connector '" + provider + "'");
+        }
+        return Optional.of(providers.get(0).get());
+    }
+
+    private static boolean sameArtifact(Class<?> factory, Class<?> service) {
+        var owner = factory.getProtectionDomain().getCodeSource();
+        var candidate = service.getProtectionDomain().getCodeSource();
+        return factory.getClassLoader() == service.getClassLoader()
+                && owner != null && candidate != null
+                && owner.getLocation() != null && candidate.getLocation() != null
+                && owner.getLocation().toExternalForm().equals(candidate.getLocation().toExternalForm());
     }
 
     @Override

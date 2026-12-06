@@ -184,8 +184,10 @@ class PaimonPrivateDeploymentUseIntegrationTest {
         ClassLoader loader = PaimonPrivateDeploymentUseIntegrationTest.class.getClassLoader();
         var serving = new PluginConnectorHandleFactory(loader, LITERAL_ONLY, descriptor -> Optional.empty());
         try {
-            var authority = withAuthority ? PaimonAuthoritativeCatalogFactory.discover(db, LITERAL_ONLY,
-                    new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()), loader, stores.control())
+            var authority = withAuthority ? PaimonAuthoritativeCatalogFactory.create(db, LITERAL_ONLY,
+                    new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+                    serving.bundledService("paimon", org.pangrova.protocol.catalog.PaimonCatalogFormat.class),
+                    stores.control())
                     : Optional.<PaimonAuthoritativeCatalogFactory>empty();
             var metadata = MetadataBootstrap.initialize(stores, new PostgresCatalogDeploymentRepository(db),
                     new PostgresTableProjectionRepository(db), new PostgresMetadataProjectionTransactions(db),
