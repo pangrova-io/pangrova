@@ -5,6 +5,7 @@ import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.TaskJournalEventContext;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
@@ -215,6 +216,43 @@ public final class WorkerCompactionStageDispatcher {
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed compaction stage report", malformed);
         }
+    }
+
+    /**
+     * The dedicated COMPACT callback must establish the original physical exit in the durable
+     * authority before acknowledging it. The shared drain observer still handles ordinary
+     * cancellation receipts; replay of this same joined fact through it is idempotent.
+     */
+    public void retainDrainReport(TaskRequest request, String workerId, byte[] canonicalReport) {
+        var work = CompactionStageCodec.decodeTask(request);
+        var original = find(work).orElseThrow(() -> new IllegalStateException("Original compaction task is absent"));
+        var issued = original.issuance().orElseThrow();
+        if (!original.bound() || !issued.workerId().equals(workerId)
+                || !java.util.Arrays.equals(issued.issuance().admissionSeal(),
+                    CanonicalTaskAdmissionSeals.create(request).toByteArray())) {
+            throw new IllegalArgumentException("Drain report differs from its original physical Worker issuance");
+        }
+        var attempt = request.getAttempt();
+        var owner = attempt.getExecutionOwner();
+        var drain = CanonicalExecutionDrainReports.decode(canonicalReport, attempt);
+        var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(drain);
+        journal.retainJoinedTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(),
+                owner.getOwnerIncarnation(), owner.getFencingToken(),
+                Sha256Digests.sha256Hex(attempt.toByteArray()), compact.toByteArray());
+        if (find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isEmpty()) {
+            throw new IllegalStateException("Original compaction drain is not durable");
+        }
+    }
+
+    /**
+     * A fully settled original stage no longer needs a complete in-memory request. The tracker
+     * preserves its exact bounded drain ACK identity for lost response replay. Never compact a
+     * pending stage merely because its Worker has reported a physical exit.
+     */
+    public boolean hasCompletedStage(TaskRequest request) {
+        var work = CompactionStageCodec.decodeTask(request);
+        return find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isPresent()
+                && recoverStageReceipt(work).isPresent();
     }
 
     /** Recovers actual stage output independently of a physical drain or current Worker selection. */

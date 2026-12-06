@@ -2461,6 +2461,7 @@ artifacts:
         - pangrova-generation-api
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-security-postgresql
+        - pangrova-protocol
         - pangrova-security-api
         - pangrova-security-codec
         - pangrova-testing-kit
@@ -4506,7 +4507,6 @@ artifacts:
         - pangrova-persistence-streaming-memory
         - pangrova-persistence-streaming-postgresql
         - pangrova-persistence-table-api
-        - pangrova-persistence-table-postgresql
         - pangrova-persistence-workflow-api
         - pangrova-persistence-workflow-postgresql
         - pangrova-planner

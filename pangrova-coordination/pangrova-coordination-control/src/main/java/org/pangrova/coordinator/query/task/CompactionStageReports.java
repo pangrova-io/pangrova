@@ -51,6 +51,7 @@ public final class CompactionStageReports {
         } else {
             return false;
         }
+        boolean retire = false;
         try (var publication = tracker.enterReportPublication(expected, report, false)) {
             if (!publication.publicationCompleted()) {
                 if (stage) {
@@ -59,10 +60,23 @@ public final class CompactionStageReports {
                     // Durable output is not task exit; keep the ordinary execution owner.
                 } else {
                     tracker.recordExecutionDrain(expected, status);
+                    // Do not depend on optional tracker observers for the original COMPACT
+                    // authority: the exact physical exit must survive the ACK and a restart.
+                    dispatcher.retainDrainReport(request, report.workerId(), report.canonicalTaskReport());
                     if (!tracker.updateTaskState(queryId, taskId, report.state())) return false;
                 }
+                // Check settlement while the report still owns its publication lease.
+                retire = !stage && dispatcher.hasCompletedStage(request);
                 publication.accepted();
+            } else if (!stage) {
+                retire = dispatcher.hasCompletedStage(request);
             }
+        }
+        if (!stage) {
+            // Report publication and its required observers have actually exited.
+            // Keep the bounded ACK tombstone but release the full request on a settled stage.
+            tracker.signalTaskTerminal(queryId, taskId);
+            if (retire) tracker.unregisterRecordedDrainedTask(taskId);
         }
         return true;
     }

@@ -18,6 +18,11 @@ import java.util.function.Consumer;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.enums.FileGranularity;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.metadata.api.enums.CatalogState;
+import java.util.Map;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -171,6 +176,38 @@ public final class DatasetPhysicalSplitPlan {
         return prepareIncrementally(context, route, MAX_PLAN_BYTES, visitor ->
                 SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
                         relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor));
+    }
+
+    /** Internal durable preparation, not a read lease or an exposed stable-cursor capability. */
+    static DatasetPhysicalSplitPlan prepareStored(TrainingDatasetLifecycleStore.Version version,
+            QuerySession guarded, AuthorizedRelation relation, CatalogRegistry registry,
+            TrainingDatasetLifecycleStore lifecycle, Instant now) {
+        var fence = guarded.snapshotReadFence().orElseThrow(
+                () -> new IllegalStateException("Dataset split plan requires its admitted query fence"));
+        var source = version.definition().source();
+        var handle = registry.getCatalog(TrainingDatasetSourceRetention.name(source).catalog());
+        var descriptor = handle.getDescriptor();
+        if (handle.getState() != CatalogState.ACTIVE
+                || !Sha256Digests.matchesSha256(CatalogExecutionBindingFactory.from(descriptor).toByteArray(),
+                        fence.catalogSha256())) {
+            throw new IllegalStateException("Dataset physical manifest requires its original catalog deployment");
+        }
+        var properties = descriptor.properties();
+        CatalogStorageRoutingContract.requireS3Routing(properties);
+        String scopeProfile = new ExactSourceReadContract.PublicationScope(
+                ConnectorFormat.fromFormatName(source.format()), source.location()).scopeProfile();
+        var route = ObjectLocation.forRoot(scopeProfile, StorageType.S3, source.location(),
+                properties.get("native.storage.s3.endpoint"), properties.get("native.storage.s3.region"),
+                Map.of(), Map.of("path-style-access", properties.get("native.storage.s3.path-style-access")));
+        var context = context(version, fence, route, now);
+        RetainedScanEvidence.requireComplete(fence, relation.sources());
+        requireCompilation(context, relation);
+        return DatasetPhysicalSplitManifest.openOrSeal(context, route, lifecycle.physicalManifests(),
+                version.definition().key(),
+                version.intent().orElseThrow(), now,
+                () -> prepareIncrementally(context, route, MAX_PLAN_BYTES, visitor ->
+                        SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
+                                relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor)));
     }
 
     private static Context context(TrainingDatasetLifecycleStore.Version version,

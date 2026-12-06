@@ -100,6 +100,25 @@ def generate(root: Path) -> None:
     assert count == rows - len(removed)
     big["visible_count"], big["visible_sha256"] = count, digest.hexdigest()
     (root / "large-visible-offsets.json").write_text(json.dumps(big) + "\n")
+    # SDK-created index versions. The metadata oracle intentionally supplies
+    # no index object receipts: the inventory is a stored declaration, not
+    # a physical receipt or proof that a retrieval operation is supported.
+    directory = root / "index-inventory"
+    indexed = lance.write_dataset(pa.table({
+        "key": pa.array(range(512), type=pa.int64()),
+        "category": pa.array(["a", "b"] * 256),
+    }), directory, data_storage_version="2.2", max_rows_per_file=256)
+    before = snapshot_entry(root, "no-indices", indexed, directory,
+                            ["key", "category"], include_lineage=False, include_rows=False)
+    indexed.create_scalar_index("key", "BTREE")
+    first = snapshot_entry(root, "one-index", indexed, directory,
+                           ["key", "category"], include_lineage=False, include_rows=False)
+    indexed.create_scalar_index("category", "BITMAP")
+    second = snapshot_entry(root, "two-indices", indexed, directory,
+                            ["key", "category"], include_lineage=False, include_rows=False)
+    assert before["version"] < first["version"] < second["version"]
+    (root / "index-inventory-fixtures.json").write_text(
+        json.dumps([before, first, second], indent=2) + "\n")
     snapshots = [entry, legacy]
     (root / "partition-fixtures.json").write_text(json.dumps(snapshots, indent=2) + "\n")
     print(json.dumps({"sdk": version("pylance"), "partitions": [

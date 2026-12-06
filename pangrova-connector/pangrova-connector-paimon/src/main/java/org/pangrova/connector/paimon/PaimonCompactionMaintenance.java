@@ -20,6 +20,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -56,14 +57,29 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private final PaimonCompactionGroupBudget budget;
     private final Supplier<Path> spillDirectory;
     private final Runnable discardUnsubmitted;
+    private final PaimonCompactionAuthority.Admission retained;
 
     /** Creates maintenance operations using the supplied table view and group budget. */
     public PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
             Supplier<Path> spillDirectory, Runnable discardUnsubmitted) {
+        this(table, budget, spillDirectory, discardUnsubmitted, null);
+    }
+
+    /** Private, retained catalog planner. Physical stage admission is deliberately separate. */
+    PaimonCompactionMaintenance(FileStoreTable table, PaimonCompactionGroupBudget budget,
+            PaimonCompactionAuthority.Admission retained) {
+        this(() -> table, budget, () -> {
+            throw new UnsupportedOperationException("Retained planning has no Worker spool authority");
+        }, () -> {}, Objects.requireNonNull(retained));
+    }
+
+    private PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
+            Supplier<Path> spillDirectory, Runnable discardUnsubmitted, PaimonCompactionAuthority.Admission retained) {
         this.tableSupplier = Objects.requireNonNull(table, "table supplier");
         this.budget = Objects.requireNonNull(budget, "group budget");
         this.spillDirectory = Objects.requireNonNull(spillDirectory, "spill directory supplier");
         this.discardUnsubmitted = Objects.requireNonNull(discardUnsubmitted, "draft cleanup");
+        this.retained = retained;
     }
 
     @Override
@@ -73,10 +89,12 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         var table = readTable();
         var snapshot = requireSnapshot(table);
         var identity = liveIdentity(table);
-        var source = PaimonReadBinder.version(table, snapshot);
+        var source = sourceVersion(table, snapshot);
+        requireRun(run);
         requireMatchingIdentity(admittedTable, identity);
         requireMatchingVersion(run, source);
         var fingerprint = planFingerprint(identity, snapshot);
+        requireAuthority.run();
         return new CompactionPlan(run, admittedTable, source, fingerprint, spiBudget);
     }
 
@@ -109,6 +127,56 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
         requireAuthority.run();
         return new CompactionPlanPage(cursor, collected, next);
+    }
+
+    /**
+     * Reconcile a single selected SDK group with the immutable provider inventory of
+     * this retained planning generation. Include aligned data and index sidecars,
+     * never a mutable current-key observation or an unbounded page-wide inventory.
+     */
+    List<CatalogObjectMembership.ExactReceipt> retainedInputs(CompactionPlanPage page,
+            CompactionPlan.Group selected, Runnable requireAuthority) throws IOException {
+        if (retained == null) throw new IllegalStateException("Expected a retained Paimon planning session");
+        var plan = page.cursor().plan();
+        var table = readTable();
+        requireAuthority.run();
+        requireIdentity(plan, table);
+        var snapshot = requireSnapshotMatching(plan, table);
+        if (!page.groups().contains(selected) || !page.equals(planPage(page.cursor(), table, snapshot, requireAuthority))) {
+            throw new IOException("Paimon input group differs from its original SDK page");
+        }
+        var inputs = decodeInputs(snapshot, decodeReference(selected.inputReference()), selected.inputInventorySha256());
+        var scope = retained.publication().root().scope();
+        if (!(table.fileIO() instanceof PaimonSharedObjectFileIO exact)) {
+            throw new IllegalStateException("Paimon retained planning requires exact shared FileIO");
+        }
+        var receipts = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+        var seen = new HashSet<String>();
+        long bytes = 0;
+        long limit = Math.min(budget.maxInputBytes(), plan.budget().maxInputBytesPerGroup());
+        for (var file : inputs.files()) {
+            var described = buildDataFile(table, snapshot, inputs.partition(), file);
+            for (var object : described.alignedObjects()) {
+                requireAuthority.run();
+                if (receipts.size() >= budget.maxInputObjects() || !seen.add(object.uri())) {
+                    throw new IOException("Paimon retained group exceeds its original physical object bound");
+                }
+                var member = exact.admittedMember(object.uri());
+                var receipt = new CatalogObjectMembership.ExactReceipt(object.uri(), member.revision(),
+                        member.sha256());
+                var row = receipt.toMembershipReceipt(scope);
+                long size = row.bytes();
+                if (size > limit - bytes
+                        || (object.expectedBytes() >= 0 && size != object.expectedBytes())) {
+                    throw new IOException("Paimon retained group differs from its admitted physical bytes");
+                }
+                bytes += size;
+                receipts.add(receipt);
+            }
+        }
+        requireAuthority.run();
+        requireSnapshotMatching(plan, table);
+        return List.copyOf(receipts);
     }
 
     /**
@@ -180,6 +248,10 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     @Override
     public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+        if (retained != null) {
+            throw new UnsupportedOperationException("Retained COMPACT requires original Worker reservation authority");
+        }
+        requireActive.run();
         var plan = attempt.plan();
         var group = attempt.group();
         byte[] wire = decodeReference(group.inputReference());
@@ -211,7 +283,17 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return table;
     }
 
-    private static TableIdentity liveIdentity(FileStoreTable table) {
+    private TableIdentity liveIdentity(FileStoreTable table) {
+        if (retained != null) {
+            var root = retained.publication().root();
+            if (!root.scope().tableRoot().equals(table.location().toString())
+                    || root.schemaId() != table.schema().id()
+                    || !root.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(table.schema()))) {
+                throw new IllegalStateException("Paimon retained planner differs from the admitted SDK table");
+            }
+            return new TableIdentity(FORMAT, root.tableUuid().toString(), root.scope().tableRoot(),
+                    root.schemaFingerprint());
+        }
         return new TableIdentity(FORMAT, table.uuid(), table.location().toString(),
                 PaimonTableIdentity.schemaFingerprint(table.schema()));
     }
@@ -228,7 +310,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
-    private static void requireIdentity(CompactionPlan plan, FileStoreTable table) {
+    private void requireIdentity(CompactionPlan plan, FileStoreTable table) {
+        requireRun(plan.run());
         var identity = liveIdentity(table);
         if (!identity.equals(plan.table())) {
             throw new IllegalStateException("Paimon table identity differs from the admitted plan");
@@ -243,9 +326,24 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return snapshot;
     }
 
-    private static Snapshot requireSnapshotMatching(CompactionPlan plan, FileStoreTable table) {
+    private void requireRun(ConnectorMaintenanceRun run) {
+        if (retained != null && !retained.run().equals(run)) {
+            throw new IllegalArgumentException("Paimon retained compaction belongs to another admitted run");
+        }
+    }
+
+    private TableVersionToken sourceVersion(FileStoreTable table, Snapshot snapshot) {
+        if (retained == null) return PaimonReadBinder.version(table, snapshot);
+        var accepted = retained.publication();
+        if (snapshot.id() != accepted.snapshot() || snapshot.schemaId() != accepted.root().schemaId()) {
+            throw new IllegalStateException("Paimon retained SDK snapshot differs from the admitted publication");
+        }
+        return PaimonCompactionAuthority.version(accepted);
+    }
+
+    private Snapshot requireSnapshotMatching(CompactionPlan plan, FileStoreTable table) {
         var snapshot = requireSnapshot(table);
-        if (!PaimonReadBinder.version(table, snapshot).equals(plan.source())
+        if (!sourceVersion(table, snapshot).equals(plan.source())
                 || !planFingerprint(liveIdentity(table), snapshot).equals(plan.fingerprint())) {
             throw new IllegalStateException("Paimon table version differs from the admitted plan");
         }
@@ -374,7 +472,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static String planFingerprint(TableIdentity identity, Snapshot snapshot) {
+    private String planFingerprint(TableIdentity identity, Snapshot snapshot) {
         var digest = Sha256Digests.sha256();
         for (String part : new String[] {
             "pangrova-paimon-compaction-plan-v1", identity.formatTableUuid(), identity.location(),
@@ -382,6 +480,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             Long.toString(snapshot.schemaId())
         }) {
             Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        if (retained != null) {
+            Sha256Digests.updateUtf8Frame(digest, retained.fingerprint());
         }
         return HexFormat.of().formatHex(digest.digest());
     }

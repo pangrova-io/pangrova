@@ -305,12 +305,26 @@ class WorkerCompactionStageDispatcherTest {
                 f.original.workerId(), "FINISHED", null, null, null, 2, f.now.toEpochMilli(), physical.toByteArray());
         var observed = new java.util.ArrayList<TaskReport>();
         f.tracker.addExecutionDrainListener(observed::add);
+        // The durable journal cannot acknowledge a physical exit merely because an observer accepted it.
+        f.holdDrain = true;
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> receiver.accept(f.request, drain, validator.validate(drain, f.request)));
+        assertTrue(!f.tracker.acknowledgesReportPublication(drain));
+        assertTrue(!f.tracker.acknowledgesExecutionDrain(drain));
+        assertTrue(!f.drained);
+        assertTrue(observed.isEmpty());
+        assertEquals("SCHEDULED", f.tracker.getTaskState(attempt.getQueryOrJobId(), attempt.getTaskId()).name());
+        f.holdDrain = false;
         assertTrue(receiver.accept(f.request, drain, validator.validate(drain, f.request)));
         assertEquals(List.of(physical), observed);
         assertTrue(f.tracker.acknowledgesReportPublication(drain));
         assertEquals(Optional.of(physical), f.tracker.executionDrainReceipt(attempt.getTaskId()));
-        assertEquals("FINISHED", f.tracker.getTaskState(attempt.getQueryOrJobId(), attempt.getTaskId()).name());
-        assertEquals(List.of("stage-output"), f.calls);
+        assertTrue(f.tracker.isRetiredDrainedAttempt(attempt.getQueryOrJobId(), attempt.getTaskId(), drain.attempt()));
+        assertTrue(f.tracker.getTaskRequest(attempt.getTaskId()) == null);
+        assertEquals(Optional.of(receipt), f.adapter.advanceOwned(f.work, f.anchor, () -> {
+            throw new AssertionError("Settled original must not select another worker");
+        }, () -> false, () -> {}));
+        assertEquals(List.of("stage-output", "local-retain", "local-retain"), f.calls);
     }
 
     private static final class Fixture implements CompactionWorkerTaskAuthority, TaskDispatcher {
@@ -336,6 +350,7 @@ class WorkerCompactionStageDispatcherTest {
         private boolean bound;
         private boolean drained;
         private boolean holdAssociation;
+        private boolean holdDrain;
         private boolean anyUnissued;
         private final QueryStateJournal journal = (QueryStateJournal) Proxy.newProxyInstance(
                 QueryStateJournal.class.getClassLoader(), new Class<?>[] {QueryStateJournal.class},
@@ -343,6 +358,18 @@ class WorkerCompactionStageDispatcherTest {
                     if (method.getName().equals("appendTaskEventSync")) {
                         stageOutput = (TaskStateEvent) args[0];
                         calls.add("stage-output");
+                        return null;
+                    }
+                    if (method.getName().equals("retainJoinedTaskDrain")) {
+                        var attempt = request.taskRequest().getAttempt();
+                        assertEquals(attempt.getQueryOrJobId(), args[0]);
+                        assertEquals(attempt.getTaskId(), args[1]);
+                        assertEquals(attempt.getExecutionOwner().getOwnerIncarnation(), args[2]);
+                        assertEquals(attempt.getExecutionOwner().getFencingToken(), args[3]);
+                        assertEquals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()), args[4]);
+                        org.pangrova.protocol.task.CanonicalExecutionDrainReports.decode((byte[]) args[5], attempt);
+                        calls.add("local-retain");
+                        if (!holdDrain) drained = true;
                         return null;
                     }
                     if (!method.getName().equals("appendTaskIssuancesSync")) throw new AssertionError(method);

@@ -95,13 +95,29 @@ final class DatasetPhysicalSplitManifest {
         }
     }
 
+    /**
+     * Reopen the original committed inventory before asking a connector to enumerate any new descriptors.
+     * A successful first preparation also reopens the persisted pages, so dispatch never consumes a
+     * process-local plan that has not been durably committed.
+     */
+    static DatasetPhysicalSplitPlan openOrSeal(DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
+            DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
+            TrainingDatasetLifecycleStore.Intent intent, java.time.Instant now,
+            java.util.function.Supplier<DatasetPhysicalSplitPlan> enumerate) {
+        if (store.find(key, intent, now).isEmpty()) {
+            var prepared = enumerate.get();
+            persist(prepared, context, store, key, intent, now);
+        }
+        return reopenStored(context, route, store, key, intent, now);
+    }
+
     /** Persist the exact plan already admitted by the original guarded source enumeration. */
     static DatasetPhysicalManifest.Header persist(DatasetPhysicalSplitPlan plan,
-            DatasetPhysicalSplitPlan.Context context, TrainingDatasetLifecycleStore lifecycle,
+            DatasetPhysicalSplitPlan.Context context, DatasetPhysicalManifest.Store store,
             TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent, java.time.Instant now) {
         var header = new DatasetPhysicalManifest.Header(plan.sha256(), context.manifestSha256(),
                 context.storageScopeSha256(), plan.members().size());
-        return lifecycle.physicalManifests().seal(key, intent, header, consumer ->
+        return store.seal(key, intent, header, consumer ->
                 visit(plan, page -> consumer.accept(new DatasetPhysicalManifest.Page(page.planSha256(),
                         page.ordinal(), page.previousMemberId().orElse(""),
                         storedMembers(page.members()), page.pageSha256()))), now);
@@ -109,9 +125,8 @@ final class DatasetPhysicalSplitManifest {
 
     /** Reopen exact indexed durable pages; no descriptor or provider version is looked up from a current path. */
     static DatasetPhysicalSplitPlan reopenStored(DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
-            TrainingDatasetLifecycleStore lifecycle, TrainingDatasetLifecycleStore.Key key,
+            DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
             TrainingDatasetLifecycleStore.Intent intent, java.time.Instant now) {
-        var store = lifecycle.physicalManifests();
         var header = store.find(key, intent, now).orElseThrow();
         if (!header.logicalManifestSha256().equals(context.manifestSha256())
                 || !header.storageScopeSha256().equals(context.storageScopeSha256())) {

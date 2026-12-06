@@ -16,8 +16,11 @@ use futures::{stream::BoxStream, Stream, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore as LanceStore;
 use lance_table::{
-    format::{Fragment, Manifest},
-    io::manifest::read_manifest,
+    format::{Fragment, IndexMetadata, Manifest},
+    io::{
+        commit::{ManifestLocation, ManifestNamingScheme},
+        manifest::{read_manifest, read_manifest_indexes},
+    },
 };
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
@@ -191,6 +194,7 @@ pub(crate) struct SnapshotReadSession {
     manifest_object: ExactObject,
     objects: AcceptedObjects,
     stable_rows: OnceCell<StableRowScope>,
+    index_inventory: OnceCell<Vec<IndexMetadata>>,
     row_budget: u64,
     membership: ReadMembership,
     manifest_sha256: [u8; 32],
@@ -216,6 +220,20 @@ pub(crate) struct ManifestPartitionPage {
     pub(crate) partitions: Vec<ManifestPartition>,
     pub(crate) next_partition_id: Option<u64>,
 }
+
+/// A bounded page of the official stored index metadata, in original manifest
+/// order. This is a declaration, not verified physical index object coverage,
+/// a list of usable index implementations, or authority to query/delete them.
+/// The borrowed entries never cross the Native storage SPI.
+pub(crate) struct ManifestIndexPage<'a> {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) total_segments: usize,
+    pub(crate) segments: &'a [IndexMetadata],
+    pub(crate) next_offset: Option<usize>,
+}
+
+const MAX_INDEX_PAGE_SEGMENTS: usize = 256;
 
 /// A local write stage tied to the exact accepted source manifest. The
 /// surrounding catalog still owns allocation, provider receipts and CAS.
@@ -400,6 +418,7 @@ impl SnapshotReadSession {
             manifest_object: input.manifest,
             objects,
             stable_rows: OnceCell::new(),
+            index_inventory: OnceCell::new(),
             row_budget,
             membership: input.membership,
             manifest_sha256: hash,
@@ -489,6 +508,57 @@ impl SnapshotReadSession {
             projection: None,
             metadata: MetadataReadBudget::new(self.metadata_budget),
             progress: ReadProgress::default(),
+        })
+    }
+
+    /// Read the complete stored index declarations for this selected snapshot
+    /// from its original exact manifest receipt. Unlike the high-level SDK
+    /// index selection API, the raw metadata reader preserves unknown and
+    /// system entries. No directory listing or SDK latest version is used.
+    pub(crate) async fn index_inventory_page(
+        &self,
+        manifest_sha256: [u8; 32],
+        offset: usize,
+        page_size: usize,
+    ) -> Result<ManifestIndexPage<'_>> {
+        if manifest_sha256 != self.manifest_sha256
+            || page_size == 0
+            || page_size > MAX_INDEX_PAGE_SEGMENTS
+        {
+            return Err(invalid("Invalid accepted index inventory page"));
+        }
+        let inventory = self.index_inventory.get_or_try_init(|| async {
+            if self.manifest.index_section.is_none() {
+                return Ok(Vec::new());
+            }
+            let mut sdk = LanceStore::memory();
+            sdk.inner = Arc::new(ExactReadOnlyStore::new(
+                self.manifest_object.clone(),
+                self.metadata_budget,
+            ));
+            // The raw section reader consumes the explicit path and size. The
+            // prepared catalog path is not inferred from a naming convention.
+            let location = ManifestLocation {
+                version: self.manifest.version,
+                path: self.manifest_object.location().clone(),
+                size: Some(self.manifest_object.size()),
+                naming_scheme: ManifestNamingScheme::V1,
+                e_tag: None,
+                identity: Some(self.membership.id().to_owned()),
+                last_modified: None,
+            };
+            read_manifest_indexes(&sdk, &location, &self.manifest).await
+        }).await?;
+        if offset > inventory.len() {
+            return Err(invalid("Accepted index inventory offset is out of range"));
+        }
+        let end = offset.saturating_add(page_size).min(inventory.len());
+        Ok(ManifestIndexPage {
+            version: self.manifest.version,
+            manifest_sha256: self.manifest_sha256,
+            total_segments: inventory.len(),
+            segments: &inventory[offset..end],
+            next_offset: (end < inventory.len()).then_some(end),
         })
     }
 

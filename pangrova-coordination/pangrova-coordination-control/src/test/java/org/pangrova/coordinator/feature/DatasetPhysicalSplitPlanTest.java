@@ -20,6 +20,16 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.time.Instant;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -128,6 +138,62 @@ class DatasetPhysicalSplitPlanTest {
         var repeated = new ArrayList<DatasetPhysicalSplitManifest.Page>();
         DatasetPhysicalSplitManifest.visit(restored, repeated::add);
         assertThat(repeated).isEqualTo(pages);
+    }
+
+    @Test
+    void durablePreparationSealsOnceAndReopensCommittedMembersAcrossRequests() {
+        var key = new TrainingDatasetLifecycleStore.Key(new TrainingDatasetId("tenant", "lake", "db", "train"), 1);
+        var intent = new TrainingDatasetLifecycleStore.Intent("trainer", DeferredAuthorizationScope.raw(
+                new QualifiedTableName("lake", "db", "records"), Set.of("id"),
+                new QualifiedTableName("lake", "db", "train")));
+        var now = Instant.parse("2026-01-01T00:00:00Z");
+        var storedHeader = new AtomicReference<DatasetPhysicalManifest.Header>();
+        var storedPages = new ArrayList<DatasetPhysicalManifest.Page>();
+        var store = new DatasetPhysicalManifest.Store() {
+            @Override
+            public DatasetPhysicalManifest.Header seal(TrainingDatasetLifecycleStore.Key requestedKey,
+                    TrainingDatasetLifecycleStore.Intent requestedIntent, DatasetPhysicalManifest.Header header,
+                    DatasetPhysicalManifest.Pages pages, Instant instant) {
+                assertThat(requestedKey).isEqualTo(key);
+                assertThat(requestedIntent).isEqualTo(intent);
+                assertThat(instant).isEqualTo(now);
+                pages.visit(storedPages::add);
+                storedHeader.set(header);
+                return header;
+            }
+
+            @Override
+            public Optional<DatasetPhysicalManifest.Header> find(TrainingDatasetLifecycleStore.Key requestedKey,
+                    TrainingDatasetLifecycleStore.Intent requestedIntent, Instant instant) {
+                assertThat(requestedKey).isEqualTo(key);
+                assertThat(requestedIntent).isEqualTo(intent);
+                return Optional.ofNullable(storedHeader.get());
+            }
+
+            @Override
+            public Optional<DatasetPhysicalManifest.Page> page(TrainingDatasetLifecycleStore.Key requestedKey,
+                    TrainingDatasetLifecycleStore.Intent requestedIntent, String planSha256, String previousMemberId,
+                    Instant instant) {
+                assertThat(requestedKey).isEqualTo(key);
+                assertThat(requestedIntent).isEqualTo(intent);
+                return storedPages.stream().filter(page -> page.planSha256().equals(planSha256)
+                        && page.previousMemberId().equals(previousMemberId)).findFirst();
+            }
+        };
+        var enumerations = new AtomicInteger();
+        var first = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, now, () -> {
+            enumerations.incrementAndGet();
+            return plan(List.of(exactFile("a.parquet", "v1"), exactFile("b.parquet", "v2")));
+        });
+        var reopened = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, now, () -> {
+            enumerations.incrementAndGet();
+            return plan(List.of(exactFile("a.parquet", "v3")));
+        });
+        assertThat(enumerations.get()).isEqualTo(1);
+        assertThat(reopened.members()).isEqualTo(first.members());
+        assertThat(reopened.sha256()).isEqualTo(first.sha256());
+        var checkpoint = first.begin().orElseThrow();
+        assertThat(reopened.resume(checkpoint)).contains(checkpoint);
     }
 
     @Test

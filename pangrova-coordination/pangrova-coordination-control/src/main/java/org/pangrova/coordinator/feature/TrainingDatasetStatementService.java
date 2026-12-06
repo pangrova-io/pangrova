@@ -52,6 +52,7 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.AccessControl;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -71,6 +72,7 @@ public final class TrainingDatasetStatementService {
     private final TrainingDatasetSourceRetention retention;
     private final DatasetRetainedSourceAuthority.QualificationPlanner qualification;
     private final StorageAuthorityResolver storageAuthority;
+    private final PhysicalManifestPlanner physicalManifestPlanner;
     private final TrainingDatasetRetentionMaintenance retentionMaintenance;
     private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
     private final Clock clock;
@@ -78,6 +80,11 @@ public final class TrainingDatasetStatementService {
     @FunctionalInterface
     private interface StorageAuthorityResolver {
         org.pangrova.protocol.v2.ArtifactStorageAuthority requireCurrent(Version version);
+    }
+
+    @FunctionalInterface
+    private interface PhysicalManifestPlanner {
+        DatasetPhysicalSplitPlan prepare(SnapshotRead read, Instant now);
     }
 
     /** Borrowed V215/V180 authority for accepted Paimon metadata and durable Dataset owners. */
@@ -125,6 +132,8 @@ public final class TrainingDatasetStatementService {
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
+        physicalManifestPlanner = (read, now) -> DatasetPhysicalSplitPlan.prepareStored(
+                read.version(), read.session(), read.relation(), catalogs, lifecycle, now);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
                 this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets)::reclaim, clock);
@@ -655,6 +664,22 @@ public final class TrainingDatasetStatementService {
                 validateOwner);
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
                 compiled.definition().query(), intent, compiled.relation(), members, validateOwner);
+    }
+
+    /**
+     * Internal metadata preparation for an exact physical-locator Native page. Production callers must
+     * still establish the ordinary Dataset read lease and exact Worker capability before dispatch.
+     * This API does not activate a read, return a Flight endpoint or qualify additional storage formats.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public DatasetPhysicalSplitPlan preparePhysicalManifest(Key key, String manifestSha256, QuerySession caller) {
+        try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
+            var read = snapshotRead(key, caller, manifestSha256);
+            if (caller.queryAuthority().orElseThrow().isClosed()) {
+                throw invalid("Dataset physical metadata query closed during compilation");
+            }
+            return physicalManifestPlanner.prepare(read, clock.instant());
+        }
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

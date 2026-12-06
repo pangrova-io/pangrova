@@ -1348,6 +1348,51 @@ fn accepted_manifest_pages_follow_official_partition_order_without_reading_rows(
 }
 
 #[test]
+fn official_index_metadata_pages_are_bound_to_the_accepted_snapshot() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT");
+        let fixtures: Value = serde_json::from_slice(
+            &std::fs::read(root.join("index-inventory-fixtures.json")).unwrap(),
+        ).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let cases = [(0, vec![]), (1, vec!["key_idx"]),
+                     (2, vec!["category_idx", "key_idx"])];
+        let older_digest = hash(&fixtures[0]["manifest"]["sha256"]);
+        for (index, expected) in cases {
+            let fixture = &fixtures[index];
+            let digest = hash(&fixture["manifest"]["sha256"]);
+            let accepted = input(&root, fixture, &store).await;
+            assert!(accepted.objects.keys().all(|(_, path)|
+                !path.as_ref().contains("/_indices/")));
+            let session = open(accepted).await.unwrap();
+            assert!(session.index_inventory.get().is_none());
+            let mut names = Vec::new();
+            let mut offset = 0;
+            loop {
+                let page = session.index_inventory_page(digest, offset, 1).await.unwrap();
+                assert_eq!(page.version, number(&fixture["version"]));
+                assert_eq!(page.manifest_sha256, digest);
+                assert_eq!(page.total_segments, expected.len());
+                assert!(page.segments.len() <= 1);
+                names.extend(page.segments.iter().map(|segment| segment.name.as_str()));
+                let Some(next) = page.next_offset else { break };
+                offset = next;
+            }
+            names.sort_unstable();
+            assert_eq!(names, expected);
+            assert!(session.index_inventory.get().is_some());
+            assert!(session.stable_rows.get().is_none());
+            if digest != older_digest {
+                assert!(session.index_inventory_page(older_digest, 0, 1).await.is_err());
+            }
+            assert!(session.index_inventory_page(digest, 0, 0).await.is_err());
+            assert!(session.index_inventory_page(digest, 0, MAX_INDEX_PAGE_SEGMENTS + 1).await.is_err());
+            assert!(session.index_inventory_page(digest, expected.len() + 1, 1).await.is_err());
+        }
+    });
+}
+
+#[test]
 fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carriers() {
     runtime().block_on(async {
         let (root, fixtures) = partition_fixtures();

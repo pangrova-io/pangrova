@@ -1,7 +1,5 @@
 package org.pangrova.connector.paimon;
 
-import org.pangrova.protocol.catalog.PaimonAppendAuthority;
-
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.CatalogLoader;
 import org.apache.paimon.catalog.CatalogSnapshotCommit;
@@ -12,23 +10,38 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.partition.PartitionStatistics;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 
+import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -121,6 +134,138 @@ class PaimonStagedFileIOTest {
                 while (rows.hasNext()) result.add(rows.next().getLong(0));
             }
             return result;
+        }
+    }
+
+    @Test
+    void recordedCompactionPlansReopenExactAcceptedSdkInputWithoutPhysicalWriteAuthority() throws Exception {
+        var local = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(local, new Path(scratch.resolve("local-plan").toString()))) {
+            catalog.createDatabase("db", true);
+            var id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("compaction.min.file-num", "2").option("manifest.merge-min-count", "1000")
+                    .build(), false);
+            var schema = (FileStoreTable) catalog.getTable(id);
+            for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+                var fixture = new PaimonSharedObjectFileIOTest.Owner(provider, false);
+                var profile = PaimonSharedObjectFileIOTest.location(fixture).profile();
+                String uri = (provider == StorageType.S3 ? "s3" : "oss") + "://bucket/root/events";
+                var location = ObjectLocation.forRoot(
+                        ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                        provider, uri, profile.endpoint(), profile.region(), profile.credentials(), profile.options());
+                var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), uri);
+                var deploy = new SourceCatalogDeployment("lake", "installed", 1);
+                var root = new PaimonRetainedPublication.Root(deploy, "tenant", UUID.randomUUID(), "main",
+                        "db", "events", scope, 0, PaimonTableIdentity.schemaFingerprint(schema.schema()));
+                var head = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
+                        scope.namespaceId(), UUID.randomUUID(), 0);
+                var first = append(catalog, schema, location, fixture, root, head, Optional.empty(), Optional.empty(), 1L);
+                var next = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
+                        scope.namespaceId(), UUID.randomUUID(), 1);
+                var firstPublished = new PaimonRetainedPublication(root, next.revision(), 1,
+                        first.proposal.fingerprint(), first.proposal.requestDigest(), first.proposal.membershipDigest(),
+                        first.receipts.size());
+                var second = append(catalog, schema, location, fixture, root, next,
+                        Optional.of(new PaimonAcceptedRequest(firstPublished, first.proposal,
+                                PaimonAcceptedRequest.Kind.APPEND)), Optional.of(first.acceptedInventory(scope)), 2L);
+                var published = new PaimonRetainedPublication(root, UUID.randomUUID(), 2,
+                        second.proposal.fingerprint(), second.proposal.requestDigest(),
+                        second.proposal.membershipDigest(), second.receipts.size());
+                var accepted = new PaimonAcceptedRequest(published, second.proposal, PaimonAcceptedRequest.Kind.APPEND);
+                var run = new ConnectorMaintenanceRun(UUID.randomUUID(),
+                        UUID.randomUUID(), "leader", 1,
+                        PaimonCompactionAuthority.version(published).token());
+                String json = org.apache.paimon.utils.JsonSerdeUtil.toJson(schema.schema());
+                var seed = new PaimonInitialSchema(root.schemaFingerprint(),
+                        uri + "/schema/schema-0", json, Sha256Digests.sha256Hex(json));
+                var admission = new PaimonCompactionAuthority.Admission(
+                        new SourceTableKey(root.tenant(),
+                                new SchemaTableName("db", "events")),
+                        "maintainer", run, accepted, seed,
+                        new SourceCatalogDeclaration(deploy, "paimon",
+                                Map.of("metastore", "pangrova"), Set.of(root.tenant())));
+                var recorded = new PaimonCompactionAuthority.Recorded(admission,
+                        Instant.now());
+                var authority = new OriginalCompactionOwner(recorded, second.receipts);
+                int putsBefore = fixture.store.reservedPuts;
+                // Current-key metadata and underlying data bytes belong to unrelated revisions.
+                for (var entry : fixture.store.current.entrySet()) {
+                    fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(),
+                            new byte[(int) entry.getValue().size()]);
+                }
+                var groupBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
+                var schemaBudget = new PaimonManifestClosure.Budget(16_000_000, 32, 200, 200, 200_000);
+                var planBudget = new CompactionPlan.Budget(
+                        1, 1_000_000, 16, 16_000_000, 1_000_000_000L, 8, 16_000_000);
+                try (var planning = PaimonRetainedCompactionPlanning.open(authority, recorded, location,
+                        () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store),
+                        groupBudget, schemaBudget, () -> {})) {
+                    var plan = planning.plan(planBudget, () -> {});
+                    assertThat(plan.source().token()).isEqualTo(run.versionBefore());
+                    assertThat(plan.table().formatTableUuid()).isEqualTo(root.tableUuid().toString());
+                    var cursor = CompactionPlanPage.Cursor.start(plan);
+                    var page = planning.nextPage(cursor, () -> {});
+                    assertThat(page.groups()).hasSize(1);
+                    assertThat(page.groups().get(0).inputFiles()).isEqualTo(2);
+                    assertThat(page.next()).isEmpty();
+                    var exactInputs = planning.retainedInputs(page, page.groups().get(0), () -> {});
+                    assertThat(exactInputs).hasSizeGreaterThanOrEqualTo(2);
+                    assertThat(exactInputs.stream().map(receipt -> receipt.toMembershipReceipt(scope)).toList())
+                            .containsAll(second.receipts.stream().filter(row -> row.uri().endsWith(".parquet")).toList());
+                    authority.active = false;
+                    assertThatThrownBy(() -> planning.nextPage(cursor, () -> {}))
+                            .hasMessageContaining("Original maintenance lease");
+                }
+                assertThat(fixture.store.heads).isZero();
+                assertThat(fixture.store.lists).isZero();
+                assertThat(fixture.store.reservedPuts).isEqualTo(putsBefore);
+                assertThat(authority.membersOpened).isPositive();
+            }
+        }
+    }
+
+    private static final class OriginalCompactionOwner
+            implements PaimonCompactionAuthority {
+        private final Recorded original;
+        private final List<CatalogObjectMembership.Receipt> members;
+        private boolean active = true;
+        private int membersOpened;
+
+        OriginalCompactionOwner(Recorded original, List<CatalogObjectMembership.Receipt> members) {
+            this.original = original;
+            this.members = List.copyOf(members);
+        }
+
+        @Override public Admission inspect(SourceTableKey key, String principal,
+                ConnectorMaintenanceRun run) {
+            return reopenRecorded(key, principal, run).admission();
+        }
+        @Override public Admission reopen(SourceTableKey key, String principal,
+                ConnectorMaintenanceRun run) {
+            return inspect(key, principal, run);
+        }
+        @Override public Recorded admit(SourceTableKey key, String principal,
+                ConnectorMaintenanceRun run) {
+            return reopenRecorded(key, principal, run);
+        }
+        @Override public Recorded reopenRecorded(SourceTableKey key, String principal,
+                ConnectorMaintenanceRun run) {
+            if (!active || !original.admission().run().equals(run) || !original.admission().key().equals(key)
+                    || !original.admission().principal().equals(principal)) {
+                throw new IllegalStateException("Original maintenance lease is no longer active");
+            }
+            return original;
+        }
+        @Override public List<CatalogObjectMembership.Receipt> originalMembers(Recorded owner, long start, int limit) {
+            if (!active || !original.equals(owner)) {
+                throw new IllegalStateException("Original maintenance lease is no longer active");
+            }
+            membersOpened++;
+            int first = Math.toIntExact(start);
+            return members.subList(first, Math.min(members.size(), first + limit));
         }
     }
 
