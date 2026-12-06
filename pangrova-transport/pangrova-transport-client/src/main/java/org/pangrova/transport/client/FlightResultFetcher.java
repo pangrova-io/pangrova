@@ -160,18 +160,16 @@ public final class FlightResultFetcher implements AutoCloseable {
         return allocator.getPeakMemoryAllocation();
     }
 
-    /** Opens the stream and reads through the first data batch or EOF under the caller's deadline. */
-    public ResultCursor open(ResultEndpoint endpoint, long deadlineEpochMs) {
-        return openCursor(endpoint, deadlineEpochMs, true, null);
-    }
-
-    /** Opens a cursor that can detach its attempt instead of cancelling it. */
-    public DetachableResultCursor openDetachable(ResultEndpoint endpoint, long deadlineEpochMs) {
+    /**
+     * Opens the stream and reads through the first data batch or EOF under the caller's deadline.
+     * The cursor can either be closed destructively or detached for a later {@link #reopen}.
+     */
+    public DetachableResultCursor open(ResultEndpoint endpoint, long deadlineEpochMs) {
         return openCursor(endpoint, deadlineEpochMs, true, null);
     }
 
     /** Resumes a detached attempt from its retained registration. */
-    public ResultCursor reopen(DetachedResult detached) {
+    public DetachableResultCursor reopen(DetachedResult detached) {
         Objects.requireNonNull(detached, "detached");
         return openCursor(detached.endpoint(), detached.deadlineEpochMs(), true, detached.token());
     }

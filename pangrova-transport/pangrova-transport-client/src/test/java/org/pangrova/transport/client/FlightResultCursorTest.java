@@ -56,7 +56,7 @@ class FlightResultCursorTest {
              var producer = new BatchProducer(allocator, false)) {
             try (var server = server(allocator, producer);
                  var fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), WINDOW_BYTES)) {
-                var detached = fetcher.openDetachable(endpoint(server), deadline()).detach();
+                var detached = fetcher.open(endpoint(server), deadline()).detach();
                 assertThat(detached.token()).isEqualTo("detached-token");
                 assertThat(producer.detachRequested.await(5, TimeUnit.SECONDS)).isTrue();
                 try (var resumed = fetcher.reopen(detached)) {

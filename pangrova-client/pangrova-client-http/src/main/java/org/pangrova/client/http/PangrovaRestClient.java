@@ -6,8 +6,9 @@ import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.client.metadata.MetadataTableInfo;
 import org.pangrova.client.http.authentication.ClientAuthentication;
+import org.pangrova.transport.client.DetachedResult;
+import org.pangrova.transport.client.DetachableResultCursor;
 import org.pangrova.transport.client.FlightResultFetcher;
-import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -371,8 +372,13 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     }
 
     @Override
-    public ResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
+    public DetachableResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
         return resultFetcher.open(endpoint, deadlineEpochMs);
+    }
+
+    @Override
+    public DetachableResultCursor resumeResult(DetachedResult authority) {
+        return resultFetcher.reopen(authority);
     }
 
     /** Streams native Arrow IPC to a caller-owned output using the existing result transport and deadline. */
