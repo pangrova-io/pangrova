@@ -79,6 +79,11 @@ public final class LineageResource {
 
     public record LineageResponse(String queryId, String phase, long timestampMs, String sql,
             List<DatasetRef> inputs, List<DatasetRef> outputs) {
+        public LineageResponse {
+            inputs = List.copyOf(inputs);
+            outputs = List.copyOf(outputs);
+        }
+
         static LineageResponse from(QueryLineageFact fact) {
             var lineage = fact.lineage();
             return new LineageResponse(fact.queryId(), fact.phase().name(), fact.timestampMs(), fact.sql(),
@@ -88,12 +93,20 @@ public final class LineageResource {
     }
 
     public record LineageListResponse(List<LineageResponse> results) {
+        public LineageListResponse {
+            results = List.copyOf(results);
+        }
+
         static LineageListResponse from(List<QueryLineageFact> facts) {
             return new LineageListResponse(facts.stream().map(LineageResponse::from).toList());
         }
     }
 
     public record DatasetRef(String namespace, String name, List<ColumnRef> columns) {
+        public DatasetRef {
+            columns = List.copyOf(columns);
+        }
+
         static DatasetRef from(org.pangrova.query.api.lineage.QueryLineageMetadata.Dataset dataset) {
             return new DatasetRef(dataset.namespace(), dataset.name(),
                     dataset.columns().stream()
