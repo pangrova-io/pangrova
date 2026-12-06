@@ -24,6 +24,7 @@ import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.function.Consumer;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
@@ -100,7 +101,7 @@ public final class DatasetPhysicalSplitPlan {
     /** Testable exact logical context issued only from an already-authorized, retained Dataset version. */
     record Context(String manifestSha256, String schemaSha256, String planSha256,
             String qualifiedSource, String snapshot, String sourceIdentity, String catalogSha256,
-            String storageScopeSha256) {
+            String storageScopeSha256, ConnectorFormat format) {
         Context {
             for (String digest : List.of(manifestSha256, schemaSha256, planSha256, catalogSha256,
                     storageScopeSha256)) {
@@ -110,6 +111,7 @@ public final class DatasetPhysicalSplitPlan {
                     || sourceIdentity == null || sourceIdentity.isBlank()) {
                 throw new IllegalArgumentException("Missing physical source selection");
             }
+            java.util.Objects.requireNonNull(format);
         }
     }
 
@@ -191,10 +193,10 @@ public final class DatasetPhysicalSplitPlan {
         if (version.state() != TrainingDatasetState.PUBLISHED
                 || version.pinState() != TrainingDatasetPinState.PINNED
                 || definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
-                || !definition.retentionUntil().isAfter(now)
-                || (!"ICEBERG".equals(format) && !"PAIMON".equals(format) && !"LANCE".equals(format))) {
+                || !definition.retentionUntil().isAfter(now)) {
             throw new IllegalStateException("Dataset source is not qualified for physical locator pages");
         }
+        var connectorFormat = ConnectorFormat.fromFormatName(format);
         if (fence.sourceCount() != 1 || !definition.source().id().equals(fence.source())
                 || !definition.source().snapshot().equals(Long.toString(fence.snapshot()))
                 || !definition.sourceCatalogSha256().equals(fence.catalogSha256())
@@ -203,7 +205,7 @@ public final class DatasetPhysicalSplitPlan {
         }
         return new Context(version.snapshot().orElseThrow().manifestSha256(), definition.outputSchemaSha256(),
                 fence.planSha256(), fence.source(), definition.source().snapshot(), fence.sourceIdentity(),
-                fence.catalogSha256(), route.revisionScopeSha256());
+                fence.catalogSha256(), route.revisionScopeSha256(), connectorFormat);
     }
 
     /** Exact prepared page, still awaiting a version-specific Native reader and normal admitted execution. */
@@ -390,13 +392,13 @@ public final class DatasetPhysicalSplitPlan {
     private static void requireQualified(Context context, ObjectLocation route, QualifiedFile file) {
         var split = file.descriptor();
         var revision = file.revision();
+        var expectedConnector = context.format().connectorId();
         var connectorId = split.getConnectorId();
         var catalogProvider = split.hasCatalog() ? split.getCatalog().getConnectorProvider() : "";
-        if ((!"iceberg".equals(connectorId) && !"paimon".equals(connectorId) && !"lance".equals(connectorId))
+        if (!expectedConnector.equals(connectorId)
                 || !context.qualifiedSource().equals(split.getSourceId())
                 || !context.snapshot().equals(split.getSourceSnapshot()) || !split.hasCatalog()
-                || (!"iceberg".equals(catalogProvider) && !"paimon".equals(catalogProvider)
-                        && !"lance".equals(catalogProvider))
+                || !expectedConnector.equals(catalogProvider)
                 || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))
                 || !context.storageScopeSha256().equals(revision.scopeSha256())) {
             throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");
