@@ -443,11 +443,13 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       std::unique_ptr<resource::ScopedArtifactStorage> versioned_storage;
       std::optional<resource::ArtifactObjectRevision> original_revision;
       if (versioned) {
-        original_revision.emplace(resource::ArtifactObjectProvider::S3,
+        const auto provider = object.opaque_uri().starts_with("oss://")
+            ? resource::ArtifactObjectProvider::OSS
+            : resource::ArtifactObjectProvider::S3;
+        original_revision.emplace(provider,
             object.opaque_uri(), object.has_exact_revision() ? object.exact_revision().version_id()
                 : object.s3_version_id(), object.size_bytes(), expected_digest);
-        versioned_storage = resource::openScopedArtifactStorage(
-            resource::ArtifactObjectProvider::S3, storage_binding);
+        versioned_storage = resource::openScopedArtifactStorage(provider, storage_binding);
       } else {
         auto fs = facebook::velox::filesystems::getFileSystem(object.opaque_uri(), nullptr);
         if (!fs) throw std::runtime_error("No registered filesystem for artifact object");

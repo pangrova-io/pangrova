@@ -368,6 +368,38 @@ scans with positional deletes apply them before predicate and runtime filters
 can change row positions.
 See [Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publication-and-recovery).
 
+### 2.6 Distributed Stream Recovery
+
+The `CdcStreamRecoveryOrchestrator` (`pangrova-streaming-pipeline`) detects and
+recovers CDC streams after coordinator or Worker failures. It runs as a periodic
+pass on the leader coordinator and handles three failure classes:
+
+1. **Orphaned streams**: streams assigned to a coordinator that is no longer in
+   the active membership set. The orchestrator reassigns them to the current
+   coordinator with an epoch bump, using `StreamState.saveState` for optimistic
+   concurrency. The epoch increment fences any stale pipeline instances from the
+   dead coordinator.
+
+2. **Failed streams**: streams in FAILED state whose failure may be transient
+   (source timeout, temporary catalog unavailability). After a configurable grace
+   period, the orchestrator transitions them back to RUNNING with an epoch bump
+   and clears the error message.
+
+3. **In-flight transactions**: for each reassigned or recovered stream, the
+   orchestrator delegates to the `CdcCommitCoordinator.recover` protocol to
+   resolve any PREPARED or ROLLING_BACK transactions left by the crashed process.
+
+Recovery is idempotent and does not modify source offsets or replay data. Offset
+recovery is handled by the existing `CdcPipelineLoop.restoreCheckpoint` and the
+commit coordinator's `findLastCommittedOffsets`. The orchestrator reports
+per-stream outcomes through `CdcStreamRecoveryReport`, including error details
+for streams that could not be recovered.
+
+The materialization kernel provides a complementary `MaterializationRecoveryScheduler`
+that wraps the `MaterializationReconciler` with periodic execution and cross-node
+Worker failure detection. It identifies BUILDING attempts whose execution anchor
+is no longer live and forces their reconciliation.
+
 ### 2.9 TableMaintenance
 
 Table owns this internal asynchronous interface in `org.pangrova.table.api.maintenance`

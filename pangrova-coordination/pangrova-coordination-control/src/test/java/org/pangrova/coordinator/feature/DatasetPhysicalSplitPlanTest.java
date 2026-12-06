@@ -65,6 +65,11 @@ class DatasetPhysicalSplitPlanTest {
             .setCatalogIncarnationId("incarnation").setConfigurationFingerprint(
                     org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[]{1})).build();
 
+    private static final CatalogExecutionBinding LANCE_CATALOG = CatalogExecutionBinding.newBuilder()
+            .setCatalogName("lake").setConnectorProvider("lance").setCatalogRevision(1)
+            .setCatalogIncarnationId("incarnation").setConfigurationFingerprint(
+                    org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[]{1})).build();
+
 
     private static org.apache.iceberg.DataFile writeIds(org.apache.iceberg.Table table, String name, long... values)
             throws Exception {

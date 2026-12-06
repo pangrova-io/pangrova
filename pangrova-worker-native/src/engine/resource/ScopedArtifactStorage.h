@@ -58,8 +58,9 @@ class ScopedArtifactStorage {
       facebook::velox::memory::MemoryPool* pool) = 0;
 };
 
-// The current public artifact receipt is explicitly S3-only. An OSS source
-// reader is not an artifact owner and cannot admit OSS writes or reclamation.
+// The public artifact receipt admits both S3 and OSS providers when the
+// Native OSS backend is linked; without PANGROVA_LINK_OSS_READER, OSS is
+// rejected at the factory boundary.
 std::unique_ptr<ScopedArtifactStorage> openScopedArtifactStorage(
     ArtifactObjectProvider provider, const std::string& binding);
 

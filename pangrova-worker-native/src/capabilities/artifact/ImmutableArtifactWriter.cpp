@@ -75,6 +75,12 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     const auto revision = storage->putVersionedFile(input, draft, task_pool);
     return ImmutableArtifactObject(revision);
   }
+  if (draft.uri().starts_with("oss://") && !storage_binding.empty()) {
+    auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::OSS, storage_binding);
+    resource::rewindFileContent(input);
+    const auto revision = storage->putVersionedFile(input, draft, task_pool);
+    return ImmutableArtifactObject(revision);
+  }
   const ImmutableArtifactObject object{draft.uri(), draft.content().sha256, draft.content().size};
   auto fs = facebook::velox::filesystems::getFileSystem(object.uri(), nullptr);
   if (!fs) {
