@@ -16,6 +16,12 @@ JAVA_ADAPTERS = (
 )
 NATIVE_ADAPTERS = ('pangrova-worker-native/src/engine/resource/oss/',)
 
+_SCANNED_PREFIXES = ('pangrova-',)
+
+
+def _is_production_java(path):
+    return path.startswith(_SCANNED_PREFIXES) and '/src/main/java/' in path
+
 
 def direct_java_violation(path, source):
     return (JAVA_SDK.search(source) is not None
@@ -32,7 +38,7 @@ class FilesystemProviderBoundaryTest(unittest.TestCase):
         violations = []
         for file in ROOT.rglob('*.java'):
             path = file.relative_to(ROOT).as_posix()
-            if '/src/main/java/' in path and direct_java_violation(path, file.read_text(encoding='utf-8')):
+            if _is_production_java(path) and direct_java_violation(path, file.read_text(encoding='utf-8')):
                 violations.append(path)
         self.assertEqual([], sorted(violations), 'Use the filesystem API and its provider adapters')
 

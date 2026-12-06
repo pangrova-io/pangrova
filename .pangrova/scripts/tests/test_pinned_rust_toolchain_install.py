@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -83,8 +84,8 @@ class PinnedRustToolchainInstallTest(unittest.TestCase):
         # published only after the helper verifies the actual contract.
         return subprocess.run(
             ["bash", "--noprofile", "--norc", "-e", "-c",
-             'python3 "$1"; echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"',
-             "rust-test", str(SCRIPT)],
+             '"$1" "$2"; echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"',
+             "rust-test", sys.executable, str(SCRIPT)],
             env=env, cwd=self.root, capture_output=True, text=True, timeout=20,
         )
 
@@ -169,7 +170,7 @@ class PinnedRustToolchainInstallTest(unittest.TestCase):
         install = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(install)
         status, output = install.run_command(
-            ["python3", "-c", "import time; time.sleep(1)"], os.environ.copy(), 0.01,
+            [sys.executable, "-c", "import time; time.sleep(1)"], os.environ.copy(), 0.01,
         )
         self.assertEqual(status, 124)
         self.assertFalse(install.transient_download_failure(output))
