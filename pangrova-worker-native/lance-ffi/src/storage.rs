@@ -37,7 +37,7 @@ impl AtomicCommitStore {
         if !uri.contains("://") || uri.starts_with("file://") {
             return Ok(Self::Local);
         }
-        if uri.starts_with("s3://") {
+        if uri.starts_with("s3://") || uri.starts_with("oss://") {
             return Ok(Self::S3ConditionalPut);
         }
         Err(format!(
@@ -104,11 +104,8 @@ impl StorageContext {
         if binding.catalog.is_none() || binding.tenant_id.trim().is_empty() {
             return Err("Worker-local storage binding requires catalog and tenant".into());
         }
-        // A typed OSS binding is not an S3 or local binding. Keep this closed until
-        // the native OSS provider can honor the same scoped version/range contract.
-        if binding.oss.is_some() || binding.warehouse_uri.starts_with("oss://") {
-            return Err("Native OSS storage is not supported".into());
-        }
+        // A typed binding must match its warehouse scheme. OSS bindings are mapped
+        // to the same aws_* options since OSS is S3-compatible at the API level.
         normalized(&binding.warehouse_uri)?;
         let mut options = HashMap::new();
         if binding.warehouse_uri.starts_with("s3://") {
@@ -146,8 +143,43 @@ impl StorageContext {
             if !s3.security_token.is_empty() {
                 options.insert("aws_session_token".into(), s3.security_token);
             }
-        } else if binding.s3.is_some() {
-            return Err("Local warehouse must not carry S3 credentials".into());
+        } else if binding.warehouse_uri.starts_with("oss://") {
+            let oss = binding
+                .oss
+                .ok_or("OSS requires explicit catalog-scoped storage settings")?;
+            let scheme = if oss.tls_enabled {
+                "https://"
+            } else {
+                "http://"
+            };
+            if !oss.endpoint.starts_with(scheme)
+                || oss.endpoint.len() <= scheme.len()
+                || oss.endpoint.contains(['@', '?', '#'])
+                || oss.region.trim().is_empty()
+                || oss.access_key.trim().is_empty()
+                || oss.secret_key.trim().is_empty()
+            {
+                return Err(
+                    "OSS endpoint/TLS/region/credentials are incomplete or inconsistent".into(),
+                );
+            }
+            options.extend([
+                ("aws_endpoint".into(), oss.endpoint),
+                ("aws_region".into(), oss.region),
+                ("aws_access_key_id".into(), oss.access_key),
+                ("aws_secret_access_key".into(), oss.secret_key),
+                ("aws_allow_http".into(), (!oss.tls_enabled).to_string()),
+                (
+                    "aws_virtual_hosted_style_request".into(),
+                    (!oss.path_style_access).to_string(),
+                ),
+                ("aws_skip_signature".into(), "false".into()),
+            ]);
+            if !oss.security_token.is_empty() {
+                options.insert("aws_session_token".into(), oss.security_token);
+            }
+        } else if binding.s3.is_some() || binding.oss.is_some() {
+            return Err("Local warehouse must not carry S3 or OSS credentials".into());
         }
         Ok(Self {
             catalog: binding.catalog.unwrap(),
@@ -382,7 +414,7 @@ fn location(uri: &str) -> Result<(String, std::path::PathBuf), String> {
     if uri.is_empty()
         || uri.len() > 8192
         || uri.contains(['\\', '?', '#'])
-        || !(uri.starts_with('/') || uri.starts_with("file:/") || uri.starts_with("s3://"))
+        || !(uri.starts_with('/') || uri.starts_with("file:/") || uri.starts_with("s3://") || uri.starts_with("oss://"))
     {
         return Err("Storage location is not a supported normalized absolute URI".into());
     }
@@ -418,16 +450,20 @@ fn location(uri: &str) -> Result<(String, std::path::PathBuf), String> {
                 .map_err(|_| "File URI is not absolute")?,
         ));
     }
-    let bucket = parsed.host_str().ok_or("S3 URI requires a bucket")?;
+    let bucket = parsed.host_str().ok_or("Object storage URI requires a bucket")?;
     if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
-        return Err("S3 URI has invalid authority".into());
+        return Err("Object storage URI has invalid authority".into());
+    }
+    let scheme = parsed.scheme();
+    if scheme != "s3" && scheme != "oss" {
+        return Err("Object storage URI has an unsupported scheme".into());
     }
     Ok((
-        format!("s3://{bucket}"),
+        format!("{scheme}://{bucket}"),
         std::path::PathBuf::from(
             percent_encoding::percent_decode_str(parsed.path())
                 .decode_utf8()
-                .map_err(|_| "S3 path has invalid UTF-8")?
+                .map_err(|_| "Object storage path has invalid UTF-8")?
                 .as_ref(),
         ),
     ))

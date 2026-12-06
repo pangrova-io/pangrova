@@ -54,9 +54,11 @@ std::pair<std::string, std::filesystem::path> storageLocation(const std::string&
 
 void requireSupportedNativeProvider(const protocol::v2::ObjectStoreExecutionBinding& binding) {
   // A credential for one provider must never be silently ignored or routed to another.
+#ifndef PANGROVA_LINK_OSS_READER
   if (binding.has_oss() || binding.warehouse_uri().starts_with("oss://")) {
     throw std::invalid_argument("Native OSS storage is not supported");
   }
+#endif
 }
 
 }  // namespace
@@ -115,8 +117,9 @@ std::string resolveArtifactStorage(
       catalog.catalog_incarnation_id().empty() || catalog.catalog_revision() == 0 ||
       catalog.configuration_fingerprint().algorithm() != protocol::v2::Checksum::ALGORITHM_SHA256 ||
       catalog.configuration_fingerprint().digest().size() != 32 ||
-      authority.require_s3_version() != root.starts_with("s3://") ||
-      !(root.starts_with("/") || root.starts_with("file:/") || root.starts_with("s3://"))) {
+      (authority.require_s3_version() != root.starts_with("s3://")) ||
+      !(root.starts_with("/") || root.starts_with("file:/") || root.starts_with("s3://")
+        || root.starts_with("oss://"))) {
     throw std::invalid_argument("Invalid artifact storage authority");
   }
   const auto& storage = requireWorkerLocalStorage(bindings, authority.catalog(), tenant, root);
