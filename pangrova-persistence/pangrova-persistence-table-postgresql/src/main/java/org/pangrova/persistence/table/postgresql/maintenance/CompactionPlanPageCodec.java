@@ -28,6 +28,13 @@ public final class CompactionPlanPageCodec {
         return CanonicalJsonMapper.writeValueAsStringUnchecked(pageToMap(page));
     }
 
+    /**
+     * Deserializes a compaction plan page from its JSON representation.
+     *
+     * @param json JSON string
+     * @return deserialized compaction plan page
+     * @throws IllegalArgumentException if the JSON is malformed
+     */
     @SuppressWarnings("unchecked")
     public static CompactionPlanPage fromJson(String json) {
         try {
@@ -200,7 +207,9 @@ public final class CompactionPlanPageCodec {
     }
 
     /** Reconstructs an attempt from a persisted attempt ID and its owning page's group. */
-    public static CompactionStage.Attempt reconstructAttempt(CompactionPlan plan, CompactionPlan.Group group, UUID attemptId) {
+    public static CompactionStage.Attempt reconstructAttempt(CompactionPlan plan,
+                                                             CompactionPlan.Group group,
+                                                             UUID attemptId) {
         return new CompactionStage.Attempt(plan, group, attemptId);
     }
 
