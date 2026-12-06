@@ -47,6 +47,7 @@ final class HttpBootstrap {
             stageImportSourceResource;
     private final org.pangrova.security.tenant.TenantResolver tenantResolver;
     private final org.pangrova.security.api.authorization.AccessControl accessControl;
+    private final org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
 
     private CoordinatorHttpServer httpServer;
     private QueryPeerRouting queryPeers;
@@ -77,6 +78,7 @@ final class HttpBootstrap {
         this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
         this.tenantResolver = queryBootstrap.tenantResolver();
         this.accessControl = queryBootstrap.accessControl();
+        this.lineageResource = queryBootstrap.lineageResource();
     }
 
     int bind() {
@@ -93,7 +95,7 @@ final class HttpBootstrap {
                     coordinatorBootstrap.copySourceReadResource(),
                     coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource,
                     stageImportsResource, stageImportSourceResource, sqlSessionResource,
-                    tenantResolver, accessControl);
+                    tenantResolver, accessControl, lineageResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);

@@ -37,6 +37,7 @@ import java.util.function.LongSupplier;
  * @param metricsProvider       process metrics provider (nullable for standalone tests)
  * @param tenantResolver        tenant resolution for authenticated identities (nullable)
  * @param accessControl         authorization decisions for authenticated identities (nullable)
+ * @param lineageResource       optional query lineage lookup endpoint (nullable)
  */
 public record CoordinatorHttpServerContext(
         TaskStatusReceiver receiver,
@@ -59,7 +60,8 @@ public record CoordinatorHttpServerContext(
         org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
         SqlSessionResource sqlSessionResource,
         org.pangrova.security.tenant.TenantResolver tenantResolver,
-        org.pangrova.security.api.authorization.AccessControl accessControl) {
+        org.pangrova.security.api.authorization.AccessControl accessControl,
+        org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource) {
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
@@ -86,7 +88,7 @@ public record CoordinatorHttpServerContext(
                 profilerEndpoint, cdcHandler, queryProfileService, metadataService, internalAuthSecret,
                 coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource, metricsProvider,
                 trainingDatasetsResource, stageImportsResource, stageImportSourceResource, sqlSessionResource,
-                null, null);
+                null, null, null);
     }
     // CHECKSTYLE.ON: ParameterNumber
 

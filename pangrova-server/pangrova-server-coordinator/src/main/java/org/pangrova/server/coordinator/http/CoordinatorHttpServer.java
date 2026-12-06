@@ -237,6 +237,7 @@ public final class CoordinatorHttpServer {
             config.register(deps.stageImportSourceResource());
         }
         registerSqlSessionResource(config, deps, queryPeers);
+        registerIfPresent(config, deps.lineageResource(), resource -> resource);
         registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
     }
 

@@ -55,6 +55,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private GovernanceContext governanceModule;
     private org.pangrova.governance.api.quality.WriteQualityGate writeQualityGate;
     private LineageEventEmitter lineageEmitter;
+    private org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
 
     // Resilience
     private ResilienceRegistry resilienceRegistry;
@@ -210,6 +211,10 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(dataSource));
         lineageEmitter = LineageBackendConfiguration.createEmitter(
                 new org.pangrova.persistence.query.postgresql.lineage.JdbcQueryLineageOutbox(dataSource));
+        String lineageNamespace = System.getProperty("pangrova.lineage.namespace", "pangrova");
+        lineageResource = new org.pangrova.server.coordinator.http.endpoint.LineageResource(
+                new org.pangrova.persistence.query.postgresql.lineage.JdbcLineageQueryRepository(dataSource),
+                lineageNamespace);
         AlertChannelRegistry channelRegistry = new AlertChannelRegistry();
         channelRegistry.register(new LogAlertChannel());
         DataQualityAlerter alerter = new DataQualityAlerter(channelRegistry);
@@ -293,6 +298,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     CdcLifecycleManager getCdcLifecycleManager() { return cdcRegistrationHandler; }
     MaintenanceScheduler getMaintenanceScheduler() { return maintenanceScheduler; }
     LineageEventEmitter getLineageEmitter() { return lineageEmitter; }
+
+    org.pangrova.server.coordinator.http.endpoint.LineageResource getLineageResource() { return lineageResource; }
 
     CircuitBreakerPolicy getCircuitBreakerPolicy() { return resilienceRegistry; }
     ResilienceRegistry getResilienceRegistry() { return resilienceRegistry; }
@@ -479,6 +486,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         closeModule(governanceModule, "governance");
         governanceModule = null;
         lineageEmitter = null;
+        lineageResource = null;
         writeQualityGate = null;
     }
 

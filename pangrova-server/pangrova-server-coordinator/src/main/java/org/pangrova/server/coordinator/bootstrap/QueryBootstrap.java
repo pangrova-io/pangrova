@@ -751,6 +751,10 @@ final class QueryBootstrap {
         return moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver();
     }
 
+    org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource() {
+        return moduleBootstrap == null ? null : moduleBootstrap.getLineageResource();
+    }
+
     org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
         return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(
