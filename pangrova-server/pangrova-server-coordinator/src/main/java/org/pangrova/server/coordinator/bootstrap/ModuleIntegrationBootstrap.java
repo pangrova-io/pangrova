@@ -166,7 +166,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             return;
         }
         this.catalogRegistry = catalogs;
-        MaintenanceScheduler scheduler = buildMaintenanceScheduler(catalogs, config);
+        MaintenanceScheduler scheduler = buildMaintenanceScheduler(catalogs, config, dataSource);
         this.maintenanceScheduler = scheduler;
         CdcRegistrationStore cdcStore = createCdcRegistrationStore(dataSource);
         cdcRegistrationHandler = new CdcRegistrationHandler(cdcStore);
@@ -511,7 +511,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     private MaintenanceScheduler buildMaintenanceScheduler(
-            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs, CoordinatorBootstrapConfig config) {
+            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs, CoordinatorBootstrapConfig config,
+            DataSource dataSource) {
         if (catalogs == null) {
             // Metadata-less mode has no ownership records. Keep the scheduler idle
             // rather than maintaining tables nobody has proved Pangrova may touch.
@@ -524,6 +525,10 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                 org.pangrova.table.maintenance.MaintenanceConfig.defaults();
         var executor = new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
                 catalogs, policies, distributedLease, config.coordinatorId(), new OtelExecutionTraceContextFactory());
+        if (dataSource != null) {
+            var compactionAuthority = new org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority(dataSource);
+            executor.setCompactionPageAuthority(compactionAuthority);
+        }
         this.maintenanceTableSource =
                 new org.pangrova.coordinator.maintenance.ControlledTableSource(
                         catalogs.tableControl(), policies);
