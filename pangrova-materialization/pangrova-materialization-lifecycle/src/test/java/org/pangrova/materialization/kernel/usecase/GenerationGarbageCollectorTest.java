@@ -242,6 +242,26 @@ class GenerationGarbageCollectorTest {
     }
 
     @Test
+    void collectsQuarantinedGenerationWhenAttemptIsAbandoned() {
+        PhysicalTableRef table = candidateTable(6);
+        repository.putGeneration(Generation.candidate(QUARANTINED_ID, object.id(),
+                        MaterializationTestFixtures.INCARNATION, 1, ABANDONED_ATTEMPT,
+                        Optional.empty(), table, RefreshKind.FULL, VECTOR,
+                        NOW.minus(Duration.ofHours(3)))
+                .quarantine());
+        repository.putAttempt(attempt(ABANDONED_ATTEMPT, table)
+                .markBuilding(NOW.minus(Duration.ofHours(3)))
+                .abandon("owner lost", NOW.minus(Duration.ofHours(3))));
+
+        GcReport report = collector.runOnce(new GcPolicy(RETENTION, 10));
+
+        assertThat(report.collected()).isEqualTo(1);
+        assertThat(store.dropped).containsExactly(table);
+        assertThat(repository.findGeneration(QUARANTINED_ID).orElseThrow().state())
+                .isEqualTo(GenerationState.COLLECTED);
+    }
+
+    @Test
     void retainsGenerationAndMarksLedgerFailedWhenDropFails() {
         Generation head = published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW);
         Generation retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),

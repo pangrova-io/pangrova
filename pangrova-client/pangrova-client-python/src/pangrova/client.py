@@ -135,9 +135,12 @@ class Client:
                  max_batch_rows: int = 65_536,
                  catalog: str | None = None, schema: str | None = None,
                  session_properties: Mapping[str, str] | None = None,
-                 failover_urls: Sequence[str] = ()):
+                 failover_urls: Sequence[str] = (),
+                 max_retries: int = 3):
         self.timeout = _positive(timeout, "timeout")
         self.query_timeout = _positive(query_timeout, "query_timeout")
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
         for name, value in (("max_flight_message_bytes", max_flight_message_bytes),
@@ -152,13 +155,13 @@ class Client:
         if (flight_certificate_file is None) != (flight_key_file is None):
             raise ValueError("Flight mutual TLS requires both certificate and private key")
         self._rest = RestTransport(coordinator_url, token, username, password,
-                                   ca_file, allow_insecure, max_response_bytes)
+                                   ca_file, allow_insecure, max_response_bytes, max_retries)
         if isinstance(failover_urls, (str, bytes)) or not isinstance(failover_urls, Sequence) or len(failover_urls) > 16:
             raise ValueError("Configure at most 16 explicit Coordinator alternate origins")
         transports = [self._rest]
         for alternate in failover_urls:
             transport = RestTransport(alternate, token, username, password, ca_file,
-                                      allow_insecure, max_response_bytes)
+                                      allow_insecure, max_response_bytes, max_retries)
             if (transport.origin.split("://", 1)[0] != self._rest.origin.split("://", 1)[0]
                     or any(transport.origin == current.origin for current in transports)):
                 raise ValueError("Coordinator alternates must be distinct and use the primary transport scheme")

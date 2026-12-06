@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import math
+import random
+import time
 from http.client import HTTPException
 import ssl
 from urllib.error import HTTPError, URLError
@@ -12,6 +14,11 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
 from .errors import ConnectionError, ProtocolError, RequestError
+
+
+def _backoff(attempt: int) -> float:
+    base = min(0.5 * (2 ** attempt), 8.0)
+    return base * (0.5 + random.random() * 0.5)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -59,10 +66,14 @@ def _read_bounded(response, limit: int, label: str) -> bytes:
     return raw
 
 
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+_RETRYABLE_STATUS = frozenset({429, 503})
+
+
 class RestTransport:
     def __init__(self, origin: str, token: str | None, username: str | None,
                  password: str | None, ca_file: str | None, allow_insecure: bool,
-                 max_response_bytes: int):
+                 max_response_bytes: int, max_retries: int = 3):
         if type(origin) is not str or not origin or any(ord(c) < 32 or ord(c) == 127 for c in origin):
             raise ValueError("Coordinator URL must be a single HTTP(S) origin")
         if type(allow_insecure) is not bool:
@@ -90,6 +101,7 @@ class RestTransport:
             raise ValueError("Invalid Basic username")
         self.origin = origin.rstrip("/")
         self._max_bytes = max_response_bytes
+        self._max_retries = max(0, max_retries)
         self._auth = None
         if token is not None:
             self._auth = "Bearer " + token
@@ -128,41 +140,52 @@ class RestTransport:
             data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if body is not None or method == "POST":
             request_headers["Content-Type"] = "application/json"
-        request = Request(self.origin + path, data=data, headers=request_headers, method=method)
-        try:
+        retryable = method in _IDEMPOTENT_METHODS
+        attempts = 1 + (self._max_retries if retryable else 0)
+        last_error: Exception | None = None
+        for attempt in range(attempts):
+            request = Request(self.origin + path, data=data, headers=request_headers, method=method)
             try:
-                with self._opener.open(request, timeout=timeout) as response:
-                    status = response.status
-                    raw = self._read(response)
-                    actual = response.headers.get_content_type()
-            except HTTPError as exc:
-                with exc:
-                    status = exc.code
-                    raw = self._read(exc)
-                    actual = exc.headers.get_content_type()
-        except (URLError, OSError, TimeoutError, HTTPException) as exc:
-            raise ConnectionError(f"Coordinator {method} request could not complete") from exc
-        if status not in accepted:
-            # Do not present proxy HTML or a malformed body as successful metadata.
-            code = None
-            message = "Coordinator rejected request"
-            try:
-                payload = self._decode(raw)
-                error = payload.get("error")
-                if not isinstance(error, dict):
-                    error = payload
-                if isinstance(error.get("type"), str):
-                    code = error["type"]
-                elif isinstance(error.get("error_code"), str):
-                    code = error["error_code"]
-                elif isinstance(error.get("code"), str):
-                    code = error["code"]
-                if isinstance(error.get("message"), str):
-                    message = error["message"]
-            except ProtocolError:
-                pass
-            raise RequestError(status, code, message)
-        return status, raw, actual
+                try:
+                    with self._opener.open(request, timeout=timeout) as response:
+                        status = response.status
+                        raw = self._read(response)
+                        actual = response.headers.get_content_type()
+                except HTTPError as exc:
+                    with exc:
+                        status = exc.code
+                        raw = self._read(exc)
+                        actual = exc.headers.get_content_type()
+            except (URLError, OSError, TimeoutError, HTTPException) as exc:
+                last_error = exc
+                if attempt + 1 < attempts:
+                    time.sleep(_backoff(attempt))
+                    continue
+                raise ConnectionError(f"Coordinator {method} request could not complete") from exc
+            if retryable and status in _RETRYABLE_STATUS and attempt + 1 < attempts:
+                time.sleep(_backoff(attempt))
+                continue
+            if status not in accepted:
+                code = None
+                message = "Coordinator rejected request"
+                try:
+                    payload = self._decode(raw)
+                    error = payload.get("error")
+                    if not isinstance(error, dict):
+                        error = payload
+                    if isinstance(error.get("type"), str):
+                        code = error["type"]
+                    elif isinstance(error.get("error_code"), str):
+                        code = error["error_code"]
+                    elif isinstance(error.get("code"), str):
+                        code = error["code"]
+                    if isinstance(error.get("message"), str):
+                        message = error["message"]
+                except ProtocolError:
+                    pass
+                raise RequestError(status, code, message)
+            return status, raw, actual
+        raise ConnectionError(f"Coordinator {method} request exhausted retries") from last_error
 
     def _read(self, response) -> bytes:
         return _read_bounded(response, self._max_bytes, "Coordinator")

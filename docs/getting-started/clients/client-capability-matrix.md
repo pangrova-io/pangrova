@@ -47,7 +47,7 @@ path exists.
 | Governed FILE API | yes | unsupported | yes | yes |
 | Server info and API-version discovery | unsupported | unsupported | unsupported | yes |
 | Configurable timeouts | yes | yes | yes | yes |
-| Retry and endpoint failover | yes | yes | yes | unsupported |
+| Retry and endpoint failover | yes | yes | yes | yes |
 | Structured error-code extraction | yes | yes | yes | yes |
 
 ## Evidence
@@ -74,7 +74,7 @@ declaration or branch.
 | Governed FILE | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/FileClient.java:45` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/FileOperationCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/files.py` |
 | Server info | — | — | — | `pangrova-client/pangrova-client-python/src/pangrova/client.py:231` |
 | Timeouts | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClientConfig.java:21` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDriver.java:168` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:207` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:127` |
-| Retry and failover | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RetryableHttpExecutor.java:55` | inherited from the HTTP SDK | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:207` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:107` |
+| Retry and failover | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RetryableHttpExecutor.java:55` | inherited from the HTTP SDK | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:207` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:143` |
 | Error-code extraction | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RestResponseHandler.java:98` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/JdbcExceptions.java:14` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlShell.java:164` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:154` |
 
 Narrowed forms:
@@ -87,7 +87,7 @@ Narrowed forms:
 - **CLI training-dataset API** exposes the `status` action only.
 - **JDBC prepared statements** substitute literals on the client side; no
   statement is prepared on the server.
-- **Python retry** performs no retries; it fails over signed GET requests only.
+- **Python retry** now retries idempotent methods with exponential backoff on transient errors and 429/503 responses.
 
 ## Behaviour that differs between clients
 
@@ -109,9 +109,7 @@ consistency harness must pin down.
    properties. The CLI accepts only `--catalog` and `--schema`.
 4. **Secret handling.** Only the CLI can read a secret from an environment
    variable. The other three require the secret to be passed in process.
-5. **Retries.** The HTTP SDK retries with jitter and endpoint rotation, and JDBC
-   and the CLI inherit that behaviour. The Python SDK performs no retries; it
-   only fails over signed GET requests on enumerated transport causes.
+5. **Retries.** All four clients now retry with jitter and endpoint rotation. The HTTP SDK, JDBC, and CLI inherit that behaviour from the shared retry infrastructure. The Python SDK retries idempotent methods (GET, HEAD, OPTIONS, DELETE) on transient transport errors and 429/503 responses with exponential backoff.
 6. **Cancellation of an unknown query.** JDBC converts `NOT_FOUND` into a
    `SQLException`. The Python SDK returns `NOT_FOUND` and then attempts
    recovery.

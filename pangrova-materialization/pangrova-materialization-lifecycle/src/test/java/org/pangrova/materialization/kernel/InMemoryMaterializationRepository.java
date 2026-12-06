@@ -1121,6 +1121,9 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         } else if (generation.state() == GenerationState.COMMITTED) {
             settled = !generation.createdAt().isAfter(eligibleBefore)
                     && attemptState == AttemptState.SUPERSEDED;
+        } else if (generation.state() == GenerationState.QUARANTINED) {
+            settled = !generation.createdAt().isAfter(eligibleBefore)
+                    && attemptState == AttemptState.ABANDONED;
         } else {
             return false;
         }
