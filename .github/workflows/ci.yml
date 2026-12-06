@@ -698,7 +698,7 @@ jobs:
           distribution: 'temurin'
 
       - name: Static Analysis (JDK 17 verification and SpotBugs gate)
-        run: mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle'
+        run: mvn -B verify -Pspotbugs-analysis -DskipTests -pl '!pangrova-native-bundle' -Dpangrova.function-contract.python=${{ env.pythonLocation }}/bin/python3
 
   validation:
     name: Validation result
