@@ -20,7 +20,6 @@ import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
-import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -634,11 +633,13 @@ public final class ControlledTableMaintenance {
         // for tables with millions of files, removing the 1.5M file limit.
         var cursor = Optional.of(org.pangrova.connector.api.compaction.CompactionPlanPage.Cursor.start(plan));
         var totalStats = org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty();
-        var settlements = new java.util.ArrayList<org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement>();
+        var settlements = new java.util.ArrayList<
+                org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement>();
 
         while (cursor.isPresent()) {
             var progress = execution.advanceBatch(cursor.orElseThrow(), 64, requireLease);
-            var batchStats = progress.statistics().orElse(org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty());
+            var batchStats = progress.statistics().orElse(
+                    org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty());
             try {
                 totalStats = totalStats.plus(batchStats);
             } catch (ArithmeticException overflow) {
@@ -655,7 +656,8 @@ public final class ControlledTableMaintenance {
         // Atomic publish after all pages are staged and settled
         var publication = connector.publish(plan, settlements, requireLease);
 
-        var stats = totalStats != null ? totalStats : org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty();
+        var stats = totalStats != null ? totalStats
+                : org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty();
         return List.of(TypedRow.builder()
                 .putString("result", "COMPACT")
                 .putLong("pages", stats.pages())

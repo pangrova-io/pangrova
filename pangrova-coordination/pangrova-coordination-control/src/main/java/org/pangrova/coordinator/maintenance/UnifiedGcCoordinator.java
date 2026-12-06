@@ -119,6 +119,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
                     case MATERIALIZATION -> materializationCollected += collected;
                     case FILE -> filesReclaimed += collected;
                     case SNAPSHOT -> snapshotsExpired += collected;
+                    default -> throw new IllegalStateException("Unknown GC domain: " + domain);
                 }
                 if (collected > 0) {
                     LOG.info("event=gc_domain_completed cycleId={} domain={} collected={}",
