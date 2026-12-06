@@ -4400,7 +4400,7 @@ artifacts:
       pangrova-persistence-streaming-postgresql: compile
       pangrova-persistence-table-api: compile
       pangrova-persistence-table-memory: test
-      pangrova-persistence-table-postgresql: runtime
+      pangrova-persistence-table-postgresql: compile
       pangrova-persistence-workflow-api: compile
       pangrova-persistence-workflow-postgresql: compile
       pangrova-planner: compile
@@ -4490,6 +4490,7 @@ artifacts:
         - pangrova-persistence-streaming-memory
         - pangrova-persistence-streaming-postgresql
         - pangrova-persistence-table-api
+        - pangrova-persistence-table-postgresql
         - pangrova-persistence-workflow-api
         - pangrova-persistence-workflow-postgresql
         - pangrova-planner
