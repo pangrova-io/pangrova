@@ -4599,6 +4599,13 @@ file {
     field { name: "deadline_epoch_ms" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
   }
   message_type {
+    name: "PrepareRowDeleteResult"
+    field { name: "transaction_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
+    field { name: "manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "new_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "newVersion" }
+    field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
     name: "PrepareSchemaEvolutionRequest"
     field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
     field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }

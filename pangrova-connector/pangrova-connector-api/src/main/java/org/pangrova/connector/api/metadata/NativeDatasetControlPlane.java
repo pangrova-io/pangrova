@@ -5,7 +5,6 @@ import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
-import org.pangrova.protocol.v2.SchemaEvolutionOperation;
 
 import java.util.List;
 import java.util.Objects;
@@ -69,7 +68,7 @@ public interface NativeDatasetControlPlane {
      * prepared transaction for the catalog to persist and publish.
      */
     default PreparedSchemaEvolution prepareSchemaEvolution(ConnectorSession session,
-            AcceptedSourceSnapshot snapshot, SchemaEvolutionOperation operation,
+            AcceptedSourceSnapshot snapshot, DatasetSchemaEvolutionOperation operation,
             List<String> columnNames, byte[] newFieldSchema) {
         throw new UnsupportedOperationException(
                 "Schema evolution requires the Native control-plane port");

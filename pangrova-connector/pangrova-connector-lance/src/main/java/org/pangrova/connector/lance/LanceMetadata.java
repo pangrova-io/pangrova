@@ -25,7 +25,7 @@ import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
-import org.pangrova.protocol.v2.SchemaEvolutionOperation;
+import org.pangrova.connector.api.metadata.DatasetSchemaEvolutionOperation;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -239,7 +239,7 @@ public final class LanceMetadata implements ConnectorMetadata {
             added.requireManagedWriteSupported();
             var snapshot = store.get().loadSnapshot(selected).reference();
             nativeControl().prepareSchemaEvolution(session, snapshot,
-                    SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN,
+                    DatasetSchemaEvolutionOperation.ADD_NULL_COLUMN,
                     List.of(column.name()), new byte[0]);
             return;
         }
@@ -302,7 +302,7 @@ public final class LanceMetadata implements ConnectorMetadata {
         if (selected.version() > 0 || selected.rowCount() > 0) {
             var snapshot = store.get().loadSnapshot(selected).reference();
             nativeControl().prepareSchemaEvolution(session, snapshot,
-                    SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN,
+                    DatasetSchemaEvolutionOperation.DROP_COLUMN,
                     List.of(column), new byte[0]);
             return;
         }
@@ -317,7 +317,7 @@ public final class LanceMetadata implements ConnectorMetadata {
         if (selected.version() > 0 || selected.rowCount() > 0) {
             var snapshot = store.get().loadSnapshot(selected).reference();
             nativeControl().prepareSchemaEvolution(session, snapshot,
-                    SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN,
+                    DatasetSchemaEvolutionOperation.RENAME_COLUMN,
                     List.of(from, to), new byte[0]);
             return;
         }

@@ -41,6 +41,7 @@ import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
+import org.pangrova.connector.api.metadata.DatasetSchemaEvolutionOperation;
 import org.pangrova.protocol.v2.SchemaEvolutionOperation;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
@@ -456,7 +457,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public PreparedSchemaEvolution prepareSchemaEvolution(ConnectorSession session,
-            AcceptedSourceSnapshot snapshot, SchemaEvolutionOperation operation,
+            AcceptedSourceSnapshot snapshot, DatasetSchemaEvolutionOperation operation,
             List<String> columnNames, byte[] newFieldSchema) {
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
             throw new SecurityException("Schema evolution tenant differs from snapshot authority");
@@ -465,9 +466,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             throw new IllegalArgumentException(
                     "Schema evolution requires a bounded non-empty column selection");
         }
-        if (operation == SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED) {
-            throw new IllegalArgumentException("Schema evolution requires a qualified operation");
-        }
+        var protoOperation = toProtoSchemaEvolutionOperation(operation);
         long deadline = deadline();
         var binding = catalogBinding();
         var request = PrepareSchemaEvolutionRequest.newBuilder()
@@ -476,7 +475,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setManifestSha256(Checksum.newBuilder()
                         .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(snapshot.schemaSha256())))
-                .setOperation(operation)
+                .setOperation(protoOperation)
                 .addAllColumnNames(columnNames)
                 .setNewFieldSchema(ByteString.copyFrom(newFieldSchema))
                 .setDeadlineEpochMs(deadline).build();
@@ -497,6 +496,15 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Schema evolution response is malformed", malformed);
         }
+    }
+
+    private static SchemaEvolutionOperation toProtoSchemaEvolutionOperation(
+            DatasetSchemaEvolutionOperation operation) {
+        return switch (operation) {
+            case DROP_COLUMN -> SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN;
+            case RENAME_COLUMN -> SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN;
+            case ADD_NULL_COLUMN -> SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN;
+        };
     }
 
     private static UnaryOperator<SourceObjectPage> sourceReceiptAdmission(SourcePublicationReservation reservation,

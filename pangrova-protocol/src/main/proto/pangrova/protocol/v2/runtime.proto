@@ -571,6 +571,13 @@ message PrepareRowDeleteRequest {
   uint64 deadline_epoch_ms = 10;
 }
 
+message PrepareRowDeleteResult {
+  bytes transaction_bytes = 1;
+  Checksum manifest_sha256 = 2;
+  uint64 new_version = 3;
+  bool sdk_joined = 4;
+}
+
 message PrepareSchemaEvolutionRequest {
   CatalogExecutionBinding catalog = 1;
   SecurityContext security = 2;
