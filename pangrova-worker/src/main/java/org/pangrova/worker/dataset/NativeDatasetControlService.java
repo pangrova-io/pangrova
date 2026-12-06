@@ -43,6 +43,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private static final int MAX_OBJECT_PAGES = 4096;
     private static final int MAX_FRAGMENTS = 4096;
     private static final int MAX_SCHEMA_NAMES = 4096;
+    private static final int MAX_BATCH_SELECTION_SIZE = 4096;
     private final TaskManager tasks;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener nativeAllocationListener;
@@ -428,7 +429,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
         if (request.getVersion() <= 0
                 || request.getDatasetUri().isBlank()
                 || request.getStableRowIdsCount() == 0
-                || request.getStableRowIdsCount() > 4096
+                || request.getStableRowIdsCount() > MAX_BATCH_SELECTION_SIZE
                 || request.getManifestSha256().getAlgorithm()
                         != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
                 || request.getManifestSha256().getDigest().size() != 32
@@ -458,7 +459,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 || request.getOperation() == org.pangrova.protocol.v2.SchemaEvolutionOperation
                         .SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED
                 || request.getColumnNamesCount() == 0
-                || request.getColumnNamesCount() > 4096
+                || request.getColumnNamesCount() > MAX_BATCH_SELECTION_SIZE
                 || request.getManifestSha256().getAlgorithm()
                         != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
                 || request.getManifestSha256().getDigest().size() != 32
