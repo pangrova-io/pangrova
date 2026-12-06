@@ -19,7 +19,7 @@ import java.util.Set;
 /**
  * Orchestrates distributed recovery of CDC streams after coordinator or Worker failures.
  *
- * <p>The orchestrator scans for streams that need recovery and takes corrective action:
+ * <p>The orchestrator scans for streams that need recovery and takes corrective action:</p>
  * <ul>
  *   <li><b>Orphaned streams</b>: streams assigned to a coordinator that is no longer active.
  *       The orchestrator reassigns them to the current coordinator with an epoch bump.</li>
@@ -115,6 +115,7 @@ public final class CdcStreamRecoveryOrchestrator {
                         inFlightRecovered += recoverInFlight(stream);
                     }
                     case SKIP -> { /* no action needed */ }
+                    default -> throw new IllegalStateException("Unknown recovery action: " + action);
                 }
             } catch (RuntimeException e) {
                 failed++;

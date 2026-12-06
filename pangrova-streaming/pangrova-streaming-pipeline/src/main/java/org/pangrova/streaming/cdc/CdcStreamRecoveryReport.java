@@ -1,7 +1,6 @@
 package org.pangrova.streaming.cdc;
 
 import java.util.List;
-import java.util.Objects;
 
 /**
  * Outcome of one distributed CDC stream recovery pass.
