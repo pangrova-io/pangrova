@@ -18,7 +18,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
-import org.pangrova.coordinator.scheduler.preparation.ManagedFilePreparationTransport;
+import org.pangrova.coordinator.scheduler.contract.ManagedFilePreparationTransport;
 import org.pangrova.coordinator.file.importing.StageImportJobService;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;

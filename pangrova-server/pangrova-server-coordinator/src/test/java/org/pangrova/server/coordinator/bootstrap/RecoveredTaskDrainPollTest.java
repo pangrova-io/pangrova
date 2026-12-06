@@ -12,7 +12,7 @@ import java.util.concurrent.Executors;
 import java.util.stream.LongStream;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.protocol.v2.ExecutionDrainState;

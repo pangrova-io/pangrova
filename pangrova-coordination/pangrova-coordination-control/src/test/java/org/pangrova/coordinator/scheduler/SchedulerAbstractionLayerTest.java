@@ -55,7 +55,6 @@ class SchedulerAbstractionLayerTest {
         Set<String> expectedAdapters = Set.of(
                 "TaskDispatcher.java",
                 "RemoteTaskDispatcher.java",
-                "SchedulerCancelResult.java",
                 "WorkerTaskControlClient.java");
 
         assertThat(rootFiles)

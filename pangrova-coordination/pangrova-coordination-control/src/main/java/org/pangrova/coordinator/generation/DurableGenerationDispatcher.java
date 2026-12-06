@@ -5,7 +5,7 @@ import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
-import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.scheduler.placement.TaskScheduler;

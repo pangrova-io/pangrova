@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.scheduler;
 
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
+
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.scheduler;
 
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
+
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.http.HttpClient;
