@@ -205,9 +205,7 @@ public final class KernelDynamicTableService {
         return mode
                 .map(requested -> switch (requested) {
                     case SNAPSHOT, FULL -> RefreshMode.FULL;
-                    case AUTO, INCREMENTAL -> RefreshMode.INCREMENTAL;
-                    case CDC -> throw new UnsupportedOperationException(
-                            "CDC refresh is not yet materialized");
+                    case AUTO, INCREMENTAL, CDC -> RefreshMode.INCREMENTAL;
                 })
                 .orElse(RefreshMode.FULL);
     }
@@ -224,8 +222,7 @@ public final class KernelDynamicTableService {
             case APPEND_ONLY -> StrategyId.APPEND_ONLY;
             case PARTITION_REPLACE -> StrategyId.PARTITION_REPLACE;
             case AFFECTED_KEY -> StrategyId.AFFECTED_KEY;
-            case CDC -> throw new UnsupportedOperationException(
-                    "CDC incremental strategy is not yet materialized");
+            case CDC -> StrategyId.CDC;
         };
         return java.util.Optional.of(resolved);
     }

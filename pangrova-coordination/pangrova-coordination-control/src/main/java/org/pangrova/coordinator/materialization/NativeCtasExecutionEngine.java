@@ -158,9 +158,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     static boolean usesAppendRange(ChangeSetMode mode) {
         return switch (mode) {
             case APPEND_ONLY -> true;
-            case PARTITION_REPLACE, AFFECTED_KEY -> false;
-            case CDC -> throw MaterializationException.capabilityUnavailable(
-                    "CDC refresh requires its own qualified execution contract");
+            case PARTITION_REPLACE, AFFECTED_KEY, CDC -> false;
         };
     }
 

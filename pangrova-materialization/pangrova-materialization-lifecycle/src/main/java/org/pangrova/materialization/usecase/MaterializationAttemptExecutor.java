@@ -315,14 +315,13 @@ final class MaterializationAttemptExecutor {
     }
 
     private static ChangeSetMode changeSetMode(RefreshKind kind) {
-        if (kind == RefreshKind.INCREMENTAL_APPEND_ONLY) {
-            return ChangeSetMode.APPEND_ONLY;
-        }
-        if (kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE) {
-            return ChangeSetMode.PARTITION_REPLACE;
-        }
-        throw MaterializationException.incrementalUnsupported(
-                "refresh kind " + kind + " has no change-set mode");
+        return switch (kind) {
+            case FULL -> throw new IllegalArgumentException("FULL refresh has no change-set mode");
+            case INCREMENTAL_APPEND_ONLY -> ChangeSetMode.APPEND_ONLY;
+            case INCREMENTAL_PARTITION_REPLACE -> ChangeSetMode.PARTITION_REPLACE;
+            case INCREMENTAL_AFFECTED_KEY -> ChangeSetMode.AFFECTED_KEY;
+            case INCREMENTAL_CDC -> ChangeSetMode.CDC;
+        };
     }
 
     private ChangeProof verifyChangeSet(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {

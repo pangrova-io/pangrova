@@ -70,19 +70,17 @@ class DynamicTableRefreshModeMappingTest {
     }
 
     @Test
-    void cdcStrategyIsRejected() {
-        assertThatThrownBy(() -> KernelDynamicTableService.incrementalStrategy(
+    void cdcStrategyMapsToCdcStrategyId() {
+        assertThat(KernelDynamicTableService.incrementalStrategy(
                 Optional.of(org.pangrova.parser.api.enums.IncrementalStrategy.CDC)))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("CDC");
+                .contains(org.pangrova.materialization.api.identity.StrategyId.CDC);
     }
 
     @Test
-    void cdcModeIsRejected() {
-        assertThatThrownBy(() -> KernelDynamicTableService.refreshMode(
+    void cdcModeMapsToIncremental() {
+        assertThat(KernelDynamicTableService.refreshMode(
                 statement(Optional.of(org.pangrova.parser.api.enums.RefreshMode.CDC))))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("CDC");
+                .isEqualTo(RefreshMode.INCREMENTAL);
     }
 
     private static CreateDynamicTableStatement statement(
