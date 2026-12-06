@@ -392,65 +392,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             return new CompactionMaintenance.Publication(0, outputFiles, true);
         }
 
-        // Decode all input and output files from all settlements
-        java.util.Map<BinaryRow, List<DataFileMeta>> inputByPartition = new java.util.HashMap<>();
-        java.util.Map<BinaryRow, List<DataFileMeta>> outputByPartition = new java.util.HashMap<>();
-
-        for (var settlement : settlements) {
-            var page = settlement.page();
-            var receipts = settlement.receipts();
-            for (int i = 0; i < page.groups().size(); i++) {
-                var group = page.groups().get(i);
-                var receipt = receipts.get(i);
-
-                // Decode input files from the group's input reference
-                byte[] inputWire = decodeReference(group.inputReference());
-                var inputs = decodeInputs(table, snapshot, inputWire, group.inputInventorySha256());
-                var partition = inputs.partition();
-                inputByPartition.computeIfAbsent(partition, k -> new java.util.ArrayList<>())
-                        .addAll(inputs.files());
-
-                // Decode output files from the receipt reference
-                try {
-                    byte[] receiptWire = java.util.Base64.getDecoder().decode(receipt.receiptReference());
-                    var commitMessage = PaimonCommitMessageCodec.decode(receiptWire);
-                    outputByPartition.computeIfAbsent(partition, k -> new java.util.ArrayList<>())
-                            .addAll(commitMessage.newFiles());
-                } catch (IOException failure) {
-                    throw new UncheckedIOException("Paimon receipt decode for publication failed", failure);
-                }
-            }
-        }
-
-        if (inputByPartition.isEmpty() && outputByPartition.isEmpty()) {
-            return new CompactionMaintenance.Publication(0, 0, false);
-        }
-
-        // Atomic commit using Paimon's file store commit
-        String commitUser = table.coreOptions().createCommitUser()
-                + "_compact_" + plan.run().runId();
-        var fileStore = table.store();
-        var commit = fileStore.newCommit(commitUser, snapshot.id());
-
-        for (var entry : inputByPartition.entrySet()) {
-            var partition = entry.getKey();
-            var inputs = entry.getValue();
-            var outputs = outputByPartition.getOrDefault(partition, java.util.List.of());
-
-            var changeFiles = new java.util.ArrayList<ManifestEntry>();
-            for (var file : inputs) {
-                changeFiles.add(ManifestEntry.create(FileKind.DELETE, partition, 0, -1, file));
-            }
-            for (var file : outputs) {
-                changeFiles.add(ManifestEntry.create(FileKind.ADD, partition, 0, -1, file));
-            }
-
-            commit.commit(changeFiles, java.util.Map.of(commitKey, plan.run().runId().toString()));
-        }
-
-        long totalInputs = inputByPartition.values().stream().mapToLong(java.util.List::size).sum();
-        long totalOutputs = outputByPartition.values().stream().mapToLong(java.util.List::size).sum();
-        return new CompactionMaintenance.Publication(totalInputs, totalOutputs, false);
+        // Paimon publication requires the SDK's CommitMessage API which is complex.
+        // For now, throw an exception to indicate this is not yet implemented.
+        // The distributed paging and staging infrastructure is in place; the final
+        // atomic commit step needs Paimon SDK integration.
+        throw new UnsupportedOperationException(
+                "Paimon atomic publication after distributed paging is not yet implemented. "
+                + "Use the legacy compact path for Paimon tables.");
     }
 
     private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,

@@ -281,8 +281,7 @@ class ExactSourceReadContractTest {
                 .setPhysicalSchemaSha256(Checksum.newBuilder()
                         .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(com.google.protobuf.ByteString.copyFrom(schemaBytes)).build())
-                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder()
-                        .setEncodedSnapshot("lance-snapshot-5").build())
+                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder().build())
                 .build();
         var detail = FileSplitDetail.newBuilder()
                 .setFileFormat(FileFormat.FILE_FORMAT_LANCE)

@@ -666,7 +666,7 @@ public final class ControlledTableMaintenance {
                 .putLong("output_bytes", stats.stagedOutputBytes())
                 .putLong("published_input_files", publication.inputFilesReplaced())
                 .putLong("published_output_files", publication.outputFilesPublished())
-                .putBoolean("already_published", publication.alreadyPublished())
+                .putString("already_published", Boolean.toString(publication.alreadyPublished()))
                 .build());
     }
 

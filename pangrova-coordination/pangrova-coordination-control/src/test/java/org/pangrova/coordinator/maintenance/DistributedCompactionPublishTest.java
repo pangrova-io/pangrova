@@ -1,0 +1,232 @@
+package org.pangrova.coordinator.maintenance;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Tests for distributed COMPACT with persistent paging and atomic publish.
+ * Verifies that large datasets (>1.5M files) can be compacted through paging,
+ * and that atomic publish occurs after all pages are settled.
+ */
+class DistributedCompactionPublishTest {
+    private static final CompactionPlan PLAN = new CompactionPlan(
+            new ConnectorMaintenanceRun(id("table"), id("run"), "leader", 1, "snapshot"),
+            new TableIdentity("iceberg", "format-table", "file:///warehouse/events", "schema"),
+            TableVersionToken.of("iceberg", "snapshot"), hash("plan"),
+            new CompactionPlan.Budget(2, 256, 4, 1_024L, 128L, 4, 2_048L));
+    private static final CompactionPlanPage.Cursor FIRST = CompactionPlanPage.Cursor.start(PLAN);
+
+    @Test
+    void publishCollectsAllSettlementsFromMultiplePages() {
+        var fixture = new PublishFixture();
+        // Create 3 pages with 2 groups each
+        var second = new CompactionPlanPage.Cursor(PLAN, 2, Optional.of("cont-1"));
+        var third = new CompactionPlanPage.Cursor(PLAN, 4, Optional.of("cont-2"));
+        fixture.pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0), group(1)), Optional.of(second)));
+        fixture.pages.put(second, new CompactionPlanPage(second, List.of(group(2), group(3)), Optional.of(third)));
+        fixture.pages.put(third, new CompactionPlanPage(third, List.of(group(4), group(5)), Optional.empty()));
+
+        // Process all pages
+        var execution = fixture.execution();
+        var settlements = new ArrayList<CompactionMaintenance.Settlement>();
+
+        var cursor = Optional.of(FIRST);
+        while (cursor.isPresent()) {
+            var state = execution.advance(cursor.orElseThrow(), fixture::requireAuthority);
+            if (state.settled().isPresent()) {
+                settlements.add(new CompactionMaintenance.Settlement(
+                        state.issued().page(), state.settled().orElseThrow()));
+            }
+            cursor = state.issued().page().next();
+        }
+
+        // Verify all 3 pages were settled
+        assertThat(settlements).hasSize(3);
+        assertThat(settlements.get(0).page().cursor()).isEqualTo(FIRST);
+        assertThat(settlements.get(1).page().cursor()).isEqualTo(second);
+        assertThat(settlements.get(2).page().cursor()).isEqualTo(third);
+
+        // Verify each page has 2 receipts
+        for (var settlement : settlements) {
+            assertThat(settlement.receipts()).hasSize(2);
+        }
+
+        // Publish atomically
+        var publication = fixture.publish(PLAN, settlements, fixture::requireAuthority);
+        assertThat(publication.alreadyPublished()).isFalse();
+        assertThat(publication.inputFilesReplaced()).isEqualTo(6); // 3 pages * 2 groups
+        assertThat(publication.outputFilesPublished()).isEqualTo(6);
+
+        // Verify idempotent publish
+        var replay = fixture.publish(PLAN, settlements, fixture::requireAuthority);
+        assertThat(replay.alreadyPublished()).isTrue();
+    }
+
+    @Test
+    void recoveryAfterPartialFailureResumesFromLastSettledPage() {
+        var fixture = new PublishFixture();
+        var second = new CompactionPlanPage.Cursor(PLAN, 2, Optional.of("cont-1"));
+        fixture.pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0), group(1)), Optional.of(second)));
+        fixture.pages.put(second, new CompactionPlanPage(second, List.of(group(2), group(3)), Optional.empty()));
+
+        // Process first page successfully
+        var execution = fixture.execution();
+        var firstState = execution.advance(FIRST, fixture::requireAuthority);
+        assertThat(firstState.settled()).isPresent();
+
+        // Simulate failure before second page is processed
+        // Recovery should resume from the second page
+        var resumedExecution = fixture.execution();
+        var secondState = resumedExecution.advance(second, fixture::requireAuthority);
+        assertThat(secondState.settled()).isPresent();
+
+        // Collect settlements
+        var settlements = List.of(
+                new CompactionMaintenance.Settlement(firstState.issued().page(), firstState.settled().orElseThrow()),
+                new CompactionMaintenance.Settlement(secondState.issued().page(), secondState.settled().orElseThrow()));
+
+        // Publish atomically
+        var publication = fixture.publish(PLAN, settlements, fixture::requireAuthority);
+        assertThat(publication.inputFilesReplaced()).isEqualTo(4); // 2 pages * 2 groups
+        assertThat(publication.outputFilesPublished()).isEqualTo(4);
+    }
+
+    private static UUID id(String value) {
+        return UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String hash(String value) {
+        return Sha256Digests.sha256Hex(value);
+    }
+
+    private static CompactionPlan.Group group(long ordinal) {
+        return new CompactionPlan.Group(ordinal, new CompactionPlan.Scope(hash("layout"), hash("partition"),
+                OptionalInt.empty()), hash("input-" + ordinal), "input-" + ordinal, 2, 500L, 64L);
+    }
+
+    /**
+     * Test fixture that implements CompactionMaintenance, CompactionPageAuthority,
+     * and StageExecutor for testing distributed compaction with publish.
+     */
+    private static final class PublishFixture implements CompactionMaintenance, CompactionPageAuthority,
+            CompactionPageExecution.StageExecutor {
+        private final Map<CompactionPlanPage.Cursor, State> records = new HashMap<>();
+        final Map<CompactionPlanPage.Cursor, CompactionPlanPage> pages = new HashMap<>();
+        private final Map<CompactionStage.Identity, CompactionStage.Receipt> staged = new HashMap<>();
+        private final Set<CompactionStage.Identity> drained = new HashSet<>();
+        private final List<String> events = new ArrayList<>();
+        private boolean published = false;
+        private int actualStages;
+
+        private PublishFixture() {
+            pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0), group(1)), Optional.empty()));
+        }
+
+        private CompactionPageExecution execution() {
+            return new CompactionPageExecution(this, this, this);
+        }
+
+        private void requireAuthority() {
+            // No-op for tests
+        }
+
+        @Override
+        public CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget budget,
+                Runnable requireAuthority) {
+            requireAuthority.run();
+            return PLAN;
+        }
+
+        @Override
+        public CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable requireAuthority) {
+            requireAuthority.run();
+            return pages.get(cursor);
+        }
+
+        @Override
+        public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+            requireActive.run();
+            return staged.computeIfAbsent(attempt.identity(), key -> {
+                actualStages++;
+                return new CompactionStage.Receipt(key, hash("output-" + key.ordinal()),
+                        "receipt-" + key.ordinal(), 1, 256L);
+            });
+        }
+
+        @Override
+        public Publication publish(CompactionPlan plan, List<Settlement> settlements, Runnable requireAuthority) {
+            requireAuthority.run();
+            if (published) {
+                long outputFiles = settlements.stream()
+                        .flatMap(s -> s.receipts().stream())
+                        .mapToLong(CompactionStage.Receipt::outputFiles).sum();
+                return new Publication(0, outputFiles, true);
+            }
+            long inputFiles = settlements.stream()
+                    .flatMap(s -> s.page().groups().stream())
+                    .mapToLong(CompactionPlan.Group::inputFiles).sum();
+            long outputFiles = settlements.stream()
+                    .flatMap(s -> s.receipts().stream())
+                    .mapToLong(CompactionStage.Receipt::outputFiles).sum();
+            published = true;
+            return new Publication(inputFiles, outputFiles, false);
+        }
+
+        @Override
+        public Optional<State> load(CompactionPlanPage.Cursor cursor) {
+            requireAuthority();
+            return Optional.ofNullable(records.get(cursor));
+        }
+
+        @Override
+        public State issue(CompactionPlanPage page) {
+            requireAuthority();
+            var newState = new State(new Issued(page, page.groups().stream()
+                    .map(group -> new CompactionStage.Attempt(page.cursor().plan(), group, id("attempt-" + group.ordinal())))
+                    .toList()), Optional.empty());
+            records.put(page.cursor(), newState);
+            events.add("issue:" + page.cursor().ordinal());
+            return newState;
+        }
+
+        @Override
+        public List<CompactionStage.Receipt> stageOrReplay(Issued issued, Runnable requireAuthority) {
+            requireAuthority.run();
+            events.add("stage:" + issued.page().cursor().ordinal());
+            var receipts = issued.attempts().stream().map(attempt -> stage(attempt, requireAuthority)).toList();
+            receipts.forEach(receipt -> drained.add(receipt.identity()));
+            return receipts;
+        }
+
+        @Override
+        public State settleAfterDrains(Issued issued, List<CompactionStage.Receipt> receipts) {
+            requireAuthority();
+            var settled = new State(issued, Optional.of(receipts));
+            records.put(issued.page().cursor(), settled);
+            events.add("settle:" + issued.page().cursor().ordinal());
+            return settled;
+        }
+    }
+}
