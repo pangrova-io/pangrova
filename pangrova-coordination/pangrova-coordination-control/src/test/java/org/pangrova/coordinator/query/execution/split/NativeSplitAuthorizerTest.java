@@ -4,14 +4,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.connector.paimon.PaimonConnectorFactory;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
-import org.pangrova.metadata.connector.ConnectorCatalogHandle;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -31,25 +31,34 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class NativeSplitAuthorizerTest {
 
     @TempDir Path warehouse;
-    private ConnectorCatalogHandle catalog;
+    private CatalogHandle catalog;
+    private PluginConnectorHandleFactory factory;
 
     @BeforeEach
     void openRealCatalog() {
         Map<String, String> properties = Map.of("warehouse", warehouse.toUri().toString());
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 properties, "", Set.of("tenant-a"));
-        catalog = new ConnectorCatalogHandle(descriptor,
-                new PaimonConnectorFactory().create("lake", properties, Optional::empty));
+        factory = new PluginConnectorHandleFactory(getClass().getClassLoader(),
+                new org.pangrova.security.secret.resolution.SecretResolverRegistry(),
+                ignored -> Optional.empty());
+        catalog = factory.create(descriptor);
     }
 
     @AfterEach
     void closeCatalog() {
-        catalog.shutdown();
+        try {
+            catalog.shutdown();
+        } finally {
+            factory.shutdown();
+        }
     }
 
     @Test
     void bindsOnlyTheCurrentTrustedDeploymentAndPreservesPhysicalIdentity() throws Exception {
         DataSplit source = split();
+        assertThat(catalog.getStorageContract()).contains(
+                new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
         var binding = NativeSplitAuthorizer.prepare(catalog, session("tenant-a"));
         DataSplit bound = binding.bind(source);
         assertThat(bound.getCatalog()).isEqualTo(CatalogExecutionBindingFactory.from(catalog.getDescriptor()));
@@ -60,6 +69,21 @@ class NativeSplitAuthorizerTest {
         catalog.setState(CatalogState.SUSPENDED);
         assertThatThrownBy(() -> binding.bind(source))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("changed during enumeration");
+    }
+
+    @Test
+    void nonInventoryFixtureKeepsTheExistingDescriptorPolicy() {
+        var descriptor = catalog.getDescriptor();
+        var connector = new org.pangrova.connector.paimon.PaimonConnectorFactory()
+                .create(descriptor.name(), descriptor.properties(), Optional::empty);
+        var direct = new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor, connector);
+        try {
+            assertThat(direct.getStorageContract()).isEmpty();
+            assertThat(NativeSplitAuthorizer.prepare(direct, session("tenant-a")).bind(split()).getCatalog())
+                    .isEqualTo(CatalogExecutionBindingFactory.from(descriptor));
+        } finally {
+            direct.shutdown();
+        }
     }
 
     @Test

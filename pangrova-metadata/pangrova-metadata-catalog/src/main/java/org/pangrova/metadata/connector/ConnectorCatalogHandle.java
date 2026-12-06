@@ -2,6 +2,7 @@ package org.pangrova.metadata.connector;
 
 import org.pangrova.connector.api.enums.ConnectorHealthStatus;
 import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
@@ -14,6 +15,9 @@ import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.catalog.CatalogHealthStatus;
 import org.pangrova.metadata.api.enums.CatalogState;
 
+import java.util.Objects;
+import java.util.Optional;
+
 /**
  * CatalogHandle backed by a Connector SPI implementation.
  */
@@ -21,12 +25,35 @@ public final class ConnectorCatalogHandle implements CatalogHandle {
 
     private final CatalogDescriptor descriptor;
     private final Connector connector;
+    private final Optional<ConnectorStorageContract> storageContract;
     private volatile CatalogState state;
 
     public ConnectorCatalogHandle(CatalogDescriptor descriptor, Connector connector) {
+        this(descriptor, connector, Optional.empty());
+    }
+
+    /** Stores the exact declaration from the admitting role inventory. */
+    public ConnectorCatalogHandle(CatalogDescriptor descriptor, Connector connector,
+            ConnectorStorageContract storageContract) {
+        this(descriptor, connector, Optional.of(Objects.requireNonNull(storageContract)));
+    }
+
+    private ConnectorCatalogHandle(CatalogDescriptor descriptor, Connector connector,
+            Optional<ConnectorStorageContract> storageContract) {
         this.descriptor = descriptor;
         this.connector = connector;
+        this.storageContract = storageContract;
+        storageContract.ifPresent(contract -> {
+            if (!descriptor.provider().equals(contract.provider())) {
+                throw new IllegalArgumentException("Storage declaration belongs to another catalog provider");
+            }
+        });
         this.state = descriptor.state();
+    }
+
+    @Override
+    public Optional<ConnectorStorageContract> getStorageContract() {
+        return storageContract;
     }
 
     @Override

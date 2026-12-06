@@ -4519,6 +4519,8 @@ artifacts:
         - pangrova-config
         - pangrova-connector-api
         - pangrova-connector-lance
+        - pangrova-connector-paimon
+        - pangrova-connector-runtime
         - pangrova-coordination-api
         - pangrova-coordination-control
         - pangrova-execution-api

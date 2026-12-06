@@ -1,6 +1,9 @@
 package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -33,6 +36,28 @@ class CatalogStorageRoutingContractTest {
         assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg",
                 Map.of("warehouse", "oss://bucket/warehouse"))).isFalse();
         assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("memory", S3)).isFalse();
+    }
+
+    @Test
+    void installedPolicySelectsExistingImmutableRoutesAndPreservesUnscopedCatalogs() {
+        var iceberg = new ConnectorStorageContract("iceberg", 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
+        var resolved = new HashMap<>(S3);
+        resolved.put("native.storage.s3.access-key", "local-test-value");
+        CatalogStorageRoutingContract.validateResolved(iceberg, S3, resolved);
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(iceberg, S3)).isTrue();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                iceberg, Map.of("warehouse", "/tmp/fixture"))).isFalse();
+        var unrelated = ConnectorStorageContract.unscoped("external-test");
+        assertThat(CatalogStorageRoutingContract.requireV1Compatible(unrelated)).isSameAs(unrelated);
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(unrelated, S3)).isFalse();
+
+        // A new declaration revision is not yet identified by the existing wire format.
+        var next = new ConnectorStorageContract("iceberg", 2, iceberg.routes());
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.requireV1Compatible(next))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("identity v1");
     }
 
     @Test

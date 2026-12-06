@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
@@ -224,7 +225,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         entry.shutdown.attach(connector);
         var declaration = selected.declaration();
         boolean nativeStorage = CatalogStorageRoutingContract.requiresNativeExecutionBinding(
-                declaration.provider(), declaration.properties());
+                selected.storageContract(), declaration.properties());
         var storage = nativeStorage ? NativeObjectStoreBindingFactory.create(binding, tenantId, resolved) : null;
         return new CatalogRuntime(connector, storage);
     }
@@ -261,19 +262,19 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         var factory = plugins.registry().find(deployment.connectorProvider()).orElseThrow(
                 () -> new IllegalStateException(
                         "Connector plugin is not installed: " + deployment.connectorProvider()));
-        CatalogStorageRoutingContract.validateRaw(deployment.connectorProvider(), deployment.properties());
+        var storage = plugins.registry().storageContract(deployment.connectorProvider());
+        CatalogStorageRoutingContract.validateRaw(storage, deployment.properties());
         Map<String, String> resolved = resolveSecrets(deployment.properties(), tenantId);
-        CatalogStorageRoutingContract.validateResolved(
-                deployment.connectorProvider(), deployment.properties(), resolved);
+        CatalogStorageRoutingContract.validateResolved(storage, deployment.properties(), resolved);
         var identity = new SourceCatalogDeployment(deployment.catalogName(),
                 deployment.catalogIncarnationId(), deployment.catalogRevision());
         var declaration = new SourceCatalogDeclaration(identity,
                 deployment.connectorProvider(), deployment.properties(), deployment.allowedTenants());
-        return new ResolvedDeclaration(declaration, resolved, factory);
+        return new ResolvedDeclaration(declaration, resolved, factory, storage);
     }
 
     record ResolvedDeclaration(SourceCatalogDeclaration declaration,
-            Map<String, String> resolved, ConnectorFactory factory) {
+            Map<String, String> resolved, ConnectorFactory factory, ConnectorStorageContract storageContract) {
         ResolvedDeclaration { resolved = Map.copyOf(resolved); }
 
         @Override public String toString() { return "ResolvedDeclaration[credentials omitted]"; }

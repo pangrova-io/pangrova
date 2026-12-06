@@ -36,8 +36,17 @@ public final class NativeSplitAuthorizer {
     /** Authorizes one scan against an immutable deployment and computes its wire identity once. */
     public static NativeSplitAuthorizer prepare(CatalogHandle catalog, ConnectorSession session) {
         var descriptor = catalog.getDescriptor();
-        if (!CatalogStorageRoutingContract.requiresNativeExecutionBinding(
-                descriptor.provider(), descriptor.properties())) {
+        // Non-inventory handles retain the original descriptor-only policy. A role
+        // inventory handle carries the exact selected SPI declaration for this deployment.
+        var installed = catalog.getStorageContract();
+        boolean requiresBinding = installed.map(storage -> {
+            if (!descriptor.provider().equals(storage.provider())) {
+                throw new IllegalStateException("Catalog storage declaration belongs to another provider");
+            }
+            return CatalogStorageRoutingContract.requiresNativeExecutionBinding(storage, descriptor.properties());
+        }).orElseGet(() -> CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                descriptor.provider(), descriptor.properties()));
+        if (!requiresBinding) {
             return PASS_THROUGH;
         }
         requireSession(session);

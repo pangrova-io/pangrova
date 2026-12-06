@@ -3,11 +3,15 @@ package org.pangrova.metadata.api.catalog;
 import org.pangrova.metadata.api.enums.CatalogState;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+
+import java.util.Optional;
 
 /**
  * Unified handle for accessing a registered catalog regardless of its type.
@@ -21,6 +25,12 @@ import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 public interface CatalogHandle {
 
     CatalogDescriptor getDescriptor();
+
+    /** Exact installed role declaration; absent only for non-inventory handles. */
+    @Internal
+    default Optional<ConnectorStorageContract> getStorageContract() {
+        return Optional.empty();
+    }
 
     CatalogState getState();
 

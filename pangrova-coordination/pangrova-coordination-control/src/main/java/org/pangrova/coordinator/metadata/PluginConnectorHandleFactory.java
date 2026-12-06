@@ -14,6 +14,7 @@ import org.pangrova.security.secret.resolution.SecretTemplates;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.slf4j.Logger;
@@ -72,9 +73,10 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         }
         String provider = descriptor.provider();
         ConnectorFactory factory = resolveFactory(provider);
-        Connector connector = createConnector(factory, descriptor);
+        var storage = plugins.registry().storageContract(provider);
+        Connector connector = createConnector(factory, descriptor, storage);
         LOG.info("event=connector_created connector={} provider={}", descriptor.name(), provider);
-        return new ConnectorCatalogHandle(descriptor, connector);
+        return new ConnectorCatalogHandle(descriptor, connector, storage);
     }
 
     /**
@@ -95,10 +97,11 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
                 "No ConnectorFactory found for provider '" + provider + "'"));
     }
 
-    private Connector createConnector(ConnectorFactory factory, CatalogDescriptor descriptor) {
-        CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
+    private Connector createConnector(ConnectorFactory factory, CatalogDescriptor descriptor,
+            ConnectorStorageContract storage) {
+        CatalogStorageRoutingContract.validateRaw(storage, descriptor.properties());
         Map<String, String> resolvedProps = resolveProperties(descriptor.properties());
-        CatalogStorageRoutingContract.validateResolved(descriptor.provider(), descriptor.properties(), resolvedProps);
+        CatalogStorageRoutingContract.validateResolved(storage, descriptor.properties(), resolvedProps);
         Optional<NativeDatasetControlPlane> port = java.util.Objects.requireNonNull(nativeControl.apply(descriptor));
         var source = java.util.Objects.requireNonNull(sourceCatalog.apply(descriptor));
         ConnectorContext context = new ConnectorContext() {

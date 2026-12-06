@@ -3,6 +3,9 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
 import org.pangrova.protocol.v2.OssExecutionSettings;
 
 import java.net.URI;
@@ -16,24 +19,44 @@ public final class CatalogStorageRoutingContract {
     private static final String S3_PREFIX = "native.storage.s3.";
     private static final String OSS_PREFIX = "native.storage.oss.";
     private static final List<String> ROUTING = List.of("endpoint", "region", "path-style-access", "tls-enabled");
-    // The current admitted execution matrix. Configuration validation and execution qualification
-    // are distinct: an immutable Iceberg OSS route may be declared before Native OSS is qualified.
-    private static final Map<String, NativeBindingPolicy> BINDING_POLICIES = Map.of(
-            ConnectorFormat.LANCE.connectorId(), NativeBindingPolicy.REQUIRED,
-            ConnectorFormat.PAIMON.connectorId(), NativeBindingPolicy.REQUIRED,
-            ConnectorFormat.ICEBERG.connectorId(), NativeBindingPolicy.S3_ONLY);
-
-    private enum NativeBindingPolicy {
-        REQUIRED,
-        S3_ONLY,
-        OUTSIDE_CONTRACT;
-
-        boolean requiresBinding(boolean s3) {
-            return this == REQUIRED || (this == S3_ONLY && s3);
-        }
-    }
+    // The existing catalog descriptor and wire binding identify provider/revision, but
+    // do not seal an independent connector routing contract revision. Until that
+    // identity is extended, an installed SPI declaration must match this v1 matrix.
+    private static final Map<String, ConnectorStorageContract> V1_CONTRACTS = Map.of(
+            ConnectorFormat.LANCE.connectorId(), requiredContract(ConnectorFormat.LANCE),
+            ConnectorFormat.PAIMON.connectorId(), requiredContract(ConnectorFormat.PAIMON),
+            ConnectorFormat.ICEBERG.connectorId(), new ConnectorStorageContract(
+                    ConnectorFormat.ICEBERG.connectorId(), 1, Map.of(
+                            WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                            WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                            WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY)));
 
     private CatalogStorageRoutingContract() {}
+
+    private static ConnectorStorageContract requiredContract(ConnectorFormat format) {
+        return new ConnectorStorageContract(format.connectorId(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OTHER, RoutePolicy.REQUIRE_STANDARD_BINDING));
+    }
+
+    private static ConnectorStorageContract v1Contract(String provider) {
+        var contract = V1_CONTRACTS.get(provider);
+        return contract == null ? ConnectorStorageContract.unscoped(provider) : contract;
+    }
+
+    /**
+     * Qualifies an installed declaration for the existing persisted and wire identities.
+     * This is not Native provider/backend qualification.
+     */
+    public static ConnectorStorageContract requireV1Compatible(ConnectorStorageContract installed) {
+        if (!v1Contract(installed.provider()).equals(installed)) {
+            throw new IllegalArgumentException(
+                    "Installed connector storage declaration is not qualified for catalog identity v1: "
+                            + installed.provider());
+        }
+        return installed;
+    }
 
     /**
      * Whether this immutable connector declaration requires a Native execution binding.
@@ -47,23 +70,31 @@ public final class CatalogStorageRoutingContract {
      * @return whether the current execution contract requires the binding
      */
     public static boolean requiresNativeExecutionBinding(String provider, Map<String, String> properties) {
-        return policy(provider).requiresBinding(properties.getOrDefault("warehouse", "").startsWith("s3://"));
+        return requiresNativeExecutionBinding(v1Contract(provider), properties);
     }
 
-    private static NativeBindingPolicy policy(String provider) {
-        return BINDING_POLICIES.getOrDefault(provider, NativeBindingPolicy.OUTSIDE_CONTRACT);
+    /** Select the required binding from the exact installed and v1-qualified SPI declaration. */
+    public static boolean requiresNativeExecutionBinding(
+            ConnectorStorageContract installed, Map<String, String> properties) {
+        return requireV1Compatible(installed).policyFor(properties) == RoutePolicy.REQUIRE_STANDARD_BINDING;
+    }
+
+    /** Legacy immutable descriptor validation where a role inventory is not yet available. */
+    public static void validateRaw(String provider, Map<String, String> raw) {
+        validateRaw(v1Contract(provider), raw);
     }
 
     /** Before secret resolution: do not bind a mutable secret reference as a storage route. */
-    public static void validateRaw(String provider, Map<String, String> raw) {
-        var policy = policy(provider);
-        if (policy == NativeBindingPolicy.OUTSIDE_CONTRACT) {
+    public static void validateRaw(ConnectorStorageContract installed, Map<String, String> raw) {
+        var policy = requireV1Compatible(installed).policyFor(raw);
+        if (policy == RoutePolicy.OUTSIDE_STANDARD_ROUTING) {
             return;
         }
         String warehouse = raw.getOrDefault("warehouse", "");
         boolean s3 = warehouse.startsWith("s3://");
         boolean oss = warehouse.startsWith("oss://");
-        if (policy.requiresBinding(s3) || oss || hasSettings(raw, S3_PREFIX) || hasSettings(raw, OSS_PREFIX)) {
+        if (policy == RoutePolicy.REQUIRE_STANDARD_BINDING || oss
+                || hasSettings(raw, S3_PREFIX) || hasSettings(raw, OSS_PREFIX)) {
             requireLiteral(warehouse, "warehouse");
         }
         if (s3) {
@@ -75,10 +106,16 @@ public final class CatalogStorageRoutingContract {
         }
     }
 
-    /** Preserve legacy local Iceberg secret templates, but never allow resolution to create a hidden S3 route. */
+    /** Legacy immutable descriptor validation where a role inventory is not yet available. */
     public static void validateResolved(String provider, Map<String, String> raw, Map<String, String> resolved) {
-        validateRaw(provider, raw);
-        if (policy(provider) == NativeBindingPolicy.OUTSIDE_CONTRACT) {
+        validateResolved(v1Contract(provider), raw, resolved);
+    }
+
+    /** Preserve legacy local Iceberg secret templates, but never allow resolution to create a hidden S3 route. */
+    public static void validateResolved(
+            ConnectorStorageContract installed, Map<String, String> raw, Map<String, String> resolved) {
+        validateRaw(installed, raw);
+        if (installed.policyFor(raw) == RoutePolicy.OUTSIDE_STANDARD_ROUTING) {
             return;
         }
         String warehouse = resolved.getOrDefault("warehouse", "");
