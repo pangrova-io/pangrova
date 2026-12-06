@@ -33,7 +33,7 @@ path exists.
 | Bearer token authentication | yes | yes | yes | yes |
 | Basic user/password authentication | yes | yes | yes | yes |
 | Secret supplied through an environment variable | unsupported | unsupported | yes | unsupported |
-| Arbitrary session properties per query | yes | unsupported | unsupported | yes |
+| Arbitrary session properties per query | yes | yes | unsupported | yes |
 | Durable SQL session | yes | yes | yes | yes |
 | Query submission | yes | yes | yes | yes |
 | Arrow result stream | yes | unsupported | partial | yes |
@@ -46,7 +46,7 @@ path exists.
 | Stage import API | yes | unsupported | yes | yes |
 | Governed FILE API | yes | unsupported | yes | yes |
 | Server info and API-version discovery | unsupported | unsupported | unsupported | yes |
-| Configurable timeouts | yes | yes | unsupported | yes |
+| Configurable timeouts | yes | yes | yes | yes |
 | Retry and endpoint failover | yes | yes | yes | unsupported |
 | Structured error-code extraction | yes | yes | yes | yes |
 
@@ -105,9 +105,8 @@ consistency harness must pin down.
    override path and relies on a 30-minute query default; the Python SDK uses a
    single 30 s HTTP timeout plus an 1800 s query budget.
 3. **Session properties.** The HTTP SDK and Python SDK accept an arbitrary
-   property map. JDBC accepts only `catalog` and `schema`, and silently discards
-   every other `setClientInfo` value. The CLI accepts only `--catalog` and
-   `--schema`.
+   property map. JDBC forwards arbitrary `setClientInfo` values as session
+   properties. The CLI accepts only `--catalog` and `--schema`.
 4. **Secret handling.** Only the CLI can read a secret from an environment
    variable. The other three require the secret to be passed in process.
 5. **Retries.** The HTTP SDK retries with jitter and endpoint rotation, and JDBC

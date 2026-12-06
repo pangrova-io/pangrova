@@ -408,16 +408,42 @@ public final class PangrovaConnection implements Connection {
     }
 
     @Override
-    public void setClientInfo(String name, String value) throws SQLClientInfoException {}
+    public synchronized void setClientInfo(String name, String value) throws SQLClientInfoException {
+        if (name == null) throw new SQLClientInfoException("Client info name must not be null", Map.of());
+        try {
+            checkOpen();
+        } catch (SQLException e) {
+            throw new SQLClientInfoException("Connection is closed", Map.of());
+        }
+        setSessionDefault(name, value);
+    }
 
     @Override
-    public void setClientInfo(Properties properties) throws SQLClientInfoException {}
+    public synchronized void setClientInfo(Properties properties) throws SQLClientInfoException {
+        try {
+            checkOpen();
+        } catch (SQLException e) {
+            throw new SQLClientInfoException("Connection is closed", Map.of());
+        }
+        if (properties == null) return;
+        for (var entry : properties.entrySet()) {
+            setSessionDefault(String.valueOf(entry.getKey()), entry.getValue() == null ? null : String.valueOf(entry.getValue()));
+        }
+    }
 
     @Override
-    public String getClientInfo(String name) { return null; }
+    public synchronized String getClientInfo(String name) throws SQLException {
+        checkOpen();
+        return sessionDefaults.get(name);
+    }
 
     @Override
-    public Properties getClientInfo() { return new Properties(); }
+    public synchronized Properties getClientInfo() throws SQLException {
+        checkOpen();
+        var result = new Properties();
+        sessionDefaults.forEach(result::setProperty);
+        return result;
+    }
 
     @Override
     public Array createArrayOf(String typeName, Object[] elements) throws SQLException {

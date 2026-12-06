@@ -238,6 +238,7 @@ public final class CoordinatorHttpServer {
         }
         registerSqlSessionResource(config, deps, queryPeers);
         registerIfPresent(config, deps.lineageResource(), resource -> resource);
+        registerIfPresent(config, deps.lanceSnapshotResource(), resource -> resource);
         registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
     }
 

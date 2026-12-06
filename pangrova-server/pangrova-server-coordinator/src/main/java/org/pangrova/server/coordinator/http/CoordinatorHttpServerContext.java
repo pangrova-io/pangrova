@@ -38,6 +38,7 @@ import java.util.function.LongSupplier;
  * @param tenantResolver        tenant resolution for authenticated identities (nullable)
  * @param accessControl         authorization decisions for authenticated identities (nullable)
  * @param lineageResource       optional query lineage lookup endpoint (nullable)
+ * @param lanceSnapshotRegistry optional Lance snapshot registration endpoint (nullable)
  */
 public record CoordinatorHttpServerContext(
         TaskStatusReceiver receiver,
@@ -61,7 +62,8 @@ public record CoordinatorHttpServerContext(
         SqlSessionResource sqlSessionResource,
         org.pangrova.security.tenant.TenantResolver tenantResolver,
         org.pangrova.security.api.authorization.AccessControl accessControl,
-        org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource) {
+        org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource,
+        org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource) {
 
     public CoordinatorHttpServerContext {
         checkNotNull(receiver, "receiver must not be null");
@@ -69,6 +71,39 @@ public record CoordinatorHttpServerContext(
                 ? () -> 1L
                 : coordinatorEpochSupplier;
     }
+
+    // CHECKSTYLE.OFF: ParameterNumber
+    /** Backward-compatible constructor without the Lance snapshot endpoint. */
+    public CoordinatorHttpServerContext(
+            TaskStatusReceiver receiver,
+            QueryManager queryManager,
+            TracingHttpFilter tracingHttpFilter,
+            AuthenticationManager authenticationManager,
+            HealthCheckEndpoint healthCheckEndpoint,
+            WorkerManager workerManager,
+            ProfilerEndpoint profilerEndpoint,
+            CdcLifecycleManager cdcHandler,
+            QueryProfileService queryProfileService,
+            MetadataService metadataService,
+            String internalAuthSecret,
+            LongSupplier coordinatorEpochSupplier,
+            CopySourceReadResource copySourceReadResource,
+            org.pangrova.server.coordinator.http.endpoint.file.FileSpaceFilesResource fileSpaceFilesResource,
+            MetricsProvider metricsProvider,
+            org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource,
+            org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource,
+            org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource,
+            SqlSessionResource sqlSessionResource,
+            org.pangrova.security.tenant.TenantResolver tenantResolver,
+            org.pangrova.security.api.authorization.AccessControl accessControl,
+            org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource) {
+        this(receiver, queryManager, tracingHttpFilter, authenticationManager, healthCheckEndpoint, workerManager,
+                profilerEndpoint, cdcHandler, queryProfileService, metadataService, internalAuthSecret,
+                coordinatorEpochSupplier, copySourceReadResource, fileSpaceFilesResource, metricsProvider,
+                trainingDatasetsResource, stageImportsResource, stageImportSourceResource, sqlSessionResource,
+                tenantResolver, accessControl, lineageResource, null);
+    }
+    // CHECKSTYLE.ON: ParameterNumber
 
     // CHECKSTYLE.OFF: ParameterNumber
     /** Existing HTTP context without tenant resolution or authorization decisions. */

@@ -32,7 +32,8 @@ public final class PangrovaCli {
     static final int DEFAULT_PORT = 8080;
     static final Duration DEFAULT_QUERY_TIMEOUT = Duration.ofMinutes(30);
     static final java.util.Set<String> CONNECTION_OPTIONS = java.util.Set.of("--host", "--port", "--token",
-            "--token-env", "--user", "--password", "--ssl", "--ssl-trust-store", "--ssl-trust-store-password");
+            "--token-env", "--user", "--password", "--ssl", "--ssl-trust-store", "--ssl-trust-store-password",
+            "--connect-timeout", "--request-timeout");
 
     /** Seconds in one hour, for structured timeout parsing. */
     private static final long SECONDS_PER_HOUR = 3600;
@@ -125,6 +126,10 @@ public final class PangrovaCli {
             runDiagnostics(parsed, diagnostics.command(), out);
             return;
         }
+        if (parsed.execution instanceof CatalogRun catalog) {
+            runCatalog(parsed, catalog.command(), out);
+            return;
+        }
         if (parsed.execution instanceof LineageRun lineage) {
             runLineage(parsed, lineage.command(), out);
             return;
@@ -190,6 +195,14 @@ public final class PangrovaCli {
         writeReceipt(receipt, "Lineage lookup", out);
     }
 
+    private static void runCatalog(CliArgs parsed, CatalogMetadataCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client);
+        }
+        writeReceipt(receipt, "Catalog metadata", out);
+    }
+
     private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
         Object receipt;
         try (PangrovaRestClient client = createClient(parsed)) {
@@ -224,6 +237,8 @@ public final class PangrovaCli {
                 .trustStorePath(parsed.tls.storePath())
                 .trustStorePassword(parsed.tls.storePassword())
                 .resultTransportSecurity(parsed.resultTransportSecurity);
+        if (parsed.connectTimeout != null) builder.connectTimeout(parsed.connectTimeout);
+        if (parsed.requestTimeout != null) builder.requestTimeout(parsed.requestTimeout);
         if (parsed.authentication != null) builder.authentication(parsed.authentication);
         return builder.build();
     }
@@ -296,7 +311,10 @@ public final class PangrovaCli {
         Duration queryTimeout = params.containsKey("--query-timeout")
                 ? parseTimeout(params.get("--query-timeout"))
                 : DEFAULT_QUERY_TIMEOUT;
-        return new CliArgs(host, port, catalog, queryTimeout, parseAuthentication(params), parseTls(params),
+        return new CliArgs(host, port, catalog, queryTimeout,
+                params.containsKey("--connect-timeout") ? parseTimeout(params.get("--connect-timeout")) : null,
+                params.containsKey("--request-timeout") ? parseTimeout(params.get("--request-timeout")) : null,
+                parseAuthentication(params), parseTls(params),
                 parseResultSecurity(params), params.get("--schema"), parseExecution(params));
     }
 
@@ -313,6 +331,8 @@ public final class PangrovaCli {
         if (diagnostics != null) return new DiagnosticsRun(diagnostics);
         var lineage = LineageCommand.parse(params);
         if (lineage != null) return new LineageRun(lineage);
+        var catalog = CatalogMetadataCommand.parse(params);
+        if (catalog != null) return new CatalogRun(catalog);
         var session = SqlSessionCommand.parse(params);
         if (session != null) return new SessionRun(session);
         var selected = parseSelectedSession(params);
@@ -500,6 +520,7 @@ public final class PangrovaCli {
         allowed.addAll(QueryDiagnosticsCommand.OPTIONS);
         allowed.addAll(FileOperationCommand.OPTIONS);
         allowed.addAll(QueryJobCommand.OPTIONS);
+        allowed.addAll(CatalogMetadataCommand.OPTIONS);
         for (int i = 0; i < args.length; i++) {
             String option = args[i];
             String value;
@@ -551,6 +572,8 @@ public final class PangrovaCli {
         final int port;
         final String catalog; // nullable
         final Duration queryTimeout;
+        final Duration connectTimeout;
+        final Duration requestTimeout;
         final ClientAuthentication authentication;
         final TlsSettings tls;
         final ResultTransportSecurity resultTransportSecurity;
@@ -558,12 +581,15 @@ public final class PangrovaCli {
         final CliRun execution;
 
         CliArgs(String host, int port, String catalog, Duration queryTimeout,
+                Duration connectTimeout, Duration requestTimeout,
                 ClientAuthentication authentication, TlsSettings tls, ResultTransportSecurity resultTransportSecurity,
                 String schema, CliRun execution) {
             this.host = host;
             this.port = port;
             this.catalog = catalog;
             this.queryTimeout = queryTimeout;
+            this.connectTimeout = connectTimeout;
+            this.requestTimeout = requestTimeout;
             this.authentication = authentication;
             this.tls = tls;
             this.resultTransportSecurity = resultTransportSecurity;
@@ -574,7 +600,7 @@ public final class PangrovaCli {
 
     /** Each invocation owns exactly one execution mode. */
     sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun,
-            DatasetRun, DiagnosticsRun, LineageRun {}
+            DatasetRun, DiagnosticsRun, LineageRun, CatalogRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -617,6 +643,12 @@ public final class PangrovaCli {
     record LineageRun(LineageCommand command) implements CliRun {
         LineageRun {
             java.util.Objects.requireNonNull(command, "Lineage command");
+        }
+    }
+
+    record CatalogRun(CatalogMetadataCommand command) implements CliRun {
+        CatalogRun {
+            java.util.Objects.requireNonNull(command, "Catalog metadata command");
         }
     }
 
