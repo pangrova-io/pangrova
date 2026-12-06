@@ -47,24 +47,36 @@ jobs:
         run: |
           key=$(bash .pangrova/scripts/macos-native-stage.sh cache-key sdk)
           index="macos-sdk-index-$PLATFORM-$key"
-          runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+          # This lookup only decides whether a previously retained SDK may be reused. Absent
+          # artifact and unreachable API both mean "no hint", so the job keeps its from-source
+          # build path instead of failing on a transient server error.
+          api() {
+            local out attempt
+            for attempt in 1 2 3; do
+              if out=$(gh api "$@" 2>/dev/null); then printf '%s' "$out"; return 0; fi
+              echo "gh api failed (attempt $attempt); retrying in $((attempt * 10))s" >&2
+              sleep "$((attempt * 10))"
+            done
+            return 1
+          }
+          runs=$(api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
             -f name="$index" -f per_page=30 \
             --jq '.artifacts | sort_by(.created_at) | reverse | .[] |
               select(.expired == false and .workflow_run.head_branch == "main" and
                      .workflow_run.repository_id != null and
                      .workflow_run.repository_id == .workflow_run.head_repository_id) |
-              .workflow_run.id')
+              .workflow_run.id') || runs=""
           for run in $runs; do
-            path=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
+            path=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run" \
               --jq 'select(.head_branch == "main" and (.event == "push" or .event == "schedule" or
-                     .event == "workflow_dispatch")) | .path')
+                     .event == "workflow_dispatch")) | .path') || continue
             case "$path" in
               .github/workflows/ci.yml|.github/workflows/native-deps-baseline.yml) ;;
               *) continue ;;
             esac
-            archive=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+            archive=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
               --jq ".artifacts[] | select(.expired == false and .name == \"macos-sdk-$PLATFORM\" and
-                       (.expires_at | fromdateiso8601) > (now + 86400)) | .id")
+                       (.expires_at | fromdateiso8601) > (now + 86400)) | .id") || continue
             if [[ "$archive" =~ ^[0-9]+$ ]]; then
               echo "run=$run" >> "$GITHUB_OUTPUT"
               echo "SDK inputs and toolchain match the retained artifact from run $run."
