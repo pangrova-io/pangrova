@@ -330,32 +330,12 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
     @Override
     public CompactionMaintenance.Publication publish(CompactionPlan plan,
-            List<CompactionMaintenance.Settlement> settlements, Runnable requireAuthority) {
+            CompactionMaintenance.SettlementSource settlements, Runnable requireAuthority) {
         requireAuthority.run();
-        var table = readTable();
-        var identity = liveIdentity(table);
-        if (!identity.equals(plan.table())) {
-            throw new IllegalStateException("Paimon table identity differs from the admitted plan");
-        }
-        var snapshot = requireSnapshotMatching(plan, table);
-
-        // Check if already published by looking for the run ID in snapshot properties
-        String commitKey = "pangrova.compaction.run-id";
-        if (snapshot.schemaId() >= 0 && plan.run().runId().toString().equals(
-                table.options().get(commitKey))) {
-            long outputFiles = settlements.stream()
-                    .flatMap(s -> s.receipts().stream())
-                    .mapToLong(CompactionStage.Receipt::outputFiles).sum();
-            return new CompactionMaintenance.Publication(0, outputFiles, true);
-        }
-
-        // Paimon publication requires the SDK's CommitMessage API which is complex.
-        // For now, throw an exception to indicate this is not yet implemented.
-        // The distributed paging and staging infrastructure is in place; the final
-        // atomic commit step needs Paimon SDK integration.
+        // SDK stage messages alone do not establish a durable Worker receipt, provider
+        // output adoption, physical drain, or an accepted retained catalog successor.
         throw new UnsupportedOperationException(
-                "Paimon atomic publication after distributed paging is not yet implemented. "
-                + "Use the legacy compact path for Paimon tables.");
+                "Paimon retained publication requires durable Worker receipts and drain evidence");
     }
 
     private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,

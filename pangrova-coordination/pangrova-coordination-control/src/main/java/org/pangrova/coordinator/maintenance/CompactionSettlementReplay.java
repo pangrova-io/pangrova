@@ -1,0 +1,106 @@
+package org.pangrova.coordinator.maintenance;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+
+import java.security.MessageDigest;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Commits to the exact ordered settlements returned during execution, then replays them
+ * from the existing durable authority for publication. Memory is one page plus a digest
+ * and count, regardless of the number of settled pages. This is not a second store,
+ * Worker drain proof or a claim about the format SDK's own commit working set.
+ */
+@Internal
+public final class CompactionSettlementReplay {
+    private final CompactionPlan plan;
+    private final MessageDigest digest = Sha256Digests.sha256();
+    private Optional<CompactionPlanPage.Cursor> next;
+    private long count;
+    private boolean sealed;
+
+    public CompactionSettlementReplay(CompactionPlan plan) {
+        this.plan = Objects.requireNonNull(plan, "plan");
+        this.next = Optional.of(CompactionPlanPage.Cursor.start(plan));
+        frame(digest, "pangrova-compaction-settlement-sequence-v1", plan.identity().admissionSha256());
+    }
+
+    /** Accept only the exact next durably settled page returned by execution. */
+    public void append(CompactionPageAuthority.State state) {
+        var page = state.issued().page();
+        if (sealed || next.isEmpty() || !next.orElseThrow().equals(page.cursor())) {
+            throw new IllegalStateException("Compaction settlement sequence differs from the admitted cursor");
+        }
+        var receipts = state.settled().orElseThrow(() ->
+                new IllegalStateException("Compaction page has no durable settlement"));
+        frame(digest, Long.toString(page.cursor().ordinal()), page.cursor().token().orElse(null),
+                page.next().map(cursor -> Long.toString(cursor.ordinal())).orElse(null),
+                page.next().flatMap(CompactionPlanPage.Cursor::token).orElse(null),
+                Integer.toString(page.groups().size()));
+        for (int i = 0; i < page.groups().size(); i++) {
+            var group = page.groups().get(i);
+            var receipt = receipts.get(i);
+            frame(digest, Long.toString(group.ordinal()), group.scope().layoutFingerprint(),
+                    group.scope().partitionFingerprint(),
+                    Integer.toString(group.scope().bucket().orElse(-1)),
+                    group.inputInventorySha256(), group.inputReference(), Integer.toString(group.inputFiles()),
+                    Long.toString(group.inputBytes()), Long.toString(group.workingSetBytes()),
+                    receipt.identity().attemptId().toString(), receipt.outputInventorySha256(),
+                    receipt.receiptReference(), Integer.toString(receipt.outputFiles()),
+                    Long.toString(receipt.outputBytes()));
+        }
+        count = Math.incrementExact(count);
+        next = page.next();
+    }
+
+    /**
+     * Exposes a repeatable traversal of the exact sealed sequence. No missing or changed
+     * durable settlement may be treated as a shortened successful publication input.
+     */
+    public CompactionMaintenance.SettlementSource seal(CompactionPageAuthority authority, Runnable requireLease) {
+        Objects.requireNonNull(authority, "authority");
+        Objects.requireNonNull(requireLease, "lease fence");
+        String expected = finish();
+        long expectedCount = count;
+        return visitor -> {
+            Objects.requireNonNull(visitor, "settlement visitor");
+            var replay = new CompactionSettlementReplay(plan);
+            for (long index = 0; index < expectedCount; index++) {
+                requireLease.run();
+                var cursor = replay.next.orElseThrow(() ->
+                        new IllegalStateException("Compaction settlement sequence ended early"));
+                var state = authority.load(cursor).orElseThrow(() ->
+                        new IllegalStateException("Compaction settlement missing during publication replay"));
+                replay.append(state);
+                visitor.accept(new CompactionMaintenance.Settlement(
+                        state.issued().page(), state.settled().orElseThrow()));
+            }
+            if (!expected.equals(replay.finish())) {
+                throw new IllegalStateException("Compaction settlement sequence changed during publication replay");
+            }
+            requireLease.run();
+        };
+    }
+
+    private String finish() {
+        if (sealed || count == 0 || next.isPresent()) {
+            throw new IllegalStateException("Compaction settlement sequence has not reached its terminal page");
+        }
+        sealed = true;
+        frame(digest, Long.toString(count));
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static void frame(MessageDigest target, String... values) {
+        for (String value : values) {
+            Sha256Digests.updateUtf8Frame(target, value);
+        }
+    }
+}

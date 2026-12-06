@@ -535,7 +535,7 @@ class ControlledTableMaintenanceTest {
         var fixture = registerPagedCompaction(66, ordinal -> 500);
         var rows = compactOrders();
 
-        assertThat(fixture.loads).isEqualTo(66);
+        assertThat(fixture.loads).isEqualTo(132);
         assertThat(fixture.stages).isEqualTo(66);
         assertThat(fixture.published).containsExactlyElementsOf(fixture.states.values().stream()
                 .map(state -> new CompactionMaintenance.Settlement(
@@ -602,6 +602,20 @@ class ControlledTableMaintenanceTest {
         assertThatThrownBy(this::compactOrders).isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("settlement");
         assertThat(fixture.stages).isEqualTo(2);
+        assertThat(fixture.published).isNull();
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
+    }
+
+    @Test
+    void publicationRequiresCompleteReplayOfDurableSettlements() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(3, ordinal -> 500);
+        fixture.missingReplayOrdinal = 1;
+
+        assertThatThrownBy(this::compactOrders).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("missing during publication replay");
+        assertThat(fixture.stages).isEqualTo(3);
         assertThat(fixture.published).isNull();
         assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
                 .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
@@ -821,6 +835,7 @@ class ControlledTableMaintenanceTest {
         private int loads;
         private int stages;
         private long unsettledOrdinal = -1;
+        private long missingReplayOrdinal = -1;
         private List<Settlement> published;
 
         private PagedCompaction(int groups, LongUnaryOperator inputBytes) {
@@ -858,6 +873,9 @@ class ControlledTableMaintenanceTest {
         @Override
         public Optional<State> load(CompactionPlanPage.Cursor cursor) {
             loads++;
+            if (loads > groups && cursor.ordinal() == missingReplayOrdinal) {
+                return Optional.empty();
+            }
             return Optional.ofNullable(states.get(cursor));
         }
 
@@ -892,9 +910,12 @@ class ControlledTableMaintenanceTest {
         }
 
         @Override
-        public Publication publish(CompactionPlan plan, List<Settlement> settlements, Runnable requireAuthority) {
+        public Publication publish(CompactionPlan plan, SettlementSource settlements, Runnable requireAuthority) {
             requireAuthority.run();
-            published = List.copyOf(settlements);
+            var verified = new ArrayList<Settlement>();
+            settlements.visit(verified::add);
+            requireAuthority.run();
+            published = List.copyOf(verified);
             long inputs = published.stream().flatMap(settlement -> settlement.page().groups().stream())
                     .mapToLong(CompactionPlan.Group::inputFiles).sum();
             long outputs = published.stream().flatMap(settlement -> settlement.receipts().stream())

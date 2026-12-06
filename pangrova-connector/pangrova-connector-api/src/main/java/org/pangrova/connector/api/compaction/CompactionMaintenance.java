@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Consumer;
 
 /**
  * Metadata-only planning and isolated staging on one already authorized table.
@@ -40,13 +41,24 @@ public interface CompactionMaintenance {
      * same result without repeating the commit.
      *
      * @param plan the original admitted plan
-     * @param settlements all settled page states, each containing the page and its receipts
+     * @param settlements replayable ordered source of exact settled pages; fully consume before committing
      * @param requireAuthority fence that must hold throughout the publication
      * @return publication result with counts of replaced and produced files
      */
     default Publication publish(CompactionPlan plan,
-            List<Settlement> settlements, Runnable requireAuthority) {
+            SettlementSource settlements, Runnable requireAuthority) {
         throw new UnsupportedOperationException("Publication is not supported by this connector");
+    }
+
+    /**
+     * Visits the complete verified sequence, one page at a time, without retaining the whole run.
+     * Each visit is independent and must return normally before the connector performs an atomic
+     * publication. The visitor may prepare metadata but must not commit or delete data. On failure
+     * the connector discards the preparation; a partial visit is not publication authority.
+     */
+    @FunctionalInterface
+    interface SettlementSource {
+        void visit(Consumer<Settlement> visitor);
     }
 
     /**

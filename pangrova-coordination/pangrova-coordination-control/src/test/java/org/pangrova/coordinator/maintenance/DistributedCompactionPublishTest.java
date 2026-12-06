@@ -27,8 +27,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Tests for distributed COMPACT with persistent paging and atomic publish.
- * Verifies that large datasets (>1.5M files) can be compacted through paging,
- * and that atomic publish occurs after all pages are settled.
+ * Exercises ordered page settlement and replay with an in-process authority.
+ * Does not qualify the actual format transaction's scale or Worker drainage.
  */
 class DistributedCompactionPublishTest {
     private static final CompactionPlan PLAN = new CompactionPlan(
@@ -50,17 +50,18 @@ class DistributedCompactionPublishTest {
 
         // Process all pages
         var execution = fixture.execution();
-        var settlements = new ArrayList<CompactionMaintenance.Settlement>();
+        var replaySource = new CompactionSettlementReplay(PLAN);
 
         var cursor = Optional.of(FIRST);
         while (cursor.isPresent()) {
             var state = execution.advance(cursor.orElseThrow(), fixture::requireAuthority);
-            if (state.settled().isPresent()) {
-                settlements.add(new CompactionMaintenance.Settlement(
-                        state.issued().page(), state.settled().orElseThrow()));
-            }
+            replaySource.append(state);
             cursor = state.issued().page().next();
         }
+
+        var source = replaySource.seal(fixture, fixture::requireAuthority);
+        var settlements = new ArrayList<CompactionMaintenance.Settlement>();
+        source.visit(settlements::add);
 
         // Verify all 3 pages were settled
         assertThat(settlements).hasSize(3);
@@ -74,14 +75,15 @@ class DistributedCompactionPublishTest {
         }
 
         // Publish atomically
-        var publication = fixture.publish(PLAN, settlements, fixture::requireAuthority);
+        var publication = fixture.publish(PLAN, source, fixture::requireAuthority);
         assertThat(publication.alreadyPublished()).isFalse();
         assertThat(publication.inputFilesReplaced()).isEqualTo(12); // 3 pages * 2 groups * 2 input files
         assertThat(publication.outputFilesPublished()).isEqualTo(6);
 
         // Verify idempotent publish
-        var replay = fixture.publish(PLAN, settlements, fixture::requireAuthority);
+        var replay = fixture.publish(PLAN, source, fixture::requireAuthority);
         assertThat(replay.alreadyPublished()).isTrue();
+        assertThat(fixture.actualStages).isEqualTo(6);
     }
 
     @Test
@@ -108,7 +110,7 @@ class DistributedCompactionPublishTest {
                 new CompactionMaintenance.Settlement(secondState.issued().page(), secondState.settled().orElseThrow()));
 
         // Publish atomically
-        var publication = fixture.publish(PLAN, settlements, fixture::requireAuthority);
+        var publication = fixture.publish(PLAN, settlements::forEach, fixture::requireAuthority);
         assertThat(publication.inputFilesReplaced()).isEqualTo(8); // 2 pages * 2 groups * 2 input files
         assertThat(publication.outputFilesPublished()).isEqualTo(4);
     }
@@ -176,7 +178,10 @@ class DistributedCompactionPublishTest {
         }
 
         @Override
-        public Publication publish(CompactionPlan plan, List<Settlement> settlements, Runnable requireAuthority) {
+        public Publication publish(CompactionPlan plan, SettlementSource source, Runnable requireAuthority) {
+            requireAuthority.run();
+            var settlements = new ArrayList<Settlement>();
+            source.visit(settlements::add);
             requireAuthority.run();
             if (published) {
                 long outputFiles = settlements.stream()

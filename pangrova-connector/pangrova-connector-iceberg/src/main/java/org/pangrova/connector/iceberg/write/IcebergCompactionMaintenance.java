@@ -292,7 +292,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
 
     @Override
     public Publication publish(CompactionPlan plan,
-            List<CompactionMaintenance.Settlement> settlements, Runnable requireAuthority) {
+            CompactionMaintenance.SettlementSource settlements, Runnable requireAuthority) {
         requireAuthority.run();
         var table = readTable();
         var metadata = metadata(table);
@@ -309,10 +309,15 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         if (currentSnapshot.summary() != null
                 && plan.run().runId().toString().equals(
                         currentSnapshot.summary().get(IcebergCompactionExecutor.COMPACTION_RUN))) {
-            long outputFiles = settlements.stream()
-                    .flatMap(s -> s.receipts().stream())
-                    .mapToLong(CompactionStage.Receipt::outputFiles).sum();
-            return new Publication(0, outputFiles, true);
+            long[] outputFiles = {0};
+            settlements.visit(settlement -> {
+                requireAuthority.run();
+                for (var receipt : settlement.receipts()) {
+                    outputFiles[0] = Math.addExact(outputFiles[0], receipt.outputFiles());
+                }
+            });
+            requireAuthority.run();
+            return new Publication(0, outputFiles[0], true);
         }
 
         long snapshot = currentSnapshot.snapshotId();
@@ -323,7 +328,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         // Decode all input files from all groups across all pages
         Set<DataFile> oldDataFiles = new HashSet<>();
         Set<DataFile> newDataFiles = new HashSet<>();
-        for (var settlement : settlements) {
+        settlements.visit(settlement -> {
+            requireAuthority.run();
             var page = settlement.page();
             var receipts = settlement.receipts();
             for (int i = 0; i < page.groups().size(); i++) {
@@ -351,7 +357,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                     }
                 }
             }
-        }
+        });
+        requireAuthority.run();
 
         if (oldDataFiles.isEmpty() && newDataFiles.isEmpty()) {
             return new Publication(0, 0, false);

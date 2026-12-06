@@ -5,6 +5,7 @@ import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.coordinator.clustering.WorkerReclusterDispatcher;
 import org.pangrova.coordinator.maintenance.CompactionPageExecution;
+import org.pangrova.coordinator.maintenance.CompactionSettlementReplay;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
@@ -640,24 +641,22 @@ public final class ControlledTableMaintenance {
         };
         var execution = new CompactionPageExecution(connector, authority, localStage);
 
-        // Keep the exact durable outcome returned by each advance. Re-reading the authority after
-        // advancing could silently omit a page from the publication input.
+        // Seal the exact sequence of durable outcomes returned by advance, not an inventory
+        // retained in coordinator heap. Publication replays and verifies that whole sequence.
         var cursor = Optional.of(CompactionPlanPage.Cursor.start(plan));
         var statistics = Optional.of(CompactionWorkStatistics.empty());
-        var settlements = new ArrayList<CompactionMaintenance.Settlement>();
+        var settlements = new CompactionSettlementReplay(plan);
         while (cursor.isPresent()) {
             var state = execution.advance(cursor.orElseThrow(), requireLease);
             var page = state.issued().page();
-            var receipts = state.settled().orElseThrow(() ->
-                    new IllegalStateException("Compaction page has no durable settlement"));
-            settlements.add(new CompactionMaintenance.Settlement(page, receipts));
+            settlements.append(state);
             statistics = accumulateCompactionStatistics(statistics, state);
             cursor = page.next();
         }
 
         // The connector still owns atomic publication and its transaction-size constraints.
         requireLease.run();
-        var publication = connector.publish(plan, List.copyOf(settlements), requireLease);
+        var publication = connector.publish(plan, settlements.seal(authority, requireLease), requireLease);
         return List.of(TypedRow.builder()
                 .putString("result", "COMPACT")
                 .putRaw("pages", statistics.map(CompactionWorkStatistics::pages).orElse(null))

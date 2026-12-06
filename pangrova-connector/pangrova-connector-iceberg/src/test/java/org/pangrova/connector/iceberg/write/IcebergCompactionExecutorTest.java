@@ -1,6 +1,9 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.iceberg.HadoopTestGuard;
@@ -94,6 +97,65 @@ class IcebergCompactionExecutorTest {
         assertThat(plan.table()).isEqualTo(physical);
         assertThat(plan.source()).isEqualTo(source);
         assertThat(table.currentSnapshot().snapshotId()).isEqualTo(metadata.currentSnapshot().snapshotId());
+    }
+
+    @Test
+    void publishesMultipleStagedPagesThroughTheSettlementSource() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "paged_compaction_publication");
+        var table = catalog.createTable(id, TEST_SCHEMA,
+                PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(), Map.of("format-version", "2"));
+        writePartitionFile(table, "blue", 1);
+        writePartitionFile(table, "blue", 2);
+        writePartitionFile(table, "red", 3);
+        writePartitionFile(table, "red", 4);
+        var before = table.currentSnapshot();
+        var metadata = ((HasTableOperations) table).operations().current();
+        var physical = IcebergTableIdentity.of(metadata);
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                IcebergTableIdentity.currentVersion(metadata).token());
+        long bytes = 4L * 1024 * 1024;
+        var limits = new IcebergCompactionDataStage.Limits(2, bytes, 1, bytes, bytes / 2);
+        var window = new IcebergCompactionGroupPlanner.Window(4, 8, 1_000_000);
+        var maintenance = new IcebergCompactionMaintenance(() -> table, limits, window, () -> {});
+        var plan = maintenance.plan(run, physical,
+                new CompactionPlan.Budget(1, 1_000_000, 2, bytes, bytes, 1, bytes), () -> {});
+        var first = maintenance.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+        var second = maintenance.nextPage(first.next().orElseThrow(), () -> {});
+        assertThat(first.groups()).hasSize(1);
+        assertThat(second.groups()).hasSize(1);
+        assertThat(second.next()).isEmpty();
+
+        var settlements = new ArrayList<CompactionMaintenance.Settlement>();
+        for (var page : List.of(first, second)) {
+            var attempt = new CompactionStage.Attempt(plan, page.groups().get(0), UUID.randomUUID());
+            var receipt = maintenance.stage(attempt, () -> {});
+            assertThat(receipt.outputFiles()).isEqualTo(1);
+            settlements.add(new CompactionMaintenance.Settlement(page,
+                    page.verifyStaged(List.of(attempt), List.of(receipt))));
+        }
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(before.snapshotId());
+
+        // This direct local-SDK test qualifies publication, not independent Worker drainage.
+        var result = maintenance.publish(plan, settlements::forEach, () -> {});
+        table.refresh();
+        assertThat(result).isEqualTo(new CompactionMaintenance.Publication(4, 2, false));
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(before.snapshotId());
+        assertThat(table.currentSnapshot().summary().get(IcebergCompactionExecutor.COMPACTION_RUN))
+                .isEqualTo(run.runId().toString());
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id"))
+                .containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
+        try (var files = table.newScan().useSnapshot(before.snapshotId()).planFiles()) {
+            assertThat(files).hasSize(4);
+        }
+        try (var files = table.newScan().planFiles()) {
+            assertThat(files).hasSize(2);
+        }
+        long published = table.currentSnapshot().snapshotId();
+        assertThat(maintenance.publish(plan, settlements::forEach, () -> {}))
+                .isEqualTo(new CompactionMaintenance.Publication(0, 2, true));
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(published);
     }
 
     @Test
