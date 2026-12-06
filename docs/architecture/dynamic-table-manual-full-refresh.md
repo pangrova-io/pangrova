@@ -145,6 +145,27 @@ The reconciliation scan reads each attempt together with its persisted commit
 evidence. Attempts without evidence remain eligible for reconciliation; an
 expired execution lease does not discard evidence already recorded by a writer.
 
+### Distributed recovery scheduler
+
+The `MaterializationRecoveryScheduler` wraps the `MaterializationReconciler` with
+periodic execution and cross-node Worker failure detection. It runs on the leader
+coordinator and provides:
+
+- **Periodic reconciliation**: runs the reconciler at a fixed interval to recover
+  attempts left unsettled by crashes or lost acknowledgements.
+- **Cross-node failure detection**: identifies BUILDING attempts whose execution
+  anchor is no longer live (Worker crashed mid-refresh) and surfaces them for
+  reconciliation rather than waiting for the grace period.
+- **Quarantine escalation**: quarantined attempts observed longer than the
+  escalation threshold are re-probed with fresh recovery probes.
+
+The scheduler reports outcomes through `DistributedRecoveryReport`, which combines
+the standard reconciliation counters (examined, adopted, superseded, abandoned,
+quarantined, failed) with dead-worker detection counts. Recovery never re-runs the
+data plane: an attempt with exact evidence is published under a fresh fence; an
+attempt proven uncommitted is abandoned; ambiguous outcomes remain quarantined for
+the next pass.
+
 Validation that needs a real catalog and native workers runs through the
 Docker-based end-to-end suite in CI; unit and JDBC integration tests cover the
 kernel state machine, repository, dependency graph, migrations, and planner

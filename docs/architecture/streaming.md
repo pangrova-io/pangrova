@@ -398,7 +398,8 @@ for streams that could not be recovered.
 The materialization kernel provides a complementary `MaterializationRecoveryScheduler`
 that wraps the `MaterializationReconciler` with periodic execution and cross-node
 Worker failure detection. It identifies BUILDING attempts whose execution anchor
-is no longer live and forces their reconciliation.
+is no longer live and forces their reconciliation. See
+[materialization recovery](#materialization-recovery) below.
 
 ### 2.9 TableMaintenance
 

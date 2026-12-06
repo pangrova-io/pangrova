@@ -1,5 +1,6 @@
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "engine/resource/ArtifactObjectRevision.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 
 #include <gtest/gtest.h>
 
@@ -111,6 +112,44 @@ TEST(OssScopedArtifactStorageTest, OssRevisionRejectsSchemeOnlyUri) {
   EXPECT_THROW(
       ArtifactObjectRevision(ArtifactObjectProvider::OSS,
           "oss://bucket", "v1", 1024, digest),
+      std::invalid_argument);
+}
+
+TEST(OssScopedArtifactStorageTest, ValidateStorageLocationAcceptsOssChildOfWarehouse) {
+  // OSS child URI under the same warehouse should be accepted.
+  EXPECT_NO_THROW(
+      validateStorageLocation("oss://my-bucket/warehouse",
+          "oss://my-bucket/warehouse/table/data.parquet"));
+}
+
+TEST(OssScopedArtifactStorageTest, ValidateStorageLocationRejectsOssEscapingWarehouse) {
+  // OSS URI that escapes the warehouse prefix should be rejected.
+  EXPECT_THROW(
+      validateStorageLocation("oss://my-bucket/warehouse",
+          "oss://my-bucket/other/table/data.parquet"),
+      std::invalid_argument);
+}
+
+TEST(OssScopedArtifactStorageTest, ValidateStorageLocationRejectsOssBucketMismatch) {
+  // OSS URI with a different bucket should be rejected.
+  EXPECT_THROW(
+      validateStorageLocation("oss://my-bucket/warehouse",
+          "oss://other-bucket/warehouse/data.parquet"),
+      std::invalid_argument);
+}
+
+TEST(OssScopedArtifactStorageTest, ValidateStorageLocationRejectsOssMissingBucket) {
+  EXPECT_THROW(
+      validateStorageLocation("oss://my-bucket/warehouse",
+          "oss:///warehouse/data.parquet"),
+      std::invalid_argument);
+}
+
+TEST(OssScopedArtifactStorageTest, ValidateStorageLocationRejectsCrossProviderEscape) {
+  // S3 URI cannot be a child of an OSS warehouse.
+  EXPECT_THROW(
+      validateStorageLocation("oss://my-bucket/warehouse",
+          "s3://my-bucket/warehouse/data.parquet"),
       std::invalid_argument);
 }
 
