@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.HealthCheckResult;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 
@@ -25,6 +26,12 @@ public final class ExternalCatalogTestFactory implements ConnectorFactory {
     @Override public String getName() { return "external-test"; }
     @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
     @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.WORKER, ConnectorRole.COORDINATOR); }
+
+    @Override
+    public ConnectorStorageContract storageContract() {
+        validateConfiguration(Map.of());
+        return ConnectorStorageContract.unscoped(getName());
+    }
 
     @Override
     public void validateConfiguration(Map<String, String> config) {

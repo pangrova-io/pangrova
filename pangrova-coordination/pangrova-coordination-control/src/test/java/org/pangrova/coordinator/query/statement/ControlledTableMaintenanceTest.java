@@ -1,6 +1,13 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
@@ -67,8 +74,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -519,6 +529,91 @@ class ControlledTableMaintenanceTest {
                 .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
     }
 
+    @Test
+    void compactionPublishesEveryDurablePageExactlyOnce() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(66, ordinal -> 500);
+        var rows = compactOrders();
+
+        assertThat(fixture.loads).isEqualTo(66);
+        assertThat(fixture.stages).isEqualTo(66);
+        assertThat(fixture.published).containsExactlyElementsOf(fixture.states.values().stream()
+                .map(state -> new CompactionMaintenance.Settlement(
+                        state.issued().page(), state.settled().orElseThrow()))
+                .toList());
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getLong("pages")).isEqualTo(66);
+            assertThat(row.getLong("groups")).isEqualTo(66);
+            assertThat(row.getLong("input_files")).isEqualTo(132);
+            assertThat(row.getLong("input_bytes")).isEqualTo(33_000);
+            assertThat(row.getLong("output_files")).isEqualTo(66);
+            assertThat(row.getLong("output_bytes")).isEqualTo(16_896);
+            assertThat(row.getLong("published_input_files")).isEqualTo(132);
+            assertThat(row.getLong("published_output_files")).isEqualTo(66);
+        });
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.SUCCEEDED));
+    }
+
+    @Test
+    void unrepresentableStagingStatisticsRemainUnknownAfterSubsequentPages() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(130, ordinal -> ordinal < 2 ? Long.MAX_VALUE / 2 + 1 : 500);
+        var rows = compactOrders();
+
+        assertThat(fixture.published).hasSize(130);
+        assertThat(fixture.stages).isEqualTo(130);
+        assertThat(rows).singleElement().satisfies(row -> {
+            for (String name : List.of("pages", "groups", "input_files", "input_bytes",
+                    "output_files", "output_bytes")) {
+                assertThat(row.containsColumn(name)).isTrue();
+                assertThat(row.getLong(name)).isNull();
+            }
+            assertThat(row.getLong("published_input_files")).isEqualTo(260);
+            assertThat(row.getLong("published_output_files")).isEqualTo(130);
+        });
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.SUCCEEDED));
+    }
+
+    @Test
+    void settledEmptyPageReportsMeasuredZeroWork() {
+        registerManagedOrders();
+        var fixture = registerPagedCompaction(0, ordinal -> 500);
+        var rows = compactOrders();
+
+        assertThat(fixture.published).singleElement()
+                .satisfies(settlement -> assertThat(settlement.receipts()).isEmpty());
+        assertThat(fixture.stages).isZero();
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getLong("pages")).isEqualTo(1);
+            assertThat(row.getLong("groups")).isZero();
+            assertThat(row.getLong("input_bytes")).isZero();
+            assertThat(row.getLong("published_input_files")).isZero();
+        });
+    }
+
+    @Test
+    void compactionCannotPublishWithoutEveryDurableSettlement() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(3, ordinal -> 500);
+        fixture.unsettledOrdinal = 1;
+
+        assertThatThrownBy(this::compactOrders).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("settlement");
+        assertThat(fixture.stages).isEqualTo(2);
+        assertThat(fixture.published).isNull();
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
+    }
+
+    private PagedCompaction registerPagedCompaction(int groups, LongUnaryOperator inputBytes) {
+        var fixture = new PagedCompaction(groups, inputBytes);
+        metadata.compaction = Optional.of(fixture);
+        maintenance.setCompactionPageAuthority(fixture);
+        return fixture;
+    }
+
     private TableControlRecord registerManagedOrders() {
         return registry.tableControl().registrations().registerCreated(
                 "test_cat", "default", "orders", "alice",
@@ -617,6 +712,7 @@ class ControlledTableMaintenanceTest {
         private Optional<SnapshotExpirationArgumentPolicy> expirationPolicy =
                 Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff());
         private Runnable onExecute = () -> { };
+        private Optional<CompactionMaintenance> compaction = Optional.empty();
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
 
@@ -697,6 +793,12 @@ class ControlledTableMaintenanceTest {
         }
 
         @Override
+        public Optional<CompactionMaintenance> compactionMaintenance(ConnectorSession session,
+                ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+            return compaction;
+        }
+
+        @Override
         public List<TypedRow> executeProcedure(ConnectorSession session, String procedureName,
                 Map<String, String> arguments) {
             lastProcedureArguments = Map.copyOf(arguments);
@@ -707,6 +809,97 @@ class ControlledTableMaintenanceTest {
                     .putString("result", procedureName + " succeeded")
                     .putString("table", arguments.get("arg0"))
                     .build());
+        }
+    }
+
+    // Exercises the real control-plane aggregation against a deterministic in-process authority.
+    // It does not qualify provider commit semantics or physical Worker drainage.
+    private static final class PagedCompaction implements CompactionMaintenance, CompactionPageAuthority {
+        private final Map<CompactionPlanPage.Cursor, State> states = new LinkedHashMap<>();
+        private final int groups;
+        private final LongUnaryOperator inputBytes;
+        private int loads;
+        private int stages;
+        private long unsettledOrdinal = -1;
+        private List<Settlement> published;
+
+        private PagedCompaction(int groups, LongUnaryOperator inputBytes) {
+            this.groups = groups;
+            this.inputBytes = inputBytes;
+        }
+
+        @Override
+        public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+                CompactionPlan.Budget budget, Runnable requireAuthority) {
+            requireAuthority.run();
+            return new CompactionPlan(run, admittedTable,
+                    new TableVersionToken(admittedTable.format(), run.versionBefore()),
+                    Sha256Digests.sha256Hex("plan"), budget);
+        }
+
+        @Override
+        public CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable requireAuthority) {
+            requireAuthority.run();
+            if (groups == 0) {
+                return new CompactionPlanPage(cursor, List.of(), Optional.empty());
+            }
+            long ordinal = cursor.ordinal();
+            var scope = new CompactionPlan.Scope(Sha256Digests.sha256Hex("layout"),
+                    Sha256Digests.sha256Hex("partition"), OptionalInt.empty());
+            var group = new CompactionPlan.Group(ordinal, scope, Sha256Digests.sha256Hex("input-" + ordinal),
+                    "input-" + ordinal, 2, inputBytes.applyAsLong(ordinal), 64);
+            var next = ordinal + 1 < groups
+                    ? Optional.of(new CompactionPlanPage.Cursor(cursor.plan(), ordinal + 1,
+                            Optional.of("next-" + (ordinal + 1))))
+                    : Optional.<CompactionPlanPage.Cursor>empty();
+            return new CompactionPlanPage(cursor, List.of(group), next);
+        }
+
+        @Override
+        public Optional<State> load(CompactionPlanPage.Cursor cursor) {
+            loads++;
+            return Optional.ofNullable(states.get(cursor));
+        }
+
+        @Override
+        public State issue(CompactionPlanPage page) {
+            var attempts = page.groups().stream().map(group ->
+                    new CompactionStage.Attempt(page.cursor().plan(), group, new UUID(0, group.ordinal())))
+                    .toList();
+            var state = new State(new Issued(page, attempts), Optional.empty());
+            states.put(page.cursor(), state);
+            return state;
+        }
+
+        @Override
+        public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+            requireActive.run();
+            stages++;
+            long ordinal = attempt.group().ordinal();
+            return new CompactionStage.Receipt(attempt.identity(), Sha256Digests.sha256Hex("output-" + ordinal),
+                    "receipt-" + ordinal, 1, 256);
+        }
+
+        @Override
+        public State settleAfterDrains(Issued issued, List<CompactionStage.Receipt> receipts) {
+            var cursor = issued.page().cursor();
+            if (cursor.ordinal() == unsettledOrdinal) {
+                return states.get(cursor);
+            }
+            var settled = new State(issued, Optional.of(receipts));
+            states.put(cursor, settled);
+            return settled;
+        }
+
+        @Override
+        public Publication publish(CompactionPlan plan, List<Settlement> settlements, Runnable requireAuthority) {
+            requireAuthority.run();
+            published = List.copyOf(settlements);
+            long inputs = published.stream().flatMap(settlement -> settlement.page().groups().stream())
+                    .mapToLong(CompactionPlan.Group::inputFiles).sum();
+            long outputs = published.stream().flatMap(settlement -> settlement.receipts().stream())
+                    .mapToLong(CompactionStage.Receipt::outputFiles).sum();
+            return new Publication(inputs, outputs, false);
         }
     }
 

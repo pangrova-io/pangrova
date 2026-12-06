@@ -8,6 +8,7 @@ import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -32,6 +33,8 @@ class ConnectorPluginInventoryTest {
         ClassLoader caller = Thread.currentThread().getContextClassLoader();
         try (var plugins = open(ConnectorRole.COORDINATOR)) {
             var factory = plugins.registry().require("test-plugin");
+            assertThat(plugins.registry().storageContract("test-plugin"))
+                    .isEqualTo(ConnectorStorageContract.unscoped("test-plugin"));
             factory.validateConfiguration(Map.of());
             assertThatThrownBy(() -> factory.create("catalog", Map.of(), null))
                     .isInstanceOf(IllegalArgumentException.class).hasMessage("plugin-local-catalog");

@@ -15,6 +15,9 @@ import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
 
 import java.util.HashMap;
 import java.util.Locale;
@@ -39,6 +42,14 @@ public class IcebergConnectorFactory implements ConnectorFactory {
     @Override
     public Set<ConnectorRole> roles() {
         return Set.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER);
+    }
+
+    @Override
+    public ConnectorStorageContract storageContract() {
+        return new ConnectorStorageContract(getName(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
     }
 
     @Override

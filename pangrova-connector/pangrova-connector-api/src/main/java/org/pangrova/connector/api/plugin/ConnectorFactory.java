@@ -33,6 +33,12 @@ public interface ConnectorFactory {
     /** Process roles in which this connector may be loaded. */
     Set<ConnectorRole> roles();
 
+    /**
+     * Immutable, role-independent storage routing declaration, available before catalog creation.
+     * The revision changes when the connector's routing semantics change.
+     */
+    ConnectorStorageContract storageContract();
+
     /** Validates catalog configuration before any connector resource is created. */
     void validateConfiguration(Map<String, String> config);
 

@@ -10,6 +10,9 @@ import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
 
 import java.util.Map;
 import java.util.Set;
@@ -33,6 +36,14 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     @Override
     public Set<ConnectorRole> roles() {
         return Set.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER);
+    }
+
+    @Override
+    public ConnectorStorageContract storageContract() {
+        return new ConnectorStorageContract(getName(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OTHER, RoutePolicy.REQUIRE_STANDARD_BINDING));
     }
 
     @Override

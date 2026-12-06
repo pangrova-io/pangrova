@@ -4,6 +4,7 @@ import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.coordinator.clustering.WorkerReclusterDispatcher;
+import org.pangrova.coordinator.maintenance.CompactionPageExecution;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
@@ -18,9 +19,15 @@ import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance;
@@ -49,6 +56,7 @@ import org.slf4j.LoggerFactory;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -88,7 +96,7 @@ public final class ControlledTableMaintenance {
     private final Clock clock;
     private volatile WorkerReclusterDispatcher reclusterDispatcher;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
-    private volatile org.pangrova.table.api.maintenance.CompactionPageAuthority compactionAuthority;
+    private volatile CompactionPageAuthority compactionAuthority;
 
     public ControlledTableMaintenance(CatalogRegistry catalogs,
             TableControlMaintenanceService policyService, DistributedLease lease,
@@ -122,7 +130,7 @@ public final class ControlledTableMaintenance {
 
     /** Provides the durable compaction page authority for distributed COMPACT execution. */
     public void setCompactionPageAuthority(
-            org.pangrova.table.api.maintenance.CompactionPageAuthority authority) {
+            CompactionPageAuthority authority) {
         this.compactionAuthority = java.util.Objects.requireNonNull(authority, "compaction authority");
     }
 
@@ -617,91 +625,61 @@ public final class ControlledTableMaintenance {
         return rows == null ? List.of() : rows;
     }
 
-    private List<TypedRow> executeDistributedCompaction(
-            org.pangrova.connector.api.compaction.CompactionMaintenance connector,
-            org.pangrova.table.api.maintenance.CompactionPageAuthority authority,
-            ConnectorMaintenanceRun run, TableIdentity admittedIdentity, Runnable requireLease) {
-        var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(
+    private List<TypedRow> executeDistributedCompaction(CompactionMaintenance connector,
+            CompactionPageAuthority authority, ConnectorMaintenanceRun run,
+            TableIdentity admittedIdentity, Runnable requireLease) {
+        var budget = new CompactionPlan.Budget(
                 64, 8 * 1024 * 1024, 1024, Long.MAX_VALUE, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
         var plan = connector.plan(run, admittedIdentity, budget, requireLease);
-        org.pangrova.coordinator.maintenance.CompactionPageExecution.StageExecutor localStage =
-                (issued, requireActive) -> {
-                    var receipts =
-                            new java.util.ArrayList<org.pangrova.connector.api.compaction.CompactionStage.Receipt>();
-                    for (var attempt : issued.attempts()) {
-                        receipts.add(connector.stage(attempt, requireActive));
-                    }
-                    return receipts;
-                };
-        var execution = new org.pangrova.coordinator.maintenance.CompactionPageExecution(
-                connector, authority, localStage);
-
-        // Loop through ALL pages, not just one batch. This enables persistent paging
-        // for tables with millions of files, removing the 1.5M file limit.
-        var cursor = Optional.of(org.pangrova.connector.api.compaction.CompactionPlanPage.Cursor.start(plan));
-        var totalStats = org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty();
-        var settlements = new java.util.ArrayList<
-                org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement>();
-
-        while (cursor.isPresent()) {
-            var progress = execution.advanceBatch(cursor.orElseThrow(), 64, requireLease);
-            var batchStats = progress.statistics().orElse(
-                    org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty());
-            try {
-                totalStats = totalStats.plus(batchStats);
-            } catch (ArithmeticException overflow) {
-                // An unrepresentable aggregate is unknown, not zero.
-                totalStats = null;
+        CompactionPageExecution.StageExecutor localStage = (issued, requireActive) -> {
+            var receipts = new ArrayList<CompactionStage.Receipt>();
+            for (var attempt : issued.attempts()) {
+                receipts.add(connector.stage(attempt, requireActive));
             }
+            return receipts;
+        };
+        var execution = new CompactionPageExecution(connector, authority, localStage);
 
-            // Collect settlements for atomic publication
-            collectSettlements(execution, cursor.orElseThrow(), progress, authority, settlements);
-
-            cursor = progress.next();
+        // Keep the exact durable outcome returned by each advance. Re-reading the authority after
+        // advancing could silently omit a page from the publication input.
+        var cursor = Optional.of(CompactionPlanPage.Cursor.start(plan));
+        var statistics = Optional.of(CompactionWorkStatistics.empty());
+        var settlements = new ArrayList<CompactionMaintenance.Settlement>();
+        while (cursor.isPresent()) {
+            var state = execution.advance(cursor.orElseThrow(), requireLease);
+            var page = state.issued().page();
+            var receipts = state.settled().orElseThrow(() ->
+                    new IllegalStateException("Compaction page has no durable settlement"));
+            settlements.add(new CompactionMaintenance.Settlement(page, receipts));
+            statistics = accumulateCompactionStatistics(statistics, state);
+            cursor = page.next();
         }
 
-        // Atomic publish after all pages are staged and settled
-        var publication = connector.publish(plan, settlements, requireLease);
-
-        var stats = totalStats != null ? totalStats
-                : org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty();
+        // The connector still owns atomic publication and its transaction-size constraints.
+        requireLease.run();
+        var publication = connector.publish(plan, List.copyOf(settlements), requireLease);
         return List.of(TypedRow.builder()
                 .putString("result", "COMPACT")
-                .putLong("pages", stats.pages())
-                .putLong("groups", stats.groups())
-                .putLong("input_files", stats.estimatedInputFiles())
-                .putLong("input_bytes", stats.estimatedInputBytes())
-                .putLong("output_files", stats.stagedOutputFiles())
-                .putLong("output_bytes", stats.stagedOutputBytes())
+                .putRaw("pages", statistics.map(CompactionWorkStatistics::pages).orElse(null))
+                .putRaw("groups", statistics.map(CompactionWorkStatistics::groups).orElse(null))
+                .putRaw("input_files", statistics.map(CompactionWorkStatistics::estimatedInputFiles).orElse(null))
+                .putRaw("input_bytes", statistics.map(CompactionWorkStatistics::estimatedInputBytes).orElse(null))
+                .putRaw("output_files", statistics.map(CompactionWorkStatistics::stagedOutputFiles).orElse(null))
+                .putRaw("output_bytes", statistics.map(CompactionWorkStatistics::stagedOutputBytes).orElse(null))
                 .putLong("published_input_files", publication.inputFilesReplaced())
                 .putLong("published_output_files", publication.outputFilesPublished())
                 .putString("already_published", Boolean.toString(publication.alreadyPublished()))
                 .build());
     }
 
-    /**
-     * Collects all settlements from the execution for atomic publication.
-     * This replays the settled pages from the authority to gather all receipts.
-     */
-    private void collectSettlements(
-            org.pangrova.coordinator.maintenance.CompactionPageExecution execution,
-            org.pangrova.connector.api.compaction.CompactionPlanPage.Cursor startCursor,
-            org.pangrova.coordinator.maintenance.CompactionPageExecution.BatchProgress progress,
-            org.pangrova.table.api.maintenance.CompactionPageAuthority authority,
-            java.util.List<org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement> settlements) {
-        // Replay through the settled pages to collect all settlements
-        var cursor = Optional.of(startCursor);
-        int remaining = progress.completedPages();
-        while (cursor.isPresent() && remaining > 0) {
-            var state = authority.load(cursor.orElseThrow());
-            if (state.isPresent() && state.orElseThrow().settled().isPresent()) {
-                var settled = state.orElseThrow();
-                settlements.add(new org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement(
-                        settled.issued().page(),
-                        settled.settled().orElseThrow()));
-            }
-            cursor = state.flatMap(s -> s.issued().page().next());
-            remaining--;
+    private static Optional<CompactionWorkStatistics> accumulateCompactionStatistics(
+            Optional<CompactionWorkStatistics> previous, CompactionPageAuthority.State settled) {
+        try {
+            return previous.map(total -> total.plus(settled.workStatistics().orElseThrow()));
+        } catch (ArithmeticException overflow) {
+            // Measurements may become unrepresentable even with valid individual receipts.
+            // Preserve publication evidence and never report unknown staging statistics as zero.
+            return Optional.empty();
         }
     }
 

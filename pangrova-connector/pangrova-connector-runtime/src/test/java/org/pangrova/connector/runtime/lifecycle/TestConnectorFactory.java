@@ -9,6 +9,7 @@ import java.util.Set;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 
 import java.util.Map;
 
@@ -25,6 +26,12 @@ public final class TestConnectorFactory implements ConnectorFactory {
     @Override
     public Set<ConnectorRole> roles() {
         return Set.of(ConnectorRole.COORDINATOR);
+    }
+
+    @Override
+    public ConnectorStorageContract storageContract() {
+        validateConfiguration(Map.of());
+        return ConnectorStorageContract.unscoped(getName());
     }
 
     @Override

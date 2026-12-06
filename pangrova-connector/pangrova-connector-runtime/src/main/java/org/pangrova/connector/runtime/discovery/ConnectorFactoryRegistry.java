@@ -3,6 +3,7 @@ package org.pangrova.connector.runtime.discovery;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.slf4j.Logger;
@@ -27,9 +28,12 @@ public final class ConnectorFactoryRegistry {
     private static final Logger LOG = LoggerFactory.getLogger(ConnectorFactoryRegistry.class);
 
     private final Map<String, ConnectorFactory> factories;
+    private final Map<String, ConnectorStorageContract> storageContracts;
 
-    private ConnectorFactoryRegistry(Map<String, ConnectorFactory> factories) {
+    private ConnectorFactoryRegistry(Map<String, ConnectorFactory> factories,
+            Map<String, ConnectorStorageContract> storageContracts) {
         this.factories = Map.copyOf(factories);
+        this.storageContracts = Map.copyOf(storageContracts);
     }
 
     /** Discovers every {@link ConnectorFactory} visible to the given classloader. */
@@ -52,6 +56,7 @@ public final class ConnectorFactoryRegistry {
             Iterable<ConnectorFactory> discovered, ConnectorRole role) {
         Map<String, ConnectorFactory> byName = new LinkedHashMap<>();
         Map<String, ConnectorFactory> declarations = new LinkedHashMap<>();
+        Map<String, ConnectorStorageContract> storageContracts = new LinkedHashMap<>();
         for (ConnectorFactory factory : discovered) {
             if (factory == null) {
                 throw invalid("ConnectorFactory must not be null");
@@ -83,16 +88,21 @@ public final class ConnectorFactoryRegistry {
                 throw invalid("Duplicate ConnectorFactory name '" + name + "': "
                         + previous.getClass().getName() + " and " + factory.getClass().getName());
             }
+            ConnectorStorageContract storage = factory.storageContract();
+            if (storage == null || !name.equals(storage.provider())) {
+                throw invalid("ConnectorFactory '" + name + "' declares a missing or mismatched storage contract");
+            }
             if (role != null && !roles.contains(role)) {
                 LOG.info("event=connector_factory_role_excluded factory={} role={}",
                         name, role);
                 continue;
             }
             byName.put(name, factory);
+            storageContracts.put(name, storage);
             LOG.info("event=connector_factory_discovered factory={} class={} role={}",
                     name, factory.getClass().getName(), role);
         }
-        return new ConnectorFactoryRegistry(byName);
+        return new ConnectorFactoryRegistry(byName, storageContracts);
     }
 
     /** Returns the factory registered under {@code name}, if any. */
@@ -113,6 +123,12 @@ public final class ConnectorFactoryRegistry {
                     "No ConnectorFactory found for provider '" + name + "'");
         }
         return factory;
+    }
+
+    /** Returns the immutable storage declaration of an admitted factory, not a Native availability claim. */
+    public ConnectorStorageContract storageContract(String name) {
+        require(name);
+        return storageContracts.get(name);
     }
 
     /** Returns the discovered factories keyed by connector name. */

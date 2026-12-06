@@ -118,6 +118,10 @@ lifecycle. `PluginClassLoader` delegates public contract packages and selected
 signature types to the host. `SharedPackagePolicy` in
 `org.pangrova.connector.runtime.enums` lists these boundaries. The same
 `ConnectorFactoryRegistry` validates providers for the Coordinator and Worker.
+Factory API version 3 requires an immutable `ConnectorStorageContract` declaration
+before catalog creation. Its route matrix describes validation and binding requirements,
+not Native backend availability; the current dispatch and persistent catalog identity
+remain unchanged until the deployment-level contract integration is qualified.
 
 The host owns engine `types`, batch, connector, function and streaming contracts.
 Protocol sharing covers the AI task lifecycle port, generated v2 wire messages and
@@ -292,6 +296,12 @@ The conversion from PangrovaReadExtension (Planner layer) → SplitInfo (executi
 public class IcebergConnectorFactory implements ConnectorFactory {
     @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
     @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER); }
+    @Override public ConnectorStorageContract storageContract() {
+        return new ConnectorStorageContract(getName(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
+    }
     @Override public void validateConfiguration(Map<String, String> config) { normalizeCatalogProperties(config); }
 
     @Override

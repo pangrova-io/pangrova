@@ -5,6 +5,7 @@ import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.runtime.classloader.DefaultConnectorClassLoaderFactory;
@@ -107,6 +108,9 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         @Override public String getName() { return loader.withContext(delegate::getName); }
         @Override public int apiVersion() { return loader.withContext(delegate::apiVersion); }
         @Override public Set<ConnectorRole> roles() { return loader.withContext(delegate::roles); }
+        @Override public ConnectorStorageContract storageContract() {
+            return loader.withContext(delegate::storageContract);
+        }
 
         @Override
         public void validateConfiguration(Map<String, String> config) {
