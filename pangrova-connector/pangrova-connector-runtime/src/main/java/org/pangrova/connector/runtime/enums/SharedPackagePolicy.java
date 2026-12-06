@@ -68,15 +68,23 @@ public enum SharedPackagePolicy {
 
     /** Signature dependencies outside the dedicated API packages. Includes their nested value types. */
     public static final Set<String> SPI_TYPES = Set.of(
+            "org.pangrova.common.cdc.CdcSourceIncarnation",
+            "org.pangrova.common.cdc.CdcSourceInventory",
+            "org.pangrova.common.cdc.CdcWatermarkPolicy",
             "org.pangrova.common.client.result.ResultEndpoint",
             "org.pangrova.common.concurrency.NotThreadSafe",
             "org.pangrova.common.concurrency.ThreadSafe",
+            "org.pangrova.common.enums.ExactObjectAbsenceReason",
+            "org.pangrova.common.enums.ExactObjectReclaimObservation",
             "org.pangrova.common.enums.PangrovaErrorCode",
+            "org.pangrova.common.enums.StorageAddressingMode",
             "org.pangrova.common.enums.StorageType",
             "org.pangrova.common.exception.PangrovaException",
             "org.pangrova.common.exception.StaleEpochException",
             "org.pangrova.common.file.CopyFileCommitClaim",
             "org.pangrova.common.file.CopyFilePublication",
+            "org.pangrova.common.file.ExactObjectReclaimEvidence",
+            "org.pangrova.common.file.ExactObjectRevision",
             "org.pangrova.common.session.SessionContext",
             "org.pangrova.execution.api.identity.QueryId",
             "org.pangrova.governance.api.enums.ColumnDerivationKind",
