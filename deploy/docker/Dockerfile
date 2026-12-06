@@ -85,14 +85,6 @@ RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
     shuffle_exec=(pangrova-shuffle/pangrova-shuffle-service/target/pangrova-shuffle-service-*-exec.jar); \
     test "${#shuffle_exec[@]}" -eq 1; test -f "${shuffle_exec[0]}"; cp "${shuffle_exec[0]}" /dist/shuffle/; \
     test -f "/dist/lib/$(basename "$bundle")"; \
-    lance_jars=(/dist/lib/pangrova-connector-lance-*.jar); \
-    test "${#lance_jars[@]}" -eq 1; \
-    provider_check="$(mktemp -d)"; \
-    (cd "$provider_check"; jar --extract --file "${lance_jars[0]}" \
-        META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory; \
-        grep -Fx org.pangrova.connector.lance.LanceConnectorFactory \
-            META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory); \
-    rm -r "$provider_check"; \
     cp -r bin/. /dist/bin/; cp -r etc/. /dist/config/'
 
 # The system ABI baseline matches the native Ubuntu 22.04 build.

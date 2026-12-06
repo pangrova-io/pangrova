@@ -82,6 +82,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private final List<GcLedgerEntry> gcLedger = new ArrayList<>();
     private final List<MaterializationEvent> events = new ArrayList<>();
     private final java.util.Set<String> liveAnchors = new java.util.HashSet<>();
+    private int reconciliationScans;
     private boolean failNextScheduleUpdate;
 
     public InMemoryMaterializationRepository(Clock clock) {
@@ -316,6 +317,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
 
     @Override
     public List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore) {
+        reconciliationScans++;
         return attempts.values().stream()
                 .filter(attempt -> isActive(attempt.state()))
                 .filter(attempt -> !liveAnchors.contains(attempt.fence().executionAnchor())
@@ -324,6 +326,10 @@ public final class InMemoryMaterializationRepository implements MaterializationR
                 .sorted(Comparator.comparing(RefreshAttempt::updatedAt)
                         .thenComparing(attempt -> attempt.id().value()))
                 .toList();
+    }
+
+    public int reconciliationScans() {
+        return reconciliationScans;
     }
 
     private static boolean isActive(AttemptState state) {

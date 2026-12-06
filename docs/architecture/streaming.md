@@ -396,9 +396,10 @@ per-stream outcomes through `CdcStreamRecoveryReport`, including error details
 for streams that could not be recovered.
 
 The materialization kernel provides a complementary `MaterializationRecoveryScheduler`
-that wraps the `MaterializationReconciler` with periodic execution and cross-node
-Worker failure detection. It identifies BUILDING attempts whose execution anchor
-is no longer live and forces their reconciliation. See
+that wraps the `MaterializationReconciler` in a recovery-pass entry point. The
+same repository observation identifies BUILDING attempts whose execution anchor
+is no longer live and supplies reconciliation. Production role installation is
+a separate qualification step. See
 [materialization recovery](#26-distributed-stream-recovery) below.
 
 ### 2.9 TableMaintenance

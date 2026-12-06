@@ -43,7 +43,12 @@ Paimon and Lance connector JARs as explicit runtime dependencies. Their engine
 cores host the role-scoped connector inventory but do not depend on concrete
 format providers in production. Core tests retain the necessary provider and
 test-classifier dependencies. Standalone inherits the providers from the server
-roles; separately deployed connector plugin discovery is unchanged.
+roles; separately deployed connector plugin discovery is unchanged. Distribution
+assembly checks the actual staged runtime JARs in a fresh JVM and requires the
+bundled factories to be discoverable by the role inventory for both Coordinator
+and Worker, including the two Standalone roles. This verifies service linkage
+and role admission; it does not qualify catalog operations, Native execution,
+or independent first-party plugin installations.
 
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata

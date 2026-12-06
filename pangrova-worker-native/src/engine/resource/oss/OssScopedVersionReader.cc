@@ -1,4 +1,5 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
+#include "engine/resource/oss/OssSdkLease.h"
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/ExactRangePlan.h"
@@ -89,48 +90,6 @@ class LocalSigningOnly final : public sdk::HttpClient {
     throw std::logic_error("Private OSS signer cannot perform transport I/O");
   }
 };
-// InitializeSdk/ShutdownSdk mutate an unprotected SDK-global flag and each
-// acquire/release one libcurl global reference. Serialize both transitions.
-class OssSdkLease final {
- public:
-  OssSdkLease() {
-    auto& state = shared();
-    std::lock_guard lock(state.mutex);
-    if (state.readers == 0) {
-      if (sdk::IsSdkInitialized()) throw std::logic_error("OSS SDK already has an external owner");
-      sdk::InitializeSdk();
-      const auto* curl = curl_version_info(CURLVERSION_NOW);
-      constexpr int required = CURL_VERSION_SSL | CURL_VERSION_ASYNCHDNS | CURL_VERSION_THREADSAFE;
-      if (!curl || (curl->features & required) != required) {
-        sdk::ShutdownSdk();
-        throw std::runtime_error("Native OSS requires TLS, asynchronous DNS and thread-safe libcurl initialization");
-      }
-      sdk::SetLogLevel(sdk::LogLevel::LogOff);
-      sdk::SetLogCallback(nullptr);
-    }
-    ++state.readers;
-  }
-
-  OssSdkLease(const OssSdkLease&) = delete;
-  OssSdkLease& operator=(const OssSdkLease&) = delete;
-
-  ~OssSdkLease() {
-    auto& state = shared();
-    std::lock_guard lock(state.mutex);
-    if (--state.readers == 0) sdk::ShutdownSdk();
-  }
-
- private:
-  struct State {
-    std::mutex mutex;
-    size_t readers{0};
-  };
-  static State& shared() {
-    static State state;
-    return state;
-  }
-};
-
 bool equalHeader(std::string_view value, std::string_view lower) {
   if (value.size() != lower.size()) return false;
   for (size_t i = 0; i < value.size(); ++i) {

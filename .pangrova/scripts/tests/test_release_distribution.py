@@ -299,6 +299,50 @@ public class NativeLibraryLoader {
 }
 """)
         sources.append(loader)
+
+        # Small compile-time connector stand-ins exercise the packaging probe
+        # with the real JVM ServiceLoader and separate JAR origins. They do not
+        # substitute for the actual production ConnectorPluginInventory tests.
+        def source_for(class_name, body):
+            package, name = class_name.rsplit(".", 1)
+            source = java_sources / package.replace(".", "/") / (name + ".java")
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_text(f"package {package};\n{body}\n")
+            sources.append(source)
+
+        role_type = "org.pangrova.connector.api.enums.ConnectorRole"
+        factory_type = "org.pangrova.connector.api.plugin.ConnectorFactory"
+        inventory_type = "org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory"
+        source_for(role_type, "public enum ConnectorRole { COORDINATOR, WORKER }")
+        source_for(factory_type, "public interface ConnectorFactory { String getName(); }")
+        source_for(inventory_type, """import java.nio.file.Path;
+import java.util.Optional;
+import java.util.ServiceLoader;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.api.plugin.ConnectorFactory;
+public class ConnectorPluginInventory implements AutoCloseable {
+    private final ClassLoader loader;
+    private ConnectorPluginInventory(ClassLoader loader) { this.loader = loader; }
+    public static ConnectorPluginInventory open(ClassLoader loader, ConnectorRole role, Optional<Path> root) {
+        return new ConnectorPluginInventory(loader);
+    }
+    public ConnectorPluginInventory registry() { return this; }
+    public ConnectorFactory require(String name) {
+        for (ConnectorFactory factory : ServiceLoader.load(ConnectorFactory.class, loader)) {
+            if (name.equals(factory.getName())) return factory;
+        }
+        throw new IllegalArgumentException("Missing fixture connector " + name);
+    }
+    public void close() { }
+}
+""")
+        factory_classes = {}
+        for provider in ("iceberg", "paimon", "lance"):
+            class_name = provider.capitalize() + "ConnectorFactory"
+            full_name = f"org.pangrova.connector.{provider}.{class_name}"
+            source_for(full_name, f"public class {class_name} implements {factory_type} {{ "
+                       f'public String getName() {{ return "{provider}"; }} }}')
+            factory_classes[provider] = full_name
         javac = str(Path(os.environ["JAVA_HOME"]) / "bin/javac") if os.environ.get("JAVA_HOME") else "javac"
         subprocess.run([javac, "-d", classes, *sources], check=True, timeout=60)
         native_dir = self.root / "native"
@@ -323,7 +367,15 @@ public class NativeLibraryLoader {
         bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-linux-x86_64.jar"
         jar(bundle, "fixture.native", entries=[(native_member("linux-x86_64"), raw)])
         common = self.root / "common-dependency.jar"
-        jar(common, "fixture.common")
+        jar(common, "fixture.common", [role_type, factory_type, inventory_type])
+        connector_dependencies = []
+        for provider, factory_class in factory_classes.items():
+            artifact = self.root / f"pangrova-connector-{provider}-{VERSION}.jar"
+            service = self.root / f"{provider}-factory.txt"
+            service.write_text(factory_class + "\n")
+            jar(artifact, f"fixture.connector.{provider}", [factory_class],
+                [("META-INF/services/" + factory_type, service)])
+            connector_dependencies.append(artifact)
         role_modules = {
             "coordinator": "pangrova-server/pangrova-server-coordinator",
             "worker": "pangrova-server/pangrova-server-worker",
@@ -337,7 +389,7 @@ public class NativeLibraryLoader {
             artifact = Path(module).name
             (properties / "pom.properties").write_text(f"artifactId={artifact}\nversion={VERSION}\n")
             application = target / f"{artifact}-{VERSION}.jar"
-            dependencies = [common, *iceberg_dependencies]
+            dependencies = [common, *iceberg_dependencies, *connector_dependencies]
             main_classes = [release.ROLE_MAINS[role]]
             if role == "worker":
                 main_classes.append(release.NATIVE_LOADER)
@@ -364,11 +416,20 @@ public class NativeLibraryLoader {
         self.assertEqual(metadata["archive"]["sha256"], release.sha256(archive))
         with tarfile.open(archive) as packaged:
             for role in ("standalone", "coordinator", "worker", ""):
-                for artifact in iceberg_dependencies:
+                for artifact in (*iceberg_dependencies, *connector_dependencies):
                     location = f"{name}/lib/{role + '/' if role else ''}{artifact.name}"
                     with packaged.extractfile(location) as content:
                         self.assertEqual(hashlib.sha512(artifact.read_bytes()).digest(),
                                          hashlib.sha512(content.read()).digest())
+        # Removing a connector's ordinary ServiceLoader registration breaks
+        # the actual staging command, even though all expected JARs exist.
+        lance = next(path for path in connector_dependencies if "-lance-" in path.name)
+        jar(lance, "fixture.connector.lance", [factory_classes["lance"]])
+        result = subprocess.run([sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"),
+                                 str(project), str(self.root / "missing-provider")],
+                                capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Missing fixture connector lance", result.stderr)
 
     def test_source_identity_rejects_dirty_or_wrong_revision_and_excludes_untracked_config(self):
         project = self.root / "project"

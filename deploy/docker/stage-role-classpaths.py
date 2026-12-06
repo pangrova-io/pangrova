@@ -7,6 +7,8 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
@@ -140,6 +142,70 @@ def check_contents(role, source, application, contents):
             contents.claim(contents.modules, names[0], source)
 
 
+# Verify the role-scoped SPI registry against the exact staged classpath rather
+# than a build/test classpath. This is a discovery/linkage probe, not connector
+# catalog startup or data-plane qualification. The bundled factory layout is
+# still the runtime arrangement; separately installed plugins are not needed.
+CONNECTOR_ROLES = {
+    "coordinator": ("COORDINATOR",),
+    "worker": ("WORKER",),
+    "standalone": ("COORDINATOR", "WORKER"),
+}
+CONNECTOR_PROBE = """import java.nio.file.Path;
+import java.util.Map;
+import java.util.Optional;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+
+public class ReleaseConnectorProbe {
+    public static void main(String[] args) throws Exception {
+        Path roleDirectory = Path.of(args[0]).toRealPath();
+        ClassLoader loader = ConnectorPluginInventory.class.getClassLoader();
+        for (int i = 1; i < args.length; i++) {
+            ConnectorRole role = ConnectorRole.valueOf(args[i]);
+            try (var inventory = ConnectorPluginInventory.open(loader, role, Optional.empty())) {
+                // This is the distribution's explicit bundled inventory, not a
+                // runtime connector routing decision.
+                Map<String, String> bundled = Map.of(
+                        "iceberg", "org.pangrova.connector.iceberg.IcebergConnectorFactory",
+                        "paimon", "org.pangrova.connector.paimon.PaimonConnectorFactory",
+                        "lance", "org.pangrova.connector.lance.LanceConnectorFactory");
+                for (var entry : bundled.entrySet()) {
+                    String provider = entry.getKey();
+                    var factory = inventory.registry().require(provider);
+                    if (factory.getClass().getClassLoader() != loader
+                            || !entry.getValue().equals(factory.getClass().getName())) {
+                        throw new IllegalStateException(provider + " does not use its bundled factory");
+                    }
+                    Path origin = Path.of(factory.getClass().getProtectionDomain()
+                            .getCodeSource().getLocation().toURI()).toRealPath();
+                    if (!roleDirectory.equals(origin.getParent())
+                            || !origin.getFileName().toString().startsWith("pangrova-connector-" + provider + "-")) {
+                        throw new IllegalStateException(provider + " loaded outside the staged role: " + origin);
+                    }
+                    System.out.println("Packaged connector verified: " + role + " " + provider);
+                }
+            }
+        }
+    }
+}
+"""
+
+
+def verify_connector_roles(role, role_dir, names):
+    env = dict(os.environ)
+    for key in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
+        env.pop(key, None)
+    java = str(Path(env["JAVA_HOME"]) / "bin/java") if env.get("JAVA_HOME") else "java"
+    role_dir = role_dir.resolve()
+    classpath = os.pathsep.join(str(role_dir / name) for name in names)
+    with tempfile.TemporaryDirectory(prefix="pangrova-connector-probe-") as work:
+        source = Path(work) / "ReleaseConnectorProbe.java"
+        source.write_text(CONNECTOR_PROBE)
+        subprocess.run([java, "-cp", classpath, str(source), str(role_dir), *CONNECTOR_ROLES[role]],
+                       env=env, cwd=work, check=True, timeout=120)
+
+
 def stage(project, library):
     iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
@@ -186,6 +252,7 @@ def stage(project, library):
                 iceberg.verify("standalone flat", flat)
             names.append(name)
         (role_dir / "classpath.list").write_text("\n".join(names) + "\n")
+        verify_connector_roles(role, role_dir, names)
 
 
 if __name__ == "__main__":

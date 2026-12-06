@@ -7,6 +7,7 @@ set(_oss_map "${_oss_work}/probe-link.map")
 add_executable(pangrova_oss_range_probe EXCLUDE_FROM_ALL
   "${_oss_tools}/stable_range.cc"
   "${_oss_fixture}/oss/OssScopedVersionReader.cc"
+  "${_oss_fixture}/oss/OssSdkLease.cc"
   "${_oss_fixture}/ExactObjectRoute.cpp"
   "${_oss_fixture}/FileContentIdentity.cpp"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/split/ExactSourceIdentity.cpp"
@@ -21,6 +22,14 @@ target_link_libraries(pangrova_oss_range_probe PRIVATE pangrova_oss_qualified_sd
   CURL::libcurl OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 target_link_options(pangrova_oss_range_probe PRIVATE "-Wl,-Map,${_oss_map}")
 
+add_executable(pangrova_oss_sdk_lifetime EXCLUDE_FROM_ALL
+  "${_oss_tools}/sdk_lifetime.cc" "${_oss_fixture}/oss/OssSdkLease.cc")
+target_include_directories(pangrova_oss_sdk_lifetime PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src" "${_oss_source}/sdk/include")
+target_compile_options(pangrova_oss_sdk_lifetime PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(pangrova_oss_sdk_lifetime PRIVATE pangrova_oss_qualified_sdk
+  CURL::libcurl OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+
 foreach(_oss_lease_test lease_open lease_call_start)
   add_executable(pangrova_oss_${_oss_lease_test} EXCLUDE_FROM_ALL
     "${_oss_tools}/${_oss_lease_test}.cc" "${_oss_fixture}/TaskObjectReadBudget.cpp")
@@ -32,6 +41,7 @@ endforeach()
 add_custom_target(pangrova_oss_range_qualification
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_oss_work}/artifact"
   COMMAND "$<TARGET_FILE:pangrova_oss_lease_open>"
+  COMMAND "$<TARGET_FILE:pangrova_oss_sdk_lifetime>"
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/stable_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/stable_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" reopen-source
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" lifecycle
@@ -46,6 +56,6 @@ add_custom_target(pangrova_oss_range_qualification
     "${CMAKE_BUILD_TYPE}" "${PROTOC_EXECUTABLE}" "$<TARGET_FILE:CURL::libcurl>"
     "$<TARGET_FILE:OpenSSL::SSL>" "$<TARGET_FILE:OpenSSL::Crypto>"
     "${_oss_curl_include}" "${OPENSSL_INCLUDE_DIR}"
-  DEPENDS pangrova_oss_range_probe pangrova_oss_lease_open pangrova_oss_lease_call_start
+  DEPENDS pangrova_oss_range_probe pangrova_oss_lease_open pangrova_oss_lease_call_start pangrova_oss_sdk_lifetime
   USES_TERMINAL VERBATIM
 )

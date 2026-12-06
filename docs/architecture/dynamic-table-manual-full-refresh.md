@@ -148,16 +148,16 @@ expired execution lease does not discard evidence already recorded by a writer.
 ### Distributed recovery scheduler
 
 The `MaterializationRecoveryScheduler` wraps the `MaterializationReconciler` with
-periodic execution and cross-node Worker failure detection. It runs on the leader
-coordinator and provides:
+a recovery-pass entry point and cross-node Worker failure detection. It is
+designed for leader-coordinator invocation; role wiring remains separate. It provides:
 
-- **Periodic reconciliation**: runs the reconciler at a fixed interval to recover
+- **Reconciliation pass**: uses one authoritative repository observation to recover
   attempts left unsettled by crashes or lost acknowledgements.
 - **Cross-node failure detection**: identifies BUILDING attempts whose execution
   anchor is no longer live (Worker crashed mid-refresh) and surfaces them for
   reconciliation rather than waiting for the grace period.
-- **Quarantine escalation**: quarantined attempts observed longer than the
-  escalation threshold are re-probed with fresh recovery probes.
+- **Quarantine recovery**: live-anchor quarantined attempts are eligible after the
+  configured grace period; dead-anchor attempts are eligible immediately.
 
 The scheduler reports outcomes through `DistributedRecoveryReport`, which combines
 the standard reconciliation counters (examined, adopted, superseded, abandoned,

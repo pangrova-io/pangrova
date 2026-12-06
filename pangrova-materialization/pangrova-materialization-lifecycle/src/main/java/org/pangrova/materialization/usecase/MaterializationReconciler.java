@@ -24,6 +24,8 @@ import org.pangrova.materialization.api.port.PublicationVerification;
 import org.pangrova.materialization.api.port.PublicationVerifier;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.connector.api.materialization.CommitEvidence;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Reconciles attempts left unsettled by a crash, lost acknowledgement, or
@@ -36,6 +38,8 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  * eligible for garbage collection.</p>
  */
 public final class MaterializationReconciler {
+
+    private static final Logger LOG = LoggerFactory.getLogger(MaterializationReconciler.class);
 
     private final MaterializationRepository repository;
     private final CommitRecovery recovery;
@@ -83,6 +87,11 @@ public final class MaterializationReconciler {
      * @return reconciliation counters
      */
     public ReconcileReport runOnce(Duration grace) {
+        return runDistributedOnce(grace).reconcileReport();
+    }
+
+    /** Counts dead anchors from the same admitted candidate set used for reconciliation. */
+    DistributedRecoveryReport runDistributedOnce(Duration grace) {
         if (grace == null || grace.isNegative()) {
             throw new IllegalArgumentException("grace must not be negative");
         }
@@ -93,8 +102,15 @@ public final class MaterializationReconciler {
         int abandoned = 0;
         int quarantined = 0;
         int failed = 0;
+        int deadWorkerAttempts = 0;
         for (RefreshAttempt attempt : repository.findReconcilableAttempts(now.minus(grace))) {
             examined++;
+            // The repository admits BUILDING only if its execution anchor is no longer live.
+            if (attempt.state() == AttemptState.BUILDING) {
+                deadWorkerAttempts++;
+                LOG.warn("event=materialization_dead_worker_detected attempt={} state=BUILDING "
+                        + "note=execution_anchor_no_longer_live", attempt.id().value());
+            }
             Optional<Generation> generation = repository.findGenerationByAttempt(attempt.id());
             if (generation.isEmpty()) {
                 failed++;
@@ -114,7 +130,9 @@ public final class MaterializationReconciler {
                 failed++;
             }
         }
-        return new ReconcileReport(examined, adopted, superseded, abandoned, quarantined, failed);
+        return new DistributedRecoveryReport(
+                new ReconcileReport(examined, adopted, superseded, abandoned, quarantined, failed),
+                deadWorkerAttempts, now);
     }
 
     private ReconciliationOutcome reconcile(RefreshAttempt attempt, Generation generation, Instant now) {

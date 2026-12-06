@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 import importlib.util
 from zipfile import ZipFile
 
@@ -107,6 +108,41 @@ class RuntimeClasspathTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 argv = json.loads(result.stdout.splitlines()[-1])
                 self.assertEqual(argv[argv.index('--config') + 1:], [config])
+
+    def test_stager_probes_only_staged_roles_without_inherited_classpath(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        role_dir = self.home / "lib/standalone"
+        role_dir.mkdir(parents=True)
+        names = ["second.jar", "first.jar"]
+        for name in names:
+            (role_dir / name).touch()
+        java = self.home / "jdk/bin/java"
+        java.parent.mkdir(parents=True)
+        evidence = self.home / "probe.json"
+        java.write_text(f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
+                        "pathlib.Path(os.environ['PROBE_EVIDENCE']).write_text(json.dumps({"
+                        "'args': sys.argv[1:], 'source': pathlib.Path(sys.argv[3]).read_text(), "
+                        "'classpath': os.environ.get('CLASSPATH'), "
+                        "'options': os.environ.get('JAVA_TOOL_OPTIONS')}))\n")
+        java.chmod(0o755)
+        with patch.dict(os.environ, {"JAVA_HOME": str(java.parents[1]), "CLASSPATH": "unexpected",
+                                     "JAVA_TOOL_OPTIONS": "unexpected", "PROBE_EVIDENCE": str(evidence)}):
+            for role, expected in (("coordinator", ["COORDINATOR"]), ("worker", ["WORKER"]),
+                                   ("standalone", ["COORDINATOR", "WORKER"])):
+                with self.subTest(role=role):
+                    stage.verify_connector_roles(role, role_dir, names)
+                    record = json.loads(evidence.read_text())
+                    self.assertEqual(record["args"][:2], ["-cp", os.pathsep.join(
+                        str(role_dir / name) for name in names)])
+                    self.assertEqual(record["args"][3:], [str(role_dir), *expected])
+                    self.assertIn("ConnectorPluginInventory.open", record["source"])
+                    self.assertIsNone(record["classpath"])
+                    self.assertIsNone(record["options"])
+            java.write_text("#!/bin/sh\nexit 1\n")
+            with self.assertRaises(subprocess.CalledProcessError):
+                stage.verify_connector_roles("coordinator", role_dir, names)
 
     def test_stager_checks_binary_contents_even_under_unrelated_artifact_names(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")

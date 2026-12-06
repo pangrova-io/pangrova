@@ -477,8 +477,10 @@ if(PANGROVA_LINK_OSS_READER)
   include(PangrovaOssSdk)
   set(_oss_reader "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedVersionReader.cc")
   set(_oss_artifact "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedArtifactStorage.cc")
-  target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}" "${_oss_artifact}")
-  set_source_files_properties("${_oss_reader}" "${_oss_artifact}" PROPERTIES INCLUDE_DIRECTORIES "${_oss_source}/sdk/include")
+  set(_oss_sdk_lease "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssSdkLease.cc")
+  target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}")
+  set_source_files_properties("${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}"
+    PROPERTIES INCLUDE_DIRECTORIES "${_oss_source}/sdk/include")
   set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedSourceReaderFactory.cpp"
     APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
   set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedArtifactStorage.cpp"

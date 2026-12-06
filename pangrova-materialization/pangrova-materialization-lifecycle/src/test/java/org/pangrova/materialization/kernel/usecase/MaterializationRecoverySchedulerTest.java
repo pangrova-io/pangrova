@@ -5,23 +5,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
-import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.materialization.kernel.InMemoryMaterializationRepository;
 import org.pangrova.materialization.kernel.MaterializationTestFixtures;
-import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.Generation;
-import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.enums.MaterializationKind;
 import org.pangrova.materialization.api.domain.MaterializationObject;
-import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.enums.RefreshKind;
@@ -47,7 +41,6 @@ class MaterializationRecoverySchedulerTest {
     private static final Instant RECOVERY_NOW = NOW.plus(Duration.ofMinutes(30));
     private static final Instant TRANSITION_AT = NOW.plus(Duration.ofMinutes(5));
     private static final Duration GRACE = Duration.ofMinutes(5);
-    private static final Duration ESCALATION = Duration.ofMinutes(2);
 
     private MutableClock clock;
     private InMemoryMaterializationRepository repository;
@@ -66,7 +59,7 @@ class MaterializationRecoverySchedulerTest {
         fence = new RecoveryFence(clock);
         scheduler = new MaterializationRecoveryScheduler(
                 repository, recovery, verifier, fence, fence, clock,
-                Duration.ofMinutes(30), GRACE, ESCALATION);
+                Duration.ofMinutes(30), GRACE);
         object = MaterializationTestFixtures.creating(
                 MaterializationKind.DYNAMIC_TABLE, RefreshMode.FULL);
         repository.putObject(object);
@@ -90,8 +83,47 @@ class MaterializationRecoverySchedulerTest {
 
         DistributedRecoveryReport report = scheduler.runRecoveryPass();
 
-        assertThat(report.deadWorkerAttempts()).isGreaterThanOrEqualTo(0);
+        assertThat(report.deadWorkerAttempts()).isEqualTo(1);
+        assertThat(report.reconcileReport().examined()).isEqualTo(1);
+        assertThat(report.observedAt()).isEqualTo(RECOVERY_NOW);
+        assertThat(repository.reconciliationScans()).isEqualTo(1);
         assertThat(report.hasActivity()).isTrue();
+    }
+
+    @Test
+    void liveBuildingAttemptDoesNotEnterRecoveryPass() {
+        RefreshAttempt building = MaterializationTestFixtures.attempt(
+                object.id(), MaterializationTestFixtures.ATTEMPT_ID, candidateTable(),
+                RefreshKind.FULL, MaterializationTestFixtures.vector(
+                        MaterializationTestFixtures.source("orders")), Optional.empty())
+                .markBuilding(TRANSITION_AT);
+        repository.putAttempt(building);
+        repository.putLiveAnchor(building.fence().executionAnchor());
+
+        DistributedRecoveryReport report = scheduler.runRecoveryPass();
+
+        assertThat(report.deadWorkerAttempts()).isZero();
+        assertThat(report.hasActivity()).isFalse();
+        assertThat(repository.findAttempt(building.id())).contains(building);
+        assertThat(repository.reconciliationScans()).isEqualTo(1);
+    }
+
+    @Test
+    void recentlyQuarantinedLiveAnchorStillHonorsGrace() {
+        RefreshAttempt quarantined = MaterializationTestFixtures.attempt(
+                object.id(), MaterializationTestFixtures.ATTEMPT_ID, candidateTable(),
+                RefreshKind.FULL, MaterializationTestFixtures.vector(
+                        MaterializationTestFixtures.source("orders")), Optional.empty())
+                .markBuilding(TRANSITION_AT)
+                .quarantine("ambiguous", RECOVERY_NOW.minus(Duration.ofMinutes(3)));
+        repository.putAttempt(quarantined);
+        repository.putLiveAnchor(quarantined.fence().executionAnchor());
+
+        DistributedRecoveryReport report = scheduler.runRecoveryPass();
+
+        assertThat(report.hasActivity()).isFalse();
+        assertThat(repository.findAttempt(quarantined.id())).contains(quarantined);
+        assertThat(repository.reconciliationScans()).isEqualTo(1);
     }
 
     @Test
@@ -143,6 +175,7 @@ class MaterializationRecoverySchedulerTest {
                 .quarantine();
         repository.putAttempt(quarantined);
         repository.putGeneration(quarantinedGen);
+        repository.putLiveAnchor(quarantined.fence().executionAnchor());
         recovery.outcome = new CommitRecovery.Unknown("connector unavailable");
 
         DistributedRecoveryReport report = scheduler.runRecoveryPass();
