@@ -580,6 +580,19 @@ public class PaimonMetadata implements ConnectorMetadata,
         return procedures.executeCompact(arguments.getOrDefault("arg0", ""), Optional.of(run));
     }
 
+    @Override
+    public Optional<org.pangrova.connector.api.compaction.CompactionMaintenance> compactionMaintenance(
+            ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+        if (!(table instanceof PaimonTableHandle handle)) {
+            return Optional.empty();
+        }
+        FileStoreTable loaded = loadFileStore(handle);
+        var budget = new PaimonCompactionGroupBudget(1024, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
+        var spillDir = java.util.Objects.requireNonNull(procedures.tempDirectory());
+        return Optional.of(new PaimonCompactionMaintenance(() -> loaded, budget,
+                () -> java.nio.file.Path.of(spillDir), () -> {}));
+    }
+
     private List<SchemaTableName> listTablesInSchema(String schema) {
         try {
             return catalog.listTables(schema).stream()

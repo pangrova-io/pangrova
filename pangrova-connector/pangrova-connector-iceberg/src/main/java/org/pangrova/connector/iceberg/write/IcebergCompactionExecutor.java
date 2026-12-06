@@ -75,7 +75,7 @@ public final class IcebergCompactionExecutor {
      * Largest source-file scope one official single-snapshot RewriteFiles commit was measured to
      * accept on a 2 GiB heap; the official SDK offers no bounded or streaming commit contract.
      */
-    static final int MAX_COMPACTION_SOURCE_FILES = 1_500_000;
+    public static final int MAX_COMPACTION_SOURCE_FILES = 1_500_000;
     public static final String COMPACTION_RUN = "pangrova.compaction.run-id";
     public static final String RECLUSTER_RUN = "pangrova.recluster.run-id";
     public static final String RECLUSTER_GENERATION = "pangrova.recluster.generation";

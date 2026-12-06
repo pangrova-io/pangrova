@@ -6,7 +6,10 @@ import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
+import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
+import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
+import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.types.enums.PangrovaType;
@@ -199,6 +202,24 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         }
         return Optional.of(new IcebergClusteringMaintenance(catalog, writeTable(session, handle), handle, notifier,
                 session, acceptedPublications));
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.compaction.CompactionMaintenance> compactionMaintenance(
+            ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+        IcebergTableHandle handle = (IcebergTableHandle) table;
+        if (acceptedPublications.lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
+                java.util.OptionalLong.empty()).isPresent()) {
+            return Optional.empty();
+        }
+        Table loaded = writeTable(session, handle);
+        var limits = new IcebergCompactionDataStage.Limits(
+                IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
+                IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
+                IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES);
+        var window = new IcebergCompactionGroupPlanner.Window(64, 1024,
+                8L * 1024 * 1024);
+        return Optional.of(new IcebergCompactionMaintenance(() -> loaded, limits, window, () -> {}));
     }
 
     @Override

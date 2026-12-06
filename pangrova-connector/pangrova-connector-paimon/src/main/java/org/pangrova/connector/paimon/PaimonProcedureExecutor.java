@@ -43,6 +43,10 @@ final class PaimonProcedureExecutor {
         this.tempDir = java.util.Objects.requireNonNull(tempDir, "tempDir");
     }
 
+    String tempDirectory() {
+        return tempDir;
+    }
+
     /** Dispatches a procedure invocation to the matching handler. */
     List<TypedRow> execute(String procedureName, Map<String, String> arguments) {
         String tableName = arguments.getOrDefault("arg0", "");
