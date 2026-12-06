@@ -14,6 +14,7 @@
       "doc": "docs/architecture/native-execution.md",
       "tests": [
         "pangrova-transport/pangrova-transport-client/src/test/java/org/pangrova/transport/client/FlightResultCursorTest.java",
+        "pangrova-testing/pangrova-testing-integration-tests/src/test/java/org/pangrova/testing/integration/e2e/result/DetachedResultE2ETest.java",
         "pangrova-worker-native/test/engine/result/ResultOwnershipStateTest.cpp"
       ]
     },

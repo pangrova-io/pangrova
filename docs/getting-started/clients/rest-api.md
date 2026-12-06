@@ -567,6 +567,14 @@ from the active Flight batch and returned values can outlive the batch.
 After closing the cursor at EOF, use the query ID to confirm the terminal
 outcome before reporting success.
 
+To hand an unfinished result back to the worker instead of cancelling it, call
+`detach()` on the cursor and keep the returned `DetachedResult`, then open a
+reader that continues where the detached one stopped with
+`client.resumeResult(authority)`. An authority is bound to its detach
+generation, so a superseded authority cannot resume a later detach, and a
+resume after the worker's retention deadline fails explicitly. Closing a
+cursor that was never detached keeps cancelling the attempt.
+
 For the Java REST client, `useTls(true)` with `trustStorePath` loads the configured
 JKS/PKCS12 trust store into the HTTPS context. A store requires HTTPS; an orphan
 store password, missing file, or invalid password is rejected. A supplied shared

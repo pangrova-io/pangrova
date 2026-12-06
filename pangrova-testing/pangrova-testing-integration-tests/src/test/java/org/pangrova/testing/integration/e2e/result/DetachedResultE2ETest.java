@@ -1,5 +1,7 @@
 package org.pangrova.testing.integration.e2e.result;
 
+// behaviour: result.detach-reopen
+
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.common.client.session.RetryPolicy;

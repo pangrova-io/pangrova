@@ -294,6 +294,10 @@ resume after the retention deadline fails explicitly. Retained detached results 
 the configured count; a detach beyond that budget is refused. Closing a cursor without detaching
 keeps its existing destructive meaning: the attempt is cancelled.
 
+Applications reach the same path through the client SDK rather than the transport:
+`QueryClient.openResult` hands back a `DetachableResultCursor`, whose `detach()` returns the
+`DetachedResult` authority, and `QueryClient.resumeResult` opens a reader from it.
+
 The transport does not promise exactly-once delivery across a detach. A resume continues from the
 producer's recorded position, and a client that loses rows between detach and resume must handle
 that itself.
