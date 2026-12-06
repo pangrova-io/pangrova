@@ -24,6 +24,24 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
     }
 
     @Override
+    public Admission reopen(SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        Objects.requireNonNull(key);
+        Objects.requireNonNull(principal);
+        Objects.requireNonNull(run);
+        return selection.read(key.tenant(), (c, declaration) -> {
+            var id = selection.activeTable(c, key).orElseThrow(() ->
+                    new IllegalStateException("No active retained Paimon table for maintenance"));
+            var head = JdbcPaimonInitialSchemas.head(c, deployment, key.tenant(), id, false);
+            JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+            var source = JdbcPaimonAcceptedRequests.requireRevision(c, head.root(),
+                    PaimonCompactionAuthority.retainedRevision(run.versionBefore()));
+            JdbcPaimonInitialSchemas.requireAcceptedSeed(c, source, head.seed());
+            var original = new PaimonAcceptedRequest(source, JdbcPaimonAcceptedRequests.original(c, source));
+            return new Admission(key, principal, run, original, head.seed(), declaration);
+        });
+    }
+
+    @Override
     public Admission inspect(SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
         Objects.requireNonNull(key);
         Objects.requireNonNull(principal);

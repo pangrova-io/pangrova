@@ -52,6 +52,24 @@ final class JdbcPaimonAcceptedRequests {
         }
     }
 
+    /** Resolve the unique accepted revision through the existing indexed publication relation. */
+    static PaimonRetainedPublication requireRevision(Connection c, Root expected, UUID revision) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT snapshot_id FROM paimon_catalog_publications
+                 WHERE table_uuid=? AND branch=? AND reference_revision=?
+                """)) {
+            query.setObject(1, expected.tableUuid());
+            query.setString(2, expected.branch());
+            query.setObject(3, revision);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("No exact accepted Paimon revision");
+                long snapshot = rows.getLong(1);
+                if (rows.next()) throw new IllegalStateException("Ambiguous accepted Paimon revision");
+                return requirePublication(c, expected, revision, snapshot);
+            }
+        }
+    }
+
     static PaimonRetainedPublication requirePublication(Connection c, Root expected, UUID revision,
             long snapshot) throws SQLException {
         var publication = requirePublication(c, expected.tableUuid(), expected.branch(), revision, snapshot);

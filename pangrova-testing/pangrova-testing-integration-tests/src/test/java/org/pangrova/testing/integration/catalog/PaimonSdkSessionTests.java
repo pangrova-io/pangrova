@@ -261,7 +261,8 @@ final class PaimonSdkSessionTests {
         assertThat(currentRevision(db, root.tableUuid())).isEqualTo(publicationRevision);
         assertThat(objects.puts()).isEqualTo(beforeReplayPuts);
         assertThat(objects.ranges()).isEqualTo(beforeReplayReads);
-        inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen), objects, seed);
+        inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen), objects, seed,
+                resumed, schema, location, drafts);
     }
 
     private static UUID currentRevision(DataSource db, UUID tableId) throws Exception {
@@ -276,7 +277,9 @@ final class PaimonSdkSessionTests {
     }
 
     private static void inspectCompaction(DataSource db, SourceCatalogDeclaration declaration,
-            PaimonAcceptedRequest original, PaimonSdkStorageProbe objects, PaimonInitialSchema seed) throws Exception {
+            PaimonAcceptedRequest original, PaimonSdkStorageProbe objects, PaimonInitialSchema seed,
+            JdbcPaimonCatalogAuthority writer, TableSchema schema, ObjectLocation location, Path drafts)
+            throws Exception {
         var retained = original.accepted();
         var root = retained.root();
         var version = PaimonCompactionAuthority.version(retained).token();
@@ -308,7 +311,8 @@ final class PaimonSdkSessionTests {
             var selected = serving.select(key, OptionalLong.empty()).orElseThrow();
             int puts = objects.puts();
             int ranges = objects.ranges();
-            var admission = new JdbcPaimonCompactionAuthority(db, root.deployment()).inspect(key, "alice", context);
+            var maintenance = new JdbcPaimonCompactionAuthority(db, root.deployment());
+            var admission = maintenance.inspect(key, "alice", context);
             assertThat(admission.publication()).isEqualTo(retained).isEqualTo(selected.publication());
             assertThat(admission.source()).isEqualTo(original);
             assertThat(admission.source().original().requestWire()).containsExactly(original.original().requestWire());
@@ -319,6 +323,30 @@ final class PaimonSdkSessionTests {
             assertThat(runs.listRuns(table.tableId(), 1).get(0).state()).isEqualTo(MaintenanceRunState.RUNNING);
             assertThat(objects.puts()).isEqualTo(puts);
             assertThat(objects.ranges()).isEqualTo(ranges);
+            assertThat(maintenance.reopen(key, "alice", context)).isEqualTo(admission);
+
+            var successor = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
+                    root.scope().tableRoot(), root.scope().namespaceId(), retained.revision(), retained.snapshot());
+            var nextIntent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, declaration, successor,
+                    root.schemaFingerprint(), schema.partitionKeys());
+            var nextPlan = new PaimonStagedObject.Plan(root, successor.revision(), successor.snapshotId(),
+                    nextIntent.fingerprint());
+            try (var http = new PaimonCatalogWireHarness(writer, nextIntent.owner())) {
+                PaimonCatalogAppendSession.append(nextPlan, schema,
+                        List.<InternalRow>of(GenericRow.of(202L, BinaryString.fromString("east"))).iterator(),
+                        writer.session(nextIntent.owner()), location, objects::provider, drafts, LIMITS,
+                        () -> http.transport(root.tableUuid()));
+            }
+            var latest = serving.select(key, OptionalLong.empty()).orElseThrow();
+            assertThat(latest.publication().snapshot()).isEqualTo(2);
+            int afterAppendPuts = objects.puts();
+            int afterAppendRanges = objects.ranges();
+            assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).reopen(key, "alice", context))
+                    .isEqualTo(admission);
+            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(latest);
+            assertThat(runs.listRuns(table.tableId(), 1).get(0).state()).isEqualTo(MaintenanceRunState.RUNNING);
+            assertThat(objects.puts()).isEqualTo(afterAppendPuts);
+            assertThat(objects.ranges()).isEqualTo(afterAppendRanges);
         } finally {
             leaseStore.release(leaseKey, lease.holderId(), lease.epoch());
         }

@@ -7,6 +7,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Internal admission port of the existing Paimon catalog for retained maintenance.
@@ -23,11 +24,29 @@ public interface PaimonCompactionAuthority {
     /** Observe the exact retained head under the original RUNNING maintenance lease. */
     Admission inspect(SourceTableKey key, String principal, ConnectorMaintenanceRun run);
 
+    /** Re-observe the original accepted source under the same live maintenance run.
+     * The returned historical source supplies no retained read or write permission.
+     */
+    Admission reopen(SourceTableKey key, String principal, ConnectorMaintenanceRun run);
+
     /** Compare only the observed accepted publication; never a mutable filesystem latest snapshot. */
     static TableVersionToken version(PaimonRetainedPublication publication) {
         return TableVersionToken.of("PAIMON", publication.reference().readIdentity(),
                 publication.requestSha256(), publication.membershipSha256(),
                 Long.toString(publication.memberCount()));
+    }
+
+    /**
+     * Extract only the indexed immutable publication locator from the format-owned token.
+     * The authority must reconstruct and compare the entire token against accepted evidence.
+     */
+    static UUID retainedRevision(String version) {
+        String[] parts = version.split(":", -1);
+        if (parts.length != 6) {
+            throw new IllegalArgumentException("Expected an exact retained Paimon maintenance token");
+        }
+        return PaimonRetainedPublication.Reference.revisionFromReadIdentity(
+                String.join(":", parts[0], parts[1], parts[2]));
     }
 
     /**

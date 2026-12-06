@@ -119,6 +119,22 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
             return PREFIX + revision + ":" + fingerprint;
         }
 
+        /** Return only the indexed locator from a canonical read identity, never a read authorization. */
+        static UUID revisionFromReadIdentity(String readIdentity) {
+            if (readIdentity == null || !readIdentity.startsWith(PREFIX)) {
+                throw new IllegalArgumentException("Expected a retained publication identity");
+            }
+            String[] parts = readIdentity.substring(PREFIX.length()).split(":", -1);
+            if (parts.length != 2 || !Sha256Digests.isSha256Hex(parts[1])) {
+                throw new IllegalArgumentException("Invalid retained publication identity");
+            }
+            UUID revision = UUID.fromString(parts[0]);
+            if (!revision.toString().equals(parts[0])) {
+                throw new IllegalArgumentException("Noncanonical retained publication identity");
+            }
+            return revision;
+        }
+
         /** Reconstruct the exact locator using the separately retained physical and deployment identities. */
         public static Reference fromReadIdentity(SourceCatalogDeployment deployment, String tenant, UUID tableUuid,
                 String schema, String table, String tableRoot, String schemaFingerprint, long snapshot,
