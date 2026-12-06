@@ -71,7 +71,7 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
             """;
 
     private static final String VERIFY_RUN_RUNNING = """
-            SELECT state FROM table_control_maintenance_run WHERE run_id=?
+            SELECT state FROM table_control_maintenance_run WHERE run_id=? FOR UPDATE
             """;
 
     private final DataSource dataSource;
@@ -85,17 +85,20 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         UUID runId = cursor.plan().run().runId();
         long pageOrdinal = cursor.ordinal();
         try (Connection conn = dataSource.getConnection()) {
-            CompactionPlanPage page = loadPage(conn, runId, pageOrdinal);
-            if (page == null) {
-                return Optional.empty();
+            conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            conn.setAutoCommit(false);
+            try {
+                var state = loadState(conn, runId, pageOrdinal);
+                if (state.isPresent() && !cursor.equals(state.orElseThrow().issued().page().cursor())) {
+                    throw TableControlException.staleWrite(
+                            "Persisted compaction page cursor differs from the requested cursor");
+                }
+                conn.commit();
+                return state;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
             }
-            if (!cursor.equals(page.cursor())) {
-                throw TableControlException.staleWrite(
-                        "Persisted compaction page cursor differs from the requested cursor");
-            }
-            List<CompactionStage.Attempt> attempts = loadAttempts(conn, page);
-            Optional<List<CompactionStage.Receipt>> settled = loadSettledReceipts(conn, page, attempts);
-            return Optional.of(new State(new Issued(page, attempts), settled));
         } catch (SQLException failure) {
             throw new TableControlException("Failed to load compaction page run=" + runId
                     + " page=" + pageOrdinal, failure);
@@ -106,10 +109,20 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
     public State issue(CompactionPlanPage page) {
         UUID runId = page.cursor().plan().run().runId();
         long pageOrdinal = page.cursor().ordinal();
-        requireRunningRun(runId);
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try {
+                requireRunningRun(conn, runId);
+                var previous = loadState(conn, runId, pageOrdinal);
+                if (previous.isPresent()) {
+                    State state = previous.orElseThrow();
+                    if (!state.issued().page().equals(page)) {
+                        throw TableControlException.staleWrite(
+                                "Compaction page replay differs from persisted issuance");
+                    }
+                    conn.commit();
+                    return state;
+                }
                 insertPage(conn, page);
                 List<CompactionStage.Attempt> attempts = new ArrayList<>(page.groups().size());
                 for (var group : page.groups()) {
@@ -141,6 +154,20 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try {
+                requireRunningRun(conn, runId);
+                State current = loadState(conn, runId, pageOrdinal).orElseThrow(() ->
+                        TableControlException.staleWrite("Compaction page has not been issued"));
+                if (!current.issued().equals(issued)) {
+                    throw TableControlException.staleWrite("Compaction settlement differs from persisted issuance");
+                }
+                if (current.settled().isPresent()) {
+                    if (!current.settled().orElseThrow().equals(canonical)) {
+                        throw TableControlException.staleWrite(
+                                "Compaction settlement replay differs from persisted receipts");
+                    }
+                    conn.commit();
+                    return current;
+                }
                 for (int i = 0; i < attempts.size(); i++) {
                     var attempt = attempts.get(i);
                     var receipt = canonical.get(i);
@@ -159,9 +186,8 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         }
     }
 
-    private void requireRunningRun(UUID runId) {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(VERIFY_RUN_RUNNING)) {
+    private static void requireRunningRun(Connection conn, UUID runId) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(VERIFY_RUN_RUNNING)) {
             ps.setObject(1, runId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
@@ -172,12 +198,27 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
                             "Compaction page requires a running maintenance lease: " + runId);
                 }
             }
-        } catch (SQLException failure) {
-            throw new TableControlException("Failed to verify compaction run " + runId, failure);
         }
     }
 
-    private static CompactionPlanPage loadPage(Connection conn, UUID runId, long pageOrdinal)
+    private record StoredPage(CompactionPlanPage page, boolean settled) {
+    }
+
+    private static Optional<State> loadState(Connection conn, UUID runId, long pageOrdinal) throws SQLException {
+        var stored = loadPage(conn, runId, pageOrdinal);
+        if (stored == null) {
+            return Optional.empty();
+        }
+        List<CompactionStage.Attempt> attempts = loadAttempts(conn, stored.page());
+        Optional<List<CompactionStage.Receipt>> settled = stored.settled()
+                ? loadSettledReceipts(conn, stored.page(), attempts) : Optional.empty();
+        if (stored.settled() && settled.isEmpty()) {
+            throw new IllegalStateException("Settled page lacks its receipts");
+        }
+        return Optional.of(new State(new Issued(stored.page(), attempts), settled));
+    }
+
+    private static StoredPage loadPage(Connection conn, UUID runId, long pageOrdinal)
             throws SQLException {
         try (PreparedStatement ps = conn.prepareStatement(LOAD_PAGE)) {
             ps.setObject(1, runId);
@@ -186,7 +227,8 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
                 if (!rs.next()) {
                     return null;
                 }
-                return CompactionPlanPageCodec.fromJson(rs.getString("page_content"));
+                return new StoredPage(CompactionPlanPageCodec.fromJson(rs.getString("page_content")),
+                        rs.getTimestamp("settled_at") != null);
             }
         }
     }
@@ -246,7 +288,9 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
             ps.setObject(1, plan.run().runId());
             ps.setLong(2, page.cursor().ordinal());
             ps.setString(3, plan.fingerprint());
-            ps.setString(4, page.cursor().token().orElse(""));
+            // The first ordinal has no provider continuation token; page_content retains that absence.
+            // The non-empty SQL diagnostic column encodes the start separately from continuations.
+            ps.setString(4, page.cursor().token().orElse("<start>"));
             JdbcOperations.setJson(ps, 5, json);
             ps.setInt(6, page.groups().size());
             if (ps.executeUpdate() != 1) {
