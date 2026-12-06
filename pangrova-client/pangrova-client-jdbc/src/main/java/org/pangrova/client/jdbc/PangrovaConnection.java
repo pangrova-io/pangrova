@@ -427,7 +427,8 @@ public final class PangrovaConnection implements Connection {
         }
         if (properties == null) return;
         for (var entry : properties.entrySet()) {
-            setSessionDefault(String.valueOf(entry.getKey()), entry.getValue() == null ? null : String.valueOf(entry.getValue()));
+            setSessionDefault(String.valueOf(entry.getKey()),
+                    entry.getValue() == null ? null : String.valueOf(entry.getValue()));
         }
     }
 
