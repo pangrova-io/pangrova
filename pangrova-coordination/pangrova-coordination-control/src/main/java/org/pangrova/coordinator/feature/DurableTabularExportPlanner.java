@@ -141,6 +141,13 @@ final class DurableTabularExportPlanner {
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
         var allocation = storageScope == null ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
                 : TrainingExportPartitionPlanner.plan(compiled, splits);
+        var fixedAllocation = feature.kind() == CatalogExportKind.FEATURE_VIEW
+                ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
+                        source.toString(), splits))
+                : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
+        String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
+                .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
+                        .orElse("fixed-topology"));
         GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes());
         DeferredAuthorizationScope authorizationScope = authorizationScope(feature, compiled);
         var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
@@ -148,7 +155,7 @@ final class DurableTabularExportPlanner {
                 : Sha256Digests.sha256Hex(physicalSchema.toByteArray());
         ExportIdentity identity = exportIdentity(feature, sourceSnapshot, requestedBy, compiled,
                 authorizationScope, storageScopeDigest, physicalSchemaSha256,
-                allocation.map(TrainingExportPartitionPlanner.Allocation::sha256).orElse("fixed-topology"));
+                allocationDigest);
         ArtifactWriteBinding output = outputBinding(
                 plan, identity.artifactId(), identity.generation(), identity.sourceId(),
                 sourceSnapshot, identity.stagingUri(), identity.dependencies());
@@ -178,7 +185,7 @@ final class DurableTabularExportPlanner {
         }
         OperatorBinding sink = sinkBuilder.build();
         var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), source.toString(),
-                splits, sink, MAX_ATTEMPTS, allocation);
+                splits, sink, MAX_ATTEMPTS, allocation, fixedAllocation);
         List<GenerationPage> pages = prepared.pages();
         Instant now = Instant.now();
         GenerationJob job = buildJob(
@@ -246,6 +253,8 @@ final class DurableTabularExportPlanner {
                         + "\n" + compiled.effectivePlanDigest() + "\n"
                         + Sha256Digests.sha256Hex(compiled.planBytes()) + "\n" + compiled.stageGraph().sha256()
                         + "\n" + DeferredAuthorizationScopeCodec.sha256(authorizationScope)
+                        + (feature.kind() == CatalogExportKind.FEATURE_VIEW
+                                ? "\nfeature-partition-allocation-v1:" + allocationDigest : "")
                         + (storageScopeDigest.isEmpty() ? "" : "\ntraining-storage-v1:" + storageScopeDigest
                                 + "\ntraining-tabular-output-ordered-chunks-v1"
                                 + "\ntraining-output-schema-v1:" + physicalSchemaSha256
