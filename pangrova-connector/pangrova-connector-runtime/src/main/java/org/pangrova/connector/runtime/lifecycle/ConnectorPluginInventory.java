@@ -118,7 +118,8 @@ public final class ConnectorPluginInventory implements AutoCloseable {
 
         @Override
         public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
-            return loader.withContext(() -> delegate.create(catalogName, config, context));
+            return loader.withContext(() -> new ConnectorInvocationScope(loader)
+                    .connector(delegate.create(catalogName, config, context)));
         }
     }
 

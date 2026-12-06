@@ -4,12 +4,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.api.enums.IndexEvalResult;
+import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.jar.JarEntry;
@@ -35,6 +39,67 @@ class ConnectorPluginInventoryTest {
         }
         try (var worker = open(ConnectorRole.WORKER)) {
             assertThat(worker.registry().names()).doesNotContain("test-plugin");
+        }
+    }
+
+    @Test
+    void runtimeSpiAndDeferredServicesRetainTheOriginalCatalogOwner() throws Exception {
+        writePluginJar("runtime", true);
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try (var plugins = open(ConnectorRole.COORDINATOR)) {
+            var factory = plugins.registry().require("test-plugin");
+            var connector = factory.create("runtime", Map.of(), null);
+            try {
+                var metadata = connector.getMetadata(null);
+                assertThat(connector.getMetadata(null)).isSameAs(metadata);
+                assertThat(metadata).isInstanceOf(CopyFilePublicationMetadata.class);
+                assertThat(metadata.listSchemaNames(null)).containsExactly("schema");
+
+                var discovery = metadata.discoverRead(null, new SchemaTableName("schema", "table"));
+                assertThat(discovery.metadata()).isSameAs(metadata);
+                assertThat(discovery.referenceSnapshot().apply("BRANCH", "main")).hasValue(17);
+                var read = discovery.binder().bind(null, discovery.handle(), identity ->
+                        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller));
+                assertThat(read.handle()).isSameAs(discovery.handle());
+
+                var manager = connector.getSplitManager();
+                var splits = manager.getBoundSplits(null, null, metadata, read, null, null, null);
+                assertThat(splits.getNextBatch(1)).isEmpty();
+                assertThat(splits.isFinished()).isTrue();
+                splits.close();
+
+                var evaluator = metadata.getNativeIndexEvaluator().orElseThrow();
+                assertThat(evaluator.evaluate("file", List.of(), List.of())).isEqualTo(IndexEvalResult.UNKNOWN);
+                try (var accessor = metadata.getFileSystemAccessor().orElseThrow()) {
+                    assertThat(accessor.exists("file")).isTrue();
+                    assertThatThrownBy(() -> accessor.exists("unavailable"))
+                            .isInstanceOf(IOException.class).hasMessage("fixture IO failure");
+                    try (var input = accessor.openInputStream("file")) {
+                        assertThat(input.available()).isEqualTo(1);
+                        assertThat(input.readAllBytes()).containsExactly(2);
+                    }
+                    try (var output = accessor.openOutputStream("new-file")) {
+                        output.write(new byte[] {3});
+                        output.flush();
+                    }
+                }
+
+                var source = connector.getPageSourceProvider().createPageSource(
+                        null, null, null, discovery.handle(), List.of(), null);
+                assertThat(source.isFinished()).isTrue();
+                source.close();
+
+                try (var sink = connector.getPageSinkProvider().createPageSink(null, null, null)) {
+                    assertThat(sink.finishWithMetadata()).containsExactly(1);
+                }
+                assertThat(connector.healthCheck().errorMessage()).isEmpty();
+                assertThatThrownBy(() -> metadata.getTableMetadata(null, null))
+                        .isInstanceOf(IllegalArgumentException.class).hasMessage("plugin metadata failure");
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+            } finally {
+                connector.shutdown();
+            }
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
         }
     }
 
@@ -104,14 +169,22 @@ class ConnectorPluginInventoryTest {
             jar.write(1);
             jar.closeEntry();
             if (includeFactory) {
-                String name = TestConnectorFactory.class.getName().replace('.', '/') + ".class";
-                jar.putNextEntry(new JarEntry(name));
-                try (var bytes = java.util.Objects.requireNonNull(parent.getResourceAsStream(name))) {
-                    bytes.transferTo(jar);
-                }
-                jar.closeEntry();
+                writeClass(jar, TestConnectorFactory.class);
+                writeClass(jar, RuntimeConnectorFixture.class);
             }
         }
         return path;
+    }
+
+    private void writeClass(JarOutputStream jar, Class<?> type) throws IOException {
+        String name = type.getName().replace('.', '/') + ".class";
+        jar.putNextEntry(new JarEntry(name));
+        try (var bytes = java.util.Objects.requireNonNull(parent.getResourceAsStream(name))) {
+            bytes.transferTo(jar);
+        }
+        jar.closeEntry();
+        for (Class<?> child : type.getDeclaredClasses()) {
+            writeClass(jar, child);
+        }
     }
 }
