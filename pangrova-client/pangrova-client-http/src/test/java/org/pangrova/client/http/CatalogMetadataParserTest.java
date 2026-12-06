@@ -45,6 +45,17 @@ class CatalogMetadataParserTest {
     }
 
     @Test
+    void readsOptionalField() throws Exception {
+        var response = json("""
+                {"pangrova-metadata":{"currentSchemaId":0,"schemas":[
+                  {"schemaId":0,"fields":[{"id":1,"name":"payload","type":"BLOB","required":false}]}
+                ]}}
+                """);
+        assertThat(CatalogMetadataParser.parseColumns(response))
+                .containsExactly(new MetadataColumnInfo(1, "payload", "BLOB", false));
+    }
+
+    @Test
     void wronglyTypedFieldIdentityAndNullabilityAreProtocolFailures() throws Exception {
         for (String field : List.of(
                 "{\"id\":\"2\",\"name\":\"x\",\"type\":\"BIGINT\",\"required\":true}",

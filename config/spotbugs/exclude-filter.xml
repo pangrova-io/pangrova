@@ -2563,7 +2563,7 @@
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2" />
     </Match>
     <Match>
-        <Class name="org.pangrova.coordinator.scheduler.SchedulerCancelResult" />
+        <Class name="org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult" />
         <Field name="executionDrainReceipt" type="org.pangrova.protocol.v2.TaskReport" />
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2" />
     </Match>

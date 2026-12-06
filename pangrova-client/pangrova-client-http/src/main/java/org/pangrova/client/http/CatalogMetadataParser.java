@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /** Validates the sole catalog REST metadata contract; malformed responses are never empty metadata. */
 final class CatalogMetadataParser {
@@ -66,7 +67,7 @@ final class CatalogMetadataParser {
         var columns = new ArrayList<MetadataColumnInfo>();
         for (var field : array(selected, "fields")) {
             columns.add(new MetadataColumnInfo(optionalInteger(field, "id"), text(field, "name"),
-                    text(field, "type"), optionalBoolean(field, "required")));
+                    text(field, "type"), optionalBoolean(field, "required").orElse(null)));
         }
         return List.copyOf(columns);
     }
@@ -112,12 +113,12 @@ final class CatalogMetadataParser {
     }
 
     /** An explicitly null value means the connector does not publish it; an absent field is invalid. */
-    private static Boolean optionalBoolean(JsonNode node, String field) {
+    private static Optional<Boolean> optionalBoolean(JsonNode node, String field) {
         JsonNode value = object(node).get(field);
         if (value == null) throw invalid("Expected metadata field: " + field);
-        if (value.isNull()) return null;
+        if (value.isNull()) return Optional.empty();
         if (!value.isBoolean()) throw invalid("Expected metadata boolean: " + field);
-        return value.booleanValue();
+        return Optional.of(value.booleanValue());
     }
 
     private static void require(boolean valid, String message) {
