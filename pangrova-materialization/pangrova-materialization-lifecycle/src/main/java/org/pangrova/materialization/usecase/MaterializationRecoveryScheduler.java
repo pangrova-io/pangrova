@@ -14,16 +14,14 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 
 /**
  * Periodic distributed recovery scheduler for materialized view and dynamic table
  * refresh attempts.
  *
- * <p>The scheduler wraps the {@link MaterializationReconciler} and adds:
+ * <p>The scheduler wraps the {@link MaterializationReconciler} and adds:</p>
  * <ul>
  *   <li><b>Periodic reconciliation</b>: runs the reconciler at a fixed interval to
  *       recover attempts left unsettled by crashes or lost acknowledgements.</li>
