@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog;
 
-import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse;
 import org.pangrova.server.coordinator.http.endpoint.CatalogRestErrors;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 

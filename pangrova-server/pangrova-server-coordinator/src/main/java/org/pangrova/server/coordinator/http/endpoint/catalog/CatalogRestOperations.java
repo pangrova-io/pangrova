@@ -1,6 +1,5 @@
 package org.pangrova.server.coordinator.http.endpoint.catalog;
 
-import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import jakarta.ws.rs.WebApplicationException;
