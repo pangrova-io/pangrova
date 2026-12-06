@@ -371,6 +371,92 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
+    @Override
+    public Publication publish(CompactionPlan plan,
+            List<CompactionMaintenance.Settlement> settlements, Runnable requireAuthority) {
+        requireAuthority.run();
+        var table = readTable();
+        var identity = liveIdentity(table);
+        if (!identity.equals(plan.table())) {
+            throw new IllegalStateException("Paimon table identity differs from the admitted plan");
+        }
+        var snapshot = requireSnapshotMatching(plan, table);
+
+        // Check if already published by looking for the run ID in snapshot properties
+        String commitKey = "pangrova.compaction.run-id";
+        if (snapshot.schemaId() >= 0 && plan.run().runId().toString().equals(
+                table.options().get(commitKey))) {
+            long outputFiles = settlements.stream()
+                    .flatMap(s -> s.receipts().stream())
+                    .mapToLong(CompactionStage.Receipt::outputFiles).sum();
+            return new Publication(0, outputFiles, true);
+        }
+
+        // Decode all input and output files from all settlements
+        var inputFiles = new java.util.ArrayList<DataFileMeta>();
+        var outputFiles = new java.util.ArrayList<DataFileMeta>();
+        java.util.Map<BinaryRow, List<DataFileMeta>> inputByPartition = new java.util.HashMap<>();
+        java.util.Map<BinaryRow, List<DataFileMeta>> outputByPartition = new java.util.HashMap<>();
+
+        for (var settlement : settlements) {
+            var page = settlement.page();
+            var receipts = settlement.receipts();
+            for (int i = 0; i < page.groups().size(); i++) {
+                var group = page.groups().get(i);
+                var receipt = receipts.get(i);
+
+                // Decode input files from the group's input reference
+                byte[] inputWire = decodeReference(group.inputReference());
+                var inputs = decodeInputs(table, snapshot, inputWire, group.inputInventorySha256());
+                var partition = inputs.partition();
+                inputByPartition.computeIfAbsent(partition, k -> new java.util.ArrayList<>())
+                        .addAll(inputs.files());
+
+                // Decode output files from the receipt reference
+                try {
+                    var message = PaimonCompactionStageMessage.fromWire(
+                            java.util.Base64.getDecoder().decode(receipt.receiptReference()));
+                    outputByPartition.computeIfAbsent(partition, k -> new java.util.ArrayList<>())
+                            .addAll(message.produced());
+                } catch (IOException failure) {
+                    throw new UncheckedIOException("Paimon receipt decode for publication failed", failure);
+                }
+            }
+        }
+
+        if (inputByPartition.isEmpty() && outputByPartition.isEmpty()) {
+            return new Publication(0, 0, false);
+        }
+
+        // Atomic commit using Paimon's file store commit
+        String commitUser = table.coreOptions().createCommitUser()
+                + "_compact_" + plan.run().runId();
+        var fileStore = table.store();
+        var commit = fileStore.newCommit(commitUser, snapshot.id());
+
+        for (var entry : inputByPartition.entrySet()) {
+            var partition = entry.getKey();
+            var inputs = entry.getValue();
+            var outputs = outputByPartition.getOrDefault(partition, java.util.List.of());
+
+            var changeFiles = new java.util.ArrayList<org.apache.paimon.manifest.ManifestEntry>();
+            for (var file : inputs) {
+                changeFiles.add(org.apache.paimon.manifest.ManifestEntry.create(
+                        org.apache.paimon.manifest.FileKind.DELETE, partition, 0, -1, file));
+            }
+            for (var file : outputs) {
+                changeFiles.add(org.apache.paimon.manifest.ManifestEntry.create(
+                        org.apache.paimon.manifest.FileKind.ADD, partition, 0, -1, file));
+            }
+
+            commit.commit(changeFiles, java.util.Map.of(commitKey, plan.run().runId().toString()));
+        }
+
+        long totalInputs = inputByPartition.values().stream().mapToLong(java.util.List::size).sum();
+        long totalOutputs = outputByPartition.values().stream().mapToLong(java.util.List::size).sum();
+        return new Publication(totalInputs, totalOutputs, false);
+    }
+
     private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
             PaimonAppendCompactionStage.Result result) {
         var message = result.message();

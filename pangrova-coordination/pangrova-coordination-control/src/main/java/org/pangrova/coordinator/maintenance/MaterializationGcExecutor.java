@@ -1,0 +1,43 @@
+package org.pangrova.coordinator.maintenance;
+
+import org.pangrova.materialization.usecase.GcPolicy;
+import org.pangrova.materialization.usecase.GcReport;
+import org.pangrova.materialization.usecase.GenerationGarbageCollector;
+
+import java.util.Objects;
+
+/**
+ * Adapts the existing {@link GenerationGarbageCollector} to the unified
+ * {@link PhysicalGcExecutor} SPI.
+ *
+ * <p>Delegates to the materialization GC's runOnce() method and extracts the
+ * collected count. The materialization GC already implements exact physical GC
+ * via the two-phase ledger pattern with crash-safe retry.</p>
+ */
+public final class MaterializationGcExecutor implements PhysicalGcExecutor {
+
+    private final GenerationGarbageCollector delegate;
+    private final GcPolicy policy;
+
+    /**
+     * Creates an executor wrapping the existing materialization GC.
+     *
+     * @param delegate the existing materialization garbage collector
+     * @param policy   retention and batch policy
+     */
+    public MaterializationGcExecutor(GenerationGarbageCollector delegate, GcPolicy policy) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.policy = Objects.requireNonNull(policy, "policy");
+    }
+
+    @Override
+    public GcDomain domain() {
+        return GcDomain.MATERIALIZATION;
+    }
+
+    @Override
+    public int collectExact(ExactGcContext context) {
+        GcReport report = delegate.runOnce(policy);
+        return report.collected();
+    }
+}

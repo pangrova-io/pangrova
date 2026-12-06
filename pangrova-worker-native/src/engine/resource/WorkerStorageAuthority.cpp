@@ -24,6 +24,11 @@ std::pair<std::string, std::filesystem::path> storageLocation(const std::string&
     if (uri.size() == 5 || slash == 5) throw std::invalid_argument("S3 bucket is missing");
     kind = slash == std::string::npos ? uri : uri.substr(0, slash);
     raw = slash == std::string::npos ? "/" : uri.substr(slash);
+  } else if (uri.starts_with("oss://")) {
+    const auto slash = uri.find('/', 6);
+    if (uri.size() == 6 || slash == 6) throw std::invalid_argument("OSS bucket is missing");
+    kind = slash == std::string::npos ? uri : uri.substr(0, slash);
+    raw = slash == std::string::npos ? "/" : uri.substr(slash);
   }
   std::string decoded;
   for (size_t index = 0; index < raw.size(); ++index) {

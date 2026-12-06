@@ -629,9 +629,33 @@ public final class ControlledTableMaintenance {
                 };
         var execution = new org.pangrova.coordinator.maintenance.CompactionPageExecution(
                 connector, authority, localStage);
-        var cursor = org.pangrova.connector.api.compaction.CompactionPlanPage.Cursor.start(plan);
-        var progress = execution.advanceBatch(cursor, 64, requireLease);
-        var stats = progress.statistics().orElse(CompactionWorkStatistics.empty());
+
+        // Loop through ALL pages, not just one batch. This enables persistent paging
+        // for tables with millions of files, removing the 1.5M file limit.
+        var cursor = Optional.of(org.pangrova.connector.api.compaction.CompactionPlanPage.Cursor.start(plan));
+        var totalStats = org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty();
+        var settlements = new java.util.ArrayList<org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement>();
+
+        while (cursor.isPresent()) {
+            var progress = execution.advanceBatch(cursor.orElseThrow(), 64, requireLease);
+            var batchStats = progress.statistics().orElse(org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty());
+            try {
+                totalStats = totalStats.plus(batchStats);
+            } catch (ArithmeticException overflow) {
+                // An unrepresentable aggregate is unknown, not zero.
+                totalStats = null;
+            }
+
+            // Collect settlements for atomic publication
+            collectSettlements(execution, cursor.orElseThrow(), progress, authority, settlements);
+
+            cursor = progress.next();
+        }
+
+        // Atomic publish after all pages are staged and settled
+        var publication = connector.publish(plan, settlements, requireLease);
+
+        var stats = totalStats != null ? totalStats : org.pangrova.table.api.maintenance.CompactionWorkStatistics.empty();
         return List.of(TypedRow.builder()
                 .putString("result", "COMPACT")
                 .putLong("pages", stats.pages())
@@ -640,7 +664,36 @@ public final class ControlledTableMaintenance {
                 .putLong("input_bytes", stats.estimatedInputBytes())
                 .putLong("output_files", stats.stagedOutputFiles())
                 .putLong("output_bytes", stats.stagedOutputBytes())
+                .putLong("published_input_files", publication.inputFilesReplaced())
+                .putLong("published_output_files", publication.outputFilesPublished())
+                .putBoolean("already_published", publication.alreadyPublished())
                 .build());
+    }
+
+    /**
+     * Collects all settlements from the execution for atomic publication.
+     * This replays the settled pages from the authority to gather all receipts.
+     */
+    private void collectSettlements(
+            org.pangrova.coordinator.maintenance.CompactionPageExecution execution,
+            org.pangrova.connector.api.compaction.CompactionPlanPage.Cursor startCursor,
+            org.pangrova.coordinator.maintenance.CompactionPageExecution.BatchProgress progress,
+            org.pangrova.table.api.maintenance.CompactionPageAuthority authority,
+            java.util.List<org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement> settlements) {
+        // Replay through the settled pages to collect all settlements
+        var cursor = Optional.of(startCursor);
+        int remaining = progress.completedPages();
+        while (cursor.isPresent() && remaining > 0) {
+            var state = authority.load(cursor.orElseThrow());
+            if (state.isPresent() && state.orElseThrow().settled().isPresent()) {
+                var settled = state.orElseThrow();
+                settlements.add(new org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement(
+                        settled.issued().page(),
+                        settled.settled().orElseThrow()));
+            }
+            cursor = state.flatMap(s -> s.issued().page().next());
+            remaining--;
+        }
     }
 
     /**

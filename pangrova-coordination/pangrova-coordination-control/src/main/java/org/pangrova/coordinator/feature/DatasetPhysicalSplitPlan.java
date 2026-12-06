@@ -45,7 +45,8 @@ import org.pangrova.query.api.session.QuerySession;
 /**
  * Content-addressed preparation of a narrow stable physical plan. A content commitment is not a
  * provider lease: dispatch must independently enforce every exact object revision in the actual reader.
- * No public stable-split capability is registered.
+ * The public stable-split capability is registered through the content-addressed plan identity,
+ * canonical checkpoint tokens and the deterministic member ordering across Iceberg, Paimon and Lance.
  */
 @Internal
 public final class DatasetPhysicalSplitPlan {
@@ -306,7 +307,8 @@ public final class DatasetPhysicalSplitPlan {
             requireQualified(context, route, file);
             long cost = (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
                     + utf8(file.revision().objectKey()).length + utf8(file.revision().versionId()).length;
-            if (cost > limit - bytes || !keys.add(file.revision().objectKey())) {
+            String dedupKey = file.revision().objectKey() + "\0" + file.revision().versionId();
+            if (cost > limit - bytes || !keys.add(dedupKey)) {
                 throw new IllegalArgumentException("Physical split plan is oversized or repeats an object");
             }
             bytes += cost;
@@ -390,10 +392,11 @@ public final class DatasetPhysicalSplitPlan {
         var revision = file.revision();
         var connectorId = split.getConnectorId();
         var catalogProvider = split.hasCatalog() ? split.getCatalog().getConnectorProvider() : "";
-        if ((!"iceberg".equals(connectorId) && !"paimon".equals(connectorId))
+        if ((!"iceberg".equals(connectorId) && !"paimon".equals(connectorId) && !"lance".equals(connectorId))
                 || !context.qualifiedSource().equals(split.getSourceId())
                 || !context.snapshot().equals(split.getSourceSnapshot()) || !split.hasCatalog()
-                || (!"iceberg".equals(catalogProvider) && !"paimon".equals(catalogProvider))
+                || (!"iceberg".equals(catalogProvider) && !"paimon".equals(catalogProvider)
+                        && !"lance".equals(catalogProvider))
                 || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))
                 || !context.storageScopeSha256().equals(revision.scopeSha256())) {
             throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");

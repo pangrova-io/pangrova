@@ -23,11 +23,13 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -294,6 +296,92 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             return partitionFingerprint(table, tasks.get(0));
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg partition fingerprint failed", failure);
+        }
+    }
+
+    @Override
+    public Publication publish(CompactionPlan plan,
+            List<CompactionMaintenance.Settlement> settlements, Runnable requireAuthority) {
+        requireAuthority.run();
+        var table = readTable();
+        var metadata = metadata(table);
+        var identity = liveIdentity(metadata);
+        if (!identity.equals(plan.table())) {
+            throw new IllegalStateException("Iceberg table identity differs from the admitted plan");
+        }
+        var currentSnapshot = metadata.currentSnapshot();
+        if (currentSnapshot == null) {
+            throw new IllegalStateException("Iceberg table has no current snapshot for publication");
+        }
+
+        // Check if already published by looking for the run ID in snapshot summary
+        if (currentSnapshot.summary() != null
+                && plan.run().runId().toString().equals(
+                        currentSnapshot.summary().get(IcebergCompactionExecutor.COMPACTION_RUN))) {
+            long outputFiles = settlements.stream()
+                    .flatMap(s -> s.receipts().stream())
+                    .mapToLong(CompactionStage.Receipt::outputFiles).sum();
+            return new Publication(0, outputFiles, true);
+        }
+
+        long snapshot = currentSnapshot.snapshotId();
+        if (!currentVersion(metadata).token().equals(plan.source().token())) {
+            throw new IllegalStateException("Iceberg table version differs from the admitted plan");
+        }
+
+        // Decode all input files from all groups across all pages
+        Set<DataFile> oldDataFiles = new HashSet<>();
+        Set<DataFile> newDataFiles = new HashSet<>();
+        for (var settlement : settlements) {
+            var page = settlement.page();
+            var receipts = settlement.receipts();
+            for (int i = 0; i < page.groups().size(); i++) {
+                var group = page.groups().get(i);
+                var receipt = receipts.get(i);
+
+                // Decode input files from the group's input reference
+                byte[] inputWire = decodeReference(group.inputReference());
+                try {
+                    var tasks = IcebergCompactionGroupCodec.decode(table, snapshot, inputWire,
+                            group.inputInventorySha256(), lenientLimits());
+                    for (var task : tasks) {
+                        oldDataFiles.add(task.file());
+                    }
+                } catch (IOException failure) {
+                    throw new UncheckedIOException("Iceberg input decode for publication failed", failure);
+                }
+
+                // Decode output files from the receipt reference (newline-delimited JSON)
+                for (String line : receipt.receiptReference().split("\n")) {
+                    if (line.isBlank()) continue;
+                    var parsedFile = ContentFileParser.fromJson(parseJsonNode(line), table.spec());
+                    if (parsedFile instanceof DataFile dataFile) {
+                        newDataFiles.add(dataFile);
+                    }
+                }
+            }
+        }
+
+        if (oldDataFiles.isEmpty() && newDataFiles.isEmpty()) {
+            return new Publication(0, 0, false);
+        }
+
+        // Atomic commit
+        var rewrite = table.newRewrite();
+        rewrite.set(IcebergCompactionExecutor.COMPACTION_RUN, plan.run().runId().toString());
+        rewrite.validateFromSnapshot(currentSnapshot.snapshotId())
+                .dataSequenceNumber(currentSnapshot.sequenceNumber());
+        rewrite.rewriteFiles(oldDataFiles, Set.of(), newDataFiles, Set.of());
+        rewrite.commit();
+
+        return new Publication(oldDataFiles.size(), newDataFiles.size(), false);
+    }
+
+    private static com.fasterxml.jackson.databind.JsonNode parseJsonNode(String json) {
+        try {
+            return com.fasterxml.jackson.databind.json.JsonMapper.builder().build().readTree(json);
+        } catch (Exception failure) {
+            throw new IllegalArgumentException("Failed to parse compaction receipt JSON", failure);
         }
     }
 

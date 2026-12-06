@@ -12,6 +12,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceTableHandleTest {
     @Test
+    void capabilitiesAdvertiseWriteAndDeleteSupport() {
+        assertThat(LanceTableHandle.CAPABILITIES.supportsWrite()).isTrue();
+        assertThat(LanceTableHandle.CAPABILITIES.supportsDelete()).isTrue();
+        assertThat(LanceTableHandle.CAPABILITIES.supportsSnapshotIsolation()).isTrue();
+        assertThat(LanceTableHandle.CAPABILITIES.supportsAbort()).isTrue();
+    }
+
+    @Test
     void acceptsTheConnectorsCanonicalStringVersionAndRejectsOtherTokens() {
         var column = LanceColumn.from(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
                 "id", PangrovaType.BIGINT));

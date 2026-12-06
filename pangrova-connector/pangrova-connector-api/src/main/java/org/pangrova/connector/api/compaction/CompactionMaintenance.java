@@ -3,6 +3,9 @@ package org.pangrova.connector.api.compaction;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 
+import java.util.List;
+import java.util.Objects;
+
 /**
  * Metadata-only planning and isolated staging on one already authorized table.
  * Format adapters own canonical layout identities, disjoint input inventories,
@@ -22,4 +25,49 @@ public interface CompactionMaintenance {
 
     /** Stages only one group's exact input on an admitted Worker; does not commit or delete source data. */
     CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive);
+
+    /**
+     * Atomically publishes all staged output files, replacing the original input files in the table
+     * metadata. This is the final step after all pages have been staged and settled. The implementation
+     * must validate that the input and output files match the staged receipts and perform a single
+     * atomic commit. Publication is idempotent: calling it again with the same receipts returns the
+     * same result without repeating the commit.
+     *
+     * @param plan the original admitted plan
+     * @param settlements all settled page states, each containing the page and its receipts
+     * @param requireAuthority fence that must hold throughout the publication
+     * @return publication result with counts of replaced and produced files
+     */
+    default Publication publish(CompactionPlan plan,
+            List<Settlement> settlements, Runnable requireAuthority) {
+        throw new UnsupportedOperationException("Publication is not supported by this connector");
+    }
+
+    /**
+     * A settled page with its exact receipts, ready for atomic publication.
+     *
+     * @param page the durably settled page
+     * @param receipts the exact receipts for each group in the page, in group order
+     */
+    record Settlement(CompactionPlanPage page, List<CompactionStage.Receipt> receipts) {
+        public Settlement {
+            Objects.requireNonNull(page, "page");
+            receipts = List.copyOf(receipts);
+        }
+    }
+
+    /**
+     * Atomic publication result after all staged pages have been committed.
+     *
+     * @param inputFilesReplaced number of original input files replaced in the table metadata
+     * @param outputFilesPublished number of new output files published in the table metadata
+     * @param alreadyPublished true if the publication was a no-op replay of an earlier commit
+     */
+    record Publication(long inputFilesReplaced, long outputFilesPublished, boolean alreadyPublished) {
+        public Publication {
+            if (inputFilesReplaced < 0 || outputFilesPublished < 0) {
+                throw new IllegalArgumentException("Publication counts must be non-negative");
+            }
+        }
+    }
 }

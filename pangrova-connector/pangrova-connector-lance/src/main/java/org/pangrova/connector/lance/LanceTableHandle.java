@@ -10,10 +10,10 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         String tableId, String datasetUri, List<LanceColumn> columns, Map<String, String> properties,
         byte[] schemaFence, long version, long revision, long rowCount) implements ConnectorTableHandle {
 
-    /** Format capabilities this adapter can prove; Lance has no row-level delete path here. */
+    /** Format capabilities this adapter can prove, including stable-row-ID deletion. */
     public static final org.pangrova.connector.api.metadata.table.TableCapabilities CAPABILITIES =
             new org.pangrova.connector.api.metadata.table.TableCapabilities(
-                    true, false, false, true, true, false,
+                    true, true, false, true, true, false,
                     java.util.Set.of(), java.util.Set.of(),
                     org.pangrova.connector.api.enums.WriterFenceKind
                             .FORMAT_IDENTITY_AND_BASE_VERSION);

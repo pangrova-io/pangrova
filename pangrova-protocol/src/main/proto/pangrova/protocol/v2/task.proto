@@ -54,6 +54,9 @@ message DataSplit {
   // Paimon publication root from the accepted append and original object reservation.
   // Bound into the exact split identity and validated against the Worker storage namespace.
   optional string paimon_exact_table_root = 15;
+  // Lance dataset root from the accepted partition and original object reservation.
+  // Bound into the exact split identity and validated against the Worker storage namespace.
+  optional string lance_exact_table_root = 16;
 }
 
 message SecurityContext {
