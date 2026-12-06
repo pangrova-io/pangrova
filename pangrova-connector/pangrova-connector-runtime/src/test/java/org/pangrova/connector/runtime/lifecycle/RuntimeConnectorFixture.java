@@ -9,6 +9,12 @@ import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
+import org.pangrova.connector.api.index.ColumnValueReader;
+import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
+import org.pangrova.connector.api.index.SnapshotDataFile;
+import org.pangrova.connector.api.index.CommitEvent;
+import org.pangrova.connector.api.index.CommitListener;
+import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
@@ -43,6 +49,12 @@ import java.util.OptionalLong;
 /** Connector service calls are executed from the packaged test plugin, not the host classpath. */
 final class RuntimeConnectorFixture implements Connector {
     private final Metadata metadata = new Metadata();
+    private CommitListener listener;
+    private boolean failShutdown;
+
+    RuntimeConnectorFixture(boolean failShutdown) {
+        this.failShutdown = failShutdown;
+    }
 
     static void requireOwner() {
         if (Thread.currentThread().getContextClassLoader() != RuntimeConnectorFixture.class.getClassLoader()
@@ -85,14 +97,30 @@ final class RuntimeConnectorFixture implements Connector {
     }
 
     @Override
+    public void registerCommitListener(CommitListener listener) {
+        requireOwner();
+        this.listener = listener;
+    }
+
+    @Override
     public HealthCheckResult healthCheck() {
         requireOwner();
+        if (listener != null) {
+            listener.onCommit(new CommitEvent("tenant", "catalog", "schema", "table",
+                    List.of("file"), List.of(), java.time.Instant.EPOCH, "snapshot",
+                    CommitEventType.APPEND, null));
+            requireOwner();
+        }
         return HealthCheckResult.healthy();
     }
 
     @Override
     public void shutdown() {
         requireOwner();
+        if (failShutdown) {
+            failShutdown = false;
+            throw new IllegalStateException("fixture shutdown failed");
+        }
     }
 
     private record Handle() implements ConnectorTableHandle {
@@ -158,6 +186,12 @@ final class RuntimeConnectorFixture implements Connector {
         }
 
         @Override
+        public Optional<ConnectorIndexCapabilities> getIndexSupport() {
+            requireOwner();
+            return Optional.of(new ReaderSupport());
+        }
+
+        @Override
         public Optional<FileSystemAccessor> getFileSystemAccessor() {
             requireOwner();
             return Optional.of(new Accessor());
@@ -198,6 +232,48 @@ final class RuntimeConnectorFixture implements Connector {
         }
     }
 
+    private static final class ReaderSupport implements ConnectorIndexCapabilities {
+        @Override
+        public Optional<ColumnValueReader> getColumnValueReader(ConnectorReadSelection source,
+                List<SnapshotDataFile> files) {
+            requireOwner();
+            return Optional.of(new Reader());
+        }
+    }
+
+    private static final class Reader implements ColumnValueReader {
+        @Override
+        public RowCursor readColumns(String path, List<String> columns) {
+            requireOwner();
+            return new Cursor(path.equals("retry-cursor"));
+        }
+
+        @Override public void close() { requireOwner(); }
+    }
+
+    private static final class Cursor implements ColumnValueReader.RowCursor {
+        private boolean closed;
+        private boolean failClose;
+
+        Cursor(boolean failClose) { this.failClose = failClose; }
+
+        @Override public boolean isDrained() { requireOwner(); return closed; }
+        @Override public boolean hasNext() { requireOwner(); return false; }
+        @Override public List<Comparable<?>> next() {
+            requireOwner();
+            throw new java.util.NoSuchElementException();
+        }
+        @Override
+        public void close() throws IOException {
+            requireOwner();
+            if (failClose) {
+                failClose = false;
+                throw new IOException("fixture cursor close failed");
+            }
+            closed = true;
+        }
+    }
+
     private static final class Splits implements ConnectorSplitSource {
         @Override public List<ConnectorSplit> getNextBatch(int count) { requireOwner(); return List.of(); }
         @Override public boolean isFinished() { requireOwner(); return true; }
@@ -210,7 +286,7 @@ final class RuntimeConnectorFixture implements Connector {
     }
 
     private static final class Accessor implements FileSystemAccessor {
-        @Override public InputStream openInputStream(String path) { requireOwner(); return new Input(); }
+        @Override public InputStream openInputStream(String path) { requireOwner(); return new Input(path.equals("retry-close")); }
         @Override public OutputStream openOutputStream(String path) { requireOwner(); return new Output(); }
         @Override public void deleteFile(String path) { requireOwner(); }
 
@@ -229,13 +305,24 @@ final class RuntimeConnectorFixture implements Connector {
     }
 
     private static final class Input extends ByteArrayInputStream {
-        Input() {
+        private boolean failClose;
+
+        Input(boolean failClose) {
             super(new byte[] {2});
+            this.failClose = failClose;
         }
 
         @Override public synchronized byte[] readAllBytes() { requireOwner(); return super.readAllBytes(); }
         @Override public synchronized int available() { requireOwner(); return super.available(); }
-        @Override public void close() throws IOException { requireOwner(); super.close(); }
+        @Override
+        public void close() throws IOException {
+            requireOwner();
+            if (failClose) {
+                failClose = false;
+                throw new IOException("fixture close failed");
+            }
+            super.close();
+        }
     }
 
     private static final class Output extends ByteArrayOutputStream {

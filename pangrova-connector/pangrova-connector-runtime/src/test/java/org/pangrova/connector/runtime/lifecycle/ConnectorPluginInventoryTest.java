@@ -17,6 +17,9 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -107,6 +110,155 @@ class ConnectorPluginInventoryTest {
     }
 
     @Test
+    void catalogResourcesDrainBeforePluginLoaderClosesAndFailedCloseCanRetry() throws Exception {
+        writePluginJar("runtime", true);
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        var captured = new java.util.ArrayList<org.pangrova.connector.runtime.classloader.PluginClassLoader>();
+        var isolation = new org.pangrova.connector.runtime.classloader.DefaultConnectorClassLoaderFactory();
+        var plugins = ConnectorPluginInventory.open(parent, ConnectorRole.COORDINATOR, Optional.of(root),
+                (name, urls, host) -> {
+                    var loader = isolation.createClassLoader(name, urls, host);
+                    captured.add(loader);
+                    return loader;
+                });
+        var factory = plugins.registry().require("test-plugin");
+        var connector = factory.create("runtime", Map.of(), null);
+        var metadata = connector.getMetadata(null);
+        var discovery = metadata.discoverRead(null, new SchemaTableName("schema", "table"));
+        var accessor = metadata.getFileSystemAccessor().orElseThrow();
+        var input = accessor.openInputStream("retry-close");
+        var output = accessor.openOutputStream("output");
+        var page = connector.getPageSourceProvider().createPageSource(null, null, null,
+                discovery.handle(), List.of(), null);
+        var sink = connector.getPageSinkProvider().createPageSink(null, null, null);
+        var splits = connector.getSplitManager().getSplits(null, null, discovery.handle(), null, null);
+        assertThatThrownBy(connector::shutdown).hasMessageContaining("6 resources");
+        assertThatThrownBy(plugins::close).hasMessageContaining("1 catalogs");
+        assertThat(captured.get(0).getResource("plugin-test-resource")).isNotNull();
+        assertThatThrownBy(() -> factory.validateConfiguration(Map.of())).hasMessageContaining("closing or closed");
+
+        assertThat(input.readAllBytes()).containsExactly(2);
+        assertThatThrownBy(input::close).isInstanceOf(IOException.class).hasMessage("fixture close failed");
+        assertThatThrownBy(input::available).hasMessageContaining("requires close retry");
+        output.close();
+        page.close();
+        sink.finishWithMetadata();
+        sink.close();
+        splits.close();
+        accessor.close();
+        assertThatThrownBy(connector::shutdown).hasMessageContaining("1 resources");
+        input.close();
+        input.close();
+        connector.shutdown();
+        connector.shutdown();
+        plugins.close();
+        assertThat(captured.get(0).getResource("plugin-test-resource")).isNull();
+        assertThatThrownBy(() -> discovery.referenceSnapshot().apply("BRANCH", "main"))
+                .hasMessageContaining("shutting down or closed");
+        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+    }
+
+    @Test
+    void successfulCursorDrainRemainsObservableAfterReleaseAndShutdownCanRetry() throws Exception {
+        writePluginJar("runtime", true);
+        try (var plugins = open(ConnectorRole.COORDINATOR)) {
+            var connector = plugins.registry().require("test-plugin").create("runtime-retry-shutdown", Map.of(), null);
+            var metadata = connector.getMetadata(null);
+            var reader = metadata.getIndexSupport().orElseThrow().getColumnValueReader(null, List.of()).orElseThrow();
+            var cursor = reader.readColumns("retry-cursor", List.of());
+            assertThat(cursor.isDrained()).isFalse();
+            assertThatThrownBy(connector::shutdown).hasMessageContaining("2 resources");
+            assertThatThrownBy(cursor::close).isInstanceOf(IOException.class).hasMessage("fixture cursor close failed");
+            assertThat(cursor.isDrained()).isFalse();
+            assertThatThrownBy(connector::shutdown).hasMessageContaining("2 resources");
+            cursor.close();
+            assertThat(cursor.isDrained()).isTrue();
+            reader.close();
+            assertThatThrownBy(connector::shutdown).hasMessage("fixture shutdown failed");
+            assertThatThrownBy(() -> metadata.listSchemaNames(null)).hasMessageContaining("shutting down or closed");
+            assertThatThrownBy(plugins::close).hasMessageContaining("1 catalogs");
+            connector.shutdown();
+            assertThat(cursor.isDrained()).isTrue();
+        }
+    }
+
+    @Test
+    void activeCommitCallbackRetainsCatalogAndRestoresHostContext() throws Exception {
+        writePluginJar("runtime", true);
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try (var plugins = open(ConnectorRole.COORDINATOR)) {
+            var connector = plugins.registry().require("test-plugin").create("runtime", Map.of(), null);
+            var entered = new CountDownLatch(1);
+            var release = new CountDownLatch(1);
+            connector.registerCommitListener(event -> {
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                assertThat(event.addedFiles()).containsExactly("file");
+                entered.countDown();
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("Timed out awaiting release");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+            });
+            var executor = Executors.newSingleThreadExecutor();
+            try {
+                var result = executor.submit(connector::healthCheck);
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(connector::shutdown).hasMessageContaining("undrained invocations");
+                release.countDown();
+                assertThat(result.get(5, TimeUnit.SECONDS).errorMessage()).isEmpty();
+            } finally {
+                release.countDown();
+                executor.shutdownNow();
+            }
+            connector.shutdown();
+        }
+    }
+
+    @Test
+    void streamTransferRetainsItsOwnerWhileInvokingHostDestination() throws Exception {
+        writePluginJar("runtime", true);
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try (var plugins = open(ConnectorRole.COORDINATOR)) {
+            var connector = plugins.registry().require("test-plugin").create("runtime", Map.of(), null);
+            try (var accessor = connector.getMetadata(null).getFileSystemAccessor().orElseThrow();
+                    var input = accessor.openInputStream("file")) {
+                var entered = new CountDownLatch(1);
+                var release = new CountDownLatch(1);
+                var destination = new java.io.ByteArrayOutputStream() {
+                    @Override
+                    public synchronized void write(byte[] buffer, int offset, int length) {
+                        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+                        entered.countDown();
+                        try {
+                            if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("Timed out awaiting release");
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new AssertionError(e);
+                        }
+                        super.write(buffer, offset, length);
+                    }
+                };
+                var executor = Executors.newSingleThreadExecutor();
+                try {
+                    var transfer = executor.submit(() -> input.transferTo(destination));
+                    assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                    assertThatThrownBy(input::close).hasMessageContaining("in use or closing");
+                    assertThatThrownBy(connector::shutdown).hasMessageContaining("undrained invocations");
+                    release.countDown();
+                    assertThat(transfer.get(5, TimeUnit.SECONDS)).isEqualTo(1);
+                    assertThat(destination.toByteArray()).containsExactly(2);
+                } finally {
+                    release.countDown();
+                    executor.shutdownNow();
+                }
+            }
+            connector.shutdown();
+        }
+    }
+
+    @Test
     void shutdownReleasesJarResourcesAndClosesAdmission() throws Exception {
         writePluginJar("external", true);
         var plugins = open(ConnectorRole.COORDINATOR);
@@ -115,7 +267,7 @@ class ConnectorPluginInventoryTest {
         plugins.close();
         plugins.close();
         assertThatThrownBy(plugins::registry).hasMessageContaining("closed");
-        assertThatThrownBy(() -> factory.validateConfiguration(Map.of())).hasMessageContaining("plugin resource");
+        assertThatThrownBy(() -> factory.validateConfiguration(Map.of())).hasMessageContaining("installation is closing or closed");
     }
 
     @Test

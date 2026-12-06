@@ -10,6 +10,7 @@ import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.index.ColumnValueReader;
+import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
 import org.pangrova.connector.api.index.FileSystemAccessor;
 import org.pangrova.connector.api.index.NativeIndexEvaluator;
@@ -36,6 +37,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.runtime.classloader.PluginClassLoader;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.ref.ReferenceQueue;
@@ -52,6 +54,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * One catalog's owner scope for executable SPI services returned by an isolated plugin.
@@ -59,8 +62,9 @@ import java.util.function.Consumer;
  * <p>Exposes only shared, explicitly listed service interfaces and preserves optional capabilities
  * implemented by the actual delegate. Format-owned handles and data values remain unchanged.
  * Each executable service invocation, deferred discovery and resource close restores its
- * caller's thread context even on failure. The proxy cache is weak in both directions so a
- * query-owned service is not retained for the catalog's lifetime.</p>
+ * caller's thread context even on failure. Executable callbacks and resources retain the
+ * catalog until they have drained. The proxy cache remains weak in both directions; only the
+ * explicitly caller-owned, not-yet-released resources are retained by the lifetime.</p>
  */
 final class ConnectorInvocationScope {
     private static final List<Class<?>> SERVICES = List.of(
@@ -80,11 +84,14 @@ final class ConnectorInvocationScope {
     private static final Set<Class<?>> SERVICE_TYPES = Set.copyOf(SERVICES);
 
     private final PluginClassLoader loader;
+    private final Runnable releaseCatalog;
+    private final ConnectorCatalogLifetime lifetime = new ConnectorCatalogLifetime();
     private final ReferenceQueue<Object> retired = new ReferenceQueue<>();
     private final Map<IdentityKey, WeakReference<Object>> proxies = new HashMap<>();
 
-    ConnectorInvocationScope(PluginClassLoader loader) {
+    ConnectorInvocationScope(PluginClassLoader loader, Runnable releaseCatalog) {
         this.loader = Objects.requireNonNull(loader, "loader");
+        this.releaseCatalog = Objects.requireNonNull(releaseCatalog, "releaseCatalog");
     }
 
     Connector connector(Connector delegate) {
@@ -112,9 +119,15 @@ final class ConnectorInvocationScope {
             return existing;
         }
         Object proxy = Proxy.newProxyInstance(Connector.class.getClassLoader(), interfaces,
-                new ScopedService(value));
+                new ScopedService(value, ownsResource(value) ? lifetime.own(value) : null));
         proxies.put(key, new WeakReference<>(proxy));
         return proxy;
+    }
+
+    private static boolean ownsResource(Object value) {
+        return value instanceof ConnectorPageSink || value instanceof ConnectorPageSource
+                || value instanceof ConnectorSplitSource || value instanceof FileSystemAccessor
+                || value instanceof ColumnValueReader || value instanceof ColumnValueReader.RowCursor;
     }
 
     private Object result(Method method, Object value) {
@@ -123,13 +136,13 @@ final class ConnectorInvocationScope {
             // Reuse the same scoped metadata identity, not the raw plugin reference.
             return new ConnectorReadDiscovery((ConnectorMetadata) service(discovery.metadata()), discovery.handle(),
                     (session, selector, check) -> bindDiscovery(discovery, session, selector, check),
-                    (type, name) -> loader.withContext(() -> discovery.referenceSnapshot().apply(type, name)));
+                    (type, name) -> invokeDeferred(() -> discovery.referenceSnapshot().apply(type, name)));
         }
         if (value instanceof InputStream stream && method.getReturnType() == InputStream.class) {
-            return ConnectorStreams.input(loader, stream);
+            return ConnectorStreams.input(loader, stream, lifetime.own(stream));
         }
         if (value instanceof OutputStream stream && method.getReturnType() == OutputStream.class) {
-            return ConnectorStreams.output(loader, stream);
+            return ConnectorStreams.output(loader, stream, lifetime.own(stream));
         }
         if (value instanceof Optional<?> optional) {
             return optional.map(this::service);
@@ -144,21 +157,45 @@ final class ConnectorInvocationScope {
         return SERVICE_TYPES.contains(method.getReturnType()) ? service(value) : value;
     }
 
+    private <T> T invokeDeferred(Supplier<T> call) {
+        lifetime.enter();
+        try {
+            return loader.withContext(call);
+        } finally {
+            lifetime.exit();
+        }
+    }
+
+    private static void inCallerContext(ClassLoader caller, Runnable call) {
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(caller);
+        try {
+            call.run();
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
     private ConnectorReadSelection bindDiscovery(ConnectorReadDiscovery discovery, ConnectorSession session,
             ConnectorTableHandle selector, Consumer<Optional<TableIdentity>> check) {
         ClassLoader caller = Thread.currentThread().getContextClassLoader();
-        Consumer<Optional<TableIdentity>> scopedCheck = check == null ? null : identity -> {
-            // This callback belongs to the host caller, not to the plugin's SDK.
-            Thread thread = Thread.currentThread();
-            ClassLoader previous = thread.getContextClassLoader();
-            thread.setContextClassLoader(caller);
-            try {
-                check.accept(identity);
-            } finally {
-                thread.setContextClassLoader(previous);
-            }
-        };
-        return loader.withContext(() -> discovery.binder().bind(session, selector, scopedCheck));
+        Consumer<Optional<TableIdentity>> scopedCheck = check == null ? null : identity ->
+                invokeHostCallback(caller, () -> check.accept(identity));
+        return invokeDeferred(() -> discovery.binder().bind(session, selector, scopedCheck));
+    }
+
+    private CommitListener commitListener(CommitListener listener, ClassLoader caller) {
+        return event -> invokeHostCallback(caller, () -> listener.onCommit(event));
+    }
+
+    private void invokeHostCallback(ClassLoader caller, Runnable call) {
+        lifetime.enter();
+        try {
+            inCallerContext(caller, call);
+        } finally {
+            lifetime.exit();
+        }
     }
 
     private Object argument(Object value) {
@@ -174,9 +211,11 @@ final class ConnectorInvocationScope {
 
     private final class ScopedService implements InvocationHandler {
         private final Object delegate;
+        private final ConnectorCatalogLifetime.Resource resource;
 
-        ScopedService(Object delegate) {
+        ScopedService(Object delegate, ConnectorCatalogLifetime.Resource resource) {
             this.delegate = delegate;
+            this.resource = resource;
         }
 
         ConnectorInvocationScope owner() {
@@ -193,20 +232,71 @@ final class ConnectorInvocationScope {
                     return System.identityHashCode(proxy);
                 }
             }
-            return invokeService(method, arguments);
+            if (method.getDeclaringClass() == Connector.class && method.getName().equals("shutdown")) {
+                return shutdown(method, arguments);
+            }
+            if (resource != null) {
+                return invokeResource(method, arguments);
+            }
+            lifetime.enter();
+            try {
+                return invokeService(method, arguments);
+            } finally {
+                lifetime.exit();
+            }
+        }
+
+        private Object invokeResource(Method method, Object[] arguments) throws Throwable {
+            if (delegate instanceof ColumnValueReader.RowCursor && method.getName().equals("isDrained")) {
+                if (resource.isReleased()) return true;
+                if (resource.isDraining()) return false;
+            }
+            boolean close = method.getName().equals("close") && method.getParameterCount() == 0;
+            if (!resource.enter(close)) return null;
+            boolean success = false;
+            try {
+                Object value = invokeService(method, arguments);
+                success = true;
+                return value;
+            } finally {
+                resource.exit(close, success);
+            }
+        }
+
+        private Object shutdown(Method method, Object[] arguments) throws Throwable {
+            if (!lifetime.beginShutdown()) return null;
+            boolean success = false;
+            try {
+                Object value = invokeService(method, arguments);
+                success = true;
+                return value;
+            } finally {
+                lifetime.finishShutdown(success);
+                if (success) releaseCatalog.run();
+            }
         }
 
         private Object invokeService(Method method, Object[] arguments) throws Throwable {
+            ClassLoader caller = Thread.currentThread().getContextClassLoader();
             try {
                 return loader.withContext(() -> {
                     try {
                         Object[] unwrapped = arguments == null ? null : arguments.clone();
                         if (unwrapped != null) {
                             for (int index = 0; index < unwrapped.length; index++) {
-                                unwrapped[index] = argument(unwrapped[index]);
+                                Object value = argument(unwrapped[index]);
+                                unwrapped[index] = value instanceof CommitListener listener
+                                        && method.getName().equals("registerCommitListener")
+                                        ? commitListener(listener, caller) : value;
                             }
                         }
-                        return result(method, method.invoke(delegate, unwrapped));
+                        Object value = method.invoke(delegate, unwrapped);
+                        if (method.getName().equals("close") && delegate instanceof ColumnValueReader.RowCursor cursor
+                                && !cursor.isDrained()) {
+                            throw new InvocationFailure(
+                                    new IOException("Connector cursor has no successful drain proof"));
+                        }
+                        return result(method, value);
                     } catch (InvocationTargetException failure) {
                         throw new InvocationFailure(failure.getCause());
                     } catch (IllegalAccessException failure) {

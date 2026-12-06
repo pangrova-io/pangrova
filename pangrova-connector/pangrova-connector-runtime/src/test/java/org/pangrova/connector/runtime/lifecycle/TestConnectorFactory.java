@@ -49,8 +49,8 @@ public final class TestConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         validateConfiguration(config);
-        if (catalogName.equals("runtime")) {
-            return new RuntimeConnectorFixture();
+        if (catalogName.equals("runtime") || catalogName.equals("runtime-retry-shutdown")) {
+            return new RuntimeConnectorFixture(catalogName.equals("runtime-retry-shutdown"));
         }
         throw new IllegalArgumentException("plugin-local-" + catalogName);
     }

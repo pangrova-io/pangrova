@@ -16,7 +16,6 @@ import org.pangrova.connector.runtime.discovery.ConnectorFactoryRegistry;
 import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -28,14 +27,15 @@ import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
 
-/** Immutable role inventory. The process closes it after all catalog connectors have drained. */
+/** Role inventory; closing admission retains undrained plugin installations for a sequential retry. */
 public final class ConnectorPluginInventory implements AutoCloseable {
-    private final List<PluginClassLoader> loaders;
+    private final List<ConnectorPluginInstallation> installations;
     private ConnectorFactoryRegistry registry;
 
-    private ConnectorPluginInventory(ConnectorFactoryRegistry registry, List<PluginClassLoader> loaders) {
+    private ConnectorPluginInventory(ConnectorFactoryRegistry registry,
+            List<ConnectorPluginInstallation> installations) {
         this.registry = registry;
-        this.loaders = loaders;
+        this.installations = installations;
     }
 
     /** Discovers bundled factories and every configured plugin before publishing any factories. */
@@ -49,7 +49,7 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         Objects.requireNonNull(parent, "parent");
         var factories = new ArrayList<ConnectorFactory>();
         ServiceLoader.load(ConnectorFactory.class, parent).forEach(factories::add);
-        List<PluginClassLoader> loaders = new ArrayList<>();
+        List<ConnectorPluginInstallation> installations = new ArrayList<>();
         try {
             if (root.isPresent()) {
                 try (var entries = Files.list(root.get())) {
@@ -60,19 +60,20 @@ public final class ConnectorPluginInventory implements AutoCloseable {
                         }
                         PluginClassLoader loader = isolation.createClassLoader(
                                 pluginName.toString(), jarUrls(directory), parent);
-                        loaders.add(loader);
-                        loadFactories(directory, loader, factories);
+                        var installation = new ConnectorPluginInstallation(loader);
+                        installations.add(installation);
+                        loadFactories(directory, installation, factories);
                     }
                 }
             }
-            return new ConnectorPluginInventory(ConnectorFactoryRegistry.of(factories, role), loaders);
+            return new ConnectorPluginInventory(ConnectorFactoryRegistry.of(factories, role), installations);
         } catch (IOException failure) {
             var invalid = new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
                     "Cannot scan connector plugin directory " + root, failure);
-            release(loaders, invalid);
+            release(installations, invalid);
             throw invalid;
         } catch (RuntimeException | Error failure) {
-            release(loaders, failure);
+            release(installations, failure);
             throw failure;
         }
     }
@@ -88,7 +89,9 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         return urls.toArray(URL[]::new);
     }
 
-    private static void loadFactories(Path directory, PluginClassLoader loader, List<ConnectorFactory> factories) {
+    private static void loadFactories(Path directory, ConnectorPluginInstallation installation,
+            List<ConnectorFactory> factories) {
+        var loader = installation.loader();
         int previous = factories.size();
         for (var provider : ServiceLoader.load(ConnectorFactory.class, loader).stream().toList()) {
             if (provider.type().getClassLoader() != loader) {
@@ -96,7 +99,7 @@ public final class ConnectorPluginInventory implements AutoCloseable {
                         "Plugin " + directory + " does not contain its declared factory " + provider.type().getName());
             }
             var factory = loader.withContext(provider::get);
-            factories.add(new IsolatedFactory(loader, factory));
+            factories.add(new IsolatedFactory(installation, factory));
         }
         if (previous == factories.size()) {
             throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
@@ -105,17 +108,18 @@ public final class ConnectorPluginInventory implements AutoCloseable {
     }
 
     /** Each entry point into a plugin factory sees its own SDK services and resources. */
-    private record IsolatedFactory(PluginClassLoader loader, ConnectorFactory delegate) implements ConnectorFactory {
-        @Override public String getName() { return loader.withContext(delegate::getName); }
-        @Override public int apiVersion() { return loader.withContext(delegate::apiVersion); }
-        @Override public Set<ConnectorRole> roles() { return loader.withContext(delegate::roles); }
+    private record IsolatedFactory(ConnectorPluginInstallation installation, ConnectorFactory delegate)
+            implements ConnectorFactory {
+        @Override public String getName() { return installation.invoke(delegate::getName); }
+        @Override public int apiVersion() { return installation.invoke(delegate::apiVersion); }
+        @Override public Set<ConnectorRole> roles() { return installation.invoke(delegate::roles); }
         @Override public ConnectorStorageContract storageContract() {
-            return loader.withContext(delegate::storageContract);
+            return installation.invoke(delegate::storageContract);
         }
 
         @Override
         public void validateConfiguration(Map<String, String> config) {
-            loader.withContext(() -> {
+            installation.invoke(() -> {
                 delegate.validateConfiguration(config);
                 return null;
             });
@@ -123,8 +127,13 @@ public final class ConnectorPluginInventory implements AutoCloseable {
 
         @Override
         public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
-            return loader.withContext(() -> new ConnectorInvocationScope(loader)
-                    .connector(delegate.create(catalogName, config, context)));
+            return installation.invoke(() -> {
+                Connector connector = delegate.create(catalogName, config, context);
+                var scope = new ConnectorInvocationScope(installation.loader(), installation::releaseCatalog);
+                Connector scoped = scope.connector(connector);
+                installation.retainCatalog();
+                return scoped;
+            });
         }
     }
 
@@ -166,21 +175,16 @@ public final class ConnectorPluginInventory implements AutoCloseable {
     @Override
     public synchronized void close() {
         registry = null;
-        release(loaders, null);
+        release(installations, null);
     }
 
-    private static void release(List<PluginClassLoader> loaders, Throwable primary) {
-        var releases = new ArrayList<Runnable>(loaders.size());
-        for (int index = loaders.size() - 1; index >= 0; index--) {
-            PluginClassLoader loader = loaders.get(index);
+    private static void release(List<ConnectorPluginInstallation> installations, Throwable primary) {
+        var releases = new ArrayList<Runnable>(installations.size());
+        for (int index = installations.size() - 1; index >= 0; index--) {
+            ConnectorPluginInstallation installation = installations.get(index);
             releases.add(() -> {
-                try {
-                    loader.close();
-                    loaders.remove(loader);
-                } catch (IOException failure) {
-                    throw new UncheckedIOException("Failed closing connector plugin " + loader.getPluginName(),
-                            failure);
-                }
+                installation.close();
+                installations.remove(installation);
             });
         }
         ResourceCloser.closeAll(primary, releases.toArray(Runnable[]::new));
