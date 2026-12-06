@@ -15,6 +15,8 @@ import org.apache.paimon.fs.TwoPhaseOutputStream;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ExactObjectRangeWindow;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -44,7 +46,7 @@ import java.util.Objects;
 final class PaimonSharedObjectFileIO implements FileIO {
     private static final long serialVersionUID = 1L;
     static final long MAX_METADATA_BYTES = 256L * 1024 * 1024;
-    private static final long READ_WINDOW_BYTES = 8L * 1024 * 1024;
+    private static final int READ_WINDOW_BYTES = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
     private static final long MAX_ATOMIC_STRING_BYTES = 4L * 1024 * 1024;
     private static final int LIST_PAGE_SIZE = 1000;
     private static final int MAX_LIST_PAGES = 1024;
@@ -530,9 +532,8 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private final class VersionedInput extends SeekableInputStream {
         private final ExactObjectRevision admitted;
         private final Lease lease;
-        private InputStream window;
+        private ExactObjectRangeWindow window;
         private long position;
-        private long remaining;
         private boolean streamClosed;
         private boolean released;
 
@@ -568,14 +569,12 @@ final class PaimonSharedObjectFileIO implements FileIO {
             if (length == 0) return 0;
             if (position == admitted.sizeBytes()) return -1;
             if (window == null) {
-                remaining = Math.min(READ_WINDOW_BYTES, admitted.sizeBytes() - position);
-                window = accessor.openRevisionRange(location, admitted, position, remaining);
+                int size = (int) Math.min(READ_WINDOW_BYTES, admitted.sizeBytes() - position);
+                window = ExactObjectRangeWindow.open(accessor, location, admitted, position, size);
             }
-            int count = window.read(buffer, offset, (int) Math.min(length, remaining));
-            if (count <= 0) throw new IOException("Paimon metadata immutable range ended prematurely");
+            int count = window.read(buffer, offset, length);
             position += count;
-            remaining -= count;
-            if (remaining == 0) closeWindow();
+            if (window.complete()) closeWindow();
             return count;
         }
 
@@ -593,7 +592,6 @@ final class PaimonSharedObjectFileIO implements FileIO {
                     throw failure;
                 }
                 window = null;
-                remaining = 0;
             }
         }
 

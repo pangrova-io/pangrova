@@ -168,6 +168,29 @@ class ExactObjectRangeTransferTest {
     }
 
     @Test
+    void exactWindowSupportsBothBufferedAndStreamedConsumersWithoutChangingOwnership() throws IOException {
+        var fixture = new Readback(new byte[]{1, 2, 3, 4, 5, 6});
+        byte[] buffer = new byte[5];
+        try (var window = ExactObjectRangeWindow.open(fixture, fixture.location, fixture.receipt, 1, 3)) {
+            window.readFully(buffer, 1, 3);
+            assertThat(buffer).containsExactly(0, 2, 3, 4, 0);
+            assertThat(window.complete()).isTrue();
+            assertThat(fixture.closes).isZero();
+        }
+        assertThat(fixture.closes).isOne();
+        try (var window = ExactObjectRangeWindow.open(fixture, fixture.location, fixture.receipt, 3, 2)) {
+            assertThat(window.read(buffer, 1, 1)).isOne();
+            assertThat(window.complete()).isFalse();
+            assertThat(window.read(buffer, 2, 3)).isOne();
+            assertThat(window.complete()).isTrue();
+            assertThat(window.read(buffer, 0, buffer.length)).isEqualTo(-1);
+            assertThat(buffer).containsExactly(0, 4, 5, 4, 0);
+        }
+        assertThat(fixture.offsets).containsExactly(1L, 3L);
+        assertThat(fixture.closes).isEqualTo(2);
+    }
+
+    @Test
     void verifiesBoundedMetadataBeforeReturningItsOriginalBytes() throws IOException {
         byte[] payload = new byte[ExactObjectRangeTransfer.MAX_RANGE_BYTES];
         for (int i = 0; i < payload.length; i++) payload[i] = (byte) i;
