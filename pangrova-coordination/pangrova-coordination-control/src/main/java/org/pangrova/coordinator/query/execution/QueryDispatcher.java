@@ -15,7 +15,6 @@ import java.util.List;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.audit.QueryLineageCapture;
-import org.pangrova.coordinator.query.audit.QueryLineageInfo;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchContext;
@@ -209,8 +208,9 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 java.util.Optional.of(admission)));
     }
 
-    public QueryLineageInfo removeLineageInfo(String queryId) {
-        return lineageCapture.removeLineageInfo(queryId);
+    /** Releases the lineage ledger of a query whose terminal audit fact was emitted. */
+    public void releaseLineage(String queryId) {
+        lineageCapture.releaseLineage(queryId);
     }
 
     /** Attaches the source revisions the dispatched splits pinned to the lineage captured for this query. */

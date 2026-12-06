@@ -101,8 +101,10 @@ test reports with validation evidence. This removes emulation overhead; it does
 not establish production backend throughput or cold-start latency.
 
 This unit does not establish lossless delivery: the existing bounded in-memory queue
-can drop events and its shutdown drain can report failed sends. The existing lineage
-capture TTL/capacity and unsupported relational node approximation also require a
-separate durable/correctness closure. Real full query coordinator/JNI execution and
+can drop events and its shutdown drain can report failed sends. The unsupported
+relational node approximation also requires a separate durable/correctness closure.
+Lineage capture is not a shedding cache: its ledger lives exactly as long as its query
+and is released with the terminal audit fact, so a query that runs for hours publishes
+every source revision its dispatched splits pinned. Real full query coordinator/JNI execution and
 owning module regression are mandatory; source completion or leaf ingestion tests
 alone do not qualify the whole governance chain.

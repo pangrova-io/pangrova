@@ -75,9 +75,33 @@ class QueryLineageCaptureSnapshotTest {
     void releasingTheQueryDropsItsObservedRevisions() {
         var capture = new QueryLineageCapture();
         capture.observe("q6", "cat.schema.orders", "iceberg", "42");
-        capture.removeLineageInfo("q6");
+        capture.releaseLineage("q6");
         var metadata = lineage("cat.schema.orders");
 
         assertThat(capture.withObservedSnapshots("q6", metadata)).isSameAs(metadata);
+        assertThat(capture.trackedQueries()).isZero();
+    }
+
+    @Test
+    void observationsAreNeverShedWhenTheRegistryGrows() {
+        var capture = new QueryLineageCapture();
+        for (int query = 0; query <= QueryLineageCapture.MAX_TRACKED_QUERIES; query++) {
+            capture.observe("bulk" + query, "cat.schema.orders", "iceberg", "1");
+        }
+        var lastQuery = "bulk" + QueryLineageCapture.MAX_TRACKED_QUERIES;
+
+        assertThat(capture.withObservedSnapshots(lastQuery, lineage("cat.schema.orders"))
+                .inputs().get(0).sourceSnapshot()).isEqualTo(new SourceSnapshot("iceberg", "1"));
+    }
+
+    @Test
+    void everySourceOfAQueryKeepsItsOwnRevision() {
+        var capture = new QueryLineageCapture();
+        capture.observe("q7", "cat.schema.orders", "iceberg", "42");
+        capture.observe("q7", "cat.schema.lines", "paimon", "7");
+
+        assertThat(capture.withObservedSnapshots("q7", lineage("cat.schema.orders", "cat.schema.lines"))
+                .inputs()).extracting(QueryLineageMetadata.Dataset::sourceSnapshot)
+                .containsExactly(new SourceSnapshot("iceberg", "42"), new SourceSnapshot("paimon", "7"));
     }
 }

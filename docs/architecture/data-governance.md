@@ -195,6 +195,12 @@ from, as `SourceSnapshot(connectorId, identity)` on the lineage dataset:
 * **Connector-scoped identity.** The identity is whatever the connector pinned: an Iceberg or
   Paimon snapshot id, a Lance dataset version, or the exact metadata location a system read
   selected.
+* **Query-lifetime ledger.** Observations are held for exactly as long as the query that produced
+  them: the ledger is created with the captured plan lineage and released when the terminal audit
+  fact is emitted. Nothing in it is time-expired or shed under load, so a query that runs for hours
+  publishes every revision it read. A registry-size warning marks a query that never reached its
+  terminal release as the lifecycle bug it is, and a revision that no captured input can name is
+  reported as a join miss rather than dropped.
 * **Emission.** The OpenLineage backend publishes it as the dataset `version` facet on both
   input and output datasets. Metadata maintenance publishes the expired snapshot through the
   same structured field instead of embedding it in the operation text.

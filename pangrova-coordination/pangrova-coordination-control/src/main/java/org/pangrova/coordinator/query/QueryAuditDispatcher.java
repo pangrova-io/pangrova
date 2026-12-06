@@ -139,7 +139,7 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
         if (fact != null && state.hasJournalOwnership() && !journalCommitsLineage) lineageEmitter.record(fact);
-        queryDispatcher.removeLineageInfo(queryId);
+        queryDispatcher.releaseLineage(queryId);
         events.fireQueryCompleted(new QueryCompletedEvent(queryId, null, state.getAuditPrincipal(), finalState,
                 state.getCreatedAt().toEpochMilli(), fact == null ? System.currentTimeMillis() : fact.timestampMs(),
                 QueryStatistics.wallTimeOnly(state.getDurationMs()), error, lineage));

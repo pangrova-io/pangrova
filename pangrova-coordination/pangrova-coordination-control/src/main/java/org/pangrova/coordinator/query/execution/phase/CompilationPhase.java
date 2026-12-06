@@ -123,7 +123,7 @@ public final class CompilationPhase implements QueryExecutionPhase {
         verifySnapshotReadFence(context.session(), plannedQuery, currentCompiler);
 
         context.stateMachine().bindLineageMetadata(lineageCapture.captureLineageInfo(
-                context.session().queryId(), context.originalSql(), plannedQuery));
+                context.session().queryId(), plannedQuery));
         lineageCapture.captureColumnNames(
                 context.session().queryId(), preOptNames, plannedQuery);
         return new PhaseResult.Continue(context.withCompilation(currentCompiler, plannedQuery, preOptNames,
