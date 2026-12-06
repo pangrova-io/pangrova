@@ -4,6 +4,7 @@ from pathlib import Path
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -18,6 +19,15 @@ class DockerNativeBootstrapTest(unittest.TestCase):
     def setUp(self):
         # Treat multi-line RUN instructions as one and ignore comments.
         self.instructions = re.sub(r"\\\n\s*", " ", DOCKERFILE.read_text()).splitlines()
+
+    def test_local_copy_sources_exist(self):
+        copies = [shlex.split(line)[1:] for line in self.instructions
+                  if line.startswith("COPY ") and not line.startswith("COPY --from=")]
+        self.assertTrue(copies)
+        for copy in copies:
+            for source in copy[:-1]:
+                with self.subTest(source=source):
+                    self.assertTrue((ROOT / source).exists(), f"missing Docker build input: {source}")
 
     def test_ripgrep_is_installed_before_native_prerequisite_check(self):
         first_bootstrap = next(i for i, line in enumerate(self.instructions)
