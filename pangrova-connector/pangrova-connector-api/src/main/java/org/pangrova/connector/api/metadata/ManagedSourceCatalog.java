@@ -88,6 +88,19 @@ public interface ManagedSourceCatalog {
 
     void createSchema(String tenant, String schema);
 
+    /** Atomically creates the exact namespace, returning false if it already exists. */
+    default boolean createSchemaIfAbsent(String tenant, String schema) {
+        throw new UnsupportedOperationException("Atomic source schema creation is unsupported");
+    }
+
+    /**
+     * Removes only the exact empty namespace, with typed absent/not-empty outcomes.
+     * Accepted historical publications are independent; this never grants object deletion.
+     */
+    default void dropSchema(String tenant, String schema) {
+        throw new UnsupportedOperationException("Managed source schema removal is unsupported");
+    }
+
     /**
      * Reads one bounded page of schema names strictly after {@code afterSchema} in the authority's own
      * stable schema order. An empty cursor starts at the first name; the authority never stores a blank

@@ -52,7 +52,7 @@ final class DatasetPhysicalSplitManifest {
                 if (size > MAX_PAGE_BYTES) throw new IllegalArgumentException("Physical Dataset page is oversized");
                 previous = member.id();
             }
-            if (!pageSha256.equals(digest(planSha256, ordinal, previousMemberId, members))) {
+            if (!Sha256Digests.equalSha256(pageSha256, digest(planSha256, ordinal, previousMemberId, members))) {
                 throw new IllegalArgumentException("Physical Dataset manifest page differs from its commitment");
             }
         }
@@ -107,7 +107,8 @@ final class DatasetPhysicalSplitManifest {
         var replay = new Replay(header, context);
         var plan = DatasetPhysicalSplitPlan.replayQualified(context, route, visitor ->
                 pages.visit(page -> replay.accept(page, visitor)));
-        if (replay.failed || replay.count != header.memberCount() || !header.planSha256().equals(plan.sha256())) {
+        if (replay.failed || replay.count != header.memberCount()
+                || !Sha256Digests.equalSha256(header.planSha256(), plan.sha256())) {
             throw new IllegalStateException("Physical Dataset manifest differs from its complete commitment");
         }
         return plan;
@@ -146,7 +147,8 @@ final class DatasetPhysicalSplitManifest {
         }
 
         private void requireNext(Page page) {
-            if (failed || !header.planSha256().equals(page.planSha256()) || ordinal != page.ordinal()
+            if (failed || !Sha256Digests.equalSha256(header.planSha256(), page.planSha256())
+                    || ordinal != page.ordinal()
                     || !previous.equals(page.previousMemberId())
                     || page.members().size() > header.memberCount() - count) {
                 throw new IllegalStateException("Physical Dataset manifest page sequence differs");

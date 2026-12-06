@@ -7,6 +7,8 @@ import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
+import org.pangrova.connector.api.exception.SchemaNotEmptyException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.exception.SourcePublicationRetryableException;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
@@ -205,13 +207,39 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public SourceCatalogDeployment deployment() { return deployment; }
 
     @Override public void createSchema(String tenant, String schema) {
+        createSchemaIfAbsent(tenant, schema);
+    }
+
+    @Override public boolean createSchemaIfAbsent(String tenant, String schema) {
         text(schema);
-        transaction(connection -> {
+        return transaction(connection -> {
             guard.requireCatalog(connection, tenant);
             try (var statement = connection.prepareStatement("INSERT INTO managed_source_schemas VALUES(?,?,?,?) "
                 + "ON CONFLICT DO NOTHING")) {
                 bindNamespace(statement, tenant, schema);
-                statement.executeUpdate();
+                return statement.executeUpdate() == 1;
+            }
+        });
+    }
+
+    @Override public void dropSchema(String tenant, String schema) {
+        text(schema);
+        transaction(connection -> {
+            guard.requireCatalog(connection, tenant);
+            // The database's immediate RESTRICT/NO ACTION foreign keys arbitrate concurrent
+            // managed CREATE and external registration against deletion of this namespace.
+            // Do not list heads first, cascade, or touch immutable publication records.
+            try (var statement = connection.prepareStatement("DELETE FROM managed_source_schemas "
+                    + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=?")) {
+                bindNamespace(statement, tenant, schema);
+                if (statement.executeUpdate() == 0) {
+                    throw new SchemaNotFoundException(schema);
+                }
+            } catch (SQLException failure) {
+                if ("23503".equals(failure.getSQLState())) {
+                    throw new SchemaNotEmptyException(schema, failure);
+                }
+                throw failure;
             }
             return null;
         });

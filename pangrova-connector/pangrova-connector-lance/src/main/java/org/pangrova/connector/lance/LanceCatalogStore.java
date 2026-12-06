@@ -35,6 +35,18 @@ final class LanceCatalogStore {
         authority.createSchema(tenant, schema);
     }
 
+    boolean createSchemaIfAbsent(String catalog, String tenant, String schema) {
+        requireCatalog(catalog);
+        requireSchema(schema);
+        return authority.createSchemaIfAbsent(tenant, schema);
+    }
+
+    void dropSchema(String catalog, String tenant, String schema) {
+        requireCatalog(catalog);
+        requireSchema(schema);
+        authority.dropSchema(tenant, schema);
+    }
+
     /** Reads every schema page without ever holding more than one bounded page per authority read. */
     List<String> listSchemas(String catalog, String tenant) {
         requireCatalog(catalog);

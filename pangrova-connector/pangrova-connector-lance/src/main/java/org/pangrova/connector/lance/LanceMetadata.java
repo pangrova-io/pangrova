@@ -75,12 +75,16 @@ public final class LanceMetadata implements ConnectorMetadata {
         String tenant = LanceSessionIdentity.tenant(session);
         return store.get().listSchemas(catalog, tenant);
     }
+    @Override public boolean hasExactSchemaName(ConnectorSession session, String schemaName) {
+        String tenant = LanceSessionIdentity.tenant(session);
+        return schemaName != null && !schemaName.isBlank() && store.get().schemaExists(catalog, tenant, schemaName);
+    }
     /**
      * Creates one managed Lance schema with no properties.
      *
      * <p>Lance publishes no schema properties, so a non-empty declaration is rejected instead of
-     * being silently dropped. The store's own schema listing is the authoritative existence read;
-     * an already visible schema is reported as {@link SchemaAlreadyExistsException}.</p>
+     * being silently dropped. Atomic namespace creation distinguishes success from
+     * {@link SchemaAlreadyExistsException} without a separate existence read.</p>
      */
     @Override public void createSchema(ConnectorSession session, String schemaName,
             Map<String, String> properties) {
@@ -91,13 +95,15 @@ public final class LanceMetadata implements ConnectorMetadata {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Lance publishes no schema properties; declared schema properties are rejected, never dropped");
         }
-        if (store.get().schemaExists(catalog, tenant, schemaName)) {
+        if (!store.get().createSchemaIfAbsent(catalog, tenant, schemaName)) {
             throw new SchemaAlreadyExistsException(schemaName);
         }
-        store.get().createSchema(catalog, tenant, schemaName);
+    }
+    @Override public void dropSchema(ConnectorSession session, String schemaName) {
+        store.get().dropSchema(catalog, LanceSessionIdentity.tenant(session), schemaName);
     }
     /**
-     * Proves that the schema exists through the store's own schema listing.
+     * Proves that the schema exists through the store's own exact schema lookup.
      *
      * <p>Lance publishes no schema properties at all, so an existing schema answers
      * {@link Optional#empty()}; an absent schema is the typed {@link SchemaNotFoundException}.</p>

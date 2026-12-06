@@ -195,7 +195,7 @@ public final class DatasetPhysicalSplitPlan {
         var connectorFormat = ConnectorFormat.fromFormatName(format);
         if (fence.sourceCount() != 1 || !definition.source().id().equals(fence.source())
                 || !definition.source().snapshot().equals(Long.toString(fence.snapshot()))
-                || !definition.sourceCatalogSha256().equals(fence.catalogSha256())
+                || !Sha256Digests.equalSha256(definition.sourceCatalogSha256(), fence.catalogSha256())
                 || !version.snapshot().orElseThrow().sourceReadIdentity().equals(fence.sourceIdentity())) {
             throw new IllegalStateException("Dataset split plan differs from its immutable source selection");
         }
@@ -227,7 +227,7 @@ public final class DatasetPhysicalSplitPlan {
     private static void requireCompilation(Context context, AuthorizedRelation relation) {
         if (relation.sources().size() != 1 || !relation.splitIndependent()
                 || relation.stageGraph().stages().size() != 1 || !relation.stageGraph().transfers().isEmpty()
-                || !context.planSha256().equals(Sha256Digests.sha256Hex(relation.planBytes()))) {
+                || !Sha256Digests.matchesSha256(relation.planBytes(), context.planSha256())) {
             throw new IllegalStateException("Dataset protected locator plan differs from immutable definition");
         }
         var source = relation.sources().get(0);
@@ -323,7 +323,7 @@ public final class DatasetPhysicalSplitPlan {
             if (!route.profile().prefix().equals(route.baseKey())
                     || !route.profile().bucket().equals(root.getHost())
                     || !route.baseKey().equals(root.getPath().substring(1))
-                    || !context.storageScopeSha256().equals(route.revisionScopeSha256())) {
+                    || !Sha256Digests.equalSha256(context.storageScopeSha256(), route.revisionScopeSha256())) {
                 throw new IllegalArgumentException("Physical split plan route differs from the immutable publication");
             }
             if (limit <= 0 || limit > MAX_PLAN_BYTES) {
@@ -433,7 +433,7 @@ public final class DatasetPhysicalSplitPlan {
     }
 
     private int requireMemberIndex(String planSha256, String memberId) {
-        if (!sha256.equals(planSha256)) {
+        if (!Sha256Digests.equalSha256(sha256, planSha256)) {
             throw new IllegalStateException("Checkpoint belongs to another Dataset plan");
         }
         int low = 0;
@@ -458,7 +458,7 @@ public final class DatasetPhysicalSplitPlan {
         var revision = publication.requireReceipt(split);
         if (!context.qualifiedSource().equals(split.getSourceId())
                 || !context.snapshot().equals(split.getSourceSnapshot())
-                || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))) {
+                || !Sha256Digests.matchesSha256(split.getCatalog().toByteArray(), context.catalogSha256())) {
             throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");
         }
         // The protocol's qualified publication checked the original retained receipt and rooted URI.
