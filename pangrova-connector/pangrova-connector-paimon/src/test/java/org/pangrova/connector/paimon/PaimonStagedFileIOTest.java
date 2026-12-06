@@ -9,6 +9,7 @@ import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
@@ -147,7 +148,8 @@ class PaimonStagedFileIOTest {
                     .column("id", DataTypes.BIGINT())
                     .option("bucket", "-1").option("file.format", "parquet")
                     .option("compaction.min.file-num", "2").option("manifest.merge-min-count", "1000")
-                    .build(), false);
+                    .option("file-index.bloom-filter.columns", "id")
+                    .option("file-index.in-manifest-threshold", "0 b").build(), false);
             var schema = (FileStoreTable) catalog.getTable(id);
             for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
                 var fixture = new PaimonSharedObjectFileIOTest.Owner(provider, false);
@@ -212,9 +214,13 @@ class PaimonStagedFileIOTest {
                     assertThat(page.groups().get(0).inputFiles()).isEqualTo(2);
                     assertThat(page.next()).isEmpty();
                     var exactInputs = planning.retainedInputs(page, page.groups().get(0), () -> {});
-                    assertThat(exactInputs).hasSizeGreaterThanOrEqualTo(2);
+                    assertThat(exactInputs).hasSize(4);
+                    assertThat(exactInputs.stream().filter(receipt -> receipt.uri().endsWith(
+                            DataFilePathFactory.INDEX_PATH_SUFFIX))).hasSize(2);
                     assertThat(exactInputs.stream().map(receipt -> receipt.toMembershipReceipt(scope)).toList())
-                            .containsAll(second.receipts.stream().filter(row -> row.uri().endsWith(".parquet")).toList());
+                            .containsExactlyInAnyOrderElementsOf(second.receipts.stream().filter(row ->
+                                    row.uri().endsWith(".parquet") || row.uri().endsWith(
+                                            DataFilePathFactory.INDEX_PATH_SUFFIX)).toList());
                     authority.active = false;
                     assertThatThrownBy(() -> planning.nextPage(cursor, () -> {}))
                             .hasMessageContaining("Original maintenance lease");
@@ -266,6 +272,57 @@ class PaimonStagedFileIOTest {
             membersOpened++;
             int first = Math.toIntExact(start);
             return members.subList(first, Math.min(members.size(), first + limit));
+        }
+    }
+
+    @Test
+    void sdkIndexOpenHintCreatesOnlyTheExactActiveDataDraftSidecar() throws Exception {
+        for (var provider : List.of(StorageType.S3, StorageType.OSS)) {
+            var fixture = new PaimonSharedObjectFileIOTest.Owner(provider, false);
+            var profile = PaimonSharedObjectFileIOTest.location(fixture).profile();
+            String uri = (provider == StorageType.S3 ? "s3" : "oss") + "://bucket/root/events";
+            var location = ObjectLocation.forRoot(profile.name(), provider, uri, profile.endpoint(),
+                    profile.region(), profile.credentials(), profile.options());
+            var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "installed", 1),
+                    "tenant", UUID.randomUUID(), "main", "db", "events",
+                    new CatalogObjectMembership.Scope(location.revisionScopeSha256(), uri), 0, "1".repeat(64));
+            var genesis = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), "main", uri,
+                    root.scope().namespaceId(), UUID.randomUUID(), 0);
+            var parent = PaimonOriginalAppendParent.from(genesis, root, root.schemaFingerprint(), Optional.empty());
+            var plan = new PaimonStagedObject.Plan(root, genesis.revision(), 0, "2".repeat(64));
+            var journal = new PaimonSharedObjectFileIOTest.StageJournal();
+            var paths = new DataFilePathFactory(new Path(uri + "/bucket-0"), "parquet", "data", "changelog",
+                    false, "zstd", null);
+            var data = paths.newPath();
+            var index = DataFilePathFactory.dataFileToFileIndexPath(data);
+            var another = DataFilePathFactory.dataFileToFileIndexPath(paths.newPath());
+            byte[] dataBytes = {1, 2, 3};
+            byte[] indexBytes = {4, 5, 6};
+
+            try (var io = PaimonSharedObjectFileIO.staging(plan, parent, Optional.empty(), journal, location,
+                    new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store), scratch, 1024, 4096)) {
+                // Auxiliary creation requires the already-open data writer and the exact SDK pairing.
+                assertThatThrownBy(() -> io.newOutputStream(index, true)).hasMessageContaining("data-file draft");
+                try (var primary = io.newOutputStream(data, false)) {
+                    assertThatThrownBy(() -> io.newOutputStream(data, false)).hasMessageContaining("active object");
+                    assertThatThrownBy(() -> io.newOutputStream(another, true)).hasMessageContaining("data-file draft");
+                    primary.write(dataBytes);
+                    try (var auxiliary = io.newOutputStream(index, true)) {
+                        assertThatThrownBy(() -> io.newOutputStream(index, true)).hasMessageContaining("active object");
+                        auxiliary.write(indexBytes);
+                    }
+                    assertThatThrownBy(() -> io.newOutputStream(index, true)).hasMessageContaining("admitted");
+                }
+                var sealed = io.freezeStagedMembers();
+                var dataMember = sealed.members().get(data.toString());
+                var indexMember = sealed.members().get(index.toString());
+                assertThat(dataMember.sha256()).isEqualTo(Sha256Digests.sha256Hex(dataBytes));
+                assertThat(indexMember.sha256()).isEqualTo(Sha256Digests.sha256Hex(indexBytes));
+                assertThat(fixture.store.reservedPuts).isEqualTo(2);
+                assertThat(fixture.store.heads).isZero();
+                assertThat(fixture.store.lists).isZero();
+            }
+            assertThat(fixture.store.reservedPuts).isEqualTo(2);
         }
     }
 

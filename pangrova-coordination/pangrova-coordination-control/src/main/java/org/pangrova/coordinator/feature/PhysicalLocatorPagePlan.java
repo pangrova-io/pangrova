@@ -13,6 +13,11 @@ import io.substrait.proto.Type;
 import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SimpleExtensionURN;
 import java.util.List;
+import java.util.Set;
+import java.util.Optional;
+import io.substrait.proto.NamedStruct;
+import org.pangrova.protocol.function.catalog.FunctionCatalogView;
+import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
@@ -27,6 +32,9 @@ import org.pangrova.protocol.v2.FunctionKind;
 final class PhysicalLocatorPagePlan {
     static final int MAX_PAGE_ROWS = 4096;
     static final long BEFORE_FIRST = -1;
+    private static final Set<String> PAGE_RELATIONS = Set.of(
+            "ReadRel", "FilterRel", "ProjectRel", "SortRel", "FetchRel");
+    private static final Set<String> PAGE_EXPRESSIONS = Set.of("FieldReference", "ScalarFunction", "Literal");
     private static final String COMPARISON = FunctionBindingDeclarations.canonicalUrn(
             FunctionKind.FUNCTION_KIND_SCALAR, "comparison", "gt");
     private static final String SIGNATURE = "gt:i64_i64";
@@ -55,6 +63,31 @@ final class PhysicalLocatorPagePlan {
         var source = relation.sources().get(0);
         return new PhysicalLocatorPagePlan(relation.planBytes(),
                 List.of(source.catalogName(), source.schemaName(), source.tableName()));
+    }
+
+    /**
+     * Admission uses the selected Worker's real ordinary relation/function inventory. This checks
+     * the page transformation, not a format-specific locator qualification or public serving capability.
+     * Native admission remains authoritative for the complete protected plan and exact source.
+     */
+    static boolean supportsPage(CapabilityInventory inventory) {
+        if (!inventory.getSupportedSubstraitRelTypesList().containsAll(PAGE_RELATIONS)
+                || !inventory.getSupportedSubstraitExpressionTypesList().containsAll(PAGE_EXPRESSIONS)) {
+            return false;
+        }
+        try {
+            var catalog = new FunctionCatalogView(inventory);
+            var function = catalog.definition(FunctionKind.FUNCTION_KIND_SCALAR, COMPARISON, "gt").getRef();
+            if (!catalog.isAvailable(function)) return false;
+            var position = Type.newBuilder().setI64(Type.I64.newBuilder()
+                    .setNullability(Type.Nullability.NULLABILITY_REQUIRED)).build();
+            var inputs = NamedStruct.newBuilder().addNames("position").addNames("after")
+                    .setStruct(Type.Struct.newBuilder().addTypes(position).addTypes(position)).build();
+            var binding = catalog.bindScalar(function, inputs, Set.of(1), Optional.empty());
+            return binding.binding().output().hasBool();
+        } catch (IllegalArgumentException failure) {
+            return false;
+        }
     }
 
     byte[] page(long afterExclusive, int maxRows) {

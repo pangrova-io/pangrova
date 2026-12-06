@@ -222,7 +222,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
 
     @Override
     public PositionOutputStream newOutputStream(Path path, boolean overwrite) throws IOException {
-        if (overwrite) {
+        if (overwrite && stage == null) {
             throw unsupported("Mutable Paimon metadata overwrite requires an authoritative commit contract");
         }
         String relative = object(path);
@@ -232,7 +232,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
                 requireConditionalCreate();
                 return new StagedOutput(relative, lease, null);
             }
-            var permit = stage.begin(path.toString(), metadataLimit);
+            var permit = stage.beginFile(path, metadataLimit, overwrite);
             try {
                 return new StagedOutput(relative, lease, permit);
             } catch (IOException | RuntimeException | Error failure) {

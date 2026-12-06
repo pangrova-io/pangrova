@@ -59,6 +59,17 @@ class PhysicalLocatorPagePlanTest {
                 .hasMessageContaining("bounds");
     }
 
+    @Test
+    void actualNativeInventoryAdmitsTheAddedKeysetShape() throws Exception {
+        var path = org.pangrova.testing.testkit.TestProjectPaths.findProjectRoot().resolve(
+                "pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin");
+        var inventory = org.pangrova.protocol.v2.CapabilityInventory.parseFrom(
+                java.nio.file.Files.readAllBytes(path));
+        assertThat(PhysicalLocatorPagePlan.supportsPage(inventory)).isTrue();
+        assertThat(PhysicalLocatorPagePlan.supportsPage(org.pangrova.protocol.v2.CapabilityInventory
+                .getDefaultInstance())).isFalse();
+    }
+
     private static Plan compile(String sql) throws Exception {
         CalciteSchema schema = CalciteSchema.createRootSchema(false);
         schema.add("rows", new AbstractTable() {

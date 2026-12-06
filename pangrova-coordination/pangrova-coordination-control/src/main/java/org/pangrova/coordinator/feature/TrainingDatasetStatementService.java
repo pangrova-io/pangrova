@@ -678,8 +678,13 @@ public final class TrainingDatasetStatementService {
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");
             }
-            return physicalManifestPlanner.prepare(read, clock.instant());
+            return preparePhysicalManifest(read);
         }
+    }
+
+    /** The read service already owns the guarded compilation and its durable read lease. */
+    DatasetPhysicalSplitPlan preparePhysicalManifest(SnapshotRead read) {
+        return physicalManifestPlanner.prepare(read, clock.instant());
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

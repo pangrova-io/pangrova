@@ -1393,6 +1393,65 @@ fn official_index_metadata_pages_are_bound_to_the_accepted_snapshot() {
 }
 
 #[test]
+fn official_declared_index_files_resolve_their_selected_exact_receipts() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PARTITION_FIXTURE_ROOT");
+        let fixtures: Value = serde_json::from_slice(
+            &std::fs::read(root.join("index-inventory-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = &fixtures[2];
+        let digest = hash(&fixture["manifest"]["sha256"]);
+        let directory = root.join(fixture["root"].as_str().unwrap());
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+
+        // Use actual historical SDK manifest declarations to select fixture
+        // objects; a provider observation alone cannot generate membership.
+        let declarations = open(input(&root, fixture, &store).await).await.unwrap();
+        let page = declarations.index_inventory_page(digest, 0, 2).await.unwrap();
+        assert_eq!(page.total_segments, 2);
+        let mut accepted = input(&root, fixture, &store).await;
+        let mut expected = Vec::new();
+        for (ordinal, segment) in page.segments.iter().enumerate() {
+            assert!(segment.base_id.is_none());
+            let files = segment.files.as_ref().expect("SDK-created index declares its file metadata");
+            assert!(!files.is_empty());
+            let mut segment_paths = Vec::new();
+            for file in files {
+                let location = Path::from_absolute_path(directory.join("_indices")
+                    .join(segment.uuid.to_string()).join(&file.path)).unwrap();
+                let observed = observe(store.as_ref(), &location, None).await.unwrap();
+                assert_eq!(observed.size, file.size_bytes);
+                let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
+                assert!(accepted.objects.insert((None, location.clone()), exact).is_none());
+                segment_paths.push(location);
+            }
+            assert!(declarations.index_file_page(digest, ordinal, 0, 1).await.is_err());
+            expected.push((segment.uuid, segment_paths));
+        }
+
+        let session = open(accepted).await.unwrap();
+        for (ordinal, (uuid, expected_paths)) in expected.iter().enumerate() {
+            let mut offset = 0;
+            let mut seen = Vec::new();
+            loop {
+                let page = session.index_file_page(digest, ordinal, offset, 1)
+                    .await.unwrap().unwrap();
+                assert_eq!(page.version, number(&fixture["version"]));
+                assert_eq!(page.manifest_sha256, digest);
+                assert_eq!(page.segment_uuid, *uuid);
+                assert_eq!(page.total_declared_files, expected_paths.len());
+                assert!(page.files.len() <= 1);
+                seen.extend(page.files.iter().map(|receipt| receipt.location().clone()));
+                let Some(next) = page.next_offset else { break };
+                offset = next;
+            }
+            assert_eq!(&seen, expected_paths);
+        }
+        assert!(session.stable_rows.get().is_none());
+    });
+}
+
+#[test]
 fn actual_large_snapshot_uses_only_selected_partition_visibility_and_reuses_carriers() {
     runtime().block_on(async {
         let (root, fixtures) = partition_fixtures();

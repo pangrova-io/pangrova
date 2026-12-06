@@ -110,14 +110,24 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
 
         try (var journal = new JdbcQueryStateJournal(dataSource,
                 new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
-            // The actual task journal must commit before the group association.
-            journal.appendTaskIssuancesSync(List.of(event));
+            // A journal-only attempt is rejected at commit; the actual workflow transaction retains both facts.
+            assertThrows(org.pangrova.persistence.query.api.exception.JournalWriteException.class,
+                    () -> journal.appendTaskIssuancesSync(List.of(event)));
+            assertTrue(authority.original(run.runId(), 0, 0, work.attempt().attemptId()).isEmpty());
+            // Failure after insertion but before association must roll back the entire transaction.
+            var unmatchedEndpoint = new TaskStateEvent(event.context(), event.queryId(), event.taskId(),
+                    event.workerId(), event.state(), event.stageId(), event.reportSequence(),
+                    new TaskIssuance("unregistered-endpoint", 8081, "coordinator-incarnation",
+                            anchor.fencingToken(), seal.toByteArray(), null, null,
+                            new TaskIssuance.DrainIdentity(attemptSha, false)));
+            assertThrows(TableControlException.class, () -> authority.enroll(unmatchedEndpoint, request.toByteArray()));
+            assertTrue(authority.original(run.runId(), 0, 0, work.attempt().attemptId()).isEmpty());
+            assertTrue(authority.enroll(event, request.toByteArray()));
             var original = authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow();
             assertTrue(original.rowId() > 0);
             assertEquals(event, original.issuance().orElseThrow());
-            assertFalse(original.bound());
-            assertTrue(authority.bind(event.context().eventId(), workerId, request));
-            assertFalse(new JdbcCompactionWorkerAuthority(dataSource).bind(event.context().eventId(), workerId, request));
+            assertTrue(original.bound());
+            assertFalse(new JdbcCompactionWorkerAuthority(dataSource).enroll(event, request.toByteArray()));
             var enrolled = authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow();
             assertTrue(enrolled.bound());
             assertFalse(enrolled.drained());
@@ -154,7 +164,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             CanonicalExecutionDrainReports.decode(compact, seal.getAttempt());
             journal.retainJoinedTaskDrain(run.runId().toString(), request.getAttempt().getTaskId(),
                     "coordinator-incarnation", anchor.fencingToken(), attemptSha, compact);
-            assertFalse(new JdbcCompactionWorkerAuthority(dataSource).bind(event.context().eventId(), workerId, request));
+            assertFalse(new JdbcCompactionWorkerAuthority(dataSource).enroll(event, request.toByteArray()));
             assertTrue(authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow().drained());
             var settled = new JdbcCompactionPageAuthority(dataSource).settleAfterDrains(issued, List.of(stageReceipt));
             assertEquals(Optional.of(List.of(stageReceipt)), settled.settled());

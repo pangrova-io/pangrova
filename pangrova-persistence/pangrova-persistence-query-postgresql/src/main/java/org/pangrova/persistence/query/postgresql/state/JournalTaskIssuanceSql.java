@@ -77,7 +77,7 @@ final class JournalTaskIssuanceSql {
         }
     }
 
-    private static void insert(Connection connection, List<TaskStateEvent> cohort) throws SQLException {
+    static void insert(Connection connection, List<TaskStateEvent> cohort) throws SQLException {
         var first = cohort.get(0);
         var inserted = new HashSet<UUID>();
         try (var statement = prepareInsert(connection, cohort.size())) {

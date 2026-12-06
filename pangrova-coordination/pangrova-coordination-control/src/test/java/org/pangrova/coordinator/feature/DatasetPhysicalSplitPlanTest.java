@@ -221,6 +221,49 @@ class DatasetPhysicalSplitPlanTest {
         assertThat(other.sha256()).isNotEqualTo(plan.sha256());
     }
 
+    @Test
+    void exactPageTaskCarriesOnlyItsCommittedMemberAndExistingReadOwner() {
+        var split = exactFile("only.parquet", "version");
+        var plan = plan(List.of(split));
+        var from = plan.begin().orElseThrow();
+        var positionType = io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64
+                .newBuilder().setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)).build();
+        var schema = io.substrait.proto.NamedStruct.newBuilder().addNames("id")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().addTypes(positionType));
+        var original = io.substrait.proto.Plan.newBuilder()
+                .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
+                        .addNames("id").setInput(io.substrait.proto.Rel.newBuilder()
+                                .setRead(io.substrait.proto.ReadRel.newBuilder().setBaseSchema(schema)
+                                        .setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                                                .addAllNames(List.of("lake", "db", "records")))))))
+                .build();
+        var pagePlan = new PhysicalLocatorPagePlan(original.toByteArray(), List.of("lake", "db", "records"))
+                .page(from.confirmedPosition(), 8);
+        var page = new DatasetPhysicalSplitPlan.PreparedPage(plan.requireCheckpoint(from), from, pagePlan);
+        var now = Instant.parse("2026-01-01T00:00:00Z");
+        var session = new org.pangrova.query.api.session.QuerySession("read", Map.of(),
+                new org.pangrova.security.api.identity.UserIdentity("trainer", Set.of(), Map.of(), now),
+                "tenant", Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var key = new TrainingDatasetLifecycleStore.Key(new TrainingDatasetId("tenant", "lake", "db", "train"), 1);
+        var lease = TrainingDatasetLifecycleStore.ReadRequest.snapshot(key, context().manifestSha256(),
+                "trainer", "read", List.of("id"), "coordinator", "incarnation", 3, now.plusSeconds(60));
+        var grant = org.pangrova.protocol.v2.StageResourceGrant.newBuilder().setGrantId("grant")
+                .setCpuSlots(1).setNativeMemoryBytes(64 * 1024 * 1024).setShuffleBufferBytes(1024 * 1024)
+                .setObjectStoreReadBytes(1024).build();
+        var request = TrainingDatasetReadService.physicalPageTask(session, page, grant, lease, List.of(), now)
+                .taskRequest();
+        assertThat(request.getSplitsList()).containsExactly(split);
+        assertThat(request.getAttempt().getQueryOrJobId()).isEqualTo(lease.readId());
+        assertThat(request.getAttempt().getExecutionOwner().getOwnerId()).isEqualTo(lease.ownerId());
+        assertThat(request.getAttempt().getExecutionOwner().getFencingToken()).isEqualTo(lease.ownerFence());
+        assertThat(request.getDeadlineEpochMs()).isEqualTo(lease.expiresAt().toEpochMilli());
+        assertThat(request.getSubstraitPlan().toByteArray()).isEqualTo(pagePlan);
+        assertThat(request.getResourceGrant().getObjectStoreWriteBytes()).isZero();
+        assertThat(request.getExecutionOptions().getDirectResultOutput()).isTrue();
+    }
+
     private DatasetPhysicalSplitPlan.Context context() {
         return new DatasetPhysicalSplitPlan.Context("a".repeat(64), "b".repeat(64), "c".repeat(64),
                 SOURCE, "1", "selected", Sha256Digests.sha256Hex(CATALOG.toByteArray()),

@@ -1,7 +1,9 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.utils.FileStorePathFactory;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
@@ -29,7 +31,7 @@ final class PaimonWriteStage {
     private final Path schemaPath;
     private long identityBytes;
     private long spooled;
-    private int active;
+    private final Map<String, Draft> active = new HashMap<>();
     private boolean sealed;
     private boolean failed;
 
@@ -48,25 +50,45 @@ final class PaimonWriteStage {
     }
 
     synchronized Draft begin(String uri, long capacity) throws IOException {
+        return begin(uri, capacity, false);
+    }
+
+    /**
+     * The SDK's auxiliary DataFileIndexWriter requests overwrite mode even when
+     * writing a newly generated sidecar. Accept that open hint only for the SDK's
+     * exact paired path of a currently open, new data-file draft. This still
+     * enters the same never-reused durable reservation, not an overwrite route.
+     */
+    synchronized Draft beginFile(Path path, long capacity, boolean overwriteHint) throws IOException {
+        if (overwriteHint && !active.values().stream().anyMatch(draft -> draft.canCreateIndex(path))) {
+            throw new IOException("Paimon index output requires its active original data-file draft");
+        }
+        return begin(path.toString(), capacity, !overwriteHint);
+    }
+
+    private Draft begin(String uri, long capacity, boolean fileOutput) throws IOException {
         // Validate layout before allocating local disk or talking to a backend; no reservation has been created yet.
         new PaimonStagedObject(new UUID(0, 0), plan, uri, 0, "0".repeat(64));
         if (uri.startsWith(schemaPath.getParent() + "/") && !schemaPath.toString().equals(uri)) {
             throw new IOException("Paimon append cannot create another schema revision");
         }
         if (sealed || failed) throw new IOException("Paimon SDK staging no longer admits writes");
-        if (exact.containsKey(uri)) throw new IOException("Paimon is not allowed to overwrite an admitted object");
-        if (capacity < 0 || capacity > spoolLimit - spooled || active >= MAX_DRAFTS) {
+        if (exact.containsKey(uri) || active.containsKey(uri)) {
+            throw new IOException("Paimon is not allowed to overwrite an admitted or active object");
+        }
+        if (capacity < 0 || capacity > spoolLimit - spooled || active.size() >= MAX_DRAFTS) {
             failed = true;
             throw new IOException("Paimon aggregate SDK spool budget exceeded");
         }
-        active++;
+        var draft = new Draft(uri, capacity, fileOutput);
+        active.put(uri, draft);
         spooled += capacity;
-        return new Draft(uri, capacity);
+        return draft;
     }
 
     void put(Draft permit, String uri, InputStream in, long bytes, String sha256) throws IOException {
         synchronized (this) {
-            if (permit.closed || !permit.uri.equals(uri) || sealed || failed) {
+            if (permit.closed || active.get(uri) != permit || sealed || failed) {
                 throw new IOException("Paimon staged write lacks its active local draft");
             }
         }
@@ -91,7 +113,7 @@ final class PaimonWriteStage {
      */
     synchronized void admitVerified(PaimonStagedObject slot, CatalogObjectMembership.ExactReceipt original)
             throws IOException {
-        if (sealed || failed || active != 0 || !slot.plan().equals(plan) || exact.containsKey(slot.uri())) {
+        if (sealed || failed || !active.isEmpty() || !slot.plan().equals(plan) || exact.containsKey(slot.uri())) {
             throw new IOException("Paimon original object belongs to another staging generation");
         }
         try {
@@ -125,7 +147,7 @@ final class PaimonWriteStage {
     }
 
     synchronized PaimonRetainedObjects freeze() throws IOException {
-        if (failed || active != 0) {
+        if (failed || !active.isEmpty()) {
             throw new IOException("Paimon prepare requires all SDK drafts to finish successfully");
         }
         sealed = true;
@@ -145,18 +167,37 @@ final class PaimonWriteStage {
     final class Draft implements AutoCloseable {
         private final String uri;
         private final long capacity;
+        private final boolean fileOutput;
         private boolean closed;
 
-        private Draft(String uri, long capacity) {
+        private Draft(String uri, long capacity, boolean fileOutput) {
             this.uri = uri;
             this.capacity = capacity;
+            this.fileOutput = fileOutput;
+        }
+
+        private boolean canCreateIndex(Path requested) {
+            if (!fileOutput || closed) return false;
+            var primary = new Path(uri);
+            var bucket = primary.getParent().getName();
+            String bucketPrefix = FileStorePathFactory.BUCKET_PATH_PREFIX;
+            if (!bucket.startsWith(bucketPrefix) || primary.getName().endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX)) {
+                return false;
+            }
+            try {
+                int number = Integer.parseInt(bucket.substring(bucketPrefix.length()));
+                if (number < 0 || !(bucketPrefix + number).equals(bucket)) return false;
+            } catch (NumberFormatException invalid) {
+                return false;
+            }
+            return DataFilePathFactory.dataFileToFileIndexPath(primary).equals(requested);
         }
 
         @Override public void close() {
             synchronized (PaimonWriteStage.this) {
                 if (!closed) {
                     closed = true;
-                    active--;
+                    active.remove(uri, this);
                     spooled -= capacity;
                 }
             }

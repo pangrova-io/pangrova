@@ -134,17 +134,18 @@ public final class WorkerCompactionStageDispatcher {
             if (!eventId.equals(event.context().eventId())) {
                 throw new IllegalStateException("Compaction scheduled fact differs from the original group");
             }
-            journal.appendTaskIssuancesSync(List.of(event));
+            // The existing durable workflow transaction commits both the journal fact and its
+            // exact canonical request before the first transport entry; never split those writes.
+            if (!authority.enroll(event, frozen.canonicalBytes())) {
+                tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId());
+                return find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isPresent()
+                        ? Status.ORIGINAL_DRAIN_RETAINED : Status.ORIGINAL_REMAINS_OWNED;
+            }
             var recorded = find(work).orElseThrow(
                     () -> new IllegalStateException("Compaction issuance is not durable"));
-            if (!recorded.issuance().filter(event::equals).isPresent() || recorded.bound()) {
-                tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId());
-                return recorded.drained() ? Status.ORIGINAL_DRAIN_RETAINED : Status.ORIGINAL_REMAINS_OWNED;
-            }
-            // Association must commit before admitting the original request to its physical Worker.
-            if (!authority.bind(eventId, worker.workerId(), frozen.canonicalBytes())) {
-                tracker.unregisterUndispatchedTask(anchor.executionId(), attempt.getTaskId());
-                return Status.ORIGINAL_REMAINS_OWNED;
+            if (!recorded.bound() || !recorded.issuance().filter(event::equals).isPresent()
+                    || recorded.drained()) {
+                throw new IllegalStateException("Atomic compaction enrollment lost its exact original authority");
             }
             tracker.enterTaskDispatch(frozen);
         } catch (RuntimeException | Error failure) {

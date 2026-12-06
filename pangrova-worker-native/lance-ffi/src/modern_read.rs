@@ -233,7 +233,23 @@ pub(crate) struct ManifestIndexPage<'a> {
     pub(crate) next_offset: Option<usize>,
 }
 
+/// Declared index file metadata paired with the original selected provider
+/// receipt. The receipt has been verified, but does not confer write/GC
+/// authority or establish retrieval eligibility.
+pub(crate) struct ManifestIndexFilePage<'a> {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) segment_uuid: uuid::Uuid,
+    pub(crate) total_declared_files: usize,
+    pub(crate) files: Vec<&'a ExactObject>,
+    pub(crate) next_offset: Option<usize>,
+}
+
 const MAX_INDEX_PAGE_SEGMENTS: usize = 256;
+// Use the same bounded exact receipt request budget as physical partition
+// reads without coupling the segment/page semantics of the two operations.
+const MAX_INDEX_FILE_PAGE: usize = MAX_PARTITION_REQUIREMENTS;
+const MAX_INDEX_FILE_PAGE_BYTES: usize = MAX_PARTITION_REQUIREMENT_BYTES;
 
 /// A local write stage tied to the exact accepted source manifest. The
 /// surrounding catalog still owns allocation, provider receipts and CAS.
@@ -560,6 +576,56 @@ impl SnapshotReadSession {
             segments: &inventory[offset..end],
             next_offset: (end < inventory.len()).then_some(end),
         })
+    }
+
+    /// Reconcile one selected segment's declared file page with exact
+    /// provider receipts from the original accepted object inventory.
+    /// None means the SDK has no declared file inventory; it is not an empty
+    /// authoritative inventory. Index execution and GC remain gated.
+    pub(crate) async fn index_file_page(
+        &self,
+        manifest_sha256: [u8; 32],
+        segment_offset: usize,
+        file_offset: usize,
+        page_size: usize,
+    ) -> Result<Option<ManifestIndexFilePage<'_>>> {
+        if page_size == 0 || page_size > MAX_INDEX_FILE_PAGE {
+            return Err(invalid("Invalid accepted index file page size"));
+        }
+        let page = self.index_inventory_page(manifest_sha256, segment_offset, 1).await?;
+        let segment = page.segments.first()
+            .ok_or_else(|| invalid("Selected index segment is absent from the accepted manifest"))?;
+        let Some(declarations) = segment.files.as_deref().filter(|files| !files.is_empty()) else {
+            return Ok(None);
+        };
+        if file_offset > declarations.len() || declarations.len() > MAX_RECEIPTS {
+            return Err(invalid("Declared index file inventory exceeds its accepted scope"));
+        }
+        let end = file_offset.saturating_add(page_size).min(declarations.len());
+        let mut receipts = Vec::with_capacity(end - file_offset);
+        let mut page_bytes = 0usize;
+        for declaration in &declarations[file_offset..end] {
+            page_bytes = page_bytes.checked_add(declaration.path.len())
+                .ok_or_else(|| invalid("Index file metadata page exceeds its byte bound"))?;
+            if page_bytes > MAX_INDEX_FILE_PAGE_BYTES {
+                return Err(invalid("Index file metadata page exceeds its byte bound"));
+            }
+            receipts.push(self.objects.index_file(&self.manifest, segment, declaration)?);
+        }
+        // Verify all selected receipts before returning any of them. This
+        // checks the original observed revision, never discovers a new one.
+        self.manifest_object.verify().await?;
+        for receipt in &receipts {
+            receipt.verify().await?;
+        }
+        Ok(Some(ManifestIndexFilePage {
+            version: page.version,
+            manifest_sha256: page.manifest_sha256,
+            segment_uuid: segment.uuid,
+            total_declared_files: declarations.len(),
+            files: receipts,
+            next_offset: (end < declarations.len()).then_some(end),
+        }))
     }
 
     /// Page the same immutable SDK manifest already verified at admission.

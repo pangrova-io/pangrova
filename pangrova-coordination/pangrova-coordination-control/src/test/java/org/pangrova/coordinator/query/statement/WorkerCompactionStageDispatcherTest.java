@@ -55,28 +55,31 @@ class WorkerCompactionStageDispatcherTest {
         var f = new Fixture();
         assertEquals(WorkerCompactionStageDispatcher.Status.DISPATCH_ACKNOWLEDGED,
                 f.adapter.issue(f.request, f.worker(), f.anchor));
-        assertEquals(List.of("journal", "association", "dispatch"), f.calls);
+        assertEquals(List.of("atomic-enrollment", "dispatch"), f.calls);
         assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
                 f.adapter.issue(f.request, f.worker(), f.anchor));
-        assertEquals(3, f.calls.size());
+        assertEquals(2, f.calls.size());
         assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
                 f.adapter.recover(f.work, f.successor()));
-        assertEquals(List.of("journal", "association", "dispatch", "recover", "retain"), f.calls);
+        assertEquals(List.of("atomic-enrollment", "dispatch", "recover", "retain"), f.calls);
         assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
                 f.adapter.recover(f.work, f.successor()));
-        assertEquals(5, f.calls.size());
+        assertEquals(4, f.calls.size());
     }
 
     @Test
-    void interruptedJournalBeforeAssociationKeepsOriginalOwnership() {
+    void interruptedAtomicEnrollmentLeavesNoOwnedTaskAndCanRetry() {
         var f = new Fixture();
         f.holdAssociation = true;
-        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                () -> f.adapter.issue(f.request, f.worker(), f.anchor));
+        assertTrue(f.original == null);
+        assertTrue(!f.bound);
+        assertEquals(List.of("atomic-enrollment"), f.calls);
+        f.holdAssociation = false;
+        assertEquals(WorkerCompactionStageDispatcher.Status.DISPATCH_ACKNOWLEDGED,
                 f.adapter.issue(f.request, f.worker(), f.anchor));
-        assertEquals(List.of("journal", "association"), f.calls);
-        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
-                f.adapter.recover(f.work, f.successor()));
-        assertEquals(2, f.calls.size());
+        assertEquals(List.of("atomic-enrollment", "atomic-enrollment", "dispatch"), f.calls);
     }
 
     @Test
@@ -372,10 +375,7 @@ class WorkerCompactionStageDispatcherTest {
                         if (!holdDrain) drained = true;
                         return null;
                     }
-                    if (!method.getName().equals("appendTaskIssuancesSync")) throw new AssertionError(method);
-                    original = (TaskStateEvent) ((List<?>) args[0]).get(0);
-                    calls.add("journal");
-                    return null;
+                    throw new AssertionError(method);
                 });
         private final RecoveredTaskDrainJournal recovered = (RecoveredTaskDrainJournal) Proxy.newProxyInstance(
                 RecoveredTaskDrainJournal.class.getClassLoader(), new Class<?>[] {RecoveredTaskDrainJournal.class},
@@ -394,18 +394,18 @@ class WorkerCompactionStageDispatcherTest {
                 this, journal, recovered, this, tracker);
 
         @Override
-        public boolean bind(UUID eventId, String workerId, byte[] canonicalRequest) {
-            assertEquals(original.context().eventId(), eventId);
-            assertEquals(original.workerId(), workerId);
+        public boolean enroll(TaskStateEvent event, byte[] canonicalRequest) {
             try {
                 var seal = CanonicalTaskAdmissionSeals.create(TaskRequest.parseFrom(canonicalRequest));
-                assertTrue(java.util.Arrays.equals(original.issuance().admissionSeal(), seal.toByteArray()));
+                assertTrue(java.util.Arrays.equals(event.issuance().admissionSeal(), seal.toByteArray()));
             } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
                 throw new AssertionError(failure);
             }
-            calls.add("association");
-            bound = !holdAssociation;
-            return bound;
+            calls.add("atomic-enrollment");
+            if (holdAssociation) throw new IllegalStateException("Enrollment did not commit");
+            original = event;
+            bound = true;
+            return true;
         }
 
         @Override

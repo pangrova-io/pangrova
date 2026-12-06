@@ -18,11 +18,14 @@ public interface CompactionWorkerTaskAuthority {
         return "compact-" + Objects.requireNonNull(groupAttemptId);
     }
 
-    /** Binds the exact original journal event and bounded, canonical stage-only request bytes.
-     * Only first enrollment authorizes dispatch; a replay must recover the original ownership. */
-    boolean bind(UUID eventId, String workerId, byte[] canonicalRequest);
+    /**
+     * Atomically enrolls the exact physical issuance journal event and bounded canonical stage request.
+     * A failure cannot leave a committed journal-only original. Only first enrollment authorizes
+     * dispatch; a replay must recover the original ownership.
+     */
+    boolean enroll(TaskStateEvent event, byte[] canonicalRequest);
 
-    /** Reads only this group's original issuance, including its pre-binding crash gap. */
+    /** Reads only this group's original issuance, without materializing other run tasks. */
     Optional<Original> original(UUID runId, long pageOrdinal, long groupOrdinal, UUID groupAttemptId);
 
     /** Reads the original frozen stage report and request from their respective durable journal association. */

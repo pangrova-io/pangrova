@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransaction;
 import org.pangrova.persistence.table.postgresql.maintenance.CompactionPlanPageCodec;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -25,8 +26,8 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * Binds existing maintenance groups to committed physical Worker task issuances.
- * The caller must finish this transaction before dispatch. This neither issues a
+ * Atomically enrolls existing maintenance groups with their physical Worker task issuances.
+ * The caller must await this transaction before dispatch. This neither issues a
  * network task nor proves format publication, task departure, or object cleanup.
  */
 public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTaskAuthority {
@@ -37,13 +38,14 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
     }
 
     @Override
-    public boolean bind(UUID eventId, String workerId, byte[] canonicalRequest) {
+    public boolean enroll(TaskStateEvent event, byte[] canonicalRequest) {
+        Objects.requireNonNull(event, "event");
         Objects.requireNonNull(canonicalRequest);
         if (canonicalRequest.length == 0 || canonicalRequest.length > MAX_STAGE_REQUEST_BYTES) {
             throw new IllegalArgumentException("Compaction stage request exceeds the bounded control envelope");
         }
         try {
-            return bind(eventId, workerId, TaskRequest.parseFrom(canonicalRequest), canonicalRequest);
+            return enroll(event, TaskRequest.parseFrom(canonicalRequest), canonicalRequest);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed compaction stage request", malformed);
         }
@@ -149,17 +151,9 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
         }
     }
 
-    /**
-     * Enrolls an exact canonical maintenance request after its task journal commit.
-     * Returns true only for first enrollment; all replays retain their original ownership.
-     */
-    public boolean bind(UUID issuanceEventId, String workerId, TaskRequest request) {
-        return bind(issuanceEventId, workerId, request, request.toByteArray());
-    }
-
-    private boolean bind(UUID issuanceEventId, String workerId, TaskRequest request, byte[] canonicalRequest) {
-        Objects.requireNonNull(issuanceEventId, "issuanceEventId");
-        Objects.requireNonNull(workerId, "workerId");
+    private boolean enroll(TaskStateEvent event, TaskRequest request, byte[] canonicalRequest) {
+        UUID issuanceEventId = event.context().eventId();
+        String workerId = event.workerId();
         var work = CompactionStageCodec.decodeTask(request);
         var seal = CanonicalTaskAdmissionSeals.create(request);
         var attempt = seal.getAttempt();
@@ -171,6 +165,17 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                 || request.getSerializedSize() > MAX_STAGE_REQUEST_BYTES) throw stale();
         String sealSha = Sha256Digests.sha256Hex(seal.toByteArray());
         String attemptSha = Sha256Digests.sha256Hex(attempt.toByteArray());
+        var issuance = event.issuance();
+        if (issuance == null || !event.queryId().equals(run.runId().toString())
+                || !event.taskId().equals(attempt.getTaskId())
+                || !event.context().coordinatorId().equals(owner.getOwnerId())
+                || !issuance.ownerIncarnation().equals(owner.getOwnerIncarnation())
+                || issuance.fencingToken() != owner.getFencingToken()
+                || !java.util.Arrays.equals(issuance.admissionSeal(), seal.toByteArray())
+                || issuance.physicalWrite() != null || issuance.managedSourceReads() != null
+                || !new TaskIssuance.DrainIdentity(attemptSha, false).equals(issuance.drainIdentity())) {
+            throw stale();
+        }
 
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
@@ -181,6 +186,9 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                         canonicalRequest);
                 boolean first = pending == null;
                 if (first) {
+                    // One transaction: the exact journal row must be visible to the association
+                    // constraint, but cannot become independently durable.
+                    JdbcTaskIssuanceTransaction.append(connection, event);
                     requireLiveIssuance(connection, issuanceEventId, workerId, seal);
                     try (var insert = connection.prepareStatement("""
                             INSERT INTO compaction_group_worker_issuances
@@ -219,7 +227,7 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                 throw failure;
             }
         } catch (SQLException failure) {
-            throw new TableControlException("Cannot bind original compaction Worker issuance", failure);
+            throw new TableControlException("Cannot enroll original compaction Worker issuance", failure);
         }
     }
 
