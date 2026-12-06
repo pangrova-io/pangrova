@@ -23,18 +23,25 @@ final class MemoryCacheStore implements CacheStore {
     private final Cache<String, String> groups;
     private final Cache<Entry, String> entries;
     private final Cache<ValueKey, Value> values;
+    private final int maxPayloadBytes;
     private boolean closed;
 
-    MemoryCacheStore(int limit) {
+    MemoryCacheStore(int limit, int maxPayloadBytes) {
+        this.maxPayloadBytes = maxPayloadBytes;
+        // A minimum weight preserves the entry-count cap even for tiny or empty payloads.
+        int minimumWeight = (int) ((maxPayloadBytes + (long) limit - 1) / limit);
         groups = Caffeine.newBuilder().maximumSize(limit).build();
         entries = Caffeine.newBuilder().maximumSize(limit).build();
-        values = Caffeine.newBuilder().maximumSize(limit).expireAfter(new Expiry<ValueKey, Value>() {
+        var expiry = new Expiry<ValueKey, Value>() {
             public long expireAfterCreate(ValueKey key, Value value, long time) { return value.ttlNanos(); }
             public long expireAfterUpdate(ValueKey key, Value value, long time, long remaining) {
                 return value.ttlNanos();
             }
             public long expireAfterRead(ValueKey key, Value value, long time, long remaining) { return remaining; }
-        }).build();
+        };
+        values = Caffeine.newBuilder().maximumWeight(maxPayloadBytes)
+                .weigher((ValueKey key, Value value) -> Math.max(minimumWeight, (int) payloadBytes(value.text())))
+                .executor(Runnable::run).expireAfter(expiry).build();
     }
 
     @Override public synchronized CacheLookup read(CacheKey key) {
@@ -53,8 +60,16 @@ final class MemoryCacheStore implements CacheStore {
                 || !observed.entryGeneration().equals(entries.getIfPresent(new Entry(key.group(), key.entry())))) {
             return false;
         }
-        values.put(new ValueKey(key, observed.groupGeneration(), observed.entryGeneration()),
-                new Value(Objects.requireNonNull(value), ttl.toNanos()));
+        Objects.requireNonNull(value);
+        long ttlNanos = ttl.toNanos();
+        var valueKey = new ValueKey(key, observed.groupGeneration(), observed.entryGeneration());
+        // The fence accepted this fill, but expendable oversized values are never retained.
+        // Invalidate an existing value in the same generation before accepting the newer fill.
+        if (payloadBytes(value) > maxPayloadBytes) {
+            values.invalidate(valueKey);
+        } else {
+            values.put(valueKey, new Value(value, ttlNanos));
+        }
         return true;
     }
 
@@ -73,6 +88,11 @@ final class MemoryCacheStore implements CacheStore {
         values.invalidateAll();
         groups.invalidateAll();
         entries.invalidateAll();
+    }
+
+    private static long payloadBytes(String value) {
+        // Conservatively charge two bytes per UTF-16 code unit, without allocating encoded bytes.
+        return 2L * value.length();
     }
 
     private void requireOpen() {

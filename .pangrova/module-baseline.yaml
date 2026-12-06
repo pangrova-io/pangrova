@@ -319,7 +319,8 @@ artifacts:
     imports:
       main:
         - pangrova-cache-api
-      test: []
+      test:
+        - pangrova-cache-api
     exportedPackages:
       - org.pangrova.cache.memory
     providers:
