@@ -102,6 +102,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS = 23;
   RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ = 24;
   RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE = 25;
+  RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION = 26;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -570,7 +571,33 @@ message PrepareRowDeleteRequest {
   uint64 deadline_epoch_ms = 10;
 }
 
-message PrepareRowDeleteResult {
+message PrepareSchemaEvolutionRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string dataset_uri = 3;
+  uint64 version = 4;
+  Checksum manifest_sha256 = 5;
+  SchemaEvolutionOperation operation = 6;
+  // DROP_COLUMN: [column_name]
+  // RENAME_COLUMN: [old_name, new_name]
+  // ADD_NULL_COLUMN: [column_name]
+  repeated string column_names = 7;
+  // ADD_NULL_COLUMN only: Arrow IPC schema bytes for the single new field
+  bytes new_field_schema = 8;
+  string execution_id = 9;
+  ExecutionOwnerIdentity execution_owner = 10;
+  uint64 control_epoch = 11;
+  uint64 deadline_epoch_ms = 12;
+}
+
+enum SchemaEvolutionOperation {
+  SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED = 0;
+  SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN = 1;
+  SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN = 2;
+  SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN = 3;
+}
+
+message PrepareSchemaEvolutionResult {
   bytes transaction_bytes = 1;
   Checksum manifest_sha256 = 2;
   uint64 new_version = 3;

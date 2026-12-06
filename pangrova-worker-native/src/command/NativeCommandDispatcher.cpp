@@ -1081,6 +1081,9 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
     case proto::RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE:
       resp = NativeDatasetControl::prepareRowDelete(cmd);
       break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION:
+      resp = NativeDatasetControl::prepareSchemaEvolution(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER:
       handleInjectRuntimeFilter(cmd, executor_handle, resp);
       break;

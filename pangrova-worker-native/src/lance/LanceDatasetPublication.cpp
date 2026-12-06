@@ -386,6 +386,19 @@ void validateStorageVector(const proto::LogicalType& logical) {
   }
   require(has_dimension && has_element, "Dataset VECTOR dimension or element constraint is missing");
 }
+
+std::string schemaEvolutionOperationName(proto::SchemaEvolutionOperation operation) {
+  switch (operation) {
+    case proto::SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN:
+      return "DROP_COLUMN";
+    case proto::SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN:
+      return "RENAME_COLUMN";
+    case proto::SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN:
+      return "ADD_NULL_COLUMN";
+    default:
+      return "UNSPECIFIED";
+  }
+}
 }  // namespace
 
 void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFingerprintRequest& request) {
@@ -637,6 +650,65 @@ proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
       checksum(result.manifest_sha256()) && result.transaction_bytes().size() > 0 &&
       result.transaction_bytes().size() <= kMaxMetadataBytes,
       "Row deletion result violates the bounded manifest contract");
+  return result;
+}
+
+protocol::v2::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolution(
+    const protocol::v2::PrepareSchemaEvolutionRequest& request,
+    const std::string& storageBinding) {
+  require(knownFields(request), "Unknown schema evolution request field");
+  require(!request.catalog().empty(), "Schema evolution requires a catalog");
+  require(!request.security().tenant_id().empty(), "Schema evolution requires tenant isolation");
+  require(request.deadline_epoch_ms() > 0, "Schema evolution requires a deadline");
+  require(request.operation() != protocol::v2::SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED,
+      "Schema evolution requires a valid operation");
+  require(!request.column_names().empty(), "Schema evolution requires at least one column name");
+  require(request.version() > 0, "Published schema evolution requires a positive version");
+  require(!storageBinding.empty(), "Schema evolution requires a storage binding");
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  
+  // Convert column names to C arrays
+  std::vector<std::string> column_names_str;
+  std::vector<const uint8_t*> column_names_ptr;
+  std::vector<size_t> column_names_len;
+  for (const auto& name : request.column_names()) {
+    column_names_str.push_back(name);
+  }
+  for (const auto& name : column_names_str) {
+    column_names_ptr.push_back(reinterpret_cast<const uint8_t*>(name.data()));
+    column_names_len.push_back(name.size());
+  }
+  
+  const uint8_t* new_field_schema_ptr = nullptr;
+  size_t new_field_schema_len = 0;
+  if (!request.new_field_schema().empty()) {
+    new_field_schema_ptr = reinterpret_cast<const uint8_t*>(request.new_field_schema().data());
+    new_field_schema_len = request.new_field_schema().size();
+  }
+  
+  LanceCBuffer response{};
+  const int32_t rc = lance_ffi_prepare_schema_evolution(storage.get(),
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
+      request.operation(),
+      column_names_ptr.data(), column_names_len.data(), column_names_ptr.size(),
+      new_field_schema_ptr, new_field_schema_len,
+      &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Schema evolution failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  protocol::v2::PrepareSchemaEvolutionResult result;
+  const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  const auto checksum = [](const std::string& sha) { return sha.size() == 64; };
+  require(parsed && result.sdk_joined() && result.new_version() == request.version() + 1 &&
+      checksum(result.manifest_sha256()) && result.transaction_bytes().size() > 0 &&
+      result.transaction_bytes().size() <= kMaxMetadataBytes,
+      "Schema evolution result violates the bounded manifest contract");
   return result;
 }
 

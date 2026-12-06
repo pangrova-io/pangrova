@@ -4599,7 +4599,22 @@ file {
     field { name: "deadline_epoch_ms" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
   }
   message_type {
-    name: "PrepareRowDeleteResult"
+    name: "PrepareSchemaEvolutionRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "dataset_uri" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "manifest_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "operation" number: 6 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.SchemaEvolutionOperation" json_name: "operation" }
+    field { name: "column_names" number: 7 label: LABEL_REPEATED type: TYPE_STRING json_name: "columnNames" }
+    field { name: "new_field_schema" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "newFieldSchema" }
+    field { name: "execution_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+  }
+  message_type {
+    name: "PrepareSchemaEvolutionResult"
     field { name: "transaction_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
     field { name: "manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
     field { name: "new_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "newVersion" }
@@ -4633,6 +4648,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS" number: 23 }
     value { name: "RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ" number: 24 }
     value { name: "RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE" number: 25 }
+    value { name: "RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION" number: 26 }
   }
   enum_type {
     name: "ExecutorCreationState"
@@ -4671,6 +4687,13 @@ file {
     value { name: "NATIVE_FUNCTION_KIND_UNSPECIFIED" number: 0 }
     value { name: "NATIVE_FUNCTION_KIND_SCALAR" number: 1 }
     value { name: "NATIVE_FUNCTION_KIND_AGGREGATE" number: 2 }
+  }
+  enum_type {
+    name: "SchemaEvolutionOperation"
+    value { name: "SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED" number: 0 }
+    value { name: "SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN" number: 1 }
+    value { name: "SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN" number: 2 }
+    value { name: "SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN" number: 3 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"

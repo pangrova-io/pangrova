@@ -5,6 +5,7 @@ import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.protocol.v2.SchemaEvolutionOperation;
 
 import java.util.List;
 import java.util.Objects;
@@ -56,6 +57,39 @@ public interface NativeDatasetControlPlane {
             }
             if (newManifestSha256.length != 32) {
                 throw new IllegalArgumentException("Row deletion manifest digest must be exact SHA-256");
+            }
+            transactionBytes = transactionBytes.clone();
+            newManifestSha256 = newManifestSha256.clone();
+        }
+    }
+
+    /**
+     * Prepares one bounded schema evolution against the accepted manifest.
+     * The Worker applies the operation through the Lance SDK and returns the
+     * prepared transaction for the catalog to persist and publish.
+     */
+    default PreparedSchemaEvolution prepareSchemaEvolution(ConnectorSession session,
+            AcceptedSourceSnapshot snapshot, SchemaEvolutionOperation operation,
+            List<String> columnNames, byte[] newFieldSchema) {
+        throw new UnsupportedOperationException(
+                "Schema evolution requires the Native control-plane port");
+    }
+
+    /**
+     * Prepared schema evolution transaction from the Native SDK. The coordinator must
+     * persist the transaction bytes and publish the new manifest version atomically.
+     */
+    record PreparedSchemaEvolution(byte[] transactionBytes, byte[] newManifestSha256, long newVersion) {
+        public PreparedSchemaEvolution {
+            Objects.requireNonNull(transactionBytes, "transactionBytes");
+            Objects.requireNonNull(newManifestSha256, "newManifestSha256");
+            if (transactionBytes.length == 0 || transactionBytes.length > 64 * 1024 * 1024) {
+                throw new IllegalArgumentException(
+                        "Schema evolution transaction is empty or oversized");
+            }
+            if (newManifestSha256.length != 32) {
+                throw new IllegalArgumentException(
+                        "Schema evolution manifest digest must be exact SHA-256");
             }
             transactionBytes = transactionBytes.clone();
             newManifestSha256 = newManifestSha256.clone();

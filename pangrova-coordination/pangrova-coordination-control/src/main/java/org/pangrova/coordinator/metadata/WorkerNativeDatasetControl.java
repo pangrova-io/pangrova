@@ -33,12 +33,15 @@ import org.pangrova.protocol.v2.DistributedWriteFragment;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.PrepareDistributedWriteResult;
+import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
+import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
+import org.pangrova.protocol.v2.SchemaEvolutionOperation;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.WriteOutputBinding;
@@ -448,6 +451,51 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     result.getNewVersion());
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Row deletion response is malformed", malformed);
+        }
+    }
+
+    @Override
+    public PreparedSchemaEvolution prepareSchemaEvolution(ConnectorSession session,
+            AcceptedSourceSnapshot snapshot, SchemaEvolutionOperation operation,
+            List<String> columnNames, byte[] newFieldSchema) {
+        if (!security(session).getTenantId().equals(snapshot.tenant())) {
+            throw new SecurityException("Schema evolution tenant differs from snapshot authority");
+        }
+        if (columnNames.isEmpty() || columnNames.size() > 4096) {
+            throw new IllegalArgumentException(
+                    "Schema evolution requires a bounded non-empty column selection");
+        }
+        if (operation == SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED) {
+            throw new IllegalArgumentException("Schema evolution requires a qualified operation");
+        }
+        long deadline = deadline();
+        var binding = catalogBinding();
+        var request = PrepareSchemaEvolutionRequest.newBuilder()
+                .setCatalog(binding).setSecurity(security(session))
+                .setDatasetUri(snapshot.datasetUri()).setVersion(snapshot.version())
+                .setManifestSha256(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(snapshot.schemaSha256())))
+                .setOperation(operation)
+                .addAllColumnNames(columnNames)
+                .setNewFieldSchema(ByteString.copyFrom(newFieldSchema))
+                .setDeadlineEpochMs(deadline).build();
+        try {
+            var response = client.call(endpoint(),
+                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION, request),
+                    deadline);
+            var result = response.getPayload().unpack(PrepareSchemaEvolutionResult.class);
+            if (!result.getSdkJoined()) {
+                throw new IllegalStateException("Schema evolution SDK future did not complete");
+            }
+            var manifestDigest = result.getManifestSha256();
+            requireSha256(manifestDigest);
+            return new PreparedSchemaEvolution(
+                    result.getTransactionBytes().toByteArray(),
+                    manifestDigest.getDigest().toByteArray(),
+                    result.getNewVersion());
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Schema evolution response is malformed", malformed);
         }
     }
 
