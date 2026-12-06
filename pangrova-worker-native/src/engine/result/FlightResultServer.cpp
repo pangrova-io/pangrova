@@ -4,6 +4,7 @@
 #include "engine/result/ResultReadAuthority.h"
 #include "engine/columnar/StorageLogicalTypeContract.h"
 #include <arrow/util/key_value_metadata.h>
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <optional>
@@ -71,24 +72,58 @@ bool FlightResultServer::markTaskOutputReady(const std::string& taskId) {
   return true;
 }
 
-void FlightResultServer::unregisterTaskOutputType(const std::string& taskId,
+ResultRelease FlightResultServer::unregisterTaskOutputType(const std::string& taskId,
     const std::shared_ptr<ResultOwnershipState>& owner) {
   std::optional<TaskOutputInfo> removed;
+  std::vector<TaskOutputInfo> displaced;
+  ResultRelease release = ResultRelease::kNotRegistered;
   {
     std::shared_lock<std::shared_mutex> service_lock(instance_mutex_);
     auto* server = instance();
-    if (!server) return;
+    if (!server) return release;
     std::lock_guard<std::mutex> lock(server->output_type_mutex_);
     const auto found = server->output_type_cache_.find(taskId);
-    if (found == server->output_type_cache_.end() || found->second.ownership != owner) return;
-    // A detaching reader still owns its stream; the detach moves the registration to retention.
-    if (found->second.ownership->detachRequested()) return;
-    removed = std::move(found->second);
-    server->output_type_cache_.erase(found);
+    if (found == server->output_type_cache_.end() || found->second.ownership != owner) return release;
+    // Producer completion is not result consumption. A sealed queue still attached to a reader,
+    // or still holding payloads nobody has taken, moves to retention until it drains, detaches,
+    // or its query deadline passes. A cancelled or failed result aborts its queue, which never
+    // counts as sealed, so it is still discarded here.
+    const auto evidence = found->second.ownership->evidence();
+    if (server->isRunning() && found->second.queue->sealed() &&
+        (evidence.active_readers > 0 || found->second.queue->retainedBytes() > 0)) {
+      auto retained = std::move(found->second);
+      retained.producer_released = true;
+      retained.detach_expires_at_epoch_ms = retained.authority.deadline_epoch_ms();
+      const auto expires = retained.detach_expires_at_epoch_ms;
+      const auto existing = server->detached_.find(taskId);
+      if (existing != server->detached_.end()) {
+        displaced.push_back(std::move(existing->second));
+        server->detached_.erase(existing);
+      }
+      server->output_type_cache_.erase(found);
+      server->detached_[taskId] = std::move(retained);
+      release = ResultRelease::kRetainedForReader;
+      PANGROVA_LOG(INFO) << "event=result_retained_for_reader task_id=" << taskId
+                         << " expires_at_epoch_ms=" << expires;
+    } else {
+      if (found->second.claimed) {
+        PANGROVA_LOG(INFO) << "event=result_release_discarded task_id=" << taskId
+                           << " sealed=" << found->second.queue->sealed()
+                           << " retained_bytes=" << found->second.queue->retainedBytes()
+                           << " active_readers=" << evidence.active_readers
+                           << " producer_stopped=" << evidence.producer_stopped;
+      }
+      removed = std::move(found->second);
+      server->output_type_cache_.erase(found);
+      release = ResultRelease::kDiscarded;
+    }
   }
+  releaseDetached(std::move(displaced));
+  if (!removed) return release;
   removed->ownership->revokeAuthority();
   removed->queue->abort(arrow::Status::Cancelled("Result task registration was revoked"));
   removed->ownership->revokeAndClearQueue();
+  return release;
 }
 
 std::optional<FlightResultServer::TaskOutputInfo> FlightResultServer::lookupTaskOutputInfo(const std::string& taskId) {
@@ -117,16 +152,6 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> FlightResultServ
     return arrow::Status::Invalid("Result authority is unavailable or already claimed");
   }
   info.claimed = true;
-  const std::string detachTaskId = taskId;
-  const auto detachOwner = info.ownership;
-  info.report_detached = [this, detachTaskId, detachOwner] {
-    std::lock_guard<std::mutex> detach_lock(output_type_mutex_);
-    const auto live = output_type_cache_.find(detachTaskId);
-    if (live == output_type_cache_.end() || live->second.ownership != detachOwner) return;
-    auto moved = std::move(live->second);
-    output_type_cache_.erase(live);
-    detached_[detachTaskId] = std::move(moved);
-  };
   auto claimed = info;
   lock.unlock();
   return resultFlightStream(std::move(claimed), config_.result_fetch_timeout_seconds, context);
@@ -146,7 +171,16 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> FlightResultServ
   }
   auto& info = found->second;
   if (info.claimed || info.ownership->authorityRevoked() || !info.ownership->detached()) {
+    PANGROVA_LOG(INFO) << "event=result_detach_resume_refused task_id=" << taskId
+                       << " claimed=" << info.claimed
+                       << " authority_revoked=" << info.ownership->authorityRevoked()
+                       << " detached=" << info.ownership->detached();
     return arrow::Status::Invalid("Result detach authority is unavailable or already resumed");
+  }
+  // A superseded generation is refused before the registration is claimed. A stream that fails to
+  // open would otherwise leave the retained result unresumable for its still-valid token.
+  if (grant.detach_generation() != info.ownership->detachGeneration()) {
+    return arrow::Status::Invalid("Result resume does not match its detach generation");
   }
   if (grant.expires_at_epoch_ms() <= static_cast<uint64_t>(epochMillis())) {
     return arrow::Status::Invalid("Result detach authority expired");
@@ -158,17 +192,64 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> FlightResultServ
       grant.detach_generation());
 }
 
+// Commits a reader's detach and returns the grant whose minted token authorizes its exact resume.
+arrow::Result<protocol::v2::ResultDetachGrant> FlightResultServer::detachTaskOutput(
+    const protocol::v2::ResultReadGrant& grant) {
+  const std::string taskId = grant.attempt().task_id();
+  std::lock_guard<std::mutex> lock(output_type_mutex_);
+  const auto live = output_type_cache_.find(taskId);
+  const auto retained = detached_.find(taskId);
+  const bool resumed = retained != detached_.end();
+  if (!isRunning() || (live == output_type_cache_.end() && !resumed)) {
+    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthorized,
+        "Result authority has no matching live registration");
+  }
+  auto& info = resumed ? retained->second : live->second;
+  if (!info.ready || !validateResultRead(grant, info.authority).ok()) {
+    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthorized,
+        "Result authority has no matching live registration");
+  }
+  if (!info.claimed || info.ownership->authorityRevoked()) {
+    return arrow::Status::Invalid("Result authority is unavailable or already detached");
+  }
+  // The budget counts results a reader can still resume. A producer-released result whose stream
+  // already finished waits only for the sweeper, so its stale entry must not refuse a detach.
+  const auto detachable = static_cast<int64_t>(std::count_if(detached_.begin(), detached_.end(),
+      [](const auto& entry) { return !entry.second.ownership->evidence().drained(); }));
+  if (!resumed && detachable >= config_.max_detached_results) {
+    return arrow::Status::Invalid("Result detach retention budget is exhausted");
+  }
+  protocol::v2::ResultDetachGrant detach;
+  detach.mutable_security()->CopyFrom(grant.security());
+  detach.mutable_attempt()->CopyFrom(grant.attempt());
+  detach.set_scope(grant.scope());
+  const auto retentionMillis = config_.detach_retention_seconds > 0
+      ? static_cast<uint64_t>(config_.detach_retention_seconds) * 1000 : 0;
+  detach.set_expires_at_epoch_ms(std::min<uint64_t>(info.authority.deadline_epoch_ms(),
+      static_cast<uint64_t>(epochMillis()) + retentionMillis));
+  // The detach commits while its action is answered, not when the reader's stream closes, so a
+  // resume that follows immediately is admitted against the retained registration instead of
+  // racing that stream's teardown.
+  const auto generation = info.ownership->beginDetach();
+  if (!generation) return arrow::Status::Invalid("Result authority is unavailable or already detached");
+  detach.set_detach_generation(*generation);
+  info.detach_expires_at_epoch_ms = detach.expires_at_epoch_ms();
+  info.producer_released = false;
+  info.claimed = false;
+  if (!resumed) {
+    auto registration = std::move(live->second);
+    output_type_cache_.erase(live);
+    detached_[taskId] = std::move(registration);
+  }
+  return detach;
+}
+
 bool FlightResultServer::retainsDetachedResult(const std::string& taskId,
     const std::shared_ptr<ResultOwnershipState>& owner) {
   std::shared_lock<std::shared_mutex> service_lock(instance_mutex_);
   auto* server = instance();
   if (!server) return false;
   std::lock_guard<std::mutex> lock(server->output_type_mutex_);
-  const auto live = server->output_type_cache_.find(taskId);
-  if (live != server->output_type_cache_.end() && live->second.ownership == owner &&
-      live->second.ownership->detachRequested()) {
-    return true;
-  }
   const auto retained = server->detached_.find(taskId);
   return retained != server->detached_.end() && retained->second.ownership == owner;
 }
@@ -190,7 +271,10 @@ void FlightResultServer::sweepDetached() {
       const auto now = static_cast<uint64_t>(epochMillis());
       for (auto it = detached_.begin(); it != detached_.end();) {
         const auto drained = it->second.ownership->evidence().drained();
-        if (drained || (!it->second.claimed && it->second.detach_expires_at_epoch_ms <= now)) {
+        // An explicitly detached result waits for its resume or retention deadline with no
+        // reader attached; a producer-released one is held only by its own query deadline.
+        const bool unwatched = !it->second.claimed || it->second.producer_released;
+        if (drained || (unwatched && it->second.detach_expires_at_epoch_ms <= now)) {
           expired.push_back(std::move(it->second));
           it = detached_.erase(it);
         } else {
@@ -369,9 +453,13 @@ void FlightResultServer::stop() {
     instance_.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
   }
   std::unordered_map<std::string, TaskOutputInfo> revoked;
+  std::vector<TaskOutputInfo> retained;
   {
     std::lock_guard<std::mutex> lock(output_type_mutex_);
     revoked.swap(output_type_cache_);
+    retained.reserve(detached_.size());
+    for (auto& entry : detached_) retained.push_back(std::move(entry.second));
+    detached_.clear();
   }
   // Transfer the actual cache nodes, not an unbudgeted deep copy of every
   // schema/security envelope. Admission is sealed; failed nodes are returned
@@ -391,6 +479,11 @@ void FlightResultServer::stop() {
   {
     std::lock_guard<std::mutex> lock(output_type_mutex_);
     output_type_cache_.swap(revoked);
+  }
+  try {
+    releaseDetached(std::move(retained));
+  } catch (...) {
+    if (!cleanup_failure) cleanup_failure = std::current_exception();
   }
 
   // Wake the revoked readers before gRPC waits for their exit.
@@ -442,41 +535,10 @@ arrow::Status FlightResultServer::DoAction(
         "Invalid result authority");
   }
   const auto& grant = *authenticated;
-  const std::string taskId = grant.attempt().task_id();
-  std::lock_guard<std::mutex> lock(output_type_mutex_);
-  const auto live = output_type_cache_.find(taskId);
-  const auto retained = detached_.find(taskId);
-  const bool resumed = retained != detached_.end();
-  if (!isRunning() || (live == output_type_cache_.end() && !resumed)) {
-    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthorized,
-        "Result authority has no matching live registration");
-  }
-  auto& info = resumed ? retained->second : live->second;
-  if (!info.ready || !validateResultRead(grant, info.authority).ok()) {
-    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unauthorized,
-        "Result authority has no matching live registration");
-  }
-  if (!info.claimed || info.ownership->authorityRevoked()) {
-    return arrow::Status::Invalid("Result authority is unavailable or already detached");
-  }
-  if (!resumed && detached_.size() >= static_cast<size_t>(config_.max_detached_results)) {
-    return arrow::Status::Invalid("Result detach retention budget is exhausted");
-  }
-  protocol::v2::ResultDetachGrant detach;
-  detach.mutable_security()->CopyFrom(grant.security());
-  detach.mutable_attempt()->CopyFrom(grant.attempt());
-  detach.set_scope(grant.scope());
-  const auto retentionMillis = config_.detach_retention_seconds > 0
-      ? static_cast<uint64_t>(config_.detach_retention_seconds) * 1000 : 0;
-  detach.set_expires_at_epoch_ms(std::min<uint64_t>(info.authority.deadline_epoch_ms(),
-      static_cast<uint64_t>(epochMillis()) + retentionMillis));
-  detach.set_detach_generation(info.ownership->beginDetach());
-  info.detach_expires_at_epoch_ms = detach.expires_at_epoch_ms();
-  info.claimed = false;
-  auto minted = mintResultDetach(detach);
-  if (!minted.ok()) return minted.status();
+  ARROW_ASSIGN_OR_RAISE(auto detach, detachTaskOutput(grant));
+  ARROW_ASSIGN_OR_RAISE(auto minted, mintResultDetach(detach));
   auto payload = std::make_unique<arrow::flight::Result>();
-  payload->body = arrow::Buffer::FromString(*minted);
+  payload->body = arrow::Buffer::FromString(std::move(minted));
   *result = std::make_unique<SingleResultStream>(std::move(payload));
   return arrow::Status::OK();
 }

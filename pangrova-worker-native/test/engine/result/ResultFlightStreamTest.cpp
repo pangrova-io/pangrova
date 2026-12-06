@@ -541,11 +541,137 @@ TEST_F(ResultFlightStreamTest, RevocationDiscardsPayloadsAndPreservesTheFailureO
   open(info.authority);
   ASSERT_NE(reader_, nullptr);
   // A different attempt with the same task identifier cannot revoke this owner.
-  FlightResultServer::unregisterTaskOutputType(task_id_, std::make_shared<ResultOwnershipState>());
+  EXPECT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_,
+      std::make_shared<ResultOwnershipState>()), ResultRelease::kNotRegistered);
   ASSERT_TRUE(FlightResultServer::lookupTaskOutputInfo(task_id_).has_value());
-  FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership);
+  // An unsealed queue means the producer never admitted EOF, so release stays destructive.
+  EXPECT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership),
+      ResultRelease::kDiscarded);
   EXPECT_TRUE(reader_->Next().status().IsCancelled());
   EXPECT_EQ(info.queue->retainedBytes(), 0);
+}
+
+// behaviour: result.detach-reopen
+TEST_F(ResultFlightStreamTest, ProducerReleaseRetainsAnUndrainedResultForItsReader) {
+  auto info = registration();
+  ASSERT_TRUE(stage(info, 42).ValueOrDie());
+  ASSERT_TRUE(stage(info, 43).ValueOrDie());
+  ASSERT_TRUE(info.queue->seal().ok());
+  registerReady(info);
+  open(info.authority);
+  ASSERT_NE(reader_, nullptr);
+  ASSERT_TRUE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  // Successful producer completion is not result consumption: the unread payload and its
+  // authority survive the registration release, and the result stays detachable.
+  info.ownership->stopProducer();
+  EXPECT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership),
+      ResultRelease::kRetainedForReader);
+  EXPECT_FALSE(FlightResultServer::lookupTaskOutputInfo(task_id_).has_value());
+  EXPECT_TRUE(FlightResultServer::retainsDetachedResult(task_id_, info.ownership));
+  EXPECT_FALSE(info.ownership->evidence().authority_revoked);
+  ASSERT_TRUE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_FALSE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(reader_->Close().ok());
+  reader_.reset();
+  EXPECT_TRUE(info.ownership->evidence().drained());
+  EXPECT_EQ(info.queue->retainedBytes(), 0);
+}
+
+TEST_F(ResultFlightStreamTest, AttachedReaderKeepsAReleasedResultDetachableUntilItFinishes) {
+  auto info = registration();
+  ASSERT_TRUE(stage(info, 42).ValueOrDie());
+  ASSERT_TRUE(info.queue->seal().ok());
+  registerReady(info);
+  open(info.authority);
+  ASSERT_NE(reader_, nullptr);
+  ASSERT_TRUE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_FALSE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  // Every payload already left the queue, yet the stream is still attached, so the release must
+  // not revoke the authority: the reader still owns the attempt and may detach from it.
+  info.ownership->stopProducer();
+  EXPECT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership),
+      ResultRelease::kRetainedForReader);
+  EXPECT_TRUE(FlightResultServer::retainsDetachedResult(task_id_, info.ownership));
+  EXPECT_EQ(info.queue->retainedBytes(), 0);
+  EXPECT_FALSE(info.ownership->evidence().authority_revoked);
+  ASSERT_TRUE(reader_->Close().ok());
+  reader_.reset();
+  EXPECT_TRUE(info.ownership->evidence().drained());
+}
+
+// behaviour: result.detach-reopen
+TEST_F(ResultFlightStreamTest, DetachStopsItsStreamAndResumesTheRemainder) {
+  auto info = registration();
+  ASSERT_TRUE(stage(info, 42).ValueOrDie());
+  ASSERT_TRUE(stage(info, 43).ValueOrDie());
+  ASSERT_TRUE(stage(info, 44).ValueOrDie());
+  ASSERT_TRUE(info.queue->seal().ok());
+  registerReady(info);
+  open(info.authority);
+  ASSERT_NE(reader_, nullptr);
+  ASSERT_TRUE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  info.ownership->stopProducer();
+  ASSERT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership),
+      ResultRelease::kRetainedForReader);
+  // The reader detaches through its own action, which commits before the stream closes, so the
+  // unread remainder survives for the resume instead of being destroyed by this teardown.
+  auto detached = server_->detachTaskOutput(grant(info.authority));
+  ASSERT_TRUE(detached.ok()) << detached.status().ToString();
+  ASSERT_FALSE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(reader_->Close().ok());
+  reader_.reset();
+  EXPECT_FALSE(info.ownership->evidence().authority_revoked);
+  EXPECT_GT(info.queue->retainedBytes(), 0);
+  auto resumed = server_->openDetachedTaskOutput(*detached);
+  ASSERT_TRUE(resumed.ok()) << resumed.status().ToString();
+  auto resume = std::move(*resumed);
+  ASSERT_TRUE(resume->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(resume->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_FALSE(resume->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(resume->Close().ok());
+  EXPECT_EQ(info.queue->retainedBytes(), 0);
+  EXPECT_TRUE(info.ownership->evidence().drained());
+}
+
+// behaviour: result.detach-reopen
+TEST_F(ResultFlightStreamTest, SupersededDetachGenerationKeepsTheResultResumable) {
+  auto info = registration();
+  ASSERT_TRUE(stage(info, 42).ValueOrDie());
+  ASSERT_TRUE(stage(info, 43).ValueOrDie());
+  ASSERT_TRUE(stage(info, 44).ValueOrDie());
+  ASSERT_TRUE(info.queue->seal().ok());
+  registerReady(info);
+  open(info.authority);
+  ASSERT_NE(reader_, nullptr);
+  ASSERT_TRUE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  info.ownership->stopProducer();
+  ASSERT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership),
+      ResultRelease::kRetainedForReader);
+  auto first = server_->detachTaskOutput(grant(info.authority));
+  ASSERT_TRUE(first.ok()) << first.status().ToString();
+  auto reopened = server_->openDetachedTaskOutput(*first);
+  ASSERT_TRUE(reopened.ok()) << reopened.status().ToString();
+  auto resume = std::move(*reopened);
+  // The resume is admitted while the detached stream is still closing, so that superseded stream
+  // cannot end the attempt it no longer owns.
+  ASSERT_TRUE(reader_->Close().ok());
+  reader_.reset();
+  EXPECT_FALSE(info.ownership->evidence().authority_revoked);
+  ASSERT_TRUE(resume->Next().ValueOrDie().ipc_message.metadata);
+  auto second = server_->detachTaskOutput(grant(info.authority));
+  ASSERT_TRUE(second.ok()) << second.status().ToString();
+  ASSERT_TRUE(resume->Close().ok());
+  // A superseded token is refused before the retained registration is claimed again, so the
+  // current generation can still resume the rows that neither reader has taken.
+  auto stale = server_->openDetachedTaskOutput(*first);
+  EXPECT_FALSE(stale.ok());
+  auto current = server_->openDetachedTaskOutput(*second);
+  ASSERT_TRUE(current.ok()) << current.status().ToString();
+  auto latest = std::move(*current);
+  ASSERT_TRUE(latest->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_FALSE(latest->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(latest->Close().ok());
+  EXPECT_TRUE(info.ownership->evidence().drained());
 }
 
 TEST_F(ResultFlightStreamTest, ActualSdkFailureWakesPendingReaderWithoutEof) {
@@ -691,7 +817,8 @@ TEST_F(ResultFlightStreamTest, PublicationRacingRevocationCannotDeliverTwice) {
   });
   auto revoked = std::async(std::launch::async, [&] {
     start.arrive_and_wait();
-    FlightResultServer::unregisterTaskOutputType(task_id_, info->ownership);
+    EXPECT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info->ownership),
+        ResultRelease::kDiscarded);
   });
   start.arrive_and_wait();
   EXPECT_NO_THROW(data.get());

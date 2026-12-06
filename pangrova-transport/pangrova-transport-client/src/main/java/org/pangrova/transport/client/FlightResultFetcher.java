@@ -269,6 +269,12 @@ public final class FlightResultFetcher implements AutoCloseable {
         private int row = -1;
         private boolean exhausted;
         private boolean closed;
+        private boolean detached;
+        private long batchesLoaded;
+        private long rowsSurfaced;
+
+        private static final org.slf4j.Logger RESULT_LOG =
+                org.slf4j.LoggerFactory.getLogger(FlightResultFetcher.class);
 
         FlightCursor(ResultEndpoint endpoint, long deadlineEpochMs,
                 ResultTransportLifecycle.Operation operation, ResultTransportLifecycle.ClientLease lease,
@@ -339,6 +345,9 @@ public final class FlightResultFetcher implements AutoCloseable {
                     loadBatch();
                     row = 0;
                 }
+                if (!exhausted) {
+                    rowsSurfaced++;
+                }
                 return !exhausted;
             } catch (RuntimeException failure) {
                 readFailure = readError(endpoint, deadlineEpochMs, failure, lease);
@@ -349,9 +358,15 @@ public final class FlightResultFetcher implements AutoCloseable {
         private void loadBatch() {
             while (awaitNextBatch(stream, endpoint, deadlineEpochMs)) {
                 if (root == null && stream.hasRoot()) root = stream.getRoot();
-                if (root != null && root.getRowCount() > 0) return;
+                if (root != null && root.getRowCount() > 0) {
+                    batchesLoaded++;
+                    return;
+                }
             }
-            if (root == null && stream.hasRoot()) root = stream.getRoot();
+            if (root == null && stream.hasRoot()) {
+                root = stream.getRoot();
+                batchesLoaded++;
+            }
             exhausted = true;
         }
 
@@ -371,9 +386,10 @@ public final class FlightResultFetcher implements AutoCloseable {
         public DetachedResult detach() {
             if (closed) throw new IllegalStateException("Result cursor is closed");
             var token = requestDetachToken();
-            var detached = new DetachedResult(endpoint, token, deadlineEpochMs);
+            var handle = new DetachedResult(endpoint, token, deadlineEpochMs);
+            detached = true;
             close();
-            return detached;
+            return handle;
         }
 
         private String requestDetachToken() {
@@ -395,6 +411,13 @@ public final class FlightResultFetcher implements AutoCloseable {
         public void close() {
             if (closed) return;
             closed = true;
+            if (detached) {
+                RESULT_LOG.info("event=result_cursor_detached endpoint={} batchesLoaded={} rowsSurfaced={}",
+                        detail(endpoint), batchesLoaded, rowsSurfaced);
+            } else if (!exhausted && RESULT_LOG.isDebugEnabled()) {
+                RESULT_LOG.debug("event=result_cursor_closed_early endpoint={} batchesLoaded={} rowsSurfaced={}",
+                        detail(endpoint), batchesLoaded, rowsSurfaced);
+            }
             try (operation; lease; owner) {
                 root = null;
             }
