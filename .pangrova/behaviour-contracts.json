@@ -6,7 +6,8 @@
       "doc": "docs/architecture/data-governance.md",
       "tests": [
         "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/query/audit/QueryLineageCaptureSnapshotTest.java",
-        "pangrova-governance/pangrova-governance-lineage-openlineage/src/test/java/org/pangrova/governance/lineage/openlineage/OpenLineageHttpTransportTest.java"
+        "pangrova-governance/pangrova-governance-lineage-openlineage/src/test/java/org/pangrova/governance/lineage/openlineage/OpenLineageHttpTransportTest.java",
+        "pangrova-testing/pangrova-testing-integration-tests/src/test/java/org/pangrova/testing/integration/e2e/connector/IcebergSourceRevisionLineageE2ETest.java"
       ]
     },
     {
@@ -15,7 +16,8 @@
       "tests": [
         "pangrova-transport/pangrova-transport-client/src/test/java/org/pangrova/transport/client/FlightResultCursorTest.java",
         "pangrova-testing/pangrova-testing-integration-tests/src/test/java/org/pangrova/testing/integration/e2e/result/DetachedResultE2ETest.java",
-        "pangrova-worker-native/test/engine/result/ResultOwnershipStateTest.cpp"
+        "pangrova-worker-native/test/engine/result/ResultOwnershipStateTest.cpp",
+        "pangrova-worker-native/test/engine/result/ResultFlightStreamTest.cpp"
       ]
     },
     {

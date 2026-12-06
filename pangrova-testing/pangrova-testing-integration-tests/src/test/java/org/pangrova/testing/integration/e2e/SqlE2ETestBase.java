@@ -296,6 +296,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             materializationCatalog;
     private static volatile org.pangrova.security.api.authorization.AccessControl featureAccessControl;
     private static volatile boolean durableStorageProfileScenario;
+    private static volatile org.pangrova.governance.runtime.lineage.LineageEventEmitter
+            scenarioLineageEmitter;
     private static volatile org.pangrova.security.api.authorization.AccessControl currentAccessControl;
     private static volatile org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             sharedGeneratedValueCoordinator;
@@ -623,6 +625,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         if (resultBufferExecutor != null) resultBufferExecutor.shutdownNow();
         if (asyncQueryExecutor != null) asyncQueryExecutor.shutdownNow();
         if (asyncQueryDeadlines != null) asyncQueryDeadlines.shutdownNow();
+        closeQuietly(takeScenarioLineageEmitter(), "lineage_emitter");
         if (coordinatorResultBuffer != null) coordinatorResultBuffer.close();
         if (metadataBootstrap != null) {
             try {
@@ -857,6 +860,36 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         rebuildQueryPipeline();
     }
 
+    /** Installs a scenario's lineage emitter so terminal facts reach the governance backend. */
+    protected static void configureLineageBackend(org.pangrova.governance.api.lineage.LineageBackend backend) {
+        var retired = takeScenarioLineageEmitter();
+        scenarioLineageEmitter = new org.pangrova.governance.runtime.lineage.LineageEventEmitter(
+                java.util.Objects.requireNonNull(backend, "E2E lineage backend must not be null"));
+        try {
+            rebuildQueryPipeline();
+        } finally {
+            closeQuietly(retired, "lineage_emitter");
+        }
+    }
+
+    /** Retires the scenario's lineage emitter and rebuilds the audit wiring without lineage. */
+    protected static void clearLineageBackend() {
+        var retired = takeScenarioLineageEmitter();
+        try {
+            rebuildQueryPipeline();
+        } finally {
+            closeQuietly(retired, "lineage_emitter");
+        }
+    }
+
+    /** Detaches the scenario emitter so its owner retires it once no pipeline references it. */
+    private static org.pangrova.governance.runtime.lineage.LineageEventEmitter
+            takeScenarioLineageEmitter() {
+        var retired = scenarioLineageEmitter;
+        scenarioLineageEmitter = null;
+        return retired;
+    }
+
     private static void startQueryMaintenance() {
         if (terminalCleanupTimer == null) {
             terminalCleanupTimer = org.pangrova.common.concurrency.ManagedExecutorFactory
@@ -936,7 +969,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                             metadataDataSourcePool));
         }
         var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
-                auditEmitter, queryAudit, null, dispatcher, null);
+                auditEmitter, queryAudit, scenarioLineageEmitter, dispatcher, null);
         return new QueryManagerContext(
                 dispatcher,
                 TRACING_PROVIDER,
