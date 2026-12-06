@@ -71,6 +71,7 @@ public final class ExactSourceReadContract {
                 case PAIMON -> builder.setPaimonExactTableRoot(tableRoot.get());
                 case LANCE -> builder.setLanceExactTableRoot(tableRoot.get());
                 case ICEBERG -> builder.setIcebergExactTableRoot(tableRoot.get());
+                default -> throw new IllegalArgumentException("Unsupported connector format: " + split.getConnectorId());
             }
         }
         var candidate = builder.build();
