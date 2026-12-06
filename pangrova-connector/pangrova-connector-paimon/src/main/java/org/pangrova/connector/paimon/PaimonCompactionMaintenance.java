@@ -372,7 +372,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     @Override
-    public Publication publish(CompactionPlan plan,
+    public CompactionMaintenance.Publication publish(CompactionPlan plan,
             List<CompactionMaintenance.Settlement> settlements, Runnable requireAuthority) {
         requireAuthority.run();
         var table = readTable();
@@ -389,12 +389,10 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             long outputFiles = settlements.stream()
                     .flatMap(s -> s.receipts().stream())
                     .mapToLong(CompactionStage.Receipt::outputFiles).sum();
-            return new Publication(0, outputFiles, true);
+            return new CompactionMaintenance.Publication(0, outputFiles, true);
         }
 
         // Decode all input and output files from all settlements
-        var inputFiles = new java.util.ArrayList<DataFileMeta>();
-        var outputFiles = new java.util.ArrayList<DataFileMeta>();
         java.util.Map<BinaryRow, List<DataFileMeta>> inputByPartition = new java.util.HashMap<>();
         java.util.Map<BinaryRow, List<DataFileMeta>> outputByPartition = new java.util.HashMap<>();
 
@@ -414,10 +412,10 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
                 // Decode output files from the receipt reference
                 try {
-                    var message = PaimonCompactionStageMessage.fromWire(
-                            java.util.Base64.getDecoder().decode(receipt.receiptReference()));
+                    byte[] receiptWire = java.util.Base64.getDecoder().decode(receipt.receiptReference());
+                    var commitMessage = PaimonCommitMessageCodec.decode(receiptWire);
                     outputByPartition.computeIfAbsent(partition, k -> new java.util.ArrayList<>())
-                            .addAll(message.produced());
+                            .addAll(commitMessage.newFiles());
                 } catch (IOException failure) {
                     throw new UncheckedIOException("Paimon receipt decode for publication failed", failure);
                 }
@@ -425,7 +423,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
 
         if (inputByPartition.isEmpty() && outputByPartition.isEmpty()) {
-            return new Publication(0, 0, false);
+            return new CompactionMaintenance.Publication(0, 0, false);
         }
 
         // Atomic commit using Paimon's file store commit
@@ -439,14 +437,12 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             var inputs = entry.getValue();
             var outputs = outputByPartition.getOrDefault(partition, java.util.List.of());
 
-            var changeFiles = new java.util.ArrayList<org.apache.paimon.manifest.ManifestEntry>();
+            var changeFiles = new java.util.ArrayList<ManifestEntry>();
             for (var file : inputs) {
-                changeFiles.add(org.apache.paimon.manifest.ManifestEntry.create(
-                        org.apache.paimon.manifest.FileKind.DELETE, partition, 0, -1, file));
+                changeFiles.add(ManifestEntry.create(FileKind.DELETE, partition, 0, -1, file));
             }
             for (var file : outputs) {
-                changeFiles.add(org.apache.paimon.manifest.ManifestEntry.create(
-                        org.apache.paimon.manifest.FileKind.ADD, partition, 0, -1, file));
+                changeFiles.add(ManifestEntry.create(FileKind.ADD, partition, 0, -1, file));
             }
 
             commit.commit(changeFiles, java.util.Map.of(commitKey, plan.run().runId().toString()));
@@ -454,7 +450,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
 
         long totalInputs = inputByPartition.values().stream().mapToLong(java.util.List::size).sum();
         long totalOutputs = outputByPartition.values().stream().mapToLong(java.util.List::size).sum();
-        return new Publication(totalInputs, totalOutputs, false);
+        return new CompactionMaintenance.Publication(totalInputs, totalOutputs, false);
     }
 
     private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,

@@ -455,6 +455,96 @@ class DatasetPhysicalSplitPlanTest {
                 .setCatalog(LANCE_CATALOG).setFileDetail(detail).build();
     }
 
+    @Test
+    void lancePartitionsDefineStableMembershipAndCheckpointResume() {
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, StorageType.S3,
+                "s3://bucket/dataset", "https://storage.example.com", "region", Map.of(), Map.of());
+        var context = new Context(SHA, SHA, SHA, "lake.raw.source", "5", "selection-id",
+                Sha256Digests.sha256Hex(LANCE_CATALOG.toByteArray()), route.revisionScopeSha256());
+        var p1 = new QualifiedFile(lanceSplit("s3", "dataset", 1, 100, 5),
+                route.exactRevision("dataset", "v5:p1", 0));
+        var p2 = new QualifiedFile(lanceSplit("s3", "dataset", 2, 200, 5),
+                route.exactRevision("dataset", "v5:p2", 0));
+        var plan = DatasetPhysicalSplitPlan.prepare(context, route, List.of(p1, p2));
+        var reordered = DatasetPhysicalSplitPlan.prepare(context, route, List.of(p2, p1));
+        assertThat(plan.sha256()).isEqualTo(reordered.sha256());
+        assertThat(plan.members()).containsExactlyElementsOf(reordered.members());
+
+        var checkpoint = plan.begin().orElseThrow();
+        assertThat(checkpoint.confirmedPosition()).isEqualTo(-1);
+        assertThat(checkpoint.exhausted()).isFalse();
+
+        var partial = new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), checkpoint.memberId(), 42);
+        var restored = DatasetPhysicalSplitPlan.Checkpoint.fromToken(partial.token());
+        assertThat(plan.resume(restored)).contains(partial);
+
+        var completed = new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), checkpoint.memberId(), 42, true);
+        var next = plan.resume(DatasetPhysicalSplitPlan.Checkpoint.fromToken(completed.token())).orElseThrow();
+        assertThat(next.memberId()).isNotEqualTo(checkpoint.memberId());
+
+        var lastDone = new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), next.memberId(), -1, true);
+        assertThat(plan.resume(DatasetPhysicalSplitPlan.Checkpoint.fromToken(lastDone.token()))).isEmpty();
+
+        var changedPartition = new QualifiedFile(lanceSplit("s3", "dataset", 1, 100, 5),
+                route.exactRevision("dataset", "v6:p1", 0));
+        var changed = DatasetPhysicalSplitPlan.prepare(context, route, List.of(changedPartition, p2));
+        assertThatThrownBy(() -> changed.resume(restored)).hasMessageContaining("another Dataset plan");
+    }
+
+    @Test
+    void lanceSplitRequiresExactManifestPartitionWithoutReadReceipts() {
+        var route = ObjectLocation.forRoot(ExactSourceReadContract.REVISION_PROFILE, StorageType.S3,
+                "s3://bucket/dataset", "https://storage.example.com", "region", Map.of(), Map.of());
+        var context = new Context(SHA, SHA, SHA, "lake.raw.source", "5", "selection-id",
+                Sha256Digests.sha256Hex(LANCE_CATALOG.toByteArray()), route.revisionScopeSha256());
+        var valid = new QualifiedFile(lanceSplit("s3", "dataset", 1, 100, 5),
+                route.exactRevision("dataset", "v5:p1", 0));
+        assertThat(valid.descriptor().getConnectorId()).isEqualTo("lance");
+        assertThat(valid.descriptor().getFileDetail().getFileFormat())
+                .isEqualTo(FileFormat.FILE_FORMAT_LANCE);
+        assertThat(valid.descriptor().getFileDetail().hasScanPartition()).isTrue();
+        assertThat(valid.revision().sizeBytes()).isZero();
+
+        var wrongConnector = lanceSplit("s3", "dataset", 1, 100, 5).toBuilder()
+                .setConnectorId("iceberg").build();
+        assertThatThrownBy(() -> DatasetPhysicalSplitPlan.prepare(context, route, List.of(
+                new QualifiedFile(wrongConnector, route.exactRevision("dataset", "v5:p1", 0)))))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static DataSplit lanceSplit(String scheme, String datasetPath, long partitionId,
+            long physicalRows, long version) {
+        var datasetUri = scheme + "://bucket/" + datasetPath;
+        byte[] manifestBytes = java.util.Arrays.copyOf(
+                ("manifest-" + partitionId).getBytes(java.nio.charset.StandardCharsets.UTF_8), 32);
+        byte[] schemaBytes = java.util.Arrays.copyOf(
+                ("schema-" + partitionId).getBytes(java.nio.charset.StandardCharsets.UTF_8), 32);
+        var scanPartition = ScanPartitionDetail.newBuilder()
+                .setPartitionId(partitionId)
+                .setPhysicalRows(physicalRows)
+                .setManifestSha256(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(manifestBytes)).build())
+                .setPhysicalSchemaSha256(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(schemaBytes)).build())
+                .setAcceptedSnapshot(org.pangrova.protocol.v2.AcceptedSourceSnapshotRef.newBuilder()
+                        .setEncodedSnapshot("lance-snapshot-" + version).build())
+                .build();
+        var detail = FileSplitDetail.newBuilder()
+                .setFileFormat(FileFormat.FILE_FORMAT_LANCE)
+                .setScanPartition(scanPartition);
+        var dataObjectId = "table-" + version + ":" + version + ":" + partitionId;
+        return DataSplit.newBuilder()
+                .setSplitId(DataSplitProtoCodec.stableSplitId("lance", "lake.raw.source",
+                        Long.toString(version), dataObjectId, datasetUri, 0, 0))
+                .setConnectorId("lance").setSourceId("lake.raw.source")
+                .setSourceSnapshot(Long.toString(version))
+                .setDataObjectId(dataObjectId).setOpaqueLocation(datasetUri)
+                .setLength(0)
+                .setCatalog(LANCE_CATALOG).setFileDetail(detail).build();
+    }
+
     private static DataSplit split(String scheme, String name, boolean reversed) {
         return split(scheme, name, reversed, 17);
     }
