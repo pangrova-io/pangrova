@@ -27,6 +27,7 @@ public final class CompactionPlanPageCodec {
         return CanonicalJsonMapper.writeValueAsStringUnchecked(pageToMap(page));
     }
 
+    /** Reconstructs a compaction plan page from its canonical JSON representation. */
     @SuppressWarnings("unchecked")
     public static CompactionPlanPage fromJson(String json) {
         try {
@@ -199,7 +200,8 @@ public final class CompactionPlanPageCodec {
     }
 
     /** Reconstructs an attempt from a persisted attempt ID and its owning page's group. */
-    public static CompactionStage.Attempt reconstructAttempt(CompactionPlan plan, CompactionPlan.Group group, UUID attemptId) {
+    public static CompactionStage.Attempt reconstructAttempt(
+            CompactionPlan plan, CompactionPlan.Group group, UUID attemptId) {
         return new CompactionStage.Attempt(plan, group, attemptId);
     }
 

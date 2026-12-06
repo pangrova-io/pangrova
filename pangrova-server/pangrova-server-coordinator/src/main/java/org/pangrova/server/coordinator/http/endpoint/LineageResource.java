@@ -31,6 +31,7 @@ public final class LineageResource {
         this.namespace = Objects.requireNonNull(namespace, "namespace");
     }
 
+    /** Looks up the lineage fact for a query. */
     @GET
     @Path("/query")
     public Response findByQueryId(@QueryParam("query_id") String queryId) {
@@ -48,6 +49,7 @@ public final class LineageResource {
         return Response.ok(LineageResponse.from(fact.orElseThrow())).build();
     }
 
+    /** Lists lineage facts that read from a dataset. */
     @GET
     @Path("/source")
     public Response findBySourceDataset(@QueryParam("dataset") String dataset,
@@ -61,6 +63,7 @@ public final class LineageResource {
         return Response.ok(LineageListResponse.from(facts)).build();
     }
 
+    /** Lists lineage facts that write to a dataset. */
     @GET
     @Path("/target")
     public Response findByTargetDataset(@QueryParam("dataset") String dataset,

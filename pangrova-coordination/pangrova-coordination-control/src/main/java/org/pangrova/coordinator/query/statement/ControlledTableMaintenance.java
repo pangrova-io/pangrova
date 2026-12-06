@@ -620,7 +620,8 @@ public final class ControlledTableMaintenance {
         var plan = connector.plan(run, budget, requireLease);
         org.pangrova.coordinator.maintenance.CompactionPageExecution.StageExecutor localStage =
                 (issued, requireActive) -> {
-                    var receipts = new java.util.ArrayList<org.pangrova.connector.api.compaction.CompactionStage.Receipt>();
+                    var receipts =
+                            new java.util.ArrayList<org.pangrova.connector.api.compaction.CompactionStage.Receipt>();
                     for (var attempt : issued.attempts()) {
                         receipts.add(connector.stage(attempt, requireActive));
                     }

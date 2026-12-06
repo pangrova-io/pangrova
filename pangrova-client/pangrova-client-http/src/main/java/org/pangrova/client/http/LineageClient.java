@@ -12,7 +12,6 @@ import org.pangrova.common.net.UriComponents;
 import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.function.Consumer;

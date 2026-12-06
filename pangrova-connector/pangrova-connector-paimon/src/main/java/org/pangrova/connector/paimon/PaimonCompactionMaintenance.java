@@ -51,14 +51,15 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private static final String FORMAT = "PAIMON";
     private static final String TOKEN_SEP = "|";
 
-    private final Supplier<FileStoreTable> table;
+    private final Supplier<FileStoreTable> tableSupplier;
     private final PaimonCompactionGroupBudget budget;
     private final Supplier<Path> spillDirectory;
     private final Runnable discardUnsubmitted;
 
+    /** Creates maintenance operations using the supplied table view and group budget. */
     public PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
             Supplier<Path> spillDirectory, Runnable discardUnsubmitted) {
-        this.table = Objects.requireNonNull(table, "table supplier");
+        this.tableSupplier = Objects.requireNonNull(table, "table supplier");
         this.budget = Objects.requireNonNull(budget, "group budget");
         this.spillDirectory = Objects.requireNonNull(spillDirectory, "spill directory supplier");
         this.discardUnsubmitted = Objects.requireNonNull(discardUnsubmitted, "draft cleanup");
@@ -128,7 +129,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     private FileStoreTable readTable() {
-        var table = this.table.get();
+        var table = tableSupplier.get();
         if (table == null) throw new IllegalStateException("Paimon table supplier returned null");
         return table;
     }

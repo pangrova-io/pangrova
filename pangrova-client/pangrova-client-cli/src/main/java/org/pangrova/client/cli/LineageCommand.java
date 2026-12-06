@@ -12,6 +12,7 @@ sealed interface LineageCommand {
     String QUERY_ID = "--query-id";
     String DATASET = "--lineage-dataset";
     String LIMIT = "--lineage-limit";
+    int DEFAULT_LIMIT = 20;
     Set<String> OPTIONS = Set.of(ACTION, DATASET, LIMIT);
 
     Object execute(LineageClient lineage);
@@ -64,7 +65,7 @@ sealed interface LineageCommand {
 
     private static int requireLimit(Map<String, String> params) {
         String limit = params.get(LIMIT);
-        return limit == null ? 20 : Integer.parseInt(limit);
+        return limit == null ? DEFAULT_LIMIT : Integer.parseInt(limit);
     }
 
     record ByQuery(String queryId) implements LineageCommand {

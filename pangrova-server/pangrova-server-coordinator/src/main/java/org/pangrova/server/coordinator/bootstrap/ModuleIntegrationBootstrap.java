@@ -526,7 +526,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         var executor = new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
                 catalogs, policies, distributedLease, config.coordinatorId(), new OtelExecutionTraceContextFactory());
         if (dataSource != null) {
-            var compactionAuthority = new org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority(dataSource);
+            var compactionAuthority =
+                    new org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority(dataSource);
             executor.setCompactionPageAuthority(compactionAuthority);
         }
         this.maintenanceTableSource =

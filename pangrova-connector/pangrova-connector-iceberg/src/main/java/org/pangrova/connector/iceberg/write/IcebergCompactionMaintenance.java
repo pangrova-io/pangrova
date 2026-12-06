@@ -45,14 +45,15 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     private static final String FORMAT = "ICEBERG";
     private static final String TOKEN_SEP = "|";
 
-    private final Supplier<Table> table;
+    private final Supplier<Table> tableSupplier;
     private final IcebergCompactionDataStage.Limits limits;
     private final IcebergCompactionGroupPlanner.Window window;
     private final Runnable discardUnsubmitted;
 
+    /** Creates maintenance operations using the supplied table view and stage limits. */
     public IcebergCompactionMaintenance(Supplier<Table> table, IcebergCompactionDataStage.Limits limits,
             IcebergCompactionGroupPlanner.Window window, Runnable discardUnsubmitted) {
-        this.table = Objects.requireNonNull(table, "table supplier");
+        this.tableSupplier = Objects.requireNonNull(table, "table supplier");
         this.limits = Objects.requireNonNull(limits, "stage limits");
         this.window = Objects.requireNonNull(window, "planning window");
         this.discardUnsubmitted = Objects.requireNonNull(discardUnsubmitted, "draft cleanup");
@@ -123,7 +124,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     private Table readTable() {
-        var table = this.table.get();
+        var table = tableSupplier.get();
         if (table == null) throw new IllegalStateException("Iceberg table supplier returned null");
         return table;
     }
@@ -287,7 +288,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             var tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire,
                     Sha256Digests.sha256Hex(wire), lenientLimits());
             if (tasks.isEmpty()) {
-                return Sha256Digests.sha256Hex("pangrova-iceberg-compaction-partition-v1".getBytes(StandardCharsets.UTF_8));
+                return Sha256Digests.sha256Hex(
+                        "pangrova-iceberg-compaction-partition-v1".getBytes(StandardCharsets.UTF_8));
             }
             return partitionFingerprint(table, tasks.get(0));
         } catch (IOException failure) {
