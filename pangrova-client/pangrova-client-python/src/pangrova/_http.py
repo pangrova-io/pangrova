@@ -66,7 +66,7 @@ def _read_bounded(response, limit: int, label: str) -> bytes:
     return raw
 
 
-_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "DELETE"})
+_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 _RETRYABLE_STATUS = frozenset({429, 503})
 
 
