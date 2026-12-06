@@ -1,0 +1,337 @@
+package org.pangrova.connector.iceberg.write;
+
+import org.apache.iceberg.ContentFileParser;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.SchemaParser;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.function.Supplier;
+
+/**
+ * Bridges the distributed compaction SPI to the existing Iceberg bounded planner and per-group
+ * data stage. The owner supplies a leased table view per operation; this bridge never opens its
+ * own catalog or FileIO authority. Planning is metadata-only; staging reads the admitted input
+ * files and writes the compacted outputs without committing or deleting source data.
+ *
+ * <p>The input reference is the bounded encoded metadata from
+ * {@link IcebergCompactionGroupCodec}; the receipt reference is newline-delimited
+ * {@link ContentFileParser} JSON of the produced data files, owned by the Worker commit.</p>
+ */
+@Internal
+public final class IcebergCompactionMaintenance implements CompactionMaintenance {
+    private static final String FORMAT = "ICEBERG";
+    private static final String TOKEN_SEP = "|";
+
+    private final Supplier<Table> table;
+    private final IcebergCompactionDataStage.Limits limits;
+    private final IcebergCompactionGroupPlanner.Window window;
+    private final Runnable discardUnsubmitted;
+
+    public IcebergCompactionMaintenance(Supplier<Table> table, IcebergCompactionDataStage.Limits limits,
+            IcebergCompactionGroupPlanner.Window window, Runnable discardUnsubmitted) {
+        this.table = Objects.requireNonNull(table, "table supplier");
+        this.limits = Objects.requireNonNull(limits, "stage limits");
+        this.window = Objects.requireNonNull(window, "planning window");
+        this.discardUnsubmitted = Objects.requireNonNull(discardUnsubmitted, "draft cleanup");
+    }
+
+    @Override
+    public CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget budget,
+            Runnable requireAuthority) {
+        requireAuthority.run();
+        var table = readTable();
+        var metadata = metadata(table);
+        var identity = liveIdentity(metadata);
+        var source = currentVersion(metadata);
+        requireMatchingIdentity(run, identity);
+        requireMatchingVersion(run, source);
+        var snapshot = metadata.currentSnapshot().snapshotId();
+        var fingerprint = planFingerprint(identity, snapshot);
+        return new CompactionPlan(run, identity, source, fingerprint, budget);
+    }
+
+    @Override
+    public CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable requireAuthority) {
+        requireAuthority.run();
+        var plan = cursor.plan();
+        var table = readTable();
+        var identity = liveIdentity(metadata(table));
+        if (!identity.equals(plan.table())) {
+            throw new IllegalStateException("Iceberg table identity differs from the admitted plan");
+        }
+        var snapshot = requireSnapshot(plan, table);
+        var collected = new ArrayList<CompactionPlan.Group>();
+        var summary = planGroups(table, snapshot, plan.budget(), cursor.ordinal(), collected);
+        Optional<CompactionPlanPage.Cursor> next = Optional.empty();
+        if (summary.hasMore()) {
+            long nextOrdinal = cursor.ordinal() + collected.size();
+            String token = continuationToken(plan.fingerprint(), nextOrdinal);
+            next = Optional.of(new CompactionPlanPage.Cursor(plan, nextOrdinal, Optional.of(token)));
+        }
+        return new CompactionPlanPage(cursor, collected, next);
+    }
+
+    @Override
+    public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+        var plan = attempt.plan();
+        var group = attempt.group();
+        byte[] wire = decodeReference(group.inputReference());
+        if (!Sha256Digests.equalSha256(group.inputInventorySha256(), Sha256Digests.sha256Hex(wire))) {
+            throw new IllegalStateException("Iceberg compaction group metadata digest mismatch");
+        }
+        var table = readTable();
+        requireIdentity(plan, table);
+        long snapshot = requireSnapshot(plan, table);
+        List<FileScanTask> tasks;
+        try {
+            tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire,
+                    group.inputInventorySha256(), limits);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Iceberg compaction group metadata decode failed", failure);
+        }
+        IcebergCompactionDataStage.verifyInput(table, snapshot, tasks, limits);
+        try (var stage = new IcebergCompactionDataStage(table, snapshot, tasks, attempt.attemptId(),
+                limits, discardUnsubmitted)) {
+            var result = stage.execute(requireActive);
+            return receiptFor(attempt, result, table.spec());
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Iceberg compaction stage failed", failure);
+        }
+    }
+
+    private Table readTable() {
+        var table = this.table.get();
+        if (table == null) throw new IllegalStateException("Iceberg table supplier returned null");
+        return table;
+    }
+
+    private static org.apache.iceberg.TableMetadata metadata(Table table) {
+        if (table instanceof org.apache.iceberg.BaseTable base) return base.operations().current();
+        throw new IllegalArgumentException("Iceberg maintenance requires a BaseTable view");
+    }
+
+    private static void requireMatchingIdentity(ConnectorMaintenanceRun run, TableIdentity identity) {
+        if (!identity.format().equals(FORMAT) || !identity.hasFormatUuid()
+                || !identity.formatTableUuid().equals(run.tableId().toString())) {
+            throw new IllegalArgumentException("Iceberg maintenance table identity does not match the run");
+        }
+    }
+
+    private static void requireMatchingVersion(ConnectorMaintenanceRun run, TableVersionToken source) {
+        if (!source.token().equals(run.versionBefore())) {
+            throw new IllegalArgumentException("Iceberg table version differs from the admitted run");
+        }
+    }
+
+    private static void requireIdentity(CompactionPlan plan, Table table) {
+        var identity = liveIdentity(metadata(table));
+        if (!identity.equals(plan.table())) {
+            throw new IllegalStateException("Iceberg table identity differs from the admitted plan");
+        }
+    }
+
+    private static long requireSnapshot(CompactionPlan plan, Table table) {
+        var metadata = metadata(table);
+        if (metadata.currentSnapshot() == null) {
+            throw new IllegalStateException("Iceberg table has no current snapshot");
+        }
+        long snapshot = metadata.currentSnapshot().snapshotId();
+        if (!currentVersion(metadata).token().equals(plan.source().token())) {
+            throw new IllegalStateException("Iceberg table version differs from the admitted plan");
+        }
+        return snapshot;
+    }
+
+    private static TableIdentity liveIdentity(TableMetadata metadata) {
+        String uuid = metadata.uuid();
+        if (uuid == null || uuid.isBlank()) throw new IllegalStateException("Table UUID is unavailable");
+        String schemaFingerprint = Sha256Digests.sha256Hex(SchemaParser.toJson(metadata.schema())
+                .getBytes(StandardCharsets.UTF_8));
+        return new TableIdentity(FORMAT, uuid, metadata.location(), schemaFingerprint);
+    }
+
+    private static TableVersionToken currentVersion(TableMetadata metadata) {
+        Snapshot current = metadata.currentSnapshot();
+        return TableVersionToken.of(FORMAT, metadata.uuid(),
+                current == null ? "EMPTY" : Long.toString(current.snapshotId()),
+                current == null ? "0" : Long.toString(current.sequenceNumber()),
+                Integer.toString(metadata.schema().schemaId()),
+                Integer.toString(metadata.spec().specId()));
+    }
+
+    private static String planFingerprint(TableIdentity identity, long snapshot) {
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {
+            "pangrova-iceberg-compaction-plan-v1", identity.formatTableUuid(), identity.location(),
+            identity.schemaFingerprint(), Long.toString(snapshot)
+        }) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static String continuationToken(String planFingerprint, long nextOrdinal) {
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {
+            "pangrova-iceberg-compaction-cursor-v1", planFingerprint, Long.toString(nextOrdinal)
+        }) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        return Long.toString(nextOrdinal) + TOKEN_SEP + HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static long parseContinuationToken(String planFingerprint, String token) {
+        int separator = token.indexOf(TOKEN_SEP);
+        if (separator <= 0 || separator >= token.length() - 1) {
+            throw new IllegalArgumentException("Invalid Iceberg compaction continuation token");
+        }
+        long ordinal;
+        try {
+            ordinal = Long.parseLong(token.substring(0, separator));
+        } catch (NumberFormatException failure) {
+            throw new IllegalArgumentException("Invalid compaction cursor ordinal", failure);
+        }
+        String expected = continuationToken(planFingerprint, ordinal);
+        if (!expected.equals(token)) {
+            throw new IllegalArgumentException("Iceberg compaction continuation token does not match the plan");
+        }
+        return ordinal;
+    }
+
+    private GroupPlanSummary planGroups(Table table, long snapshot, CompactionPlan.Budget budget,
+            long fromOrdinal, List<CompactionPlan.Group> collected) {
+        long[] ordinal = {0};
+        String[] layoutFingerprint = {null};
+        IcebergCompactionGroupPlanner.Receiver receiver = plannerGroup -> {
+            if (layoutFingerprint[0] == null) {
+                layoutFingerprint[0] = layoutFingerprint(table);
+            }
+            long current = ordinal[0]++;
+            if (current < fromOrdinal) return;
+            if (collected.size() >= budget.maxGroupsPerPage()) return;
+            collected.add(toSpiGroup(current, table, snapshot, plannerGroup, layoutFingerprint[0]));
+        };
+        IcebergCompactionGroupPlanner.Summary summary;
+        try {
+            summary = IcebergCompactionGroupPlanner.plan(table, snapshot, limits, window, receiver);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Iceberg compaction planning failed", failure);
+        }
+        boolean hasMore = ordinal[0] > fromOrdinal + collected.size()
+                || summary.groups() > ordinal[0];
+        return new GroupPlanSummary(hasMore);
+    }
+
+    private static String layoutFingerprint(Table table) {
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {
+            "pangrova-iceberg-compaction-layout-v1",
+            Integer.toString(table.spec().specId()),
+            table.spec().partitionType().toString(),
+            Integer.toString(table.schema().schemaId())
+        }) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static String partitionFingerprint(Table table, FileScanTask task) {
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {
+            "pangrova-iceberg-compaction-partition-v1",
+            Integer.toString(task.spec().specId()),
+            task.file().partition().toString()
+        }) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private CompactionPlan.Group toSpiGroup(long ordinal, Table table, long snapshot,
+            IcebergCompactionGroupPlanner.Group plannerGroup, String layoutFingerprint) {
+        byte[] bytes = plannerGroup.metadata().bytes();
+        String reference = Base64.getEncoder().encodeToString(bytes);
+        String partitionFingerprint = partitionFingerprintFromEncoded(bytes, table, snapshot);
+        var scope = new CompactionPlan.Scope(layoutFingerprint, partitionFingerprint, OptionalInt.empty());
+        long workingSet = Math.max(plannerGroup.inputBytes(),
+                (long) plannerGroup.inputFiles() * limits.targetFileBytes());
+        return new CompactionPlan.Group(ordinal, scope, plannerGroup.metadata().sha256(),
+                reference, plannerGroup.inputFiles(), plannerGroup.inputBytes(), workingSet);
+    }
+
+    private String partitionFingerprintFromEncoded(byte[] wire, Table table, long snapshot) {
+        try {
+            var tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire,
+                    Sha256Digests.sha256Hex(wire), lenientLimits());
+            if (tasks.isEmpty()) {
+                return Sha256Digests.sha256Hex("pangrova-iceberg-compaction-partition-v1".getBytes(StandardCharsets.UTF_8));
+            }
+            return partitionFingerprint(table, tasks.get(0));
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Iceberg partition fingerprint failed", failure);
+        }
+    }
+
+    private IcebergCompactionDataStage.Limits lenientLimits() {
+        return new IcebergCompactionDataStage.Limits(
+                Integer.MAX_VALUE, Long.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE,
+                IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES);
+    }
+
+    private static byte[] decodeReference(String reference) {
+        if (reference == null || reference.isBlank()) {
+            throw new IllegalArgumentException("Iceberg compaction group reference is absent");
+        }
+        try {
+            return Base64.getDecoder().decode(reference);
+        } catch (IllegalArgumentException failure) {
+            throw new IllegalArgumentException("Iceberg compaction group reference is not valid Base64", failure);
+        }
+    }
+
+    private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
+            IcebergCompactionDataStage.Result result, PartitionSpec spec) {
+        var files = result.files();
+        var receiptReference = receiptReference(files, spec);
+        byte[] receiptBytes = receiptReference.getBytes(StandardCharsets.UTF_8);
+        String outputInventorySha256 = Sha256Digests.sha256Hex(receiptBytes);
+        long outputBytes = 0L;
+        for (var file : files) outputBytes = Math.addExact(outputBytes, file.fileSizeInBytes());
+        return new CompactionStage.Receipt(attempt.identity(), outputInventorySha256,
+                receiptReference, files.size(), outputBytes);
+    }
+
+    private static String receiptReference(List<DataFile> files, PartitionSpec spec) {
+        var out = new StringBuilder();
+        for (int i = 0; i < files.size(); i++) {
+            if (i > 0) out.append('\n');
+            out.append(ContentFileParser.toJson(files.get(i), spec));
+        }
+        return out.toString();
+    }
+
+    private record GroupPlanSummary(boolean hasMore) {}
+}
