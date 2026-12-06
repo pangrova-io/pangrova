@@ -1,5 +1,7 @@
 package org.pangrova.metadata.api.cache;
 
+import org.pangrova.common.api.annotation.Experimental;
+
 /**
  * Callback fired by an invalidation consumer after applying a CATALOG
  * invalidation entry from the cross-coordinator {@code invalidation_log}.
@@ -14,6 +16,7 @@ package org.pangrova.metadata.api.cache;
  * peer permanently stale.</p>
  */
 @FunctionalInterface
+@Experimental
 public interface CatalogInvalidationListener {
 
     /**
