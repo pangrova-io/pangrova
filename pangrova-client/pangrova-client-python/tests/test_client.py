@@ -565,6 +565,24 @@ class ClientTest(unittest.TestCase):
                 query.wait(timeout=1)
         self.assertEqual(sum(p.endswith("/receipt-recovery") for _, p, _, _ in fixture.requests), 1)
 
+    def test_stateless_server_info_retries_transient_response(self):
+        fixture = CoordinatorFixture()
+        replies = iter([(503, {"message": "busy"}), (200, {"api_version": 2, "min_api_version": 2})])
+        fixture.override = lambda *_: next(replies)
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with patch("pangrova._http._backoff", return_value=0):
+                self.assertEqual(client.server_info()["api_version"], 2)
+        self.assertEqual([method for method, _, _, _ in fixture.requests], ["GET", "GET"])
+
+    def test_stateless_retry_does_not_exceed_deadline_budget(self):
+        fixture = CoordinatorFixture()
+        fixture.override = lambda *_: (503, {"message": "busy"})
+        with coordinator(fixture) as url, Client(url, allow_insecure=True, timeout=0.5) as client:
+            with patch("pangrova._http._backoff", return_value=2):
+                with self.assertRaises(RequestError):
+                    client.server_info()
+        self.assertEqual([method for method, _, _, _ in fixture.requests], ["GET"])
+
     def test_basic_auth_requires_explicit_insecure_transport_consent(self):
         fixture = CoordinatorFixture()
         with coordinator(fixture) as url:

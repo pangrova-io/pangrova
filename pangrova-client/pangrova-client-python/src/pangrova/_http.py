@@ -66,7 +66,9 @@ def _read_bounded(response, limit: int, label: str) -> bytes:
     return raw
 
 
-_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+# Only stateless observations can be repeated without a higher-level receipt
+# or owner-specific recovery decision. HTTP method alone is insufficient.
+_RETRYABLE_OBSERVATIONS = frozenset({"/v1/health", "/v1/health/live", "/v1/server/info"})
 _RETRYABLE_STATUS = frozenset({429, 503})
 
 
@@ -140,15 +142,18 @@ class RestTransport:
             data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
         if body is not None or method == "POST":
             request_headers["Content-Type"] = "application/json"
-        retryable = method in _IDEMPOTENT_METHODS
+        retryable = method == "GET" and path in _RETRYABLE_OBSERVATIONS
+        deadline = time.monotonic() + timeout
         attempts = 1 + (self._max_retries if retryable else 0)
         last_error: Exception | None = None
-        started = time.monotonic()
         for attempt in range(attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ConnectionError(f"Coordinator {method} request deadline exceeded") from last_error
             request = Request(self.origin + path, data=data, headers=request_headers, method=method)
             try:
                 try:
-                    with self._opener.open(request, timeout=timeout) as response:
+                    with self._opener.open(request, timeout=remaining) as response:
                         status = response.status
                         raw = self._read(response)
                         actual = response.headers.get_content_type()
@@ -159,32 +164,17 @@ class RestTransport:
                         actual = exc.headers.get_content_type()
             except (URLError, OSError, TimeoutError, HTTPException) as exc:
                 last_error = exc
-                if attempt + 1 < attempts and time.monotonic() - started < timeout:
-                    time.sleep(_backoff(attempt))
-                    continue
+                if attempt + 1 < attempts:
+                    delay = _backoff(attempt)
+                    if delay < deadline - time.monotonic():
+                        time.sleep(delay)
+                        continue
                 raise ConnectionError(f"Coordinator {method} request could not complete") from exc
-            should_retry = retryable and status in _RETRYABLE_STATUS and attempt + 1 < attempts
-            if should_retry:
-                # Don't retry semantic errors like QUERY_OWNER_UNAVAILABLE
-                error_code = None
-                try:
-                    payload = self._decode(raw)
-                    if isinstance(payload, dict):
-                        error = payload.get("error")
-                        if isinstance(error, dict):
-                            error_code = error.get("error_code") or error.get("code") or error.get("type")
-                        else:
-                            error_code = payload.get("error_code") or payload.get("code") or payload.get("type")
-                except Exception:
-                    pass
-                if error_code == "QUERY_OWNER_UNAVAILABLE":
-                    should_retry = False
-                elif time.monotonic() - started >= timeout:
-                    should_retry = False
-                else:
-                    time.sleep(_backoff(attempt))
-            if should_retry:
-                continue
+            if retryable and status not in accepted and status in _RETRYABLE_STATUS and attempt + 1 < attempts:
+                delay = _backoff(attempt)
+                if delay < deadline - time.monotonic():
+                    time.sleep(delay)
+                    continue
             if status not in accepted:
                 code = None
                 message = "Coordinator rejected request"
