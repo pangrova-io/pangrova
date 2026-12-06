@@ -169,8 +169,8 @@ final class TrainingDatasetSourceRetention {
     }
 
     static void requireSupported(TrainingDatasetReadStrategy strategy, String format) {
-        if (!"ICEBERG".equals(format) && !(strategy == TrainingDatasetReadStrategy.SNAPSHOT
-                && "LANCE".equals(format))) {
+        if (!"ICEBERG".equals(format) && !"PAIMON".equals(format)
+                && !(strategy == TrainingDatasetReadStrategy.SNAPSHOT && "LANCE".equals(format))) {
             throw new IllegalStateException("Dataset retained read strategy is not qualified for this source format");
         }
     }

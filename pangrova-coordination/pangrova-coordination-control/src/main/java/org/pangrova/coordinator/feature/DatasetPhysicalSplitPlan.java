@@ -186,10 +186,12 @@ public final class DatasetPhysicalSplitPlan {
     private static Context context(TrainingDatasetLifecycleStore.Version version,
             QuerySession.SnapshotReadFence fence, ObjectLocation route, Instant now) {
         var definition = version.definition();
+        var format = definition.source().format();
         if (version.state() != TrainingDatasetState.PUBLISHED
                 || version.pinState() != TrainingDatasetPinState.PINNED
                 || definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
-                || !definition.retentionUntil().isAfter(now) || !"ICEBERG".equals(definition.source().format())) {
+                || !definition.retentionUntil().isAfter(now)
+                || (!"ICEBERG".equals(format) && !"PAIMON".equals(format))) {
             throw new IllegalStateException("Dataset source is not qualified for physical locator pages");
         }
         if (fence.sourceCount() != 1 || !definition.source().id().equals(fence.source())
@@ -386,9 +388,12 @@ public final class DatasetPhysicalSplitPlan {
     private static void requireQualified(Context context, ObjectLocation route, QualifiedFile file) {
         var split = file.descriptor();
         var revision = file.revision();
-        if (!"iceberg".equals(split.getConnectorId()) || !context.qualifiedSource().equals(split.getSourceId())
+        var connectorId = split.getConnectorId();
+        var catalogProvider = split.hasCatalog() ? split.getCatalog().getConnectorProvider() : "";
+        if ((!"iceberg".equals(connectorId) && !"paimon".equals(connectorId))
+                || !context.qualifiedSource().equals(split.getSourceId())
                 || !context.snapshot().equals(split.getSourceSnapshot()) || !split.hasCatalog()
-                || !"iceberg".equals(split.getCatalog().getConnectorProvider())
+                || (!"iceberg".equals(catalogProvider) && !"paimon".equals(catalogProvider))
                 || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))
                 || !context.storageScopeSha256().equals(revision.scopeSha256())) {
             throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");
