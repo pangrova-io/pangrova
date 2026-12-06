@@ -1,16 +1,22 @@
 package org.pangrova.indexing.codec.data;
 
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.indexing.api.codec.PreparedIndexPayload;
 import org.pangrova.indexing.api.data.CompositeIndexKey;
 
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.security.DigestOutputStream;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -337,6 +343,58 @@ public final class SerdeCodec {
             return baos.toByteArray();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Validate and measure a repeatable variable-size encoding before the durable write intent.
+     * The second pass streams it and verifies the original payload commitment. This trades a
+     * second encoding pass for bounded serialization buffers rather than a full payload copy.
+     */
+    public static PreparedIndexPayload prepareWriter(IOWriter writer) {
+        var measured = new PayloadMeasurement();
+        try {
+            writeBuffered(writer, measured);
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
+        byte[] expectedDigest = measured.digest.digest();
+        return new PreparedIndexPayload(measured.size, destination -> {
+            var actualDigest = Sha256Digests.sha256();
+            writeBuffered(writer, new DigestOutputStream(destination, actualDigest));
+            if (!MessageDigest.isEqual(expectedDigest, actualDigest.digest())) {
+                throw new IOException("Prepared index payload changed during streaming");
+            }
+        });
+    }
+
+    private static void writeBuffered(IOWriter writer, OutputStream destination) throws IOException {
+        var output = new DataOutputStream(new BufferedOutputStream(destination, 64 * 1024));
+        writer.write(output);
+        output.flush();
+    }
+
+    private static final class PayloadMeasurement extends OutputStream {
+        private final MessageDigest digest = Sha256Digests.sha256();
+        private int size;
+
+        @Override
+        public void write(int value) throws IOException {
+            addSize(1);
+            digest.update((byte) value);
+        }
+
+        @Override
+        public void write(byte[] values, int offset, int length) throws IOException {
+            addSize(length);
+            digest.update(values, offset, length);
+        }
+
+        private void addSize(int length) throws IOException {
+            if (length > Integer.MAX_VALUE - size) {
+                throw new IOException("Index payload exceeds the V1 wire length");
+            }
+            size += length;
         }
     }
 

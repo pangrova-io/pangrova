@@ -11,12 +11,21 @@ import java.util.Objects;
  * Implementations must capture an owned or immutable snapshot and must not close the destination.
  */
 @Experimental
-public record PreparedIndexPayload(int sizeBytes, Writer writer) {
-    public PreparedIndexPayload {
+public final class PreparedIndexPayload {
+    private final int sizeBytes;
+    private final Writer writer;
+
+    /** Creates a payload with the measured wire length and an owned or immutable writer. */
+    public PreparedIndexPayload(int sizeBytes, Writer writer) {
         if (sizeBytes < 0) {
             throw new IllegalArgumentException("Index payload size must not be negative");
         }
-        Objects.requireNonNull(writer, "writer");
+        this.sizeBytes = sizeBytes;
+        this.writer = Objects.requireNonNull(writer, "writer")::write;
+    }
+
+    public int sizeBytes() {
+        return sizeBytes;
     }
 
     public void writeTo(OutputStream output) throws IOException {
