@@ -51,6 +51,11 @@ public final class CanonicalJsonMapper {
         return INSTANCE.readValue(bytes, type);
     }
 
+    /** Reads a typed value from a JSON string using the fixed configuration. */
+    public static <T> T readValue(String json, Class<T> type) throws JsonProcessingException {
+        return INSTANCE.readValue(json, type);
+    }
+
     /** Reads generic values using the fixed configuration. */
     public static <T> T readValue(String json, TypeReference<T> type) throws JsonProcessingException {
         return INSTANCE.readValue(json, type);

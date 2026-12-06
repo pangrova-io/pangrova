@@ -20,6 +20,7 @@ import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -86,6 +87,7 @@ public final class ControlledTableMaintenance {
     private final Clock clock;
     private volatile WorkerReclusterDispatcher reclusterDispatcher;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
+    private volatile org.pangrova.table.api.maintenance.CompactionPageAuthority compactionAuthority;
 
     public ControlledTableMaintenance(CatalogRegistry catalogs,
             TableControlMaintenanceService policyService, DistributedLease lease,
@@ -115,6 +117,12 @@ public final class ControlledTableMaintenance {
     /** Provides staging for SQL RECLUSTER on a process with authenticated Workers. */
     public void setReclusterDispatcher(WorkerReclusterDispatcher dispatcher) {
         reclusterDispatcher = java.util.Objects.requireNonNull(dispatcher, "dispatcher");
+    }
+
+    /** Provides the durable compaction page authority for distributed COMPACT execution. */
+    public void setCompactionPageAuthority(
+            org.pangrova.table.api.maintenance.CompactionPageAuthority authority) {
+        this.compactionAuthority = java.util.Objects.requireNonNull(authority, "compaction authority");
     }
 
     /** Runs the operation, returning the connector's result rows. */
@@ -393,7 +401,7 @@ public final class ControlledTableMaintenance {
                 executionStarted = true;
                 var selectedRun = new ConnectorMaintenanceRun(record.tableId(), run.runId(), held.holderId(),
                         held.epoch(), versionBefore);
-                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun);
+                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun, handle);
                 versionAfter = observeVersionFresh(metadata, session, ref);
                 control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
                         operation.name());
@@ -575,10 +583,17 @@ public final class ControlledTableMaintenance {
     }
 
     private List<TypedRow> executeConnector(ConnectorMetadata metadata, ConnectorSession session,
-            MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run) {
+            MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run,
+            ConnectorTableHandle handle) {
         List<TypedRow> rows;
         if (operation.isCompaction()) {
-            rows = metadata.executeCompaction(session, args, run);
+            var authority = this.compactionAuthority;
+            var connector = metadata.compactionMaintenance(session, handle, run);
+            if (authority != null && connector.isPresent()) {
+                rows = executeDistributedCompaction(connector.orElseThrow(), authority, run);
+            } else {
+                rows = metadata.executeCompaction(session, args, run);
+            }
         } else if (operation.isOrphanCleanup()) {
             rows = metadata.executeProcedure(session, "remove_orphan_files", args);
         } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
@@ -591,6 +606,40 @@ public final class ControlledTableMaintenance {
                             + "success without running it");
         }
         return rows == null ? List.of() : rows;
+    }
+
+    private List<TypedRow> executeDistributedCompaction(
+            org.pangrova.connector.api.compaction.CompactionMaintenance connector,
+            org.pangrova.table.api.maintenance.CompactionPageAuthority authority,
+            ConnectorMaintenanceRun run) {
+        var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(
+                64, 8 * 1024 * 1024, 1024, Long.MAX_VALUE, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
+        Runnable requireLease = () -> {
+            // The outer lease guard already holds the maintenance lease.
+        };
+        var plan = connector.plan(run, budget, requireLease);
+        org.pangrova.coordinator.maintenance.CompactionPageExecution.StageExecutor localStage =
+                (issued, requireActive) -> {
+                    var receipts = new java.util.ArrayList<org.pangrova.connector.api.compaction.CompactionStage.Receipt>();
+                    for (var attempt : issued.attempts()) {
+                        receipts.add(connector.stage(attempt, requireActive));
+                    }
+                    return receipts;
+                };
+        var execution = new org.pangrova.coordinator.maintenance.CompactionPageExecution(
+                connector, authority, localStage);
+        var cursor = org.pangrova.connector.api.compaction.CompactionPlanPage.Cursor.start(plan);
+        var progress = execution.advanceBatch(cursor, 64, requireLease);
+        var stats = progress.statistics().orElse(CompactionWorkStatistics.empty());
+        return List.of(TypedRow.builder()
+                .putString("result", "COMPACT")
+                .putLong("pages", stats.pages())
+                .putLong("groups", stats.groups())
+                .putLong("input_files", stats.estimatedInputFiles())
+                .putLong("input_bytes", stats.estimatedInputBytes())
+                .putLong("output_files", stats.stagedOutputFiles())
+                .putLong("output_bytes", stats.stagedOutputBytes())
+                .build());
     }
 
     /**
