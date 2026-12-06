@@ -1,5 +1,7 @@
 package org.pangrova.common.lifecycle;
 
+// behaviour: coordination.process-incarnation-ownership
+
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 

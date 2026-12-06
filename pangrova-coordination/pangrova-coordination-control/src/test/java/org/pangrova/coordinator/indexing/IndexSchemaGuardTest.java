@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.indexing;
 
+// behaviour: index.schema-eligibility
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;

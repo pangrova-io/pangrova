@@ -1,5 +1,7 @@
 package org.pangrova.governance.lineage.openlineage;
 
+// behaviour: lineage.query-event-cardinality
+
 import org.pangrova.governance.api.enums.ColumnDerivationKind;
 
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;

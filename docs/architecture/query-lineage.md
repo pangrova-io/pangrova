@@ -10,6 +10,8 @@ as DIRECT, TRANSFORM or AGGREGATE. Query audit records carry that same classific
 OpenLineage publishers. Connector plugins share the host's
 lineage contract when they load a query lineage fact.
 
+<!-- behaviour: lineage.query-event-cardinality -->
+
 A logical query emits START from `QueryManager.submitQuery`, after its local state and
 connector authority have been registered, within the submitting trace scope, before
 admission or execution can terminate it. `QueryTerminalCleanup` owns the single logical
@@ -49,6 +51,8 @@ columns with no physical source table columns. Calcite's column-origin metadata
 records the empty source set for this leaf; lineage classification marks its
 outputs as transformed. Table functions with inputs still require a known
 column mapping and cannot be treated as source-free.
+
+<!-- behaviour: lineage.backend-selection -->
 
 Coordinator bootstrap discovers `LineageBackendFactory` providers and selects the ID
 from `pangrova.lineage.backend`. LOG is the default and uses the process-local queue.

@@ -88,6 +88,8 @@ OS lock channel; closing a waiting channel must not release another holder's loc
 Durability requires working file/directory force, atomic publication and advisory
 locks. These tests do not qualify network filesystems or non-cooperating writers.
 
+<!-- behaviour: storage.canonical-object-key -->
+
 Multipart staging binds the upload id to the exact object key in a durable private
 
 <!-- behaviour: storage.canonical-object-key -->
@@ -224,6 +226,8 @@ S3 remains separately qualified by its own provider tests; the file-backed
 S3 format integration is not an actual AWS provider-wire qualification.
 
 ## Reservation-addressed immutable object writes
+
+<!-- behaviour: storage.reserved-object-write -->
 
 Both providers use the filesystem SPI's single-pass exact upload window for
 reservation-addressed PUTs. S3 conditional immutable creation uses the same

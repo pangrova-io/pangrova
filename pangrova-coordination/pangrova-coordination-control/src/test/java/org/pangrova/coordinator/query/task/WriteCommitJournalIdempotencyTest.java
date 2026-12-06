@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.task;
 
+// behaviour: write.commit-journal-idempotency
+
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 
 

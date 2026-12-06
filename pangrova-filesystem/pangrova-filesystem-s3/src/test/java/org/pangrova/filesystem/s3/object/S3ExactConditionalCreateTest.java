@@ -1,6 +1,7 @@
 package org.pangrova.filesystem.s3.object;
 
 // behaviour: storage.canonical-object-key
+// behaviour: storage.reserved-object-write
 
 import org.pangrova.testing.testkit.file.S3UploadWire;
 import com.sun.net.httpserver.HttpExchange;

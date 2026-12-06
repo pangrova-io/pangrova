@@ -1,4 +1,7 @@
 package org.pangrova.coordinator.query;
+
+// behaviour: lineage.query-event-cardinality
+
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.query.runtime.QueryManagerContext;
 

@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
+// behaviour: streaming.cdc-write-authority
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;

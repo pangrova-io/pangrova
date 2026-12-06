@@ -43,6 +43,8 @@ WITH (
 );
 ```
 
+<!-- behaviour: streaming.cdc-write-authority -->
+
 `cdc.write.privileges` is mandatory for a CDC target in either role. It must be an
 explicit comma-separated subset of `INSERT`, `UPDATE`, and `DELETE`; the
 Coordinator never infers write authority from the source format. Missing or

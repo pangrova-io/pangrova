@@ -177,6 +177,8 @@ names are rejected before dispatch.
 
 ## Durable build flow
 
+<!-- behaviour: index.build-claim-ownership -->
+
 1. Index DDL stores an `IndexDescriptor` in `BUILDING` state.
 2. `DurableIndexBuildService` validates the indexed column and resolves the
    declared algorithm to a canonical build `CapabilityRef` and

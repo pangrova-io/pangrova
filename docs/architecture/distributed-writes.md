@@ -428,11 +428,15 @@ is metadata-only and is not authorization to delete referenced files. See
 
 ### Write Transaction Journal
 
+<!-- behaviour: write.commit-journal-idempotency -->
+
 Before the first `finishDistributedWrite()` call, the coordinator persists a complete redo record.
 The record binds the execution ID, authenticated tenant, catalog/table, write mode, original base
 snapshot, exact canonical v2 Worker write binding, and an order-independent digest of all worker fragments. The SHA-256 fingerprint is the
 idempotency key used by both the first attempt and every replay; a query ID cannot be reused with
 a different fingerprint.
+
+<!-- behaviour: write.table-identity-fence -->
 
 Recovery is scoped to execution IDs claimed through the durable execution-anchor store. The
 recovering owner revalidates its fence before catalog reconciliation and before changing journal
@@ -579,6 +583,8 @@ source and catalog history. The migration never substitutes a stream ID for a to
 <span id="cdc-repair-contract-identity-implemented-execution-pending" />
 
 ### Worker CDC Publication and Recovery
+
+<!-- behaviour: streaming.cdc-offset-acknowledgement -->
 
 The durable write intent now binds tenant, stream ID, source ownership epoch, exact
 topic/partition offset ranges, target table UUID, base snapshot, and canonical output

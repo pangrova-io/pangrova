@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
+// behaviour: streaming.cdc-offset-acknowledgement
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.cdc.CdcSourceInventory.PartitionExtent;

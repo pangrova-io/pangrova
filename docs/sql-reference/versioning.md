@@ -102,6 +102,8 @@ DROP TAG tag_name ON table_name;
 
 ### USE BRANCH
 
+<!-- behaviour: versioning.branch-session-isolation -->
+
 ```sql
 USE BRANCH branch_name ON table_name;
 USE BRANCH MAIN ON table_name;  -- Switch back to main
