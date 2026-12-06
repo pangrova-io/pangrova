@@ -47,6 +47,10 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private static final long serialVersionUID = 1L;
     static final long MAX_METADATA_BYTES = 256L * 1024 * 1024;
     private static final int READ_WINDOW_BYTES = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+    // A dedicated owner admits at most the bounded manifest-planning parallelism.
+    // The narrower OSS transport has 64 connections; retain headroom for status,
+    // listing and writes. Each stream owns at most one live range, not an 8 MiB heap buffer.
+    static final int MAX_READ_STREAMS = 32;
     private static final long MAX_ATOMIC_STRING_BYTES = 4L * 1024 * 1024;
     private static final int LIST_PAGE_SIZE = 1000;
     private static final int MAX_LIST_PAGES = 1024;
@@ -66,6 +70,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
     private final transient PaimonWriteStage stage;
 
     private int active;
+    private int activeReads;
     private PaimonFileIoState state = PaimonFileIoState.OPEN;
     private IOException closeFailure;
 
@@ -187,9 +192,10 @@ final class PaimonSharedObjectFileIO implements FileIO {
     @Override
     public SeekableInputStream newInputStream(Path path) throws IOException {
         String relative = object(path);
-        Lease lease = acquire();
+        boolean detached = historical != null && historical.controls(path);
+        Lease lease = acquire(!detached);
         try {
-            if (historical != null && historical.controls(path)) {
+            if (detached) {
                 var input = historical.open(path);
                 lease.close(); // Detached bounded catalog bytes retain no shared provider resources.
                 return input;
@@ -718,10 +724,21 @@ final class PaimonSharedObjectFileIO implements FileIO {
         }
     }
 
-    private synchronized Lease acquire() throws IOException {
+    private Lease acquire() throws IOException {
+        return acquire(false);
+    }
+
+    private synchronized Lease acquire(boolean read) throws IOException {
         requireOpen();
+        // Fail before opening another provider response; blocking here could
+        // deadlock a single SDK operation that needs to open another stream.
+        if (read && activeReads >= MAX_READ_STREAMS) {
+            throw new IOException("Paimon metadata provider read stream limit reached");
+        }
+        var lease = new Lease(read);
         active++;
-        return new Lease();
+        if (read) activeReads++;
+        return lease;
     }
 
     // The caller holds the same monitor as admission, lease release and shutdown.
@@ -736,7 +753,12 @@ final class PaimonSharedObjectFileIO implements FileIO {
     }
 
     private final class Lease implements AutoCloseable {
+        private final boolean read;
         private boolean released;
+
+        private Lease(boolean read) {
+            this.read = read;
+        }
 
         @Override
         public void close() {
@@ -744,6 +766,7 @@ final class PaimonSharedObjectFileIO implements FileIO {
                 if (!released) {
                     released = true;
                     active--;
+                    if (read) activeReads--;
                 }
             }
         }
