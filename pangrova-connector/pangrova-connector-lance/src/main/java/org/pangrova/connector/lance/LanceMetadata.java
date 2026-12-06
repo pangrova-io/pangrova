@@ -227,9 +227,24 @@ public final class LanceMetadata implements ConnectorMetadata {
 
     @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table,
             ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
-        var current = unpublished(session, table);
         LanceSchemaEvolutionPlan.requireUserColumnName(column.name());
         if (defaultValue != null) throw new UnsupportedOperationException("Lance ADD COLUMN DEFAULT is unsupported");
+        var selected = requireTable(session, table);
+        if (selected.version() > 0 || selected.rowCount() > 0) {
+            var current = store.get().load(selected.catalog(), selected.tenantId(), selected.table());
+            if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
+                throw new IllegalArgumentException("Lance column already exists");
+            }
+            var added = LanceColumn.from(column);
+            added.requireManagedWriteSupported();
+            var snapshot = store.get().loadSnapshot(selected).reference();
+            nativeControl().prepareSchemaEvolution(session, snapshot,
+                    SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN,
+                    List.of(column.name()), new byte[0]);
+            return;
+        }
+        var current = LanceSnapshotResolver.requireExactEmptyDefinition(
+                store.get().load(selected.catalog(), selected.tenantId(), selected.table()), selected);
         if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
             throw new IllegalArgumentException("Lance column already exists");
         }
@@ -283,13 +298,31 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
 
     @Override public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String column) {
-        var current = unpublished(session, table);
+        var selected = requireTable(session, table);
+        if (selected.version() > 0 || selected.rowCount() > 0) {
+            var snapshot = store.get().loadSnapshot(selected).reference();
+            nativeControl().prepareSchemaEvolution(session, snapshot,
+                    SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN,
+                    List.of(column), new byte[0]);
+            return;
+        }
+        var current = LanceSnapshotResolver.requireExactEmptyDefinition(
+                store.get().load(selected.catalog(), selected.tenantId(), selected.table()), selected);
         var next = LanceSchemaEvolutionPlan.drop(current, column);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
 
     @Override public void renameColumn(ConnectorSession session, ConnectorTableHandle table, String from, String to) {
-        var current = unpublished(session, table);
+        var selected = requireTable(session, table);
+        if (selected.version() > 0 || selected.rowCount() > 0) {
+            var snapshot = store.get().loadSnapshot(selected).reference();
+            nativeControl().prepareSchemaEvolution(session, snapshot,
+                    SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN,
+                    List.of(from, to), new byte[0]);
+            return;
+        }
+        var current = LanceSnapshotResolver.requireExactEmptyDefinition(
+                store.get().load(selected.catalog(), selected.tenantId(), selected.table()), selected);
         var next = LanceSchemaEvolutionPlan.rename(current, from, to);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
