@@ -322,6 +322,14 @@ public final class LanceMetadata implements ConnectorMetadata {
         return allocate(pinned, pinned.version() == 0
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.OVERWRITE, "OVERWRITE");
     }
+
+    @Override public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
+        var pinned = requireTable(session, table);
+        if (pinned.version() == 0) {
+            throw new UnsupportedOperationException("Lance DELETE requires a published dataset with stable row IDs");
+        }
+        return allocate(pinned, NativeWriteOperation.DELETE, "DELETE");
+    }
     @Override public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         store.get().drop(requireTable(session, table));
     }

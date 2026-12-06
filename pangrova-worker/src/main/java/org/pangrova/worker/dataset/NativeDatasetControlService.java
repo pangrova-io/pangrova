@@ -109,6 +109,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
+                                .RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE) {
+                    var request = command.getPayload().unpack(
+                            org.pangrova.protocol.v2.PrepareRowDeleteRequest.class);
+                    catalog.requireDatasetLocation(request.getDatasetUri());
+                }
+                if (command.getCommandType()
+                        == org.pangrova.protocol.v2.RuntimeCommandType
                                 .RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS) {
                     var request = command.getPayload().unpack(
                             org.pangrova.protocol.v2.CleanupSourceObjectsRequest.class);
@@ -216,6 +223,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                                         .getFullName();
                 case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ ->
                     DatasetPlanPartitionReadResult.getDescriptor().getFullName();
+                case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE ->
+                    org.pangrova.protocol.v2.PrepareRowDeleteResult.getDescriptor().getFullName();
                 default ->
                                 throw new IllegalArgumentException(
                                         "Not a dataset control operation");
@@ -253,6 +262,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS -> validateCleanup(command);
             case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS -> validateScan(command);
             case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> validatePlan(command);
+            case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> validatePrepareRowDelete(command);
             default ->
                     throw new IllegalArgumentException(
                             "Command is not a dataset metadata operation");
@@ -393,6 +403,33 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 catalog,
                 request.getSecurity(),
                 Optional.of(request.getOutputBinding()),
+                request.getDeadlineEpochMs());
+    }
+
+    private Intent validatePrepareRowDelete(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requirePayload(command,
+                org.pangrova.protocol.v2.PrepareRowDeleteRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(
+                org.pangrova.protocol.v2.PrepareRowDeleteRequest.class);
+        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+        tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(request.getCatalog());
+        if (request.getVersion() <= 0
+                || request.getDatasetUri().isBlank()
+                || request.getStableRowIdsCount() == 0
+                || request.getStableRowIdsCount() > 4096
+                || request.getManifestSha256().getAlgorithm()
+                        != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
+                || request.getManifestSha256().getDigest().size() != 32
+                || request.getExecutionId().isBlank()) {
+            throw new IllegalArgumentException(
+                    "Row deletion requires a bounded stable-row selection against a published manifest");
+        }
+        return new Intent(
+                request.getCatalog(),
+                request.getSecurity(),
+                Optional.empty(),
                 request.getDeadlineEpochMs());
     }
 

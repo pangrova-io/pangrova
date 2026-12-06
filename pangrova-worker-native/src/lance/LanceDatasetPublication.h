@@ -16,6 +16,8 @@ class DatasetScanPartitionsRequest;
 class DatasetScanPartitionsResult;
 class DatasetPlanPartitionReadRequest;
 class DatasetPlanPartitionReadResult;
+class PrepareRowDeleteRequest;
+class PrepareRowDeleteResult;
 }
 
 namespace pangrova::lance {
@@ -35,6 +37,8 @@ class LanceDatasetPublication final {
       const protocol::v2::DatasetScanPartitionsRequest& request, const std::string& storageBinding);
   static protocol::v2::DatasetPlanPartitionReadResult planPartitionRead(
       const protocol::v2::DatasetPlanPartitionReadRequest& request, const std::string& storageBinding);
+  static protocol::v2::PrepareRowDeleteResult prepareRowDelete(
+      const protocol::v2::PrepareRowDeleteRequest& request, const std::string& storageBinding);
 };
 
 }  // namespace pangrova::lance

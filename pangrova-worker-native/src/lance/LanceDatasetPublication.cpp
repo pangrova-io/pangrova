@@ -608,4 +608,36 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   return result;
 }
 
+proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
+    const proto::PrepareRowDeleteRequest& request, const std::string& storageBinding) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  require(request.version() > 0 && text(request.dataset_uri(), 8192) &&
+      request.stable_row_ids_size() > 0 && request.stable_row_ids_size() <= 4096 &&
+      checksum(request.manifest_sha256()) && text(request.execution_id()),
+      "Row deletion requires a bounded stable-row selection against a published manifest");
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const int32_t rc = lance_ffi_prepare_row_delete(storage.get(),
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Row deletion failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  proto::PrepareRowDeleteResult result;
+  const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed && result.sdk_joined() && result.new_version() == request.version() + 1 &&
+      checksum(result.manifest_sha256()) && result.transaction_bytes().size() > 0 &&
+      result.transaction_bytes().size() <= kMaxMetadataBytes,
+      "Row deletion result violates the bounded manifest contract");
+  return result;
+}
+
 }  // namespace pangrova::lance

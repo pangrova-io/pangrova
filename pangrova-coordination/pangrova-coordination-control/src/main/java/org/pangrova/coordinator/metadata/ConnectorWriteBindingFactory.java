@@ -82,6 +82,8 @@ public final class ConnectorWriteBindingFactory {
             case CREATE -> LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE;
             case APPEND -> LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
             case OVERWRITE -> LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE;
+            case DELETE -> throw new IllegalArgumentException(
+                    "Row deletion uses the control-plane path, not distributed write binding");
         };
         var binding = LanceWriteBinding.newBuilder()
                 .setCatalog(catalog).setOutputHandle(serialized)

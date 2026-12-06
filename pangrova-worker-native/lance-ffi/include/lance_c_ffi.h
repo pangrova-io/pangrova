@@ -436,6 +436,14 @@ int32_t lance_ffi_cleanup_objects(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 
 /**
+ * Prepare a bounded stable-row-ID deletion against the accepted manifest.
+ * Returns original transaction bytes and the candidate manifest digest for
+ * the catalog to persist and publish. No data object is allocated.
+ */
+int32_t lance_ffi_prepare_row_delete(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/**
  * Stops new Dataset input and joins the retained writer thread, whose SDK
  * drains its actual encoders/uploads on errors. Retains handle and runtime.
  * Dataset has no private FileStage; staging publication is unobserved (0).

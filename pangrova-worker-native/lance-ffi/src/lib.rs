@@ -182,6 +182,9 @@ mod modern_preparation;
 #[cfg(all(feature = "managed-dataset-abi", feature = "staged-writer"))]
 #[path = "modern_source_cleanup_ffi.rs"]
 mod modern_source_cleanup_ffi;
+#[cfg(all(feature = "official-candidate", feature = "qualification"))]
+#[path = "modern_row_delete_ffi.rs"]
+mod modern_row_delete_ffi;
 #[cfg(feature = "native-read-abi")]
 #[path = "physical_payload.rs"]
 mod physical_payload;

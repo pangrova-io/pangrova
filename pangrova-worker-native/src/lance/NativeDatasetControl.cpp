@@ -135,4 +135,17 @@ proto::RuntimeCommandResponse NativeDatasetControl::scanPartitions(const proto::
   }
 }
 
+proto::RuntimeCommandResponse NativeDatasetControl::prepareRowDelete(const proto::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<proto::PrepareRowDeleteRequest>(command);
+    const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
+        request.security().tenant_id(), request.dataset_uri());
+    return success(lance::LanceDatasetPublication::prepareRowDelete(request, storage));
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
 }  // namespace pangrova::jni

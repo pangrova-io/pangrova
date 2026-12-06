@@ -1078,6 +1078,9 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
     case proto::RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ:
       resp = NativeDatasetControl::planPartitionRead(cmd);
       break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE:
+      resp = NativeDatasetControl::prepareRowDelete(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER:
       handleInjectRuntimeFilter(cmd, executor_handle, resp);
       break;

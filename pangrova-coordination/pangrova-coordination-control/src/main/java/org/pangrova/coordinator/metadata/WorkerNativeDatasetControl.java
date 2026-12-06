@@ -413,6 +413,44 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         throw new IllegalStateException("SDK object registration exceeds its admitted page bound");
     }
 
+    @Override
+    public PreparedRowDeletion prepareRowDelete(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            List<Long> stableRowIds) {
+        if (!security(session).getTenantId().equals(snapshot.tenant())) {
+            throw new SecurityException("Row deletion tenant differs from snapshot authority");
+        }
+        if (stableRowIds.isEmpty() || stableRowIds.size() > 4096) {
+            throw new IllegalArgumentException("Row deletion requires a bounded non-empty selection");
+        }
+        long deadline = deadline();
+        var binding = catalogBinding();
+        var request = org.pangrova.protocol.v2.PrepareRowDeleteRequest.newBuilder()
+                .setCatalog(binding).setSecurity(security(session))
+                .setDatasetUri(snapshot.datasetUri()).setVersion(snapshot.version())
+                .setManifestSha256(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(snapshot.schemaSha256())))
+                .addAllStableRowIds(stableRowIds)
+                .setDeadlineEpochMs(deadline).build();
+        try {
+            var response = client.call(endpoint(),
+                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE, request), deadline);
+            var result = response.getPayload()
+                    .unpack(org.pangrova.protocol.v2.PrepareRowDeleteResult.class);
+            if (!result.getSdkJoined()) {
+                throw new IllegalStateException("Row deletion SDK future did not complete");
+            }
+            var manifestDigest = result.getManifestSha256();
+            requireSha256(manifestDigest);
+            return new PreparedRowDeletion(
+                    result.getTransactionBytes().toByteArray(),
+                    manifestDigest.getDigest().toByteArray(),
+                    result.getNewVersion());
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Row deletion response is malformed", malformed);
+        }
+    }
+
     private static UnaryOperator<SourceObjectPage> sourceReceiptAdmission(SourcePublicationReservation reservation,
             PrepareDistributedWriteRequest request) {
         if (reservation.receiptProtocol() != SourcePublicationReservation.WINNER_CHECKSUM_V3) {
@@ -547,6 +585,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             case CREATE -> LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE;
             case APPEND -> LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
             case OVERWRITE -> LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE;
+            case DELETE -> throw new IllegalArgumentException(
+                    "Row deletion uses the control-plane path, not distributed write");
         };
     }
 

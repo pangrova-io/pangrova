@@ -7,6 +7,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 
 import java.util.List;
+import java.util.Objects;
 import java.util.OptionalLong;
 
 /**
@@ -31,4 +32,33 @@ public interface NativeDatasetControlPlane {
     /** Prepares one immutable SDK manifest at the real PG reservation; UNKNOWN retains it for exact replay. */
     NativeWritePreparation prepareWrite(ConnectorSession session, ConnectorOutputTableHandle output,
             List<byte[]> fragments, DistributedWriteCommitContext context, SourcePublicationReservation reservation);
+
+    /**
+     * Prepares one bounded stable-row-ID deletion against the accepted manifest.
+     * The Worker builds deletion vectors through the Lance SDK and returns the
+     * prepared transaction for the catalog to persist and publish.
+     */
+    default PreparedRowDeletion prepareRowDelete(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            List<Long> stableRowIds) {
+        throw new UnsupportedOperationException("Row deletion requires the Native control-plane port");
+    }
+
+    /**
+     * Prepared deletion transaction from the Native SDK. The coordinator must persist
+     * the transaction bytes and publish the new manifest version atomically.
+     */
+    record PreparedRowDeletion(byte[] transactionBytes, byte[] newManifestSha256, long newVersion) {
+        public PreparedRowDeletion {
+            Objects.requireNonNull(transactionBytes, "transactionBytes");
+            Objects.requireNonNull(newManifestSha256, "newManifestSha256");
+            if (transactionBytes.length == 0 || transactionBytes.length > 64 * 1024 * 1024) {
+                throw new IllegalArgumentException("Row deletion transaction is empty or oversized");
+            }
+            if (newManifestSha256.length != 32) {
+                throw new IllegalArgumentException("Row deletion manifest digest must be exact SHA-256");
+            }
+            transactionBytes = transactionBytes.clone();
+            newManifestSha256 = newManifestSha256.clone();
+        }
+    }
 }

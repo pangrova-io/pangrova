@@ -39,9 +39,10 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     }
 
     private static void validateMode(NativeWriteAllocation allocation, String mode) {
-        if (!("INSERT".equals(mode) || "OVERWRITE".equals(mode))
+        if (!("INSERT".equals(mode) || "OVERWRITE".equals(mode) || "DELETE".equals(mode))
                 || (allocation.operation() == NativeWriteOperation.APPEND && !"INSERT".equals(mode))
-                || (allocation.operation() == NativeWriteOperation.OVERWRITE && !"OVERWRITE".equals(mode))) {
+                || (allocation.operation() == NativeWriteOperation.OVERWRITE && !"OVERWRITE".equals(mode))
+                || (allocation.operation() == NativeWriteOperation.DELETE && !"DELETE".equals(mode))) {
             throw new IllegalArgumentException("Lance physical operation differs from SQL mode");
         }
     }

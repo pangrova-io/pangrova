@@ -101,6 +101,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_FINALIZE_FUNCTION_CATALOG = 22;
   RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS = 23;
   RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ = 24;
+  RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE = 25;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -551,3 +552,27 @@ message StartShuffleServerResponse {
 }
 
 message CapabilityResponse { CapabilityInventory inventory = 1; }
+
+// Bounded stable-row-ID deletion against one accepted Lance manifest.
+// The coordinator sends exact row IDs from query execution; the Worker
+// builds deletion vectors through the Lance SDK and returns the prepared
+// transaction for the catalog to persist and publish.
+message PrepareRowDeleteRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string dataset_uri = 3;
+  uint64 version = 4;
+  Checksum manifest_sha256 = 5;
+  repeated uint64 stable_row_ids = 6;
+  string execution_id = 7;
+  ExecutionOwnerIdentity execution_owner = 8;
+  uint64 control_epoch = 9;
+  uint64 deadline_epoch_ms = 10;
+}
+
+message PrepareRowDeleteResult {
+  bytes transaction_bytes = 1;
+  Checksum manifest_sha256 = 2;
+  uint64 new_version = 3;
+  bool sdk_joined = 4;
+}

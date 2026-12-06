@@ -4585,6 +4585,26 @@ file {
     name: "CapabilityResponse"
     field { name: "inventory" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInventory" json_name: "inventory" }
   }
+  message_type {
+    name: "PrepareRowDeleteRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "dataset_uri" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "version" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "manifest_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "stable_row_ids" number: 6 label: LABEL_REPEATED type: TYPE_UINT64 json_name: "stableRowIds" }
+    field { name: "execution_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+  }
+  message_type {
+    name: "PrepareRowDeleteResult"
+    field { name: "transaction_bytes" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionBytes" }
+    field { name: "manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
+    field { name: "new_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "newVersion" }
+    field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
   enum_type {
     name: "RuntimeCommandType"
     value { name: "RUNTIME_COMMAND_TYPE_UNSPECIFIED" number: 0 }
@@ -4612,6 +4632,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_FINALIZE_FUNCTION_CATALOG" number: 22 }
     value { name: "RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS" number: 23 }
     value { name: "RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ" number: 24 }
+    value { name: "RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE" number: 25 }
   }
   enum_type {
     name: "ExecutorCreationState"
