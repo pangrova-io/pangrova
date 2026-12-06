@@ -18,6 +18,24 @@ class CatalogStorageRoutingContractTest {
             "native.storage.s3.access-key", "${ENV:KEY}");
 
     @Test
+    void requiresNativeBindingForTheCurrentExecutionMatrix() {
+        for (String provider : new String[]{"lance", "paimon"}) {
+            assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(provider, S3)).isTrue();
+            assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(provider,
+                    Map.of("warehouse", "/tmp/fixture"))).isTrue();
+            // A required binding does not imply that the requested backend is qualified.
+            assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(provider,
+                    Map.of("warehouse", "oss://bucket/warehouse"))).isTrue();
+        }
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg", S3)).isTrue();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg",
+                Map.of("warehouse", "/tmp/fixture"))).isFalse();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg",
+                Map.of("warehouse", "oss://bucket/warehouse"))).isFalse();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("memory", S3)).isFalse();
+    }
+
+    @Test
     void ossCnameIsLiteralTlsOnlyAndCannotBeChangedBySecretResolution() {
         var config = new java.util.HashMap<>(Map.of(
                 "warehouse", "oss://bucket/root",
@@ -27,6 +45,7 @@ class CatalogStorageRoutingContractTest {
                 "native.storage.oss.tls-enabled", "true",
                 "native.storage.oss.addressing-mode", "cname"));
         CatalogStorageRoutingContract.validateRaw("iceberg", config);
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg", config)).isFalse();
         assertThat(CatalogStorageRoutingContract.ossAddressing(config).literal()).isEqualTo("cname");
         var resolved = new java.util.HashMap<>(config);
         resolved.remove("native.storage.oss.addressing-mode");

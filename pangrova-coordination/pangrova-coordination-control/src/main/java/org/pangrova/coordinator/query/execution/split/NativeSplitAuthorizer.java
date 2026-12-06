@@ -4,6 +4,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
@@ -15,12 +16,10 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /** Binds Native object-store reads to a real catalog deployment, never session-supplied credentials. */
 public final class NativeSplitAuthorizer {
 
-    private static final Set<String> NATIVE_STORAGE_PROVIDERS = Set.of("paimon", "lance");
     private static final NativeSplitAuthorizer PASS_THROUGH = new NativeSplitAuthorizer(null, null, null);
 
     private final CatalogHandle catalog;
@@ -37,9 +36,8 @@ public final class NativeSplitAuthorizer {
     /** Authorizes one scan against an immutable deployment and computes its wire identity once. */
     public static NativeSplitAuthorizer prepare(CatalogHandle catalog, ConnectorSession session) {
         var descriptor = catalog.getDescriptor();
-        boolean icebergS3 = "iceberg".equals(descriptor.provider())
-                && descriptor.properties().getOrDefault("warehouse", "").startsWith("s3://");
-        if (!NATIVE_STORAGE_PROVIDERS.contains(descriptor.provider()) && !icebergS3) {
+        if (!CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                descriptor.provider(), descriptor.properties())) {
             return PASS_THROUGH;
         }
         requireSession(session);

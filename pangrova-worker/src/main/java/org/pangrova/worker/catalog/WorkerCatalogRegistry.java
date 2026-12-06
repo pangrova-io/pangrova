@@ -222,9 +222,9 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         Connector connector =
                 factory.create(deployment.catalog(), resolved, new WorkerConnectorContext());
         entry.shutdown.attach(connector);
-        String provider = selected.declaration().provider();
-        boolean nativeStorage = java.util.Set.of("lance", "paimon").contains(provider)
-                || ("iceberg".equals(provider) && resolved.getOrDefault("warehouse", "").startsWith("s3://"));
+        var declaration = selected.declaration();
+        boolean nativeStorage = CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                declaration.provider(), declaration.properties());
         var storage = nativeStorage ? NativeObjectStoreBindingFactory.create(binding, tenantId, resolved) : null;
         return new CatalogRuntime(connector, storage);
     }

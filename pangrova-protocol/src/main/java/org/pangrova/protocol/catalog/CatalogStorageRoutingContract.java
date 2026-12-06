@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.v2.OssExecutionSettings;
 
 import java.net.URI;
@@ -15,19 +16,54 @@ public final class CatalogStorageRoutingContract {
     private static final String S3_PREFIX = "native.storage.s3.";
     private static final String OSS_PREFIX = "native.storage.oss.";
     private static final List<String> ROUTING = List.of("endpoint", "region", "path-style-access", "tls-enabled");
-    private static final Set<String> NATIVE = Set.of("lance", "paimon");
+    // The current admitted execution matrix. Configuration validation and execution qualification
+    // are distinct: an immutable Iceberg OSS route may be declared before Native OSS is qualified.
+    private static final Map<String, NativeBindingPolicy> BINDING_POLICIES = Map.of(
+            ConnectorFormat.LANCE.connectorId(), NativeBindingPolicy.REQUIRED,
+            ConnectorFormat.PAIMON.connectorId(), NativeBindingPolicy.REQUIRED,
+            ConnectorFormat.ICEBERG.connectorId(), NativeBindingPolicy.S3_ONLY);
+
+    private enum NativeBindingPolicy {
+        REQUIRED,
+        S3_ONLY,
+        OUTSIDE_CONTRACT;
+
+        boolean requiresBinding(boolean s3) {
+            return this == REQUIRED || (this == S3_ONLY && s3);
+        }
+    }
 
     private CatalogStorageRoutingContract() {}
 
+    /**
+     * Whether this immutable connector declaration requires a Native execution binding.
+     *
+     * <p>This is the shared Coordinator/Worker admission requirement, not proof that a provider
+     * implementation can execute. If a binding is required, the Worker must construct and validate
+     * it; an unsupported provider must never fall back merely because execution is not qualified.</p>
+     *
+     * @param provider the exact connector provider ID
+     * @param properties immutable catalog declaration, before credential resolution
+     * @return whether the current execution contract requires the binding
+     */
+    public static boolean requiresNativeExecutionBinding(String provider, Map<String, String> properties) {
+        return policy(provider).requiresBinding(properties.getOrDefault("warehouse", "").startsWith("s3://"));
+    }
+
+    private static NativeBindingPolicy policy(String provider) {
+        return BINDING_POLICIES.getOrDefault(provider, NativeBindingPolicy.OUTSIDE_CONTRACT);
+    }
+
     /** Before secret resolution: do not bind a mutable secret reference as a storage route. */
     public static void validateRaw(String provider, Map<String, String> raw) {
-        if (!NATIVE.contains(provider) && !"iceberg".equals(provider)) {
+        var policy = policy(provider);
+        if (policy == NativeBindingPolicy.OUTSIDE_CONTRACT) {
             return;
         }
         String warehouse = raw.getOrDefault("warehouse", "");
         boolean s3 = warehouse.startsWith("s3://");
         boolean oss = warehouse.startsWith("oss://");
-        if (NATIVE.contains(provider) || s3 || oss || hasSettings(raw, S3_PREFIX) || hasSettings(raw, OSS_PREFIX)) {
+        if (policy.requiresBinding(s3) || oss || hasSettings(raw, S3_PREFIX) || hasSettings(raw, OSS_PREFIX)) {
             requireLiteral(warehouse, "warehouse");
         }
         if (s3) {
@@ -42,7 +78,7 @@ public final class CatalogStorageRoutingContract {
     /** Preserve legacy local Iceberg secret templates, but never allow resolution to create a hidden S3 route. */
     public static void validateResolved(String provider, Map<String, String> raw, Map<String, String> resolved) {
         validateRaw(provider, raw);
-        if (!NATIVE.contains(provider) && !"iceberg".equals(provider)) {
+        if (policy(provider) == NativeBindingPolicy.OUTSIDE_CONTRACT) {
             return;
         }
         String warehouse = resolved.getOrDefault("warehouse", "");
