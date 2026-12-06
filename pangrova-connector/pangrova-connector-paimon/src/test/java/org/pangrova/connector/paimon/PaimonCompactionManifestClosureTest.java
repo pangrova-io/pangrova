@@ -17,6 +17,9 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 
@@ -31,6 +34,38 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Real Paimon 2.1.1 SDK plain append compaction; structural closure only, no retained publication authority. */
 class PaimonCompactionManifestClosureTest {
     @TempDir java.nio.file.Path directory;
+
+    @Test
+    void compactionPlanPreservesSeparateLogicalAndPhysicalTableIdentities() throws Exception {
+        var io = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(io, new Path(directory.resolve("identity-warehouse").toString()))) {
+            catalog.createDatabase("db", true);
+            var id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet").build(), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            append(table, 10);
+            append(table, 20);
+            var snapshot = table.snapshotManager().latestSnapshot();
+            var physical = new TableIdentity("PAIMON", table.uuid(), table.location().toString(),
+                    PaimonTableIdentity.schemaFingerprint(table.schema()));
+            var source = PaimonReadBinder.version(table, snapshot);
+            var logical = UUID.randomUUID();
+            assertThat(logical.toString()).isNotEqualTo(physical.formatTableUuid());
+            var run = new ConnectorMaintenanceRun(logical, UUID.randomUUID(), "leader", 1, source.token());
+            var stageBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
+            var planBudget = new CompactionPlan.Budget(4, 1_000_000, 16, 16_000_000, 16_000_000, 8, 16_000_000);
+            var maintenance = new PaimonCompactionMaintenance(() -> table, stageBudget,
+                    () -> directory.resolve("spill"), () -> {});
+            var plan = maintenance.plan(run, physical, planBudget, () -> {});
+
+            assertThat(plan.run().tableId()).isEqualTo(logical);
+            assertThat(plan.identity().tableId()).isEqualTo(logical);
+            assertThat(plan.table()).isEqualTo(physical);
+            assertThat(plan.source()).isEqualTo(source);
+            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(snapshot.id());
+        }
+    }
 
     @Test
     void compactedSdkSnapshotSelectsExactLiveFilesAndAlignedSidecars() throws Exception {

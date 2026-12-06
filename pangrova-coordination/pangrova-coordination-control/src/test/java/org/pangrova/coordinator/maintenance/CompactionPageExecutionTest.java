@@ -293,8 +293,8 @@ class CompactionPageExecutionTest {
         }
 
         @Override
-        public CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget budget,
-                Runnable requireAuthority) {
+        public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+                CompactionPlan.Budget budget, Runnable requireAuthority) {
             requireAuthority.run();
             return PLAN;
         }

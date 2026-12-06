@@ -2,6 +2,7 @@ package org.pangrova.connector.api.compaction;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 
 import java.util.List;
 import java.util.Objects;
@@ -17,8 +18,13 @@ import java.util.Objects;
 @Experimental
 public interface CompactionMaintenance {
 
-    /** Captures the immutable source and repeatable plan identity without reading table rows. */
-    CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget budget, Runnable requireAuthority);
+    /**
+     * Captures the immutable source and repeatable plan identity without reading table rows.
+     * The physical table identity must be the same one admitted by the control authority;
+     * the run's logical table ID belongs to Pangrova, not the format SDK.
+     */
+    CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+            CompactionPlan.Budget budget, Runnable requireAuthority);
 
     /** Returns one repeatable, bounded metadata page from the exact admitted plan. */
     CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable requireAuthority);

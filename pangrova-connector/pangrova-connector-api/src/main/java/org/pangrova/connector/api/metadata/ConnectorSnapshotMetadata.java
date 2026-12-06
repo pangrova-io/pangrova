@@ -22,6 +22,19 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 public interface ConnectorSnapshotMetadata {
 
     /**
+     * Declares the positional argument semantics of governed snapshot expiration
+     * for this table. An empty result means that the connector has not qualified
+     * the operation under a retention policy.
+     *
+     * <p>The result does not authorize expiration; the coordinator still applies
+     * the table's retention policy, ownership and maintenance lease.</p>
+     */
+    default Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.empty();
+    }
+
+    /**
      * Lists named references from catalog metadata for control-plane maintenance.
      * This is not a system-table row scan. Connectors without this capability
      * must fail explicitly so maintenance cannot silently skip supported tables.

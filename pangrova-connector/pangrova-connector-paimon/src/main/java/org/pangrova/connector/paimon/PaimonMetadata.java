@@ -16,6 +16,7 @@ import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.enums.MetadataTableKind;
@@ -568,6 +569,12 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.of(SnapshotExpirationArgumentPolicy.countRange());
+    }
+
+    @Override
     public java.util.List<org.pangrova.types.value.TypedRow> executeProcedure(
             ConnectorSession session, String procedureName,
             java.util.Map<String, String> arguments) {
@@ -586,10 +593,11 @@ public class PaimonMetadata implements ConnectorMetadata,
         if (!(table instanceof PaimonTableHandle handle)) {
             return Optional.empty();
         }
-        FileStoreTable loaded = loadFileStore(handle);
+        // Validate the selected target now; subsequent phases resolve fresh SDK metadata.
+        loadFileStore(handle);
         var budget = new PaimonCompactionGroupBudget(1024, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
         var spillDir = java.util.Objects.requireNonNull(procedures.tempDirectory());
-        return Optional.of(new PaimonCompactionMaintenance(() -> loaded, budget,
+        return Optional.of(new PaimonCompactionMaintenance(() -> loadFileStore(handle), budget,
                 () -> java.nio.file.Path.of(spillDir), () -> {}));
     }
 

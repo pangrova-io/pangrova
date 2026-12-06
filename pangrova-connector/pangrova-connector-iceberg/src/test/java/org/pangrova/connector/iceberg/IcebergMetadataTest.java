@@ -85,6 +85,15 @@ class IcebergMetadataTest {
     }
 
     @Test
+    void snapshotExpirationDeclaresCountAndCutoff() {
+        createNamespace("db");
+        catalog.createTable(TableIdentifier.of("db", "expiration"), TEST_SCHEMA);
+        var handle = metadata.getTableHandle(SESSION, new SchemaTableName("db", "expiration"));
+        assertThat(metadata.snapshotExpirationArgumentPolicy(SESSION, handle)).contains(
+                org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy.countAndCutoff());
+    }
+
+    @Test
     void ordinaryTableRetainsItsDeclaredCapabilitiesAndSchemaEvolution() {
         createNamespace("db");
         var tableId = TableIdentifier.of("db", "ordinary");

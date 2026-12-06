@@ -12,6 +12,7 @@ import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
@@ -212,14 +213,16 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 java.util.OptionalLong.empty()).isPresent()) {
             return Optional.empty();
         }
-        Table loaded = writeTable(session, handle);
+        // Validate the selected target now; subsequent phases resolve fresh SDK metadata.
+        writeTable(session, handle);
         var limits = new IcebergCompactionDataStage.Limits(
                 IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
                 IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
                 IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES);
         var window = new IcebergCompactionGroupPlanner.Window(64, 1024,
                 8L * 1024 * 1024);
-        return Optional.of(new IcebergCompactionMaintenance(() -> loaded, limits, window, () -> {}));
+        return Optional.of(new IcebergCompactionMaintenance(
+                () -> writeTable(session, handle), limits, window, () -> {}));
     }
 
     @Override
@@ -618,6 +621,12 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public Optional<String> getViewDefinition(ConnectorSession session, SchemaTableName viewName) {
         return viewStore.definition(viewName);
+    }
+
+    @Override
+    public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff());
     }
 
     @Override

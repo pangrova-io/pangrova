@@ -65,17 +65,17 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     @Override
-    public CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget spiBudget,
-            Runnable requireAuthority) {
+    public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+            CompactionPlan.Budget spiBudget, Runnable requireAuthority) {
         requireAuthority.run();
         var table = readTable();
         var snapshot = requireSnapshot(table);
         var identity = liveIdentity(table);
         var source = PaimonReadBinder.version(table, snapshot);
-        requireMatchingIdentity(run, identity);
+        requireMatchingIdentity(admittedTable, identity);
         requireMatchingVersion(run, source);
         var fingerprint = planFingerprint(identity, snapshot);
-        return new CompactionPlan(run, identity, source, fingerprint, spiBudget);
+        return new CompactionPlan(run, admittedTable, source, fingerprint, spiBudget);
     }
 
     @Override
@@ -138,10 +138,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                 PaimonTableIdentity.schemaFingerprint(table.schema()));
     }
 
-    private static void requireMatchingIdentity(ConnectorMaintenanceRun run, TableIdentity identity) {
-        if (!identity.format().equals(FORMAT) || !identity.hasFormatUuid()
-                || !identity.formatTableUuid().equals(run.tableId().toString())) {
-            throw new IllegalArgumentException("Paimon maintenance table identity does not match the run");
+    private static void requireMatchingIdentity(TableIdentity admittedTable, TableIdentity identity) {
+        if (!identity.format().equals(FORMAT) || !identity.hasFormatUuid() || !identity.equals(admittedTable)) {
+            throw new IllegalArgumentException("Paimon maintenance table identity does not match the admission");
         }
     }
 

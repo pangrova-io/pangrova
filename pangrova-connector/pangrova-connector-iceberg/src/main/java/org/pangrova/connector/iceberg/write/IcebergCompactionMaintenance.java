@@ -4,10 +4,7 @@ import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.SchemaParser;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
@@ -17,6 +14,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -62,18 +60,21 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     @Override
-    public CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget budget,
-            Runnable requireAuthority) {
+    public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+            CompactionPlan.Budget budget, Runnable requireAuthority) {
         requireAuthority.run();
         var table = readTable();
         var metadata = metadata(table);
         var identity = liveIdentity(metadata);
-        var source = currentVersion(metadata);
-        requireMatchingIdentity(run, identity);
+        var source = IcebergTableIdentity.currentVersion(metadata);
+        requireMatchingIdentity(admittedTable, identity);
         requireMatchingVersion(run, source);
+        if (metadata.currentSnapshot() == null) {
+            throw new IllegalStateException("Iceberg table has no current snapshot");
+        }
         var snapshot = metadata.currentSnapshot().snapshotId();
         var fingerprint = planFingerprint(identity, snapshot);
-        return new CompactionPlan(run, identity, source, fingerprint, budget);
+        return new CompactionPlan(run, admittedTable, source, fingerprint, budget);
     }
 
     @Override
@@ -136,10 +137,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         throw new IllegalArgumentException("Iceberg maintenance requires a BaseTable view");
     }
 
-    private static void requireMatchingIdentity(ConnectorMaintenanceRun run, TableIdentity identity) {
-        if (!identity.format().equals(FORMAT) || !identity.hasFormatUuid()
-                || !identity.formatTableUuid().equals(run.tableId().toString())) {
-            throw new IllegalArgumentException("Iceberg maintenance table identity does not match the run");
+    private static void requireMatchingIdentity(TableIdentity admittedTable, TableIdentity identity) {
+        if (!identity.format().equals(FORMAT) || !identity.hasFormatUuid() || !identity.equals(admittedTable)) {
+            throw new IllegalArgumentException("Iceberg maintenance table identity does not match the admission");
         }
     }
 
@@ -162,27 +162,18 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             throw new IllegalStateException("Iceberg table has no current snapshot");
         }
         long snapshot = metadata.currentSnapshot().snapshotId();
-        if (!currentVersion(metadata).token().equals(plan.source().token())) {
+        if (!IcebergTableIdentity.currentVersion(metadata).token().equals(plan.source().token())) {
             throw new IllegalStateException("Iceberg table version differs from the admitted plan");
         }
         return snapshot;
     }
 
-    private static TableIdentity liveIdentity(TableMetadata metadata) {
-        String uuid = metadata.uuid();
-        if (uuid == null || uuid.isBlank()) throw new IllegalStateException("Table UUID is unavailable");
-        String schemaFingerprint = Sha256Digests.sha256Hex(SchemaParser.toJson(metadata.schema())
-                .getBytes(StandardCharsets.UTF_8));
-        return new TableIdentity(FORMAT, uuid, metadata.location(), schemaFingerprint);
-    }
-
-    private static TableVersionToken currentVersion(TableMetadata metadata) {
-        Snapshot current = metadata.currentSnapshot();
-        return TableVersionToken.of(FORMAT, metadata.uuid(),
-                current == null ? "EMPTY" : Long.toString(current.snapshotId()),
-                current == null ? "0" : Long.toString(current.sequenceNumber()),
-                Integer.toString(metadata.schema().schemaId()),
-                Integer.toString(metadata.spec().specId()));
+    private static TableIdentity liveIdentity(org.apache.iceberg.TableMetadata metadata) {
+        var identity = IcebergTableIdentity.of(metadata);
+        if (!identity.hasFormatUuid()) {
+            throw new IllegalStateException("Table UUID is unavailable");
+        }
+        return identity;
     }
 
     private static String planFingerprint(TableIdentity identity, long snapshot) {
@@ -325,7 +316,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         }
 
         long snapshot = currentSnapshot.snapshotId();
-        if (!currentVersion(metadata).token().equals(plan.source().token())) {
+        if (!IcebergTableIdentity.currentVersion(metadata).token().equals(plan.source().token())) {
             throw new IllegalStateException("Iceberg table version differs from the admitted plan");
         }
 

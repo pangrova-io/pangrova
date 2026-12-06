@@ -1,5 +1,8 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.iceberg.HadoopTestGuard;
 import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -66,6 +69,31 @@ class IcebergCompactionExecutorTest {
         HadoopTestGuard.assumeHadoopCompatible();
         catalog = buildHadoopCatalog();
         createNamespace();
+    }
+
+    @Test
+    void compactionPlanPreservesSeparateLogicalAndPhysicalTableIdentities() {
+        Table table = createTable("identity_plan", "2");
+        writeDataFile(table, 3);
+        writeDataFile(table, 3);
+        table.refresh();
+        var metadata = ((HasTableOperations) table).operations().current();
+        var physical = IcebergTableIdentity.of(metadata);
+        var source = IcebergTableIdentity.currentVersion(metadata);
+        var logical = UUID.randomUUID();
+        assertThat(logical.toString()).isNotEqualTo(physical.formatTableUuid());
+        var run = new ConnectorMaintenanceRun(logical, UUID.randomUUID(), "leader", 1, source.token());
+        var limits = new IcebergCompactionDataStage.Limits(16, 16_000_000, 8, 16_000_000, 1_000_000);
+        var window = new IcebergCompactionGroupPlanner.Window(4, 16, 1_000_000);
+        var budget = new CompactionPlan.Budget(4, 1_000_000, 16, 16_000_000, 16_000_000, 8, 16_000_000);
+        var maintenance = new IcebergCompactionMaintenance(() -> table, limits, window, () -> {});
+        var plan = maintenance.plan(run, physical, budget, () -> {});
+
+        assertThat(plan.run().tableId()).isEqualTo(logical);
+        assertThat(plan.identity().tableId()).isEqualTo(logical);
+        assertThat(plan.table()).isEqualTo(physical);
+        assertThat(plan.source()).isEqualTo(source);
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(metadata.currentSnapshot().snapshotId());
     }
 
     @Test

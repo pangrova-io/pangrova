@@ -32,6 +32,8 @@ import org.pangrova.parser.api.ast.statement.SetClusteringOrderStatement;
 import org.pangrova.parser.api.ast.statement.ShowClusteringStatusStatement;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy.RetentionBound;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -349,13 +351,13 @@ public final class ControlledTableMaintenance {
                     + record.qualifiedName() + " (" + record.ownershipMode()
                     + "); enabled operations: " + policy.enabledOperations());
         }
-        Map<String, String> connectorArguments = connectorArguments(ref, record, operation, policy, arguments);
-
         ConnectorSession session = SessionContextConverter.toConnectorSession(
                 context, ref.catalog(), ref.schema());
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(
                 catalogs, ref.catalog(), session);
         ConnectorTableHandle handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        Map<String, String> connectorArguments = connectorArguments(
+                ref, metadata, session, handle, operation, policy, arguments);
         String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
 
         String leaseKey = "table-maintenance:" + record.tableId();
@@ -393,14 +395,15 @@ public final class ControlledTableMaintenance {
             boolean executionStarted = false;
             try {
                 requireStableVersion(record, policy, metadata, session, ref, versionBefore);
-                control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
-                        operation.name());
+                var admittedIdentity = metadata.getTableIdentity(session, handle);
+                control.requireActiveIdentity(record, admittedIdentity, operation.name());
                 ownership.requireHeld();
 
                 executionStarted = true;
                 var selectedRun = new ConnectorMaintenanceRun(record.tableId(), run.runId(), held.holderId(),
                         held.epoch(), versionBefore);
-                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun, handle);
+                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun, handle,
+                        admittedIdentity.orElseThrow(), ownership::requireHeld);
                 versionAfter = observeVersionFresh(metadata, session, ref);
                 control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
                         operation.name());
@@ -527,19 +530,35 @@ public final class ControlledTableMaintenance {
     }
 
     private Map<String, String> connectorArguments(QualifiedTableName ref,
-            TableControlRecord record, MaintenanceOperation operation,
-            TableMaintenancePolicy policy, Map<String, String> requested) {
+            ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle,
+            MaintenanceOperation operation, TableMaintenancePolicy policy, Map<String, String> requested) {
         Map<String, String> args = new LinkedHashMap<>();
         args.put("arg0", ref.schema() + "." + ref.table());
+        List<RetentionBound> bounds = List.of();
+        Optional<SnapshotExpirationArgumentPolicy.CountWindow> countWindow = Optional.empty();
         int maximumArguments = 1;
         if (operation.isOrphanCleanup()) {
+            bounds = List.of(RetentionBound.MAXIMUM_EXPIRATION_CUTOFF);
             Instant cutoff = clock.instant().minus(policy.orphanFileAge());
             args.put("arg1", String.valueOf(cutoff.toEpochMilli()));
             args.put("arg2", "false");
             maximumArguments = 3;
         } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
-            appendExpirationArguments(args, record, policy);
-            maximumArguments = 4;
+            var argumentPolicy = metadata.snapshotExpirationArgumentPolicy(session, handle)
+                    .orElseThrow(() -> new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
+                            "expire_snapshots is not supported for " + ref));
+            bounds = argumentPolicy.retentionArguments();
+            countWindow = argumentPolicy.countWindow();
+            for (int i = 0; i < bounds.size(); i++) {
+                String policyLimit = switch (bounds.get(i)) {
+                    case MINIMUM_RETAIN_COUNT -> String.valueOf(policy.retainLast());
+                    case MAXIMUM_EXPIRATION_CUTOFF ->
+                        String.valueOf(clock.instant().minus(policy.snapshotRetention()).toEpochMilli());
+                };
+                args.put("arg" + (i + 1), policyLimit);
+            }
+            maximumArguments = bounds.size() + 2;
+            args.put("arg" + (maximumArguments - 1), "false");
         }
         for (String key : requested.keySet()) {
             if (!args.containsKey(key)) {
@@ -552,44 +571,35 @@ public final class ControlledTableMaintenance {
                 continue;
             }
             String value = requested.get(key);
-            validateRetentionArgument(operation, record.format(), index,
-                    index == maximumArguments - 1, value, args.get(key));
+            if (index == maximumArguments - 1) {
+                if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+                    throw new IllegalArgumentException("dry_run must be true or false");
+                }
+            } else if (!bounds.get(index - 1).permits(Long.parseLong(value), Long.parseLong(args.get(key)))) {
+                throw new AccessDeniedException(operation + " argument " + index
+                        + " violates the table maintenance retention policy");
+            }
             args.put(key, value);
         }
-        if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS && "PAIMON".equalsIgnoreCase(record.format())
-                && Long.parseLong(args.get("arg1")) < Long.parseLong(args.get("arg2"))) {
-            throw new IllegalArgumentException("retain_max must be at least retain_min");
-        }
-        return args;
-    }
-
-    private static void validateRetentionArgument(MaintenanceOperation operation, String format,
-            int index, boolean dryRun, String value, String policyLimit) {
-        if (dryRun) {
-            if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
-                throw new IllegalArgumentException("dry_run must be true or false");
+        countWindow.ifPresent(window -> {
+            if (Long.parseLong(args.get("arg" + window.maximumPosition()))
+                    < Long.parseLong(args.get("arg" + window.minimumPosition()))) {
+                throw new IllegalArgumentException("retain_max must be at least retain_min");
             }
-            return;
-        }
-        long number = Long.parseLong(value);
-        long limit = Long.parseLong(policyLimit);
-        boolean count = operation == MaintenanceOperation.EXPIRE_SNAPSHOTS
-                && (index == 1 || "PAIMON".equalsIgnoreCase(format));
-        if (count ? number < limit || number > Integer.MAX_VALUE : number > limit) {
-            throw new AccessDeniedException(operation + " argument " + index
-                    + " violates the table maintenance retention policy");
-        }
+        });
+        return args;
     }
 
     private List<TypedRow> executeConnector(ConnectorMetadata metadata, ConnectorSession session,
             MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run,
-            ConnectorTableHandle handle) {
+            ConnectorTableHandle handle, TableIdentity admittedIdentity, Runnable requireAuthority) {
         List<TypedRow> rows;
         if (operation.isCompaction()) {
             var authority = this.compactionAuthority;
             var connector = metadata.compactionMaintenance(session, handle, run);
             if (authority != null && connector.isPresent()) {
-                rows = executeDistributedCompaction(connector.orElseThrow(), authority, run);
+                rows = executeDistributedCompaction(connector.orElseThrow(), authority, run,
+                        admittedIdentity, requireAuthority);
             } else {
                 rows = metadata.executeCompaction(session, args, run);
             }
@@ -610,13 +620,10 @@ public final class ControlledTableMaintenance {
     private List<TypedRow> executeDistributedCompaction(
             org.pangrova.connector.api.compaction.CompactionMaintenance connector,
             org.pangrova.table.api.maintenance.CompactionPageAuthority authority,
-            ConnectorMaintenanceRun run) {
+            ConnectorMaintenanceRun run, TableIdentity admittedIdentity, Runnable requireLease) {
         var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(
                 64, 8 * 1024 * 1024, 1024, Long.MAX_VALUE, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
-        Runnable requireLease = () -> {
-            // The outer lease guard already holds the maintenance lease.
-        };
-        var plan = connector.plan(run, budget, requireLease);
+        var plan = connector.plan(run, admittedIdentity, budget, requireLease);
         org.pangrova.coordinator.maintenance.CompactionPageExecution.StageExecutor localStage =
                 (issued, requireActive) -> {
                     var receipts =
@@ -696,34 +703,6 @@ public final class ControlledTableMaintenance {
             cursor = state.flatMap(s -> s.issued().page().next());
             remaining--;
         }
-    }
-
-    /**
-     * Both connectors expose {@code expire_snapshots}, but their arguments differ:
-     * Iceberg accepts a retain count plus a time horizon, while Paimon retains a
-     * snapshot-count window. Sending one connector's arguments to the other would
-     * either fail validation or expire more history than the policy allows.
-     */
-    private void appendExpirationArguments(Map<String, String> args,
-            TableControlRecord record, TableMaintenancePolicy policy) {
-        String format = record.format() == null
-                ? "" : record.format().toUpperCase(java.util.Locale.ROOT);
-        if ("PAIMON".equals(format)) {
-            args.put("arg1", String.valueOf(policy.retainLast()));
-            args.put("arg2", String.valueOf(policy.retainLast()));
-            args.put("arg3", "false");
-            return;
-        }
-        if ("ICEBERG".equals(format)) {
-            long olderThan = clock.instant().minus(policy.snapshotRetention()).toEpochMilli();
-            args.put("arg1", String.valueOf(policy.retainLast()));
-            args.put("arg2", String.valueOf(olderThan));
-            args.put("arg3", "false");
-            return;
-        }
-        throw new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
-                "expire_snapshots is not supported for format " + record.format()
-                        + " on " + record.qualifiedName());
     }
 
     private QuerySession systemContext(QualifiedTableName ref) {

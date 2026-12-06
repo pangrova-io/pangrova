@@ -40,6 +40,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
@@ -325,6 +326,12 @@ class ControlledTableMaintenanceTest {
         assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
                 Map.of("arg0", "default.orders", "arg1", "1"), context()))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg0", "default.orders", "arg2", String.valueOf(NOW.toEpochMilli())), context()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg0", "default.orders", "arg3", "1"), context()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("dry_run");
         assertThatThrownBy(() -> maintenance.executeProcedure("remove_orphan_files", ref,
                 Map.of("arg0", "default.orders", "arg1", String.valueOf(NOW.toEpochMilli())), context()))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
@@ -346,6 +353,63 @@ class ControlledTableMaintenanceTest {
         assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
                 .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.SUCCEEDED));
         assertThat(lease.released).isTrue();
+    }
+
+    @Test
+    void automaticExpirationUsesConnectorDeclaredCountAndCutoff() {
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version()));
+
+        maintenance.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("test_cat", "default", "orders"));
+
+        assertThat(metadata.lastProcedureArguments).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "arg0", "default.orders", "arg1", "10",
+                "arg2", String.valueOf(NOW.minus(Duration.ofDays(7)).toEpochMilli()), "arg3", "false"));
+    }
+
+    @Test
+    void expirationDispatchesCountWindowWithoutInspectingFormatIdentity() {
+        // The registered table still reports the same physical format in every
+        // test. Its metadata contract, not its identifier, supplies argument semantics.
+        metadata.expirationPolicy = Optional.of(SnapshotExpirationArgumentPolicy.countRange());
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version()));
+        var ref = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                "test_cat", "default", "orders");
+
+        maintenance.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref);
+        assertThat(metadata.lastProcedureArguments).containsExactlyInAnyOrderEntriesOf(
+                Map.of("arg0", "default.orders", "arg1", "10", "arg2", "10", "arg3", "false"));
+
+        maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg0", "default.orders", "arg1", "30", "arg2", "20", "arg3", "true"), context());
+        assertThat(metadata.lastProcedureArguments).containsExactlyInAnyOrderEntriesOf(
+                Map.of("arg0", "default.orders", "arg1", "30", "arg2", "20", "arg3", "true"));
+
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg1", "20", "arg2", "30"), context()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("retain_max");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg1", "20", "arg2", "1"), context()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg1", "2147483648"), context()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThat(metadata.procedureCalls).hasSize(2);
+    }
+
+    @Test
+    void expirationNotDeclaredByConnectorIsRejectedBeforeProcedure() {
+        metadata.expirationPolicy = Optional.empty();
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version()));
+        var ref = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                "test_cat", "default", "orders");
+
+        assertThatThrownBy(() -> maintenance.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref))
+                .hasMessageContaining("expire_snapshots is not supported");
+        assertThat(metadata.procedureCalls).isEmpty();
     }
 
     @Test
@@ -549,6 +613,9 @@ class ControlledTableMaintenanceTest {
         private final Map<String, ConnectorTableMetadata> tables = new LinkedHashMap<>();
         private final Map<String, String> uuids = new LinkedHashMap<>();
         private final List<String> procedureCalls = new ArrayList<>();
+        private Map<String, String> lastProcedureArguments;
+        private Optional<SnapshotExpirationArgumentPolicy> expirationPolicy =
+                Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff());
         private Runnable onExecute = () -> { };
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
@@ -624,8 +691,15 @@ class ControlledTableMaintenanceTest {
         }
 
         @Override
+        public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+                ConnectorSession session, ConnectorTableHandle table) {
+            return expirationPolicy;
+        }
+
+        @Override
         public List<TypedRow> executeProcedure(ConnectorSession session, String procedureName,
                 Map<String, String> arguments) {
+            lastProcedureArguments = Map.copyOf(arguments);
             onExecute.run();
             procedureCalls.add(procedureName + "|" + arguments.get("arg0")
                     + (arguments.containsKey("arg1") ? "|" + arguments.get("arg1") : ""));

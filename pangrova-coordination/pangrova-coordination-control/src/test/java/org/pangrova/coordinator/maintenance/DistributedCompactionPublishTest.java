@@ -76,7 +76,7 @@ class DistributedCompactionPublishTest {
         // Publish atomically
         var publication = fixture.publish(PLAN, settlements, fixture::requireAuthority);
         assertThat(publication.alreadyPublished()).isFalse();
-        assertThat(publication.inputFilesReplaced()).isEqualTo(6); // 3 pages * 2 groups
+        assertThat(publication.inputFilesReplaced()).isEqualTo(12); // 3 pages * 2 groups * 2 input files
         assertThat(publication.outputFilesPublished()).isEqualTo(6);
 
         // Verify idempotent publish
@@ -109,7 +109,7 @@ class DistributedCompactionPublishTest {
 
         // Publish atomically
         var publication = fixture.publish(PLAN, settlements, fixture::requireAuthority);
-        assertThat(publication.inputFilesReplaced()).isEqualTo(4); // 2 pages * 2 groups
+        assertThat(publication.inputFilesReplaced()).isEqualTo(8); // 2 pages * 2 groups * 2 input files
         assertThat(publication.outputFilesPublished()).isEqualTo(4);
     }
 
@@ -153,8 +153,8 @@ class DistributedCompactionPublishTest {
         }
 
         @Override
-        public CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget budget,
-                Runnable requireAuthority) {
+        public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+                CompactionPlan.Budget budget, Runnable requireAuthority) {
             requireAuthority.run();
             return PLAN;
         }

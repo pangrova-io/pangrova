@@ -16,6 +16,7 @@ import org.pangrova.connector.iceberg.handle.IcebergFileTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergPartitionTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergManifestTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -145,11 +146,7 @@ final class IcebergReadBinder {
     }
 
     static TableVersionToken currentVersion(TableMetadata metadata) {
-        Snapshot current = metadata.currentSnapshot();
-        return TableVersionToken.of("ICEBERG", metadata.uuid(),
-                current == null ? "EMPTY" : Long.toString(current.snapshotId()),
-                current == null ? "0" : Long.toString(current.sequenceNumber()),
-                Integer.toString(metadata.schema().schemaId()), Integer.toString(metadata.spec().specId()));
+        return IcebergTableIdentity.currentVersion(metadata);
     }
 
     static void validate(IcebergCatalogTables tables, ConnectorReadSelection binding) {
