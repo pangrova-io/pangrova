@@ -674,6 +674,79 @@ TEST_F(ResultFlightStreamTest, SupersededDetachGenerationKeepsTheResultResumable
   EXPECT_TRUE(info.ownership->evidence().drained());
 }
 
+// behaviour: result.detach-reopen
+// CanonicalTaskRequests.nativeResultDeliveryMatchesOutput requires the batch count and the
+// first-payload timestamp to agree, and result.proto pins both to the exact Flight reader. A resume
+// therefore reports only the frames it surfaced itself, never the queue position it started from.
+TEST_F(ResultFlightStreamTest, ResumeLegThatOnlyObservesEofReportsNoPayload) {
+  auto info = registration();
+  std::vector<protocol::v2::NativeResultDeliveryStats> reported;
+  info.report_stream_finished = [&](const protocol::v2::NativeResultDeliveryStats& delivery) {
+    reported.push_back(delivery);
+  };
+  ASSERT_TRUE(stage(info, 42).ValueOrDie());
+  ASSERT_TRUE(info.queue->seal().ok());
+  registerReady(info);
+  open(info.authority);
+  ASSERT_NE(reader_, nullptr);
+  ASSERT_TRUE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  info.ownership->stopProducer();
+  ASSERT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership),
+      ResultRelease::kRetainedForReader);
+  auto detached = server_->detachTaskOutput(grant(info.authority));
+  ASSERT_TRUE(detached.ok()) << detached.status().ToString();
+  ASSERT_FALSE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(reader_->Close().ok());
+  reader_.reset();
+  EXPECT_TRUE(reported.empty());
+  auto resumed = server_->openDetachedTaskOutput(*detached);
+  ASSERT_TRUE(resumed.ok()) << resumed.status().ToString();
+  auto resume = std::move(*resumed);
+  ASSERT_FALSE(resume->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(resume->Close().ok());
+  resume.reset();
+  ASSERT_EQ(reported.size(), 1u);
+  EXPECT_EQ(reported.front().payload_batches(), 0);
+  EXPECT_FALSE(reported.front().has_first_payload_nanos());
+  EXPECT_LE(reported.front().producer_eof_nanos(), reported.front().transport_complete_nanos());
+  EXPECT_TRUE(info.ownership->evidence().drained());
+}
+
+// behaviour: result.detach-reopen
+TEST_F(ResultFlightStreamTest, ResumeLegCountsOnlyItsOwnPayloadBatches) {
+  auto info = registration();
+  std::vector<protocol::v2::NativeResultDeliveryStats> reported;
+  info.report_stream_finished = [&](const protocol::v2::NativeResultDeliveryStats& delivery) {
+    reported.push_back(delivery);
+  };
+  ASSERT_TRUE(stage(info, 42).ValueOrDie());
+  ASSERT_TRUE(stage(info, 43).ValueOrDie());
+  ASSERT_TRUE(info.queue->seal().ok());
+  registerReady(info);
+  open(info.authority);
+  ASSERT_NE(reader_, nullptr);
+  ASSERT_TRUE(reader_->Next().ValueOrDie().ipc_message.metadata);
+  info.ownership->stopProducer();
+  ASSERT_EQ(FlightResultServer::unregisterTaskOutputType(task_id_, info.ownership),
+      ResultRelease::kRetainedForReader);
+  auto detached = server_->detachTaskOutput(grant(info.authority));
+  ASSERT_TRUE(detached.ok()) << detached.status().ToString();
+  ASSERT_TRUE(reader_->Close().ok());
+  reader_.reset();
+  auto resumed = server_->openDetachedTaskOutput(*detached);
+  ASSERT_TRUE(resumed.ok()) << resumed.status().ToString();
+  auto resume = std::move(*resumed);
+  ASSERT_TRUE(resume->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_FALSE(resume->Next().ValueOrDie().ipc_message.metadata);
+  ASSERT_TRUE(resume->Close().ok());
+  resume.reset();
+  ASSERT_EQ(reported.size(), 1u);
+  EXPECT_EQ(reported.front().payload_batches(), 1);
+  EXPECT_TRUE(reported.front().has_first_payload_nanos());
+  EXPECT_LE(reported.front().first_payload_nanos(), reported.front().producer_eof_nanos());
+  EXPECT_TRUE(info.ownership->evidence().drained());
+}
+
 TEST_F(ResultFlightStreamTest, ActualSdkFailureWakesPendingReaderWithoutEof) {
   auto completion = startPausedRunner();
   const auto info = FlightResultServer::lookupTaskOutputInfo(task_id_);

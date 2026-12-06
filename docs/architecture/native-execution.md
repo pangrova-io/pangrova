@@ -284,9 +284,9 @@ ownership of each batch during transport.
 A client may hand a live result attempt back to the producer instead of cancelling it.
 `DetachableResultCursor.detach()` declares the detach over the Flight `pangrova.result.detach`
 action with the stream's own read authority, receives a producer-signed resume token and closes
-the stream. The producer keeps the authority and its byte queue, records the position its output
-queue reached, and retains the attempt beyond task teardown until the token expires or
-the result is resumed.
+the stream. The producer keeps the authority and its byte queue, which now holds exactly the
+payloads no reader has taken, and retains the attempt beyond task teardown until the token expires
+or the result is resumed.
 
 Producer completion is not consumption. When a result queue sealed successfully and still holds
 payloads nobody has read, releasing its task registration moves it into the same retention registry
@@ -294,9 +294,11 @@ instead of revoking it, so a reader can drain the sealed payloads, detach for a 
 query deadline pass. A cancelled or failed result aborts its queue, which never counts as sealed,
 and is discarded at once.
 
-`FlightResultFetcher.reopen(authority)` resumes the same attempt from that recorded position. The
+`FlightResultFetcher.reopen(authority)` resumes the same attempt with the payloads that remain. The
 token carries the detach generation, so an older token can never resume a later detach, and a
-resume after the retention deadline fails explicitly. Retained detached results are bounded by
+resume after the retention deadline fails explicitly. An attempt whose last batch already left the
+queue has no remainder, so a detach requested then is refused rather than signing a token for a
+registration that no longer exists. Retained detached results are bounded by
 the configured count; a detach beyond that budget is refused. Closing a cursor without detaching
 keeps its existing destructive meaning: the attempt is cancelled.
 

@@ -46,12 +46,11 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
       const arrow::flight::ServerCallContext* context, std::optional<uint64_t> resumeGeneration)
       : info_(std::move(info)), display_(std::move(display)),
         timeout_seconds_(timeoutSeconds), context_(context) {
-    if (resumeGeneration) {
-      reader_epoch_ = info_.ownership->resumeReader(*resumeGeneration);
-      delivery_.set_payload_batches(info_.queue->deliveredFrames());
-    } else {
-      reader_epoch_ = info_.ownership->acquireReader();
-    }
+    // Delivery stats are monotonic offsets of this exact reader, so a resumed leg reports its own
+    // frames; the queue alone decides where the resume starts. Seeding a count from the queue would
+    // claim batches this reader never surfaced while leaving their first-payload timestamp unset.
+    reader_epoch_ = resumeGeneration ? info_.ownership->resumeReader(*resumeGeneration)
+                                     : info_.ownership->acquireReader();
     opened_bytes_ = info_.queue->deliveredBytes();
   }
 

@@ -119,8 +119,10 @@ are independent of the adapter's admitted byte grant.
 A successfully delivered Native `OUTPUT` attempt reports `nativeResultDelivery`.
 It includes `payloadBatches`, `firstPayloadNanos`, `producerEofNanos`, and
 `transportCompleteNanos`. The three times are measured from opening the
-Worker Flight reader. An empty result has no first-payload time. Transport
-completion is recorded when the server commits the stream after writing EOF.
+Worker Flight reader, so an attempt that was detached and resumed reports
+the batches of the reader that ended it. An empty result has no
+first-payload time. Transport completion is recorded when the server commits
+the stream after writing EOF.
 Client receive time and physical query release use their own observations.
 
 
@@ -569,11 +571,16 @@ outcome before reporting success.
 
 To hand an unfinished result back to the worker instead of cancelling it, call
 `detach()` on the cursor and keep the returned `DetachedResult`, then open a
-reader that continues where the detached one stopped with
-`client.resumeResult(authority)`. An authority is bound to its detach
-generation, so a superseded authority cannot resume a later detach, and a
-resume after the worker's retention deadline fails explicitly. Closing a
-cursor that was never detached keeps cancelling the attempt.
+reader that continues from the first batch the worker has not handed out with
+`client.resumeResult(authority)`. A resume never repeats a batch it has
+already released, but batches the transport had delivered to the reader
+process that the application had not surfaced are discarded when `detach()`
+closes the stream, so a detach does not preserve an exactly-once position. An
+authority is bound to its detach generation, so a superseded authority cannot
+resume a later detach, a detach requested after the attempt delivered its last
+batch is refused, and a resume after the worker's retention deadline fails
+explicitly. Closing a cursor that was never detached keeps cancelling the
+attempt.
 
 For the Java REST client, `useTls(true)` with `trustStorePath` loads the configured
 JKS/PKCS12 trust store into the HTTPS context. A store requires HTTPS; an orphan

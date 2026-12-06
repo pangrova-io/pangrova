@@ -116,7 +116,6 @@ arrow::Result<ResultPayloadQueue::Frame> ResultPayloadQueue::next(
     if (!ready_.empty()) {
       auto next = std::move(ready_.front());
       ready_.pop_front();
-      ++delivered_frames_;
       delivered_bytes_ += next.wireBytes();
       return next;
     }
@@ -256,11 +255,6 @@ void ResultPayloadQueue::pump() {
     work.clear();
     if (wake) wake(status);
   }
-}
-
-uint64_t ResultPayloadQueue::deliveredFrames() const {
-  std::lock_guard<std::mutex> guard(mutex_);
-  return delivered_frames_;
 }
 
 int64_t ResultPayloadQueue::deliveredBytes() const {

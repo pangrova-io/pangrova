@@ -63,9 +63,6 @@ class ResultPayloadQueue final : public std::enable_shared_from_this<ResultPaylo
   void abort(const arrow::Status& failure);
   int64_t retainedBytes() const;
   int64_t windowBytes() const { return window_bytes_; }
-  // Frames this queue has handed to a reader, across every stream of its attempt. A resume starts
-  // after them, so the count is also the delivery position a detached reader left behind.
-  uint64_t deliveredFrames() const;
   int64_t deliveredBytes() const;
   // True once the producer admitted EOF through seal() and no failure aborted it afterwards.
   bool sealed() const;
@@ -92,7 +89,6 @@ class ResultPayloadQueue final : public std::enable_shared_from_this<ResultPaylo
   std::list<Frame> ready_;
   std::list<PendingSource> pending_;
   int64_t retained_bytes_ = 0;
-  uint64_t delivered_frames_ = 0;
   int64_t delivered_bytes_ = 0;
   bool running_ = false;
   bool preparing_ = false;
