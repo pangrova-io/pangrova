@@ -125,6 +125,10 @@ public final class PangrovaCli {
             runDiagnostics(parsed, diagnostics.command(), out);
             return;
         }
+        if (parsed.execution instanceof LineageRun lineage) {
+            runLineage(parsed, lineage.command(), out);
+            return;
+        }
         if (parsed.execution instanceof SessionRun session) {
             runSessionCommand(parsed, session.command(), out);
             return;
@@ -176,6 +180,14 @@ public final class PangrovaCli {
             receipt = command.execute(client.queryDiagnostics());
         }
         writeReceipt(receipt, "Query diagnostics", out);
+    }
+
+    private static void runLineage(CliArgs parsed, LineageCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client.lineage());
+        }
+        writeReceipt(receipt, "Lineage lookup", out);
     }
 
     private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
@@ -299,6 +311,8 @@ public final class PangrovaCli {
         if (dataset != null) return new DatasetRun(dataset);
         var diagnostics = QueryDiagnosticsCommand.parse(params);
         if (diagnostics != null) return new DiagnosticsRun(diagnostics);
+        var lineage = LineageCommand.parse(params);
+        if (lineage != null) return new LineageRun(lineage);
         var session = SqlSessionCommand.parse(params);
         if (session != null) return new SessionRun(session);
         var selected = parseSelectedSession(params);
@@ -560,7 +574,7 @@ public final class PangrovaCli {
 
     /** Each invocation owns exactly one execution mode. */
     sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun,
-            DatasetRun, DiagnosticsRun {}
+            DatasetRun, DiagnosticsRun, LineageRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -597,6 +611,12 @@ public final class PangrovaCli {
     record DiagnosticsRun(QueryDiagnosticsCommand command) implements CliRun {
         DiagnosticsRun {
             java.util.Objects.requireNonNull(command, "Query diagnostics command");
+        }
+    }
+
+    record LineageRun(LineageCommand command) implements CliRun {
+        LineageRun {
+            java.util.Objects.requireNonNull(command, "Lineage command");
         }
     }
 

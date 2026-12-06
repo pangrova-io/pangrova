@@ -166,6 +166,12 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 this::addRequestHeaders);
     }
 
+    /** Reads durable query lineage facts from the Coordinator outbox. */
+    public LineageClient lineage() {
+        return new LineageClient(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders);
+    }
+
     /** Borrows this REST client's owner for the public Stage import lifecycle. */
     public StageImportClient stageImports() {
         return new StageImportClient(new StageImportTransport(routing, executor, responseHandler,
