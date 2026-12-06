@@ -3,7 +3,6 @@ package org.pangrova.persistence.table.postgresql.maintenance;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
-import org.pangrova.connector.api.compaction.CompactionPlanPageCodec;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 import org.pangrova.table.api.enums.MaintenanceRunState;

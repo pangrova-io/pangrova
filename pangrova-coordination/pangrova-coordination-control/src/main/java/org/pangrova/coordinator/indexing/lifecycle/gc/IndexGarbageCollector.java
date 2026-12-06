@@ -114,7 +114,7 @@ public final class IndexGarbageCollector implements AutoCloseable {
      * @return the GC result with counts
      */
     @org.pangrova.common.VisibleForTesting
-    GcResult runGc() {
+    public GcResult runGc() {
         // Leader gate: only the maintenance leader runs GC (Req 4.AC2)
         if (leaderElection != null && !leaderElection.tryAcquireOrRenew()) {
             LOG.debug("action=gc_skipped reason=not_leader");
