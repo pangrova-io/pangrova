@@ -557,6 +557,9 @@ jobs:
       - name: Check doc class references
         run: ./.pangrova/scripts/check-doc-class-refs.sh
 
+      - name: Check documented behaviour coverage
+        run: python3 .pangrova/scripts/check-doc-behaviour-coverage.py
+
   lint:
     name: Repository tooling checks
     runs-on: ubuntu-latest
