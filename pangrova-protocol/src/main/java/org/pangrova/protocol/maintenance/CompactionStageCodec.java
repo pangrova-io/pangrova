@@ -8,7 +8,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
-import org.pangrova.protocol.v2.CompactionStageBinding;
+import org.pangrova.protocol.v2.CompactionStageAdmission;
 import org.pangrova.protocol.v2.CompactionStageBudget;
 import org.pangrova.protocol.v2.CompactionStageGroup;
 import org.pangrova.protocol.v2.CompactionStageReceipt;
@@ -49,7 +49,7 @@ public final class CompactionStageCodec {
     }
 
     /** Encodes an exact domain attempt without serializing connector SDK objects or secrets. */
-    public static CompactionStageBinding encode(Work work) {
+    public static CompactionStageAdmission encode(Work work) {
         var attempt = work.attempt();
         var plan = attempt.plan();
         var run = plan.run();
@@ -63,7 +63,7 @@ public final class CompactionStageCodec {
                 .setInputFiles(group.inputFiles()).setInputBytes(group.inputBytes())
                 .setWorkingSetBytes(group.workingSetBytes());
         scope.bucket().ifPresent(groupWire::setBucket);
-        return CompactionStageBinding.newBuilder().setCatalog(work.catalog())
+        return CompactionStageAdmission.newBuilder().setCatalog(work.catalog())
                 .setSchemaName(work.schemaName()).setTableName(work.tableName())
                 .setTableId(run.tableId().toString()).setRunId(run.runId().toString())
                 .setMaintenanceHolder(run.holder()).setMaintenanceEpoch(run.epoch())
@@ -82,33 +82,33 @@ public final class CompactionStageCodec {
     }
 
     /** Reconstructs the domain models and independently checks their admission identity. */
-    public static Work decode(CompactionStageBinding binding) {
-        if (!binding.hasCatalog() || !binding.hasBudget() || !binding.hasGroup()
-                || !binding.getUnknownFields().asMap().isEmpty()
-                || !binding.getBudget().getUnknownFields().asMap().isEmpty()
-                || !binding.getGroup().getUnknownFields().asMap().isEmpty()) {
-            throw new IllegalArgumentException("Incomplete compaction stage binding");
+    public static Work decode(CompactionStageAdmission admission) {
+        if (!admission.hasCatalog() || !admission.hasBudget() || !admission.hasGroup()
+                || !admission.getUnknownFields().asMap().isEmpty()
+                || !admission.getBudget().getUnknownFields().asMap().isEmpty()
+                || !admission.getGroup().getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Incomplete compaction stage admission");
         }
-        var run = new ConnectorMaintenanceRun(uuid(binding.getTableId()), uuid(binding.getRunId()),
-                binding.getMaintenanceHolder(), binding.getMaintenanceEpoch(), binding.getSourceVersion());
-        var table = new TableIdentity(binding.getFormat(), binding.getFormatTableUuid(),
-                binding.getTableLocation(), binding.getSchemaFingerprint());
-        var b = binding.getBudget();
-        var plan = new CompactionPlan(run, table, new TableVersionToken(binding.getFormat(),
-                binding.getSourceVersion()), binding.getPlanFingerprint(),
+        var run = new ConnectorMaintenanceRun(uuid(admission.getTableId()), uuid(admission.getRunId()),
+                admission.getMaintenanceHolder(), admission.getMaintenanceEpoch(), admission.getSourceVersion());
+        var table = new TableIdentity(admission.getFormat(), admission.getFormatTableUuid(),
+                admission.getTableLocation(), admission.getSchemaFingerprint());
+        var b = admission.getBudget();
+        var plan = new CompactionPlan(run, table, new TableVersionToken(admission.getFormat(),
+                admission.getSourceVersion()), admission.getPlanFingerprint(),
                 new CompactionPlan.Budget(b.getMaxGroupsPerPage(), b.getMaxReferenceBytesPerPage(),
                         b.getMaxInputFilesPerGroup(), b.getMaxInputBytesPerGroup(), b.getMaxWorkingSetBytesPerGroup(),
                         b.getMaxOutputFilesPerGroup(), b.getMaxOutputBytesPerGroup()));
-        if (!plan.identity().admissionSha256().equals(binding.getAdmissionSha256())) {
+        if (!plan.identity().admissionSha256().equals(admission.getAdmissionSha256())) {
             throw new IllegalArgumentException("Compaction stage differs from its canonical admitted plan");
         }
-        var g = binding.getGroup();
+        var g = admission.getGroup();
         var scope = new CompactionPlan.Scope(g.getLayoutFingerprint(), g.getPartitionFingerprint(),
                 g.hasBucket() ? OptionalInt.of(g.getBucket()) : OptionalInt.empty());
         var group = new CompactionPlan.Group(g.getOrdinal(), scope, g.getInputInventorySha256(),
                 g.getInputReference(), g.getInputFiles(), g.getInputBytes(), g.getWorkingSetBytes());
-        return new Work(binding.getCatalog(), binding.getSchemaName(), binding.getTableName(),
-                binding.getPageOrdinal(), new CompactionStage.Attempt(plan, group, uuid(binding.getGroupAttemptId())));
+        return new Work(admission.getCatalog(), admission.getSchemaName(), admission.getTableName(),
+                admission.getPageOrdinal(), new CompactionStage.Attempt(plan, group, uuid(admission.getGroupAttemptId())));
     }
 
     /** Ensures a stage-only task is distinct from relational, CDC, or publication work. */

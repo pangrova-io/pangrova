@@ -129,11 +129,11 @@ message TaskRequest {
   // Up to four sorted, distinct BIGINT columns in the producer ExchangeRel output.
   repeated uint32 build_key_ordinals = 24;
   // One isolated maintenance group, never a publication or GC command.
-  CompactionStageBinding compaction_stage = 25;
+  CompactionStageAdmission compaction_stage = 25;
 }
 
 // The exact, immutable metadata-only admission for one Worker compaction stage.
-message CompactionStageBinding {
+message CompactionStageAdmission {
   CatalogExecutionBinding catalog = 1;
   string schema_name = 2;
   string table_name = 3;

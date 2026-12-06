@@ -3434,12 +3434,12 @@ file {
     field { name: "schema_descriptors" number: 21 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SchemaEvolution" json_name: "schemaDescriptors" }
     field { name: "cdc_ingest" number: 22 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CdcIngestBinding" json_name: "cdcIngest" }
     field { name: "build_key_ordinals" number: 24 label: LABEL_REPEATED type: TYPE_UINT32 json_name: "buildKeyOrdinals" }
-    field { name: "compaction_stage" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CompactionStageBinding" json_name: "compactionStage" }
+    field { name: "compaction_stage" number: 25 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CompactionStageAdmission" json_name: "compactionStage" }
     reserved_range { start: 23 end: 24 }
     reserved_name: "build_key_ordinal"
   }
   message_type {
-    name: "CompactionStageBinding"
+    name: "CompactionStageAdmission"
     field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
     field { name: "schema_name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "schemaName" }
     field { name: "table_name" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "tableName" }

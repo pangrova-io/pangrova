@@ -106,6 +106,14 @@ final class TaskResourceReleaser {
             }
             long handle = info.executorHandle();
             if (handle == 0) {
+                // The owner can already have joined on an earlier release whose Java-side
+                // reconciliation failed. Always reconcile its exact retained return before
+                // treating an absent handle as evidence that no executor was created.
+                byte[] staged = info.stagedExecutorReleaseReceipt();
+                if (staged != null) {
+                    completeExecutorRelease(info, staged, release);
+                    return;
+                }
                 if (!workerExecuted) {
                     throw new IllegalStateException("Actual Native owner has no release receipt");
                 }
@@ -120,12 +128,7 @@ final class TaskResourceReleaser {
                 throw new IllegalStateException(
                         "Executor handle changed during release: task=" + info.taskId());
             }
-            var evidence = validateFinalReceipt(info, receipt);
-            var report = evidence.report();
-            info.setReleasedTaskStats(
-                    report.hasNativeTaskStats() ? report.getNativeTaskStats() : null);
-            release.complete(evidence);
-            info.stageExecutorReleaseReceipt(null);
+            completeExecutorRelease(info, receipt, release);
             LOG.debug("event=executor_released taskId={} handle={}", info.taskId(), handle);
         } catch (RuntimeException | Error failure) {
             release.completeExceptionally(failure);
@@ -136,6 +139,17 @@ final class TaskResourceReleaser {
                     failure);
             throw failure;
         }
+    }
+
+    private static void completeExecutorRelease(
+            TaskInfo info, byte[] receipt,
+            java.util.concurrent.CompletableFuture<TaskReportEvidence> release) {
+        var evidence = validateFinalReceipt(info, receipt);
+        var report = evidence.report();
+        info.setReleasedTaskStats(
+                report.hasNativeTaskStats() ? report.getNativeTaskStats() : null);
+        release.complete(evidence);
+        info.stageExecutorReleaseReceipt(null);
     }
 
     private byte[] releaseActualExecutor(TaskInfo info, long handle) {
