@@ -35,9 +35,7 @@ import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.v2.DataSplit;
@@ -98,14 +96,15 @@ public final class DatasetPhysicalSplitPlan {
     /** Testable exact logical context issued only from an already-authorized, retained Dataset version. */
     record Context(String manifestSha256, String schemaSha256, String planSha256,
             String qualifiedSource, String snapshot, String sourceIdentity, String catalogSha256,
-            String storageScopeSha256, ConnectorFormat format) {
+            String storageScopeSha256, ConnectorFormat format, String publicationRoot) {
         Context {
             for (String digest : List.of(manifestSha256, schemaSha256, planSha256, catalogSha256,
                     storageScopeSha256)) {
                 if (!Sha256Digests.isSha256Hex(digest)) throw new IllegalArgumentException("Missing exact digest");
             }
             if (qualifiedSource == null || qualifiedSource.isBlank() || snapshot == null || snapshot.isBlank()
-                    || sourceIdentity == null || sourceIdentity.isBlank()) {
+                    || sourceIdentity == null || sourceIdentity.isBlank()
+                    || publicationRoot == null || publicationRoot.isBlank()) {
                 throw new IllegalArgumentException("Missing physical source selection");
             }
             java.util.Objects.requireNonNull(format);
@@ -202,7 +201,8 @@ public final class DatasetPhysicalSplitPlan {
         }
         return new Context(version.snapshot().orElseThrow().manifestSha256(), definition.outputSchemaSha256(),
                 fence.planSha256(), fence.source(), definition.source().snapshot(), fence.sourceIdentity(),
-                fence.catalogSha256(), route.revisionScopeSha256(), connectorFormat);
+                fence.catalogSha256(), route.revisionScopeSha256(), connectorFormat,
+                definition.source().location());
     }
 
     /** Exact prepared page, still awaiting a version-specific Native reader and normal admitted execution. */
@@ -272,6 +272,7 @@ public final class DatasetPhysicalSplitPlan {
     private static final class Accumulator {
         private final Context context;
         private final ObjectLocation route;
+        private final ExactSourceReadContract.PhysicalLocatorPublication publication;
         private final long limit;
         private final TreeMap<String, QualifiedFile> ordered = new TreeMap<>();
         private final HashSet<String> keys = new HashSet<>();
@@ -279,13 +280,15 @@ public final class DatasetPhysicalSplitPlan {
         private boolean failed;
 
         private Accumulator(Context context, ObjectLocation route, long limit) {
-            if (context.format() != ConnectorFormat.ICEBERG || route.profile().type() != StorageType.S3
-                    || !ExactSourceReadContract.ICEBERG_REVISION_PROFILE.equals(route.profile().name())
-                    || !route.profile().prefix().equals(route.baseKey())
-                    || route.baseKey().isEmpty()
+            this.publication = new ExactSourceReadContract.PhysicalLocatorPublication(
+                    context.format(), route.profile().type(), route.profile().name(), context.publicationRoot(),
+                    context.storageScopeSha256());
+            var root = java.net.URI.create(publication.tableRoot());
+            if (!route.profile().prefix().equals(route.baseKey())
+                    || !route.profile().bucket().equals(root.getHost())
+                    || !route.baseKey().equals(root.getPath().substring(1))
                     || !context.storageScopeSha256().equals(route.revisionScopeSha256())) {
-                throw new IllegalArgumentException(
-                        "Physical split plan requires its qualified S3 Iceberg publication root");
+                throw new IllegalArgumentException("Physical split plan route differs from the immutable publication");
             }
             if (limit <= 0 || limit > MAX_PLAN_BYTES) {
                 throw new IllegalArgumentException("Invalid physical split plan byte bound");
@@ -306,7 +309,7 @@ public final class DatasetPhysicalSplitPlan {
 
         void add(QualifiedFile file) {
             requireCapacity();
-            requireQualified(context, route, file);
+            requireQualified(context, route, publication, file);
             long cost = (long) file.encoded().canonicalSplitBase64().length() * Character.BYTES
                     + utf8(file.revision().objectKey()).length + utf8(file.revision().versionId()).length;
             String dedupKey = file.revision().objectKey() + "\0" + file.revision().versionId();
@@ -421,29 +424,18 @@ public final class DatasetPhysicalSplitPlan {
         throw new IllegalStateException("Checkpoint does not address an admitted member");
     }
 
-    private static void requireQualified(Context context, ObjectLocation route, QualifiedFile file) {
+    private static void requireQualified(Context context, ObjectLocation route,
+            ExactSourceReadContract.PhysicalLocatorPublication publication, QualifiedFile file) {
         var split = file.descriptor();
-        var revision = file.revision();
-        var expectedConnector = context.format().connectorId();
-        var connectorId = split.getConnectorId();
-        var catalogProvider = split.hasCatalog() ? split.getCatalog().getConnectorProvider() : "";
-        if (!expectedConnector.equals(connectorId)
-                || !context.qualifiedSource().equals(split.getSourceId())
-                || !context.snapshot().equals(split.getSourceSnapshot()) || !split.hasCatalog()
-                || !expectedConnector.equals(catalogProvider)
-                || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))
-                || !context.storageScopeSha256().equals(revision.scopeSha256())) {
+        var revision = publication.requireReceipt(split);
+        if (!context.qualifiedSource().equals(split.getSourceId())
+                || !context.snapshot().equals(split.getSourceSnapshot())
+                || !context.catalogSha256().equals(Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))) {
             throw new IllegalArgumentException("Stable cursor split differs from its retained source authority");
         }
-        // The retained connector, not this planner, attaches the exact receipt and its table root.
-        String tableRoot = "s3://" + route.profile().bucket() + "/" + route.baseKey();
-        if (!ExactSourceReadContract.publicationRoot(split).filter(tableRoot::equals).isPresent()) {
-            throw new IllegalArgumentException("Physical split differs from its retained table root");
-        }
-        // Shape, snapshot mode and immutable object length are already enforced
-        // by the shared protocol contract in QualifiedFile.
-        String provider = revision.provider().name().toLowerCase(java.util.Locale.ROOT);
-        var uri = StorageObjectScope.canonical(provider, split.getOpaqueLocation());
+        // The protocol's qualified publication checked the original retained receipt and rooted URI.
+        // The filesystem independently checks its exact routing/relative path before planning.
+        var uri = java.net.URI.create(split.getOpaqueLocation());
         route.requireRevisionPath(revision.provider(), revision);
         if (!route.profile().bucket().equals(uri.getHost())
                 || !uri.getPath().substring(1).equals(revision.objectKey())) {

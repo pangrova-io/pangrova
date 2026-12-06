@@ -179,9 +179,11 @@ Dataset manifest/schema/protected plan, selected catalog/source, exact object
 versions and full deterministic typed split bytes. The retained connector
 supplies the shared exact-source descriptor with its original publication
 receipt and table root already attached. The coordinator
-validates and preserves that descriptor against the admitted table-root route
-before committing the plan. The planner cannot mint a revision from a current
-object lookup. Its version-scoped split identity cannot be restored as a path-only
+validates and preserves that descriptor against the immutable source table root
+before committing the plan, including an empty enumeration. The protocol owns
+the narrow physical-locator receipt cohort; the coordinator binds the same
+non-secret filesystem scope and source selection without hardcoding a format.
+The planner cannot mint a revision from a current object lookup. Its version-scoped split identity cannot be restored as a path-only
 descriptor or change to another revision. Candidate plan commitments created
 before this typed identity are not reusable checkpoints. It reuses ordinary guarded
 whole-object enumeration; list order cannot change identity, while a changed

@@ -97,15 +97,28 @@ class DatasetPhysicalSplitPlanTest {
     @Test
     void emptyPublicationHasNoMetadataOrConsumptionWork() {
         var plan = plan(List.of());
+        var reopened = plan(List.of());
+        assertThat(reopened.sha256()).isEqualTo(plan.sha256());
         assertThat(plan.metadataPage(Optional.empty(), 256).memberIds()).isEmpty();
         assertThat(plan.metadataPage(Optional.empty(), 256).next()).isEmpty();
         assertThat(plan.begin()).isEmpty();
+        var otherRoot = TABLE_ROOT + "-other";
+        var otherRoute = ObjectLocation.forRoot(ExactSourceReadContract.ICEBERG_REVISION_PROFILE,
+                StorageType.S3, otherRoot, "", "us-east-1", Map.of(), Map.of());
+        var otherContext = new DatasetPhysicalSplitPlan.Context(
+                "d".repeat(64), "b".repeat(64), "c".repeat(64), SOURCE, "1", "selected",
+                Sha256Digests.sha256Hex(CATALOG.toByteArray()), otherRoute.revisionScopeSha256(),
+                ConnectorFormat.ICEBERG, otherRoot);
+        var other = DatasetPhysicalSplitPlan.prepareIncrementally(otherContext, otherRoute, 1024 * 1024,
+                visitor -> {});
+        assertThat(other.begin()).isEmpty();
+        assertThat(other.sha256()).isNotEqualTo(plan.sha256());
     }
 
     private DatasetPhysicalSplitPlan plan(List<DataSplit> splits) {
         var context = new DatasetPhysicalSplitPlan.Context("a".repeat(64), "b".repeat(64), "c".repeat(64),
                 SOURCE, "1", "selected", Sha256Digests.sha256Hex(CATALOG.toByteArray()),
-                route.revisionScopeSha256(), ConnectorFormat.ICEBERG);
+                route.revisionScopeSha256(), ConnectorFormat.ICEBERG, TABLE_ROOT);
         return DatasetPhysicalSplitPlan.prepareIncrementally(context, route, 1024 * 1024,
                 visitor -> splits.forEach(split -> visitor.accept((CanonicalConnectorSplit) () -> split)));
     }

@@ -4,6 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
@@ -105,6 +106,36 @@ public final class ExactSourceReadContract {
         if (split.hasPaimonExactTableRoot()) return Optional.of(split.getPaimonExactTableRoot());
         if (split.hasLanceExactTableRoot()) return Optional.of(split.getLanceExactTableRoot());
         return split.hasIcebergExactTableRoot() ? Optional.of(split.getIcebergExactTableRoot()) : Optional.empty();
+    }
+
+    /**
+     * The currently qualified private physical-locator planning cohort. This is intentionally
+     * narrower than exact ordinary file reads: a version-aware reader alone does not establish a
+     * stable physical row locator. No Native dispatch or public Dataset capability follows from it.
+     */
+    public record PhysicalLocatorPublication(ConnectorFormat format, StorageType provider, String scopeProfile,
+            String tableRoot, String scopeSha256) {
+        public PhysicalLocatorPublication {
+            if (format != ConnectorFormat.ICEBERG || provider != StorageType.S3
+                    || !ICEBERG_REVISION_PROFILE.equals(scopeProfile) || !Sha256Digests.isSha256Hex(scopeSha256)) {
+                throw new IllegalArgumentException("Unsupported physical-locator publication cohort");
+            }
+            URI root = StorageObjectScope.canonical(provider.name().toLowerCase(Locale.ROOT), tableRoot);
+            if (root.getPath().length() <= 1 || tableRoot.endsWith("/")) {
+                throw new IllegalArgumentException("Physical locator requires the exact publication table root");
+            }
+        }
+
+        /** Resolve the original immutable revision and publication before a member is committed. */
+        public ExactObjectRevision requireReceipt(DataSplit split) {
+            var revision = require(split);
+            if (revision.provider() != provider || !scopeSha256.equals(revision.scopeSha256())
+                    || !format.connectorId().equals(split.getConnectorId())
+                    || !publicationRoot(split).filter(tableRoot::equals).isPresent()) {
+                throw new IllegalArgumentException("Physical split differs from its qualified publication");
+            }
+            return revision;
+        }
     }
 
     /** Existing unqualified split identities remain byte-for-byte unchanged. */
