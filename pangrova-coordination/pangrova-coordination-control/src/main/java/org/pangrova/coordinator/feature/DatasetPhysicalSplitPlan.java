@@ -191,7 +191,7 @@ public final class DatasetPhysicalSplitPlan {
                 || version.pinState() != TrainingDatasetPinState.PINNED
                 || definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
                 || !definition.retentionUntil().isAfter(now)
-                || (!"ICEBERG".equals(format) && !"PAIMON".equals(format))) {
+                || (!"ICEBERG".equals(format) && !"PAIMON".equals(format) && !"LANCE".equals(format))) {
             throw new IllegalStateException("Dataset source is not qualified for physical locator pages");
         }
         if (fence.sourceCount() != 1 || !definition.source().id().equals(fence.source())
