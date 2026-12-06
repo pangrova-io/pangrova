@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
 import org.pangrova.common.enums.StorageType;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
@@ -42,7 +43,12 @@ public class IcebergConnectorFactory implements ConnectorFactory {
 
     @Override
     public void validateConfiguration(Map<String, String> config) {
-        IcebergS3Storage.validate(normalizeCatalogProperties(config));
+        var properties = normalizeCatalogProperties(config);
+        if (IcebergOssStorage.isOss(properties)) {
+            IcebergOssStorage.validate(properties);
+        } else {
+            IcebergS3Storage.validate(properties);
+        }
     }
 
     @Override
@@ -55,13 +61,26 @@ public class IcebergConnectorFactory implements ConnectorFactory {
     @Override
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         Map<String, String> properties = normalizeCatalogProperties(config);
-        IcebergS3Storage.validate(properties);
+        if (IcebergOssStorage.isOss(properties)) {
+            IcebergOssStorage.validate(properties);
+        } else {
+            IcebergS3Storage.validate(properties);
+        }
         Set<String> accessibleKeys = parseAccessibleKeys(properties.get(ENCRYPTION_ACCESSIBLE_KEYS));
         var hadoopConf = new org.apache.hadoop.conf.Configuration();
         Catalog catalog;
         FileIO fileIO = null;
         if (IcebergS3Storage.isS3(properties)) {
             var scoped = IcebergS3Storage.create(properties);
+            try {
+                catalog = IcebergJdbcCatalogScope.open(catalogName, properties, hadoopConf, scoped);
+            } catch (RuntimeException | Error failure) {
+                ResourceCloser.closeOnFailure(failure, scoped);
+                throw failure;
+            }
+            fileIO = scoped;
+        } else if (IcebergOssStorage.isOss(properties)) {
+            var scoped = IcebergOssStorage.create(properties);
             try {
                 catalog = IcebergJdbcCatalogScope.open(catalogName, properties, hadoopConf, scoped);
             } catch (RuntimeException | Error failure) {
@@ -107,6 +126,11 @@ public class IcebergConnectorFactory implements ConnectorFactory {
                         StorageType.S3, properties);
                 accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
                         S3ObjectStoreAccessorProvider.explicit(profile));
+            } else if (IcebergOssStorage.isOss(properties) && context != null && context.managedSourceCatalog().isPresent()) {
+                var profile = IcebergStorageProfile.from(properties.get("warehouse"),
+                        StorageType.OSS, properties);
+                accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
+                        OssObjectStoreAccessorProvider.explicit(profile));
             }
             return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys, exactTableNameLookup, accepted);
         } catch (RuntimeException | Error failure) {

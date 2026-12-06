@@ -38,6 +38,15 @@ public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessor
         this(new EnvironmentVariableCredentialsProvider(), null);
     }
 
+    /** Builds a provider with explicit credentials from the profile; no environment fallback. */
+    public static OssObjectStoreAccessorProvider explicit(StorageProfile profile) {
+        var explicit = OssExplicitCredentials.require(profile);
+        var credentials = explicit.session()
+                ? new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey(), explicit.token())
+                : new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey());
+        return new OssObjectStoreAccessorProvider(credentials, null);
+    }
+
     /** Borrows caller credentials and TLS trust; only the provider's SDK clients are owned. */
     public OssObjectStoreAccessorProvider(CredentialsProvider credentials, SSLContext tlsContext) {
         this.defaultCredentials = Objects.requireNonNull(credentials, "credentials");

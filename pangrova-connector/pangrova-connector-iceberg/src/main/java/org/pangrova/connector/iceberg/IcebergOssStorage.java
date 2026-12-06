@@ -31,6 +31,10 @@ final class IcebergOssStorage implements DelegateFileIO {
         this.delegate = delegate;
     }
 
+    static boolean isOss(Map<String, String> properties) {
+        return properties.getOrDefault("warehouse", "").startsWith("oss://");
+    }
+
     static IcebergOssStorage create(Map<String, String> properties) {
         validate(properties);
         String warehouse = StorageObjectScope.canonical(PROVIDER, require(properties, "warehouse")).toString();
