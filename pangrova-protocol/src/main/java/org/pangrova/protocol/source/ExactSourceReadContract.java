@@ -28,6 +28,7 @@ public final class ExactSourceReadContract {
     public static final String REVISION_PROFILE = "ordinary-source-file-v1";
     public static final String ICEBERG_REVISION_PROFILE = "iceberg-warehouse";
     public static final String PAIMON_REVISION_PROFILE = "paimon-retained-source-v1";
+    /** Reserved descriptor namespace; logical Lance partitions are not provider object revisions. */
     public static final String LANCE_REVISION_PROFILE = "lance-manifest-partition-v1";
     /** Reserved marker prevents a stripped additive receipt falling back to an ordinary reader. */
     public static final String ID_PREFIX = "exact-source-v1:";
@@ -51,12 +52,6 @@ public final class ExactSourceReadContract {
         return attach(split, revision, Optional.of(tableRoot));
     }
 
-    /** Attaches the dataset-scoped namespace from an independently accepted Lance partition. */
-    public static DataSplit attachLance(DataSplit split, ExactObjectRevision revision, String datasetRoot) {
-        if (!"lance".equals(split.getConnectorId())) throw new IllegalArgumentException("Expected Lance split");
-        return attach(split, revision, Optional.of(datasetRoot));
-    }
-
     private static DataSplit attach(DataSplit split, ExactObjectRevision revision,
             Optional<String> tableRoot) {
         if (split.hasExactSourceRevision()) {
@@ -70,7 +65,6 @@ public final class ExactSourceReadContract {
         if (tableRoot.isPresent()) {
             switch (org.pangrova.connector.api.enums.ConnectorFormat.fromConnectorId(split.getConnectorId())) {
                 case PAIMON -> builder.setPaimonExactTableRoot(tableRoot.get());
-                case LANCE -> builder.setLanceExactTableRoot(tableRoot.get());
                 case ICEBERG -> builder.setIcebergExactTableRoot(tableRoot.get());
                 default -> throw new IllegalArgumentException(
                         "Unsupported connector format: " + split.getConnectorId());
@@ -173,7 +167,8 @@ public final class ExactSourceReadContract {
 
     /** The S3 whole-file read consumes its original Iceberg publication receipt under a local Worker lease. */
     public static void requireTaskReaderSupported(DataSplit split, TaskKind kind) {
-        if (kind == TaskKind.TASK_KIND_READ && publicationRoot(split).isPresent()) {
+        if (kind == TaskKind.TASK_KIND_READ && publicationScope(split)
+                .filter(scope -> scope.format() != ConnectorFormat.LANCE).isPresent()) {
             if (require(split).provider() == StorageType.S3) return;
         }
         requireOrdinaryReaderSupported(split);
@@ -203,8 +198,6 @@ public final class ExactSourceReadContract {
         }
         if ("paimon".equals(split.getConnectorId())) {
             PaimonExactSourceFileContract.requireShape(split, revision);
-        } else if ("lance".equals(split.getConnectorId())) {
-            LanceExactSourceFileContract.requireShape(split, revision);
         } else {
             requireWholeParquet(split, revision);
         }
@@ -214,8 +207,7 @@ public final class ExactSourceReadContract {
     private static void requireMatchingCatalog(DataSplit split) {
         var catalog = split.getCatalog();
         if (!split.hasCatalog() || (!"iceberg".equals(split.getConnectorId())
-                && !"paimon".equals(split.getConnectorId())
-                && !"lance".equals(split.getConnectorId()))
+                && !"paimon".equals(split.getConnectorId()))
                 || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
@@ -302,22 +294,13 @@ public final class ExactSourceReadContract {
             field(digest, split.getFileDetail().getIceberg().toByteArray());
             field(digest, split.getFileDetail().getSchemaEvolution().toByteArray());
         }
-        if (split.hasLanceExactTableRoot()) {
-            field(digest, LANCE_REVISION_PROFILE);
-            field(digest, split.getLanceExactTableRoot());
-        }
         if ("paimon".equals(split.getConnectorId())) {
             // Preserve the already committed Iceberg v1 identity. Paimon's new private
             // cohort also commits its exact physical schema/row/partition declaration.
             field(digest, "paimon-append-whole-file-v1");
             field(digest, split.getFileDetail().toByteArray());
         }
-        if ("lance".equals(split.getConnectorId())) {
-            field(digest, "lance-manifest-partition-v1");
-            field(digest, split.getFileDetail().toByteArray());
-        }
-        if ("paimon".equals(split.getConnectorId()) || "lance".equals(split.getConnectorId())
-                || split.hasIcebergExactTableRoot()) {
+        if ("paimon".equals(split.getConnectorId()) || split.hasIcebergExactTableRoot()) {
             field(digest, Integer.toString(split.getPartitionValuesCount()));
             split.getPartitionValuesList().forEach(value -> field(digest, value.toByteArray()));
         }

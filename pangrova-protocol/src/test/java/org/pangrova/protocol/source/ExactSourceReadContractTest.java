@@ -249,45 +249,14 @@ class ExactSourceReadContractTest {
     }
 
     @Test
-    void lancePartitionBindsDatasetRootAndManifestDeclaration() {
-        var raw = lanceSplit();
-        var original = new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/dataset",
-                "v5:p1", 0);
-        var exact = ExactSourceReadContract.attachLance(raw, original, "s3://bucket/warehouse/dataset");
-        assertThat(ExactSourceReadContract.require(exact)).isEqualTo(original);
-        assertThat(ExactSourceReadContract.attachLance(exact, original, "s3://bucket/warehouse/dataset"))
-                .isEqualTo(exact);
-        assertThat(ExactSourceReadContract.publicationRoot(exact))
-                .contains("s3://bucket/warehouse/dataset");
-        assertThatThrownBy(() -> ExactSourceReadContract.requireOrdinaryReaderSupported(exact))
-                .hasMessageContaining("qualified version-aware Native reader");
-        assertThatThrownBy(() -> ExactSourceReadContract.require(
-                exact.toBuilder().clearLanceExactTableRoot().build()))
-                .hasMessageContaining("identity differs");
-        assertThatThrownBy(() -> ExactSourceReadContract.require(
-                exact.toBuilder().setIcebergExactTableRoot("s3://bucket/warehouse/dataset").build()))
-                .hasMessageContaining("conflicting");
-    }
-
-    @Test
-    void rejectsUnqualifiedLanceDependentInputsAndFormats() {
-        var raw = lanceSplit();
-        var receipt = new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/dataset", "v5:p1", 0);
-        var detail = raw.getFileDetail();
-        var scan = detail.getScanPartition();
-        for (var invalid : java.util.List.of(
-                detail.toBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET).build(),
-                detail.toBuilder().setScanPartition(scan.toBuilder().setPhysicalRows(0)).build(),
-                detail.toBuilder().setScanPartition(scan.toBuilder().clearManifestSha256()).build(),
-                detail.toBuilder().setScanPartition(scan.toBuilder().setExactReadReceipts(
-                        org.pangrova.protocol.v2.LancePartitionReadReceipts.getDefaultInstance())).build())) {
-            assertThatThrownBy(() -> ExactSourceReadContract.attach(
-                    DataSplitProtoCodec.withFileDetail(raw, invalid), receipt))
-                    .hasMessageContaining("manifest partition");
-        }
-        assertThatThrownBy(() -> ExactSourceReadContract.attach(
-                raw.toBuilder().setCatalog(raw.getCatalog().toBuilder().setConnectorProvider("iceberg"))
-                        .build(), receipt)).hasMessageContaining("matching catalog deployment");
+    void logicalLancePartitionKeepsItsManifestIdentitySeparateFromObjectReceipt() {
+        var partition = lanceSplit();
+        assertThat(partition.getFileDetail().getFileFormat()).isEqualTo(FileFormat.FILE_FORMAT_LANCE);
+        assertThat(partition.getOpaqueLocation()).isEqualTo("s3://bucket/warehouse/dataset");
+        assertThat(partition.getLength()).isZero();
+        assertThat(partition.hasExactSourceRevision()).isFalse();
+        assertThat(ExactSourceReadContract.publicationScope(partition)).isEmpty();
+        assertThat(DataSplitProtoCodec.requireStableSplitId(partition)).isEqualTo(partition.getSplitId());
     }
 
     private static DataSplit lanceSplit() {

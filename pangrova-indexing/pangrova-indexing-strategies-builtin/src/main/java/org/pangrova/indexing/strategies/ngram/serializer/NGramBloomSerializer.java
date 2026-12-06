@@ -2,7 +2,11 @@ package org.pangrova.indexing.strategies.ngram.serializer;
 
 import org.pangrova.indexing.api.data.text.NGramBloomIndexData;
 import org.pangrova.indexing.codec.data.SerdeCodec;
+import org.pangrova.indexing.api.codec.PreparedIndexPayload;
 import org.pangrova.indexing.api.codec.TypeSerializer;
+
+import java.io.DataOutputStream;
+import java.io.IOException;
 
 /**
  * Serializer for {@link NGramBloomIndexData}.
@@ -12,12 +16,20 @@ public final class NGramBloomSerializer implements TypeSerializer<NGramBloomInde
 
     @Override
     public byte[] serialize(NGramBloomIndexData data) {
-        return SerdeCodec.toBytes(out -> {
-            out.writeInt(data.numHashFunctions());
-            out.writeLong(data.numBits());
-            out.writeInt(data.ngramSize());
-            SerdeCodec.writeByteArray(out, data.filterData());
-        });
+        return SerdeCodec.toBytes(out -> write(data, out));
+    }
+
+    @Override
+    public PreparedIndexPayload prepare(NGramBloomIndexData data) {
+        int length = Math.addExact(3 * Integer.BYTES + Long.BYTES, data.filterDataView().remaining());
+        return new PreparedIndexPayload(length, output -> write(data, new DataOutputStream(output)));
+    }
+
+    private static void write(NGramBloomIndexData data, DataOutputStream out) throws IOException {
+        out.writeInt(data.numHashFunctions());
+        out.writeLong(data.numBits());
+        out.writeInt(data.ngramSize());
+        SerdeCodec.writeByteBuffer(out, data.filterDataView());
     }
 
     @Override

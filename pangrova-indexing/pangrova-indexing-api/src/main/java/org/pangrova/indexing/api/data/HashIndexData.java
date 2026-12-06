@@ -3,6 +3,8 @@ package org.pangrova.indexing.api.data;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.enums.IndexType;
 
+import java.nio.ByteBuffer;
+
 /**
  * Hash index data: open-addressing hash table for O(1) equality lookups.
  *
@@ -26,6 +28,11 @@ public record HashIndexData(
     @Override
     public byte[] table() {
         return table.clone();
+    }
+
+    /** Returns an independent read-only cursor over the immutable table bytes. */
+    public ByteBuffer tableView() {
+        return ByteBuffer.wrap(table).asReadOnlyBuffer();
     }
 
     @Override

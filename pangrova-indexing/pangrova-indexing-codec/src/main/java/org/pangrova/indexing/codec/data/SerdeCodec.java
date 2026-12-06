@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -206,6 +207,21 @@ public final class SerdeCodec {
     public static void writeByteArray(DataOutputStream out, byte[] data) throws IOException {
         out.writeInt(data.length);
         out.write(data);
+    }
+
+    /** Writes the existing length-prefixed bytes without copying the complete source view. */
+    public static void writeByteBuffer(DataOutputStream out, ByteBuffer source) throws IOException {
+        var bytes = source.duplicate();
+        out.writeInt(bytes.remaining());
+        if (!bytes.hasRemaining()) {
+            return;
+        }
+        byte[] chunk = new byte[Math.min(64 * 1024, bytes.remaining())];
+        while (bytes.hasRemaining()) {
+            int length = Math.min(chunk.length, bytes.remaining());
+            bytes.get(chunk, 0, length);
+            out.write(chunk, 0, length);
+        }
     }
 
     /** Maximum allowed byte array length during deserialization (50 MB). */
