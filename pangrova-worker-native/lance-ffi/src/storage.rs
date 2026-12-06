@@ -472,7 +472,9 @@ fn location(uri: &str) -> Result<(String, std::path::PathBuf), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canonical::pangrova::protocol::v2::S3ExecutionSettings as S3Settings;
+    use crate::canonical::pangrova::protocol::v2::{
+        OssExecutionSettings as OssSettings, S3ExecutionSettings as S3Settings,
+    };
 
     fn binding(warehouse: &str) -> Binding {
         Binding {
@@ -508,19 +510,33 @@ mod tests {
     }
 
     #[test]
-    fn rejects_oss_even_when_another_provider_is_present() {
-        for uri in ["/warehouse", "s3://bucket/warehouse", "oss://bucket/warehouse"] {
-            let mut value = binding(uri);
-            value.oss = Some(Default::default());
-            for s3 in [None, Some(S3Settings::default())] {
-                value.s3 = s3;
-                assert_eq!(
-                    StorageContext::decode(&value.encode_to_vec()).err().as_deref(),
-                    Some("Native OSS storage is not supported")
-                );
-            }
+    fn oss_maps_to_the_same_aws_options_as_s3_and_rejects_without_credentials() {
+        let mut value = binding("oss://bucket/warehouse");
+        assert_eq!(
+            StorageContext::decode(&value.encode_to_vec()).err().as_deref(),
+            Some("OSS requires explicit catalog-scoped storage settings")
+        );
+        value.oss = Some(OssSettings {
+            endpoint: "http://oss-cn-hangzhou.example.com".into(),
+            region: "cn-hangzhou".into(),
+            path_style_access: true,
+            tls_enabled: false,
+            access_key: "oss-access".into(),
+            secret_key: "oss-secret".into(),
+            ..Default::default()
+        });
+        let storage = StorageContext::decode(&value.encode_to_vec()).unwrap();
+        assert_eq!(storage.options.get("aws_endpoint").unwrap(), "http://oss-cn-hangzhou.example.com");
+        assert_eq!(storage.options.get("aws_region").unwrap(), "cn-hangzhou");
+        assert_eq!(storage.options.get("aws_access_key_id").unwrap(), "oss-access");
+        assert_eq!(storage.options.get("aws_secret_access_key").unwrap(), "oss-secret");
+        assert_eq!(storage.options.get("aws_allow_http").unwrap(), "true");
+        assert_eq!(storage.options.get("aws_virtual_hosted_style_request").unwrap(), "false");
+        for uri in ["/warehouse", "s3://bucket/warehouse"] {
+            let mut mismatched = binding(uri);
+            mismatched.oss = Some(Default::default());
+            assert!(StorageContext::decode(&mismatched.encode_to_vec()).is_err());
         }
-        assert!(StorageContext::decode(&binding("oss://bucket/warehouse").encode_to_vec()).is_err());
     }
 
     #[test]

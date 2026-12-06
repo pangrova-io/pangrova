@@ -126,7 +126,8 @@ public class IcebergConnectorFactory implements ConnectorFactory {
                         StorageType.S3, properties);
                 accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
                         S3ObjectStoreAccessorProvider.explicit(profile));
-            } else if (IcebergOssStorage.isOss(properties) && context != null && context.managedSourceCatalog().isPresent()) {
+            } else if (IcebergOssStorage.isOss(properties)
+                    && context != null && context.managedSourceCatalog().isPresent()) {
                 var profile = IcebergStorageProfile.from(properties.get("warehouse"),
                         StorageType.OSS, properties);
                 accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
