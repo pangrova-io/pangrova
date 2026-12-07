@@ -27,6 +27,7 @@ import java.util.UUID;
  */
 public final class LanceBlobStageEvidence {
     private static final int MAX_MEMBERS = 258;
+    private static final int MAX_ROWS = 4096;
     private static final int MAX_WIRE = 300 * 1024;
     private static final long MIB = 1024 * 1024L;
     private final LanceBlobStageInventory inventory;
@@ -37,8 +38,12 @@ public final class LanceBlobStageEvidence {
         this.targets = List.copyOf(targets);
     }
 
-    public LanceBlobStageInventory inventory() { return inventory; }
-    public ExactObjectRevision.Target target(int ordinal) { return targets.get(ordinal); }
+    public LanceBlobStageInventory inventory() {
+        return inventory;
+    }
+    public ExactObjectRevision.Target target(int ordinal) {
+        return targets.get(ordinal);
+    }
 
     /** Immutable identity and bounds of the actual Native invocation; never derived from its response. */
     public record Expected(UUID transaction, long timestampNanos, long stageBytes, long metadataBytes) {
@@ -51,6 +56,7 @@ public final class LanceBlobStageEvidence {
         }
     }
 
+    /** Checks the staged inventory against the original publication and its bounds. */
     public static LanceBlobStageEvidence verify(SourcePublicationReservation reservation, Expected expected,
             byte[] originalResponse) {
         if (originalResponse == null || originalResponse.length == 0 || originalResponse.length > MAX_WIRE
@@ -70,7 +76,7 @@ public final class LanceBlobStageEvidence {
                     HexFormat.of().parseHex(reservation.fingerprint())))
                 || !report.getTransactionUuid().equals(ByteString.copyFrom(uuid.array()))
                 || report.getTimestampNanos() != expected.timestampNanos()
-                || report.getVersion() != 1 || report.getRows() <= 0 || report.getRows() > 4096
+                || report.getVersion() != 1 || report.getRows() <= 0 || report.getRows() > MAX_ROWS
                 || !report.hasBlobFieldId() || report.getBlobFieldId() < 0
                 || report.getInventorySha256().size() != 32 || report.getSemanticSchemaSha256().size() != 32
                 || !report.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reservation.base().schemaSha256()))
@@ -89,8 +95,11 @@ public final class LanceBlobStageEvidence {
         digest.update("pangrova.lance.managed-blob.members.v1\0".getBytes(StandardCharsets.UTF_8));
         digest.update(ByteBuffer.allocate(4).putInt(report.getMembersCount()).array());
         var targets = new ArrayList<ExactObjectRevision.Target>(report.getMembersCount());
-        long stage = 0, metadata = 0;
-        int manifests = 0, transactions = 0, data = 0;
+        long stage = 0;
+        long metadata = 0;
+        int manifests = 0;
+        int transactions = 0;
+        int data = 0;
         ByteString prior = ByteString.EMPTY;
         for (var member : report.getMembersList()) {
             var role = member.getRole();
@@ -108,9 +117,18 @@ public final class LanceBlobStageEvidence {
                 throw new IllegalArgumentException("Original SDK member role and path differ");
             }
             switch (role) {
-                case MANIFEST -> { manifests++; metadata += size; }
-                case TRANSACTION -> { transactions++; metadata += size; }
-                case DATA -> { data++; stage += size; }
+                case MANIFEST -> {
+                    manifests++;
+                    metadata += size;
+                }
+                case TRANSACTION -> {
+                    transactions++;
+                    metadata += size;
+                }
+                case DATA -> {
+                    data++;
+                    stage += size;
+                }
                 case MEDIA -> stage += size;
                 default -> throw new IllegalArgumentException("Unknown SDK member role");
             }
