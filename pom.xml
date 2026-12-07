@@ -78,7 +78,7 @@
         <!-- Manage every Jackson component through the same compatible BOM. -->
         <jackson.version>2.22.2</jackson.version>
         <jetty.version>11.0.18</jetty.version>
-        <jersey.version>4.0.2</jersey.version>
+        <jersey.version>4.0.3</jersey.version>
         <httpclient4.version>4.5.14</httpclient4.version>
         <httpclient5.version>5.6.4</httpclient5.version>
 
