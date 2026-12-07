@@ -2,7 +2,6 @@ package org.pangrova.connector.paimon;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -12,6 +11,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -55,7 +55,7 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
     private final PaimonCompactionAuthority authority;
     private final ObjectLocation location;
     private final Path drafts;
-    private final Function<StorageType, ObjectStoreAccessorProvider> providers;
+    private final Function<StorageProfile, ObjectStoreAccessorProvider> providers;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
     private PaimonCompactionAuthority.Recorded recorded;
     private CompactionPlan originalPlan;
@@ -64,7 +64,7 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
     /** Creates a format-owned coordinator view; no provider or durable maintenance owner is opened here. */
     PaimonRetainedCompactionMaintenance(Target target, PaimonCompactionAuthority authority,
             Map<String, String> resolvedCatalog, Path drafts,
-            Function<StorageType, ObjectStoreAccessorProvider> providers) {
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
         this.target = Objects.requireNonNull(target);
         this.authority = Objects.requireNonNull(authority);
         this.drafts = Objects.requireNonNull(drafts);
@@ -217,7 +217,7 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxInputBytesPerGroup(),
                 PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxOutputBytesPerGroup());
         return PaimonRetainedCompactionSession.open(authority, owner, location,
-                () -> providers.apply(location.profile().type()), physical, checkpoint);
+                () -> providers.apply(location.profile()), physical, checkpoint);
     }
 
     private record PublicationDraft(Path path) implements AutoCloseable {

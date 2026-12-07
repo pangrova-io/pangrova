@@ -5,8 +5,8 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.options.Options;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
@@ -34,15 +34,15 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     private static final String REST_URI_KEY = "uri";
     private static final String REST_CONTENT_TYPE_KEY = "header.Content-Type";
 
-    private final Function<StorageType, ObjectStoreAccessorProvider> compactionProviders;
+    private final Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders;
 
-    /** Discovers the shared filesystem providers visible to the installed connector. */
+    /** Uses the process-owned filesystem SPI with each original, resolved catalog profile. */
     public PaimonConnectorFactory() {
-        this(type -> ObjectStoreProviders.open(type, PaimonConnectorFactory.class.getClassLoader()));
+        this(ObjectStoreProviders::openExplicit);
     }
 
     /** Allows a trusted host to supply the same filesystem SPI implementation explicitly. */
-    public PaimonConnectorFactory(Function<StorageType, ObjectStoreAccessorProvider> compactionProviders) {
+    public PaimonConnectorFactory(Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders) {
         this.compactionProviders = Objects.requireNonNull(compactionProviders);
     }
 

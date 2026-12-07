@@ -8,6 +8,7 @@ import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
+import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -20,6 +21,7 @@ final class PaimonAppendOutputSlots {
     private final int bucketCount;
     private final int slotsPerBucket;
     private final String seedSha256;
+    private final PaimonFixedIssuedOutputs fixedOutputs;
     private final List<Slot> slots;
 
     record Slot(int bucket, int ordinal, String uri) {}
@@ -30,13 +32,14 @@ final class PaimonAppendOutputSlots {
         this.bucketCount = bucketCount;
         this.slotsPerBucket = slotsPerBucket;
         this.seedSha256 = seedSha256;
+        fixedOutputs = fixed ? new PaimonFixedIssuedOutputs(identity, seedSha256, bucketCount, slotsPerBucket) : null;
         if (bucketCount < 1 || slotsPerBucket < 1 || bucketCount > MAX_SLOTS / slotsPerBucket) {
             throw new IllegalArgumentException("Paimon original append exceeds its preallocated output bound");
         }
         var selected = new ArrayList<Slot>();
         for (int bucket = 0; bucket < bucketCount; bucket++) {
             for (int ordinal = 0; ordinal < slotsPerBucket; ordinal++) {
-                var uri = fixed ? fixedUri(identity, bucket, ordinal) : identity.uri();
+                var uri = fixed ? fixedOutputs.slot(bucket, ordinal).uri() : identity.uri();
                 StorageObjectScope.object(URI.create(identity.scope().tableRoot()).getScheme(),
                         identity.scope().tableRoot(), uri);
                 selected.add(new Slot(bucket, ordinal, uri));
@@ -74,9 +77,8 @@ final class PaimonAppendOutputSlots {
         return new PaimonAppendOutputSlots(original, options.bucket(), slotsPerBucket, true, seed.sha256());
     }
 
-    private static String fixedUri(PaimonIssuedWrite original, int bucket, int ordinal) {
-        return original.scope().tableRoot() + "/bucket-" + bucket + "/" + original.dataPrefix()
-                + original.generation() + "-" + ordinal + ".parquet";
+    PaimonFixedIssuedOutputs fixedOutputs() {
+        return java.util.Objects.requireNonNull(fixedOutputs, "Paimon fixed output set");
     }
 
     PaimonIssuedWrite identity() { return identity; }
@@ -110,6 +112,7 @@ final class PaimonAppendOutputSlots {
 
     /** Fingerprints the full one-time target inventory, including unused slots. */
     String fingerprint() {
+        if (fixedOutputs != null) return fixedOutputs.allocationSha256();
         var digest = Sha256Digests.sha256();
         Sha256Digests.updateUtf8Frame(digest, "pangrova-paimon-fixed-output-slots-v1");
         Sha256Digests.updateUtf8Frame(digest, identity.allocationSha256());

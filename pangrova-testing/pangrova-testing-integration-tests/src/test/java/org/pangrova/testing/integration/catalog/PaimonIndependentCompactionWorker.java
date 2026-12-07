@@ -241,9 +241,9 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var tls = provider == StorageType.OSS ? TestHttpsEndpoint.trustContext(Path.of(args[3])) : null;
             var resolved = new PaimonWorkerCompactionResources(declaration, "tenant", declaration.properties(),
                     authority, Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT,
-                    type -> {
-                        if (type != provider) throw new IllegalArgumentException("Unexpected fixture provider");
-                        return objectProvider(type, tls);
+                    profile -> {
+                        if (profile.type() != provider) throw new IllegalArgumentException("Unexpected fixture provider");
+                        return objectProvider(profile.type(), tls);
                     });
             var node = new RootMemoryPool("paimon", NODE_BYTES).createNodePool(WORKER_ID, NODE_BYTES);
             var resources = new ResourceManager(new MemoryArbitrator(NODE_BYTES, 0, new TenantResourceTracker()),

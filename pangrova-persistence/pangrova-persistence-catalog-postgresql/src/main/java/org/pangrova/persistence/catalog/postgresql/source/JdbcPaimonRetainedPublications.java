@@ -16,6 +16,8 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.PaimonAppendSelection;
+import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
 
 import static org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonAcceptedRequests.requirePublication;
@@ -155,17 +157,33 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
                 requireTaskReadable(c, admission);
             } else {
                 JdbcOriginalWorkerIssuance.requireActive(c, admission.allocation());
-                var original = admission.selection();
-                var root = original.root();
-                requireCurrent(c, root);
-                var head = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false);
-                if (!head.root().equals(root) || !head.revision().equals(original.revision())
-                        || head.snapshot() != 0 || !head.seed().equals(original.seed())) {
-                    throw new IllegalStateException("Paimon initial task differs from its exact original empty head");
-                }
+                requireEmptyTask(c, admission.selection());
             }
             return null;
         });
+    }
+
+    @Override
+    public void requireOriginal(OriginalSdkWriteAdmission.PaimonFixed admission) {
+        transaction(c -> {
+            if (admission.selection().parent().isPresent()) {
+                requireTaskReadable(c, admission);
+            } else {
+                JdbcOriginalWorkerIssuance.requireActive(c, admission.allocation());
+                requireEmptyTask(c, admission.selection());
+            }
+            return null;
+        });
+    }
+
+    private static void requireEmptyTask(Connection c, PaimonAppendSelection original) throws SQLException {
+        var root = original.root();
+        requireCurrent(c, root);
+        var head = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false);
+        if (!head.root().equals(root) || !head.revision().equals(original.revision())
+                || head.snapshot() != 0 || !head.seed().equals(original.seed())) {
+            throw new IllegalStateException("Paimon initial task differs from its exact original empty head");
+        }
     }
 
     /** Restore the original accepted bytes under the exact original live task root, not a second pin owner. */
@@ -191,17 +209,45 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         });
     }
 
+    @Override
+    public PaimonAcceptedRequest taskParent(OriginalSdkWriteAdmission.PaimonFixed admission) {
+        return transaction(c -> JdbcPaimonAcceptedRequests.accepted(c, requireTaskReadable(c, admission)));
+    }
+
+    @Override
+    public List<CatalogObjectMembership.Receipt> taskMembers(OriginalSdkWriteAdmission.PaimonFixed admission,
+            long start, int limit) {
+        if (start < 0 || limit <= 0 || limit > MAX_PAGE) {
+            throw new IllegalArgumentException("Invalid Paimon fixed task membership page");
+        }
+        return transaction(c -> {
+            var parent = requireTaskReadable(c, admission);
+            if (start > parent.memberCount()) throw new IllegalArgumentException("Paimon member ordinal");
+            return JdbcPaimonAcceptedRequests.members(c, parent, start, limit);
+        });
+    }
+
+    private static PaimonRetainedPublication requireTaskReadable(Connection c,
+            OriginalSdkWriteAdmission.PaimonFixed owner) throws SQLException {
+        UUID event = JdbcOriginalWorkerIssuance.requireActive(c, owner.allocation());
+        return requireTaskReadable(c, owner.selection(), owner.allocation().original(), event);
+    }
+
     private static PaimonRetainedPublication requireTaskReadable(Connection c, OriginalSdkWriteAdmission.Paimon owner)
             throws SQLException {
-        var parent = owner.selection().parent().orElseThrow();
-        var original = owner.allocation();
-        UUID event = JdbcOriginalWorkerIssuance.requireActive(c, original);
+        UUID event = JdbcOriginalWorkerIssuance.requireActive(c, owner.allocation());
+        return requireTaskReadable(c, owner.selection(), owner.allocation(), event);
+    }
+
+    private static PaimonRetainedPublication requireTaskReadable(Connection c, PaimonAppendSelection selection,
+            PaimonIssuedWrite original, UUID event) throws SQLException {
+        var parent = selection.parent().orElseThrow();
         requireCurrent(c, parent.root());
         requireExpected(c, parent);
-        if (!owner.selection().seed().equals(JdbcPaimonInitialSchemas.require(c, parent.root()))) {
+        if (!selection.seed().equals(JdbcPaimonInitialSchemas.require(c, parent.root()))) {
             throw new IllegalStateException("Paimon task source differs from original enrolled SDK schema");
         }
-        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, parent, owner.selection().seed());
+        JdbcPaimonInitialSchemas.requireAcceptedSeed(c, parent, selection.seed());
         try (var read = c.prepareStatement("""
                 SELECT 1 FROM managed_source_task_read_roots r
                 JOIN managed_source_task_drain_evidence e ON e.issuance_event_id=r.issuance_event_id

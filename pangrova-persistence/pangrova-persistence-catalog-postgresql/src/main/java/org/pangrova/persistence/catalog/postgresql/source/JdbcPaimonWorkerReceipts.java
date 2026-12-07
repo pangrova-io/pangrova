@@ -8,6 +8,8 @@ import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
+import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
+import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
 import org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt;
 
 import java.sql.Connection;
@@ -25,7 +27,7 @@ final class JdbcPaimonWorkerReceipts {
     private JdbcPaimonWorkerReceipts() {}
 
     static void requireUnissuedRows(WriteCommitEntry intent) {
-        if (intent.fragments().stream().anyMatch(PaimonWorkerWriteReceipt::isEnvelope)) {
+        if (intent.fragments().stream().anyMatch(JdbcPaimonWorkerReceipts::issuedEnvelope)) {
             throw new IllegalStateException("Original issued Paimon winners must be adopted, not rewritten as rows");
         }
     }
@@ -43,7 +45,7 @@ final class JdbcPaimonWorkerReceipts {
     /** Every original winner must be independently verified AND actually included in the prepared closure. */
     static void requireVerified(Connection c, WriteCommitEntry intent, PaimonCatalogProposal proposal)
             throws SQLException {
-        if (intent.fragments().stream().noneMatch(PaimonWorkerWriteReceipt::isEnvelope)) return;
+        if (intent.fragments().stream().noneMatch(JdbcPaimonWorkerReceipts::issuedEnvelope)) return;
         PaimonStagedObject.Plan plan;
         try (var read = c.prepareStatement("SELECT * FROM paimon_catalog_heads WHERE table_uuid=? AND branch=?")) {
             read.setObject(1, proposal.tableUuid());
@@ -54,16 +56,77 @@ final class JdbcPaimonWorkerReceipts {
                         proposal.parentSnapshot(), proposal.fingerprint());
             }
         }
+        if (intent.fragments().stream().anyMatch(PaimonFixedWorkerWriteReceipt::isEnvelope)) {
+            for (var worker : originalFixedWorkers(c, intent, plan)) {
+                for (var bucket : worker.receipt().results()) {
+                    for (var output : bucket.outputs()) {
+                        int slot = bucket.bucket() * worker.allocation().slotsPerBucket() + output.ordinal();
+                        JdbcPaimonStagedObjects.requireVerifiedFixed(c, plan, worker.event(), slot, output.object());
+                    }
+                }
+            }
+            return;
+        }
         for (var worker : originalWorkers(c, intent, plan)) {
             JdbcPaimonStagedObjects.requireVerifiedAdopted(c, plan, worker.event(), worker.receipt().object());
         }
+    }
+
+    private static boolean issuedEnvelope(byte[] bytes) {
+        return PaimonWorkerWriteReceipt.isEnvelope(bytes) || PaimonFixedWorkerWriteReceipt.isEnvelope(bytes);
+    }
+
+    static List<PaimonAppendAuthority.IssuedFixedBatch> adoptFixed(Connection c, WriteCommitEntry intent,
+            PaimonStagedObject.Plan plan) throws SQLException {
+        var batches = new ArrayList<PaimonAppendAuthority.IssuedFixedBatch>();
+        for (var worker : originalFixedWorkers(c, intent, plan)) {
+            var objects = new ArrayList<PaimonStagedObject>();
+            for (var bucket : worker.receipt().results()) {
+                for (var output : bucket.outputs()) {
+                    int slot = bucket.bucket() * worker.allocation().slotsPerBucket() + output.ordinal();
+                    objects.add(JdbcPaimonStagedObjects.adoptFixed(c, plan, worker.event(), slot, output.object()));
+                }
+            }
+            batches.add(new PaimonAppendAuthority.IssuedFixedBatch(worker.receipt(), objects));
+        }
+        return List.copyOf(batches);
+    }
+
+    private record FixedWorker(UUID event, PaimonFixedIssuedOutputs allocation,
+            PaimonFixedWorkerWriteReceipt receipt) {}
+
+    private static List<FixedWorker> originalFixedWorkers(Connection c, WriteCommitEntry intent,
+            PaimonStagedObject.Plan plan) throws SQLException {
+        var fragments = recognizedOriginal(intent, PaimonFixedWorkerWriteReceipt::isEnvelope);
+        String handle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
+        var root = plan.root();
+        var seed = JdbcPaimonInitialSchemas.head(c, root.deployment(), root.tenant(), root.tableUuid(), false).seed();
+        String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.requirePublication(
+                c, root, plan.parentRevision(), plan.parentSnapshot()).fingerprint();
+        var workers = new ArrayList<FixedWorker>();
+        var tasks = new HashSet<String>();
+        var uris = new HashSet<String>();
+        for (byte[] wire : fragments) {
+            var receipt = PaimonFixedWorkerWriteReceipt.decode(wire);
+            var allocation = receipt.restoreAllocation(plan, handle);
+            if (!allocation.seedSha256().equals(seed.sha256()) || !intent.queryId().equals(allocation.executionId())
+                    || !allocation.matchesOriginalOwner(intent.ownerId(), intent.ownerIncarnation(),
+                            intent.executionFencingToken()) || !tasks.add(allocation.taskId())
+                    || !allocation.uris().stream().allMatch(uris::add)) {
+                throw new IllegalArgumentException("Fixed Paimon Worker winners differ from their original owners");
+            }
+            UUID event = JdbcOriginalWorkerIssuance.requireEvent(c, allocation);
+            if (parent != null) requireParentRoot(c, event, allocation.original(), parent);
+            workers.add(new FixedWorker(event, allocation, receipt));
+        }
+        return List.copyOf(workers);
     }
 
     private record Worker(UUID event, PaimonWorkerWriteReceipt receipt) {}
 
     private static List<Worker> originalWorkers(Connection c, WriteCommitEntry intent, PaimonStagedObject.Plan plan)
             throws SQLException {
-        var fragments = recognizedOriginal(intent);
+        var fragments = recognizedOriginal(intent, PaimonWorkerWriteReceipt::isEnvelope);
         String originalHandle = OriginalSdkWriteIssuance.originalOutputHandleSha256(intent.writeOutputBinding());
         String parent = plan.parentSnapshot() == 0 ? null : JdbcPaimonAcceptedRequests.requirePublication(
                 c, plan.root(), plan.parentRevision(), plan.parentSnapshot()).fingerprint();
@@ -108,7 +171,8 @@ final class JdbcPaimonWorkerReceipts {
         }
     }
 
-    private static List<byte[]> recognizedOriginal(WriteCommitEntry intent) {
+    private static List<byte[]> recognizedOriginal(WriteCommitEntry intent,
+            java.util.function.Predicate<byte[]> receiptType) {
         var fragments = intent.fragments();
         if (!"INSERT".equals(intent.writeMode()) || intent.copyFile() != null || intent.cdcSource() != null
                 || fragments.isEmpty() || fragments.size() > MAX_WINNERS) {
@@ -117,7 +181,7 @@ final class JdbcPaimonWorkerReceipts {
         long bytes = 0;
         for (var fragment : fragments) {
             bytes = Math.addExact(bytes, fragment.length);
-            if (bytes > MAX_FRAGMENT_BYTES || !PaimonWorkerWriteReceipt.isEnvelope(fragment)) {
+            if (bytes > MAX_FRAGMENT_BYTES || !receiptType.test(fragment)) {
                 throw new IllegalArgumentException("Paimon Worker adoption requires all exact original receipts");
             }
         }

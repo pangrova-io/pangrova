@@ -71,7 +71,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority authority, Path drafts,
             long fileLimit, long spoolLimit) {
         return new PaimonWorkerCompactionResources(declaration, tenant, resolvedCatalog, authority, drafts,
-                fileLimit, spoolLimit, type -> ObjectStoreProviders.open(type, getClass().getClassLoader()));
+                fileLimit, spoolLimit, ObjectStoreProviders::openExplicit);
     }
 
     @Override public PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot) {
@@ -249,7 +249,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             }
         };
         PaimonCatalogAppendSession.append(plan, schema, sdkRows, authority, location,
-                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
+                () -> ObjectStoreProviders.openExplicit(location.profile()),
                 drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
     }
 
@@ -265,7 +265,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, plan.root().scope().tableRoot());
         PaimonCatalogAppendSession.appendIssued(plan, schema, authority, location,
-                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
+                () -> ObjectStoreProviders.openExplicit(location.profile()),
                 drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
     }
 
@@ -338,7 +338,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog,
                 accepted.accepted().root().scope().tableRoot());
         return PaimonRetainedFileScan.open(accepted, members, location,
-                () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()), requireOwner,
+                () -> ObjectStoreProviders.openExplicit(location.profile()), requireOwner,
                 checkpoint);
     }
 

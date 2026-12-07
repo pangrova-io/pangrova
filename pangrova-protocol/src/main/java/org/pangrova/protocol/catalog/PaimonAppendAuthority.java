@@ -34,9 +34,33 @@ public record PaimonAppendAuthority(Parent parent, Reservations reservations, Pr
         }
     }
 
+    /** An elected fixed set, with every actually authored output adopted as its own immutable slot. */
+    public record IssuedFixedBatch(PaimonFixedWorkerWriteReceipt receipt,
+            List<PaimonStagedObject> objects) {
+        public IssuedFixedBatch {
+            Objects.requireNonNull(receipt);
+            objects = List.copyOf(objects);
+            var expected = receipt.results().stream().flatMap(bucket -> bucket.outputs().stream()).toList();
+            if (expected.size() != objects.size()) {
+                throw new IllegalArgumentException("Paimon fixed original output adoption differs in cardinality");
+            }
+            for (int i = 0; i < expected.size(); i++) {
+                var exact = expected.get(i).object();
+                var slot = objects.get(i);
+                if (!slot.uri().equals(exact.uri()) || !Sha256Digests.equalSha256(slot.sha256(), exact.sha256())) {
+                    throw new IllegalArgumentException("Paimon fixed original output differs from adopted slot");
+                }
+                slot.requireRevision(exact.revision());
+            }
+        }
+    }
+
     public interface Reservations extends PaimonObjectReservationAuthority {
         void requireUnissuedRows(PaimonStagedObject.Plan plan);
         List<IssuedObject> adoptOriginalWorkers(PaimonStagedObject.Plan plan);
+        default List<IssuedFixedBatch> adoptOriginalFixedWorkers(PaimonStagedObject.Plan plan) {
+            throw new UnsupportedOperationException("Paimon fixed output adoption is unavailable");
+        }
     }
 
     public interface Preparations {

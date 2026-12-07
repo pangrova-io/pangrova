@@ -73,15 +73,25 @@ final class JdbcPaimonStagedObjects {
 
     static PaimonStagedObject adopt(Connection c, PaimonStagedObject.Plan plan, UUID event,
             CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
-        var slot = new PaimonStagedObject(event, plan, receipt.uri(), receipt.revision().sizeBytes(),
-                receipt.sha256());
-        slot.requireRevision(receipt.revision());
+        return adopt(c, plan, event, null, receipt);
+    }
+
+    static PaimonStagedObject adoptFixed(Connection c, PaimonStagedObject.Plan plan, UUID event, int ordinal,
+            CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
+        return adopt(c, plan, event, ordinal, receipt);
+    }
+
+    private static PaimonStagedObject adopt(Connection c, PaimonStagedObject.Plan plan, UUID event,
+            Integer ordinal, CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
         receipt.toMembershipReceipt(plan.root().scope());
         try (var read = c.prepareStatement(
-                "SELECT * FROM paimon_reserved_append_objects WHERE issued_event=? FOR UPDATE")) {
+                "SELECT * FROM paimon_reserved_append_objects WHERE issued_event=? "
+                        + "AND issued_slot IS NOT DISTINCT FROM ? FOR UPDATE")) {
             read.setObject(1, event);
+            read.setObject(2, ordinal, java.sql.Types.INTEGER);
             try (var row = read.executeQuery()) {
                 if (row.next()) {
+                    var slot = issued(row.getObject("reservation", UUID.class), plan, receipt);
                     if (!matches(row, slot) || !receipt.revision().versionId().equals(row.getString("object_version"))
                             || !java.util.List.of("ACKNOWLEDGED", "VERIFIED").contains(row.getString("state"))) {
                         throw new IllegalStateException(
@@ -91,14 +101,15 @@ final class JdbcPaimonStagedObjects {
                 }
             }
         }
+        var slot = issued(ordinal == null ? event : UUID.randomUUID(), plan, receipt);
         try (var insert = c.prepareStatement("""
                 INSERT INTO paimon_reserved_append_objects
                 (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,provider,storage_scope,
-                 uri,object_key,bytes,sha256,state,object_version,issued_event)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'ACKNOWLEDGED',?,?)
+                 uri,object_key,bytes,sha256,state,object_version,issued_event,issued_slot)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'ACKNOWLEDGED',?,?,?)
                 """)) {
             int i = 1;
-            insert.setObject(i++, event);
+            insert.setObject(i++, slot.reservation());
             insert.setString(i++, plan.fingerprint());
             insert.setObject(i++, plan.root().tableUuid());
             insert.setString(i++, plan.root().branch());
@@ -111,25 +122,43 @@ final class JdbcPaimonStagedObjects {
             insert.setLong(i++, slot.bytes());
             insert.setBytes(i++, HexFormat.of().parseHex(slot.sha256()));
             insert.setString(i++, receipt.revision().versionId());
-            insert.setObject(i, event);
+            insert.setObject(i++, event);
+            insert.setObject(i, ordinal, java.sql.Types.INTEGER);
             insert.executeUpdate();
         }
         return slot;
     }
 
+    private static PaimonStagedObject issued(UUID reservation, PaimonStagedObject.Plan plan,
+            CatalogObjectMembership.ExactReceipt receipt) {
+        var slot = new PaimonStagedObject(reservation, plan, receipt.uri(), receipt.revision().sizeBytes(),
+                receipt.sha256());
+        slot.requireRevision(receipt.revision());
+        return slot;
+    }
+
     static void requireVerifiedAdopted(Connection c, PaimonStagedObject.Plan plan, UUID event,
             CatalogObjectMembership.ExactReceipt exact) throws SQLException {
-        var slot = new PaimonStagedObject(event, plan, exact.uri(), exact.revision().sizeBytes(), exact.sha256());
-        slot.requireRevision(exact.revision());
+        requireVerifiedAdopted(c, plan, event, null, exact);
+    }
+
+    static void requireVerifiedFixed(Connection c, PaimonStagedObject.Plan plan, UUID event, int ordinal,
+            CatalogObjectMembership.ExactReceipt exact) throws SQLException {
+        requireVerifiedAdopted(c, plan, event, ordinal, exact);
+    }
+
+    private static void requireVerifiedAdopted(Connection c, PaimonStagedObject.Plan plan, UUID event,
+            Integer ordinal, CatalogObjectMembership.ExactReceipt exact) throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT s.* FROM paimon_reserved_append_objects s
                 JOIN paimon_catalog_members m ON m.fingerprint=s.fingerprint AND m.uri=s.uri
                    AND m.object_version=s.object_version AND m.bytes=s.bytes AND m.sha256=s.sha256
-                WHERE s.issued_event=? AND s.state='VERIFIED'
+                WHERE s.issued_event=? AND s.issued_slot IS NOT DISTINCT FROM ? AND s.state='VERIFIED'
                 """)) {
             read.setObject(1, event);
+            read.setObject(2, ordinal, java.sql.Types.INTEGER);
             try (var row = read.executeQuery()) {
-                if (!row.next() || !matches(row, slot)
+                if (!row.next() || !matches(row, issued(row.getObject("reservation", UUID.class), plan, exact))
                         || !exact.revision().versionId().equals(row.getString("object_version"))) {
                     throw new IllegalStateException("Paimon accepted closure lacks its exact verified original Worker");
                 }

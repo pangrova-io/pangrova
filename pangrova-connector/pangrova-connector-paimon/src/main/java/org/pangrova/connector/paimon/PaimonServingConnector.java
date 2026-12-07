@@ -2,8 +2,8 @@ package org.pangrova.connector.paimon;
 
 import java.util.Map;
 import java.util.function.Function;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import java.util.Optional;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -19,7 +19,7 @@ final class PaimonServingConnector implements Connector {
 
     PaimonServingConnector(String name, Map<String, String> config, Optional<PaimonServingCatalog> authority,
             Optional<PaimonCompactionAuthority> compaction,
-            Function<StorageType, ObjectStoreAccessorProvider> providers) {
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
         reads = authority.map(host -> new PaimonServingReads(name, config, host, compaction, providers));
     }
 

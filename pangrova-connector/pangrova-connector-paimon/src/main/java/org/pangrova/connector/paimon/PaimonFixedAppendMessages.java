@@ -6,6 +6,7 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -100,6 +101,47 @@ final class PaimonFixedAppendMessages {
             throw new IOException("Paimon fixed SDK append includes non-append effects");
         }
         return original;
+    }
+
+    static CommitMessage decode(PaimonFixedWorkerWriteReceipt.Bucket bucket, int expectedBuckets,
+            long schema, long parentSnapshot, String tableRoot) throws IOException {
+        byte[] wire = bucket.sdkMessage();
+        var decoded = PaimonCommitMessageCodec.decode(wire);
+        var message = requireFixedReceiptMessage(decoded, bucket, expectedBuckets, parentSnapshot);
+        var increment = message.newFilesIncrement();
+        var byUri = new HashMap<String, org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
+        for (var output : bucket.outputs()) byUri.put(output.object().uri(), output.object());
+        for (var file : increment.newFiles()) {
+            PaimonIssuedMessage.requireFile(file, schema);
+            var uri = tableRoot + "/bucket-" + message.bucket() + "/" + file.fileName();
+            var exact = byUri.remove(uri);
+            if (exact == null || exact.revision().sizeBytes() != file.fileSize()) {
+                throw new IOException("Paimon fixed receipt differs from authored SDK output");
+            }
+        }
+        if (!byUri.isEmpty() || !Arrays.equals(wire, PaimonCommitMessageCodec.encode(message))) {
+            throw new IOException("Paimon fixed receipt is not its complete canonical SDK message");
+        }
+        return message;
+    }
+
+    private static CommitMessageImpl requireFixedReceiptMessage(CommitMessage decoded,
+            PaimonFixedWorkerWriteReceipt.Bucket bucket, int expectedBuckets, long parentSnapshot)
+            throws IOException {
+        if (!(decoded instanceof CommitMessageImpl message) || message.bucket() != bucket.bucket()
+                || message.partition().getFieldCount() != 0
+                || !Integer.valueOf(expectedBuckets).equals(message.totalBuckets())
+                || !message.compactIncrement().isEmpty()
+                || (message.checkFromSnapshot() != null && message.checkFromSnapshot() != parentSnapshot)) {
+            throw new IOException("Paimon fixed receipt message differs from original SDK bucket");
+        }
+        var increment = message.newFilesIncrement();
+        if (!increment.deletedFiles().isEmpty() || !increment.changelogFiles().isEmpty()
+                || !increment.newIndexFiles().isEmpty() || !increment.deletedIndexFiles().isEmpty()
+                || increment.newFiles().size() != bucket.outputs().size()) {
+            throw new IOException("Paimon fixed receipt message differs from original append effects");
+        }
+        return message;
     }
 
     private static CommitMessageImpl withFiles(CommitMessageImpl original, List<DataFileMeta> files) {

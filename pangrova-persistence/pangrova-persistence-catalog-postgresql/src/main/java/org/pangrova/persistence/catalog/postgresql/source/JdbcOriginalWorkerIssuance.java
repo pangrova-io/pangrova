@@ -4,11 +4,14 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
+import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.UUID;
+import java.util.List;
+import java.util.ArrayList;
 
 /** Shared V156 exact original Worker issuance lookup; accepts no inferred current provider version. */
 final class JdbcOriginalWorkerIssuance {
@@ -39,6 +42,14 @@ final class JdbcOriginalWorkerIssuance {
 
     /** Current live original issuance is distinct from the historical finished receipt adoption inventory. */
     static UUID requireActive(Connection c, PaimonIssuedWrite a) throws SQLException {
+        return requireActive(c, a, a.deadlineEpochMs());
+    }
+
+    static UUID requireActive(Connection c, PaimonFixedIssuedOutputs a) throws SQLException {
+        return requireActive(c, a, a.original().deadlineEpochMs());
+    }
+
+    private static UUID requireActive(Connection c, OriginalSdkWriteIssuance a, long deadline) throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT t.event_id,t.coordinator_id,t.owner_incarnation,t.owner_fencing_token,
                        t.admission_seal,t.physical_write_allocation
@@ -57,7 +68,7 @@ final class JdbcOriginalWorkerIssuance {
                 """)) {
             read.setString(1, a.executionId());
             read.setString(2, a.taskId());
-            read.setLong(3, a.deadlineEpochMs());
+            read.setLong(3, deadline);
             try (var row = read.executeQuery()) {
                 if (!row.next() || !matchesOriginal(row, a)) {
                     throw new IllegalStateException("Paimon source has no exact active original task issuance");
@@ -80,7 +91,7 @@ final class JdbcOriginalWorkerIssuance {
                 && sameAllocation(row.getString("physical_write_allocation"), a);
     }
 
-    private static boolean sameAllocation(String encoded, OriginalSdkWriteIssuance a) {
+    static boolean sameAllocation(String encoded, OriginalSdkWriteIssuance a) {
         try {
             var row = CanonicalJsonMapper.readTree(encoded);
             return a.format().equals(row.path("provider").asText())
@@ -94,9 +105,22 @@ final class JdbcOriginalWorkerIssuance {
                     && a.executionId().equals(row.path("writeId").asText())
                     && Sha256Digests.equalSha256(a.generation(), row.path("generation").asText())
                     && a.uri().equals(row.path("objectLocation").asText())
+                    && a.uris().equals(locations(row))
                     && Sha256Digests.equalSha256(a.allocationSha256(), row.path("allocationSha256").asText());
         } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
             throw new IllegalStateException("Malformed original physical issuance inventory", malformed);
         }
+    }
+
+    private static List<String> locations(com.fasterxml.jackson.databind.JsonNode row) {
+        var nodes = row.get("outputLocations");
+        if (nodes == null) return List.of(row.path("objectLocation").asText());
+        if (!nodes.isArray()) return List.of();
+        var result = new ArrayList<String>(nodes.size());
+        for (var node : nodes) {
+            if (!node.isTextual()) return List.of();
+            result.add(node.textValue());
+        }
+        return List.copyOf(result);
     }
 }

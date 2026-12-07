@@ -7,8 +7,9 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 
 import java.util.HexFormat;
+import java.util.List;
 
-/** Exact original file allocated before SDK Worker dispatch, independent of final commit fingerprint. */
+/** Exact original file inventory allocated before SDK Worker dispatch, independent of final commit fingerprint. */
 @Internal
 public interface OriginalSdkWriteIssuance {
     String format();
@@ -20,6 +21,8 @@ public interface OriginalSdkWriteIssuance {
     CatalogObjectMembership.Scope scope();
     String outputHandleSha256();
     String uri();
+    /** Ordered, immutable original output inventory. Singleton providers keep their existing allocation. */
+    default List<String> uris() { return List.of(uri()); }
     String executionId();
     String taskId();
     String generation();

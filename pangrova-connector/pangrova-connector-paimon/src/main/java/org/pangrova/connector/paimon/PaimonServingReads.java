@@ -39,8 +39,8 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
@@ -56,14 +56,14 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private final Map<String, String> config;
     private final PaimonServingCatalog host;
     private final Optional<PaimonCompactionAuthority> compaction;
-    private final Function<StorageType, ObjectStoreAccessorProvider> compactionProviders;
+    private final Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
     private final Map<ConnectorQueryAuthority, Map<PaimonRetainedPublication, SnapshotPinOwner>> holds =
             new IdentityHashMap<>();
 
     PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host,
             Optional<PaimonCompactionAuthority> compaction,
-            Function<StorageType, ObjectStoreAccessorProvider> compactionProviders) {
+            Function<StorageProfile, ObjectStoreAccessorProvider> compactionProviders) {
         this.catalog = catalog;
         this.config = Map.copyOf(config);
         this.host = host;

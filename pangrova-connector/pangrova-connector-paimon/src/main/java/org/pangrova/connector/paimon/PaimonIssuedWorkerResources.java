@@ -63,7 +63,7 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
                 .orElseGet(() -> List.<CatalogObjectMembership.Receipt>of().iterator());
         try {
             return PaimonIssuedPageSink.open(permit, handle, selected.seed(), parent, members, location,
-                    () -> ObjectStoreProviders.open(location.profile().type(), getClass().getClassLoader()),
+                    () -> ObjectStoreProviders.openExplicit(location.profile()),
                     drafts, spoolLimit);
         } catch (Exception failure) {
             throw new IllegalStateException("Cannot open original Paimon task sink", failure);

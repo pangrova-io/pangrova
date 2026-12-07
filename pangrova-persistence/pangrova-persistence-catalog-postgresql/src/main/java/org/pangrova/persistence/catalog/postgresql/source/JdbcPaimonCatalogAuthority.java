@@ -125,6 +125,11 @@ public final class JdbcPaimonCatalogAuthority {
             return JdbcPaimonCatalogAuthority.this.adoptOriginalWorkers(owner, plan);
         }
 
+        @Override public java.util.List<PaimonAppendAuthority.IssuedFixedBatch> adoptOriginalFixedWorkers(
+                PaimonStagedObject.Plan plan) {
+            return JdbcPaimonCatalogAuthority.this.adoptOriginalFixedWorkers(owner, plan);
+        }
+
         @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha) {
             return reserveStage(owner, plan, uri, bytes, sha);
         }
@@ -477,6 +482,15 @@ public final class JdbcPaimonCatalogAuthority {
         return authorized(owner, (c, intent) -> {
             requireActiveStage(c, owner, plan, intent);
             return JdbcPaimonWorkerReceipts.adopt(c, intent, plan);
+        });
+    }
+
+    /** Exact multi-output adoption uses the same current original execution and per-slot provider authority. */
+    public java.util.List<PaimonAppendAuthority.IssuedFixedBatch> adoptOriginalFixedWorkers(
+            ExecutionAnchor owner, PaimonStagedObject.Plan plan) {
+        return authorized(owner, (c, intent) -> {
+            requireActiveStage(c, owner, plan, intent);
+            return JdbcPaimonWorkerReceipts.adoptFixed(c, intent, plan);
         });
     }
 

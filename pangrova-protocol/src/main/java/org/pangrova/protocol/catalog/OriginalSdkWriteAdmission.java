@@ -14,6 +14,22 @@ public sealed interface OriginalSdkWriteAdmission {
         public Iceberg { Objects.requireNonNull(allocation); }
     }
 
+    /** Exact fixed multi-output authority and retained parent, independently bound to the same original SDK seed. */
+    record PaimonFixed(PaimonFixedIssuedOutputs allocation,
+            PaimonAppendSelection selection) implements OriginalSdkWriteAdmission {
+        public PaimonFixed {
+            Objects.requireNonNull(allocation);
+            Objects.requireNonNull(selection);
+            var original = allocation.original();
+            if (!selection.root().equals(original.root()) || !selection.revision().equals(original.parentRevision())
+                    || selection.workerBaseSnapshot() != original.baseSnapshot()
+                    || !selection.seed().sha256().equals(allocation.seedSha256())) {
+                throw new IllegalArgumentException(
+                        "Fixed Paimon output set differs from its original source selection");
+            }
+        }
+    }
+
     /** The exact Paimon SDK parent from the same immutable output handle (empty only for first append). */
     record Paimon(PaimonIssuedWrite allocation, PaimonAppendSelection selection) implements OriginalSdkWriteAdmission {
         public Paimon {

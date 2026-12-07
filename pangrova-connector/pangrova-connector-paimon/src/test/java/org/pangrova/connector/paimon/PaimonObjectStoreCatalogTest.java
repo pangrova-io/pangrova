@@ -17,10 +17,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageAddressingMode;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -193,12 +193,12 @@ class PaimonObjectStoreCatalogTest {
             SSLContext tls, StorageAddressingMode mode, String endpoint) throws Exception {
         var config = configuration("oss", endpoint, mode);
         var location = PaimonObjectStoreCatalog.route(config);
-        Function<StorageType, ObjectStoreAccessorProvider> providers = type -> {
-            assertThat(type).isEqualTo(StorageType.OSS);
+        Function<StorageProfile, ObjectStoreAccessorProvider> providers = profile -> {
+            assertThat(profile).isEqualTo(location.profile());
             // Deliberately different fallback credentials: the explicit profile must be used.
             return new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("unused", "unused"), tls);
         };
-        try (var writer = providers.apply(StorageType.OSS)) {
+        try (var writer = providers.apply(location.profile())) {
             var accessor = writer.accessor(location.profile());
             try (var files = Files.walk(source)) {
                 for (var file : files.filter(Files::isRegularFile).toList()) {
@@ -235,7 +235,7 @@ class PaimonObjectStoreCatalogTest {
     }
 
     private static void verifyExactProbes(Map<String, String> config,
-            Function<StorageType, ObjectStoreAccessorProvider> providers, ObjectStoreAccessorProvider writer,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers, ObjectStoreAccessorProvider writer,
             ObjectLocation location, ExactObjectRevision original, OssVersionedObjectFixture wire,
             StorageAddressingMode mode) throws Exception {
         var path = new Path(config.get("warehouse") + "/probe");

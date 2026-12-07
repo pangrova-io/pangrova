@@ -1,20 +1,32 @@
 package org.pangrova.query.api.journal;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.net.URI;
 import java.util.Objects;
+import java.util.List;
+import java.util.HashSet;
 import java.util.regex.Pattern;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
-/** Recovery inventory for the sole immutable file an admitted physical write attempt may create. */
+/** Recovery inventory for immutable files an admitted physical write attempt may create. */
 @Experimental
 public record PhysicalWriteIssuance(String tenantId, String provider, String catalogName,
         String catalogIncarnation, long catalogRevision, String targetTable, String outputHandleSha256,
-        long baseSnapshotId, String writeId, String generation, String objectLocation, String allocationSha256) {
+        long baseSnapshotId, String writeId, String generation, String objectLocation, String allocationSha256,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> outputLocations) {
     private static final int MAX_STORAGE_LOCATION = 8192;
+    private static final int MAX_OUTPUT_LOCATIONS = 256;
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
+
+    public PhysicalWriteIssuance(String tenantId, String provider, String catalogName, String catalogIncarnation,
+            long catalogRevision, String targetTable, String outputHandleSha256, long baseSnapshotId, String writeId,
+            String generation, String objectLocation, String allocationSha256) {
+        this(tenantId, provider, catalogName, catalogIncarnation, catalogRevision, targetTable, outputHandleSha256,
+                baseSnapshotId, writeId, generation, objectLocation, allocationSha256, List.of());
+    }
 
     public PhysicalWriteIssuance {
         requireText(tenantId, "tenantId");
@@ -31,6 +43,20 @@ public record PhysicalWriteIssuance(String tenantId, String provider, String cat
             throw new IllegalArgumentException("Invalid physical allocation identity");
         }
         requireStorageLocation(objectLocation);
+        outputLocations = outputLocations == null ? List.of() : List.copyOf(outputLocations);
+        if (!outputLocations.isEmpty()) {
+            if (outputLocations.size() < 2 || outputLocations.size() > MAX_OUTPUT_LOCATIONS
+                    || !objectLocation.equals(outputLocations.get(0))
+                    || new HashSet<>(outputLocations).size() != outputLocations.size()) {
+                throw new IllegalArgumentException("Invalid immutable physical output inventory");
+            }
+            outputLocations.forEach(PhysicalWriteIssuance::requireStorageLocation);
+        }
+    }
+
+    /** All pre-issued locations in canonical order; the old one-output inventory has no redundant JSON field. */
+    public List<String> locations() {
+        return outputLocations.isEmpty() ? List.of(objectLocation) : outputLocations;
     }
 
     // This record is durable and operator-readable. Never retain signed URLs, endpoints, or user info.

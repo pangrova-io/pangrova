@@ -16,10 +16,16 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.catalog.PaimonAppendSelection;
+import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
+import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -49,10 +55,16 @@ class PaimonFixedAppendDraftTest {
                 .option("bucket", "2").option("bucket-key", "id").option("file.format", "parquet").build();
         var schema = TableSchema.create(0, declared);
         String fingerprint = PaimonTableIdentity.schemaFingerprint(schema);
-        String tableRoot = "s3://fixture-bucket/wh/db.db/events";
+        var provider = new PaimonSharedObjectFileIOTest.Owner(StorageType.S3, true);
+        String tableRoot = "s3://bucket/root";
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.protocol.source.ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                StorageType.S3, tableRoot, "https://storage.example", "region",
+                java.util.Map.of("access-key-id", "fixture", "secret-access-key", "secret"),
+                java.util.Map.of("path-style-access", "false"));
         var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "installed", 1),
                 "tenant", UUID.randomUUID(), "main", "db", "events",
-                new CatalogObjectMembership.Scope("a".repeat(64), tableRoot), schema.id(), fingerprint);
+                new CatalogObjectMembership.Scope(location.revisionScopeSha256(), tableRoot), schema.id(), fingerprint);
         var identity = new PaimonIssuedWrite(seal(), root, UUID.randomUUID(), -1, "b".repeat(64),
                 "data-pg-00000000-0000-0000-0000-000000000006-");
         var json = JsonSerdeUtil.toJson(schema);
@@ -75,11 +87,44 @@ class PaimonFixedAppendDraftTest {
             assertThat(prepared).extracting(PaimonFixedAppendMessages.Prepared::bucket)
                     .containsExactlyInAnyOrder(0, 1);
             assertThat(prepared.stream().flatMap(p -> p.outputs().stream()).toList()).hasSize(2);
+            var selection = new PaimonAppendSelection(root, identity.parentRevision(), 0, seed, Optional.empty());
+            var admission = new OriginalSdkWriteAdmission.PaimonFixed(slots.fixedOutputs(), selection);
+            byte[] wire = new PaimonFixedAppendSubmission(admission, prepared).submit(
+                    exactAuthorityFixture(admission), location, provider);
+            var receipt = PaimonFixedWorkerWriteReceipt.decode(wire);
+            receipt.requireAllocation(admission.allocation());
+            assertThat(provider.store.reservedPuts).isEqualTo(2);
+            for (var bucket : receipt.results()) {
+                PaimonFixedAppendMessages.decode(bucket, 2, 0, 0, tableRoot);
+                for (var output : bucket.outputs()) {
+                    var exact = output.object();
+                    assertThat(Sha256Digests.sha256Hex(provider.store.versions.get(exact.revision().versionId())))
+                            .isEqualTo(exact.sha256());
+                }
+            }
             commitFixture(declared, prepared);
         }
         try (var remaining = Files.list(temp)) {
             assertThat(remaining).isEmpty();
         }
+    }
+
+    private static PaimonTaskReadAccess exactAuthorityFixture(OriginalSdkWriteAdmission.PaimonFixed expected) {
+        return new PaimonTaskReadAccess() {
+            @Override public void requireOriginal(OriginalSdkWriteAdmission.Paimon admission) {
+                throw new AssertionError("Fixed fixture must use its entire typed output set");
+            }
+            @Override public void requireOriginal(OriginalSdkWriteAdmission.PaimonFixed admission) {
+                assertThat(admission).isEqualTo(expected);
+            }
+            @Override public PaimonAcceptedRequest taskParent(OriginalSdkWriteAdmission.Paimon admission) {
+                throw new AssertionError("Initial fixture has no parent");
+            }
+            @Override public List<CatalogObjectMembership.Receipt> taskMembers(
+                    OriginalSdkWriteAdmission.Paimon admission, long start, int limit) {
+                throw new AssertionError("Initial fixture has no parent members");
+            }
+        };
     }
 
     @Test

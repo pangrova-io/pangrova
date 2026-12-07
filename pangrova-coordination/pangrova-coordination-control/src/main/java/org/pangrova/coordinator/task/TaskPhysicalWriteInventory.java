@@ -35,7 +35,8 @@ public final class TaskPhysicalWriteInventory {
         return new PhysicalWriteIssuance(original.tenant(), original.format(), deployment.catalog(),
                 deployment.incarnation(), deployment.revision(), original.qualifiedTable(),
                 original.outputHandleSha256(), original.baseSnapshot(), original.executionId(), original.generation(),
-                original.uri(), original.allocationSha256());
+                original.uri(), original.allocationSha256(),
+                original.uris().size() == 1 ? List.of() : original.uris());
     }
 
     private static void requireOriginalAttempt(TaskRequest request, TaskAdmissionSealRequest seal,
@@ -79,9 +80,13 @@ public final class TaskPhysicalWriteInventory {
     /** Exact authoritative write-parent root; existing ordinary Lance read memberships are preserved. */
     public static ManagedSourceReadSet projectSdkReadRoots(TaskRequest request, OriginalSdkWriteAdmission admission,
             ManagedSourceReadSet ordinary) {
-        if (!(admission instanceof OriginalSdkWriteAdmission.Paimon paimon)
-                || paimon.selection().parent().isEmpty()) return ordinary;
-        var selected = paimon.selection();
+        org.pangrova.protocol.catalog.PaimonAppendSelection selected = null;
+        if (admission instanceof OriginalSdkWriteAdmission.Paimon paimon) {
+            selected = paimon.selection();
+        } else if (admission instanceof OriginalSdkWriteAdmission.PaimonFixed fixed) {
+            selected = fixed.selection();
+        }
+        if (selected == null || selected.parent().isEmpty()) return ordinary;
         var parent = selected.parent().orElseThrow();
         var root = selected.root();
         var deployment = root.deployment();

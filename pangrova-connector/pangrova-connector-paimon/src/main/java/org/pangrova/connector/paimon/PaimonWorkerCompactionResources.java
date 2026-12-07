@@ -1,13 +1,13 @@
 package org.pangrova.connector.paimon;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
@@ -39,13 +39,13 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
     private final Path drafts;
     private final long fileLimit;
     private final long spoolLimit;
-    private final Function<StorageType, ObjectStoreAccessorProvider> providers;
+    private final Function<StorageProfile, ObjectStoreAccessorProvider> providers;
 
     /** Builds the tenant-local resources from the already resolved immutable deployment. */
     public PaimonWorkerCompactionResources(SourceCatalogDeclaration declaration, String tenant,
             Map<String, String> resolvedCatalog,
             PaimonCompactionAuthority authority, Path drafts, long fileLimit, long spoolLimit,
-            Function<StorageType, ObjectStoreAccessorProvider> providers) {
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers) {
         this.declaration = Objects.requireNonNull(declaration);
         this.tenant = Objects.requireNonNull(tenant);
         if (tenant.isBlank() || (!declaration.allowedTenants().isEmpty()
@@ -151,7 +151,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                 // Resource acquisition occurs after the Worker owns the lease, so a
                 // partial opening or close failure cannot lose the original owner.
                 var session = opening.open(authority, recorded, location,
-                        () -> providers.apply(location.profile().type()), physical,
+                        () -> providers.apply(location.profile()), physical,
                         PaimonManifestClosure.Budget.maximum(), active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);

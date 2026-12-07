@@ -72,6 +72,12 @@ mod write_identity;
 #[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 #[path = "modern_staged_writer.rs"]
 mod modern_staged_writer;
+#[cfg(feature = "official-candidate")]
+#[path = "managed_blob_stage_store.rs"]
+mod managed_blob_stage_store;
+#[cfg(feature = "official-candidate")]
+#[path = "managed_blob_write.rs"]
+mod managed_blob_write;
 #[cfg(feature = "qualification")]
 #[path = "modern_dataset_stage.rs"]
 mod modern_dataset_stage;

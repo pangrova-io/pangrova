@@ -69,7 +69,7 @@ public final class PaimonCatalogAppendSession {
             PaimonAppendAuthority authority, ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
             java.nio.file.Path drafts, Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
         Objects.requireNonNull(rows);
-        execute(plan, schema, authority, location, stores, drafts, limits, endpoint, false,
+        execute(plan, schema, authority, location, stores, drafts, limits, endpoint, IssuedMode.ROWS,
                 (table, publish, issued) -> {
                     try (var writer = table.newWrite(plan.fingerprint())) {
                         while (rows.hasNext()) writer.write(rows.next());
@@ -82,9 +82,19 @@ public final class PaimonCatalogAppendSession {
     public static void appendIssued(PaimonStagedObject.Plan plan, TableSchema schema, PaimonAppendAuthority authority,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, java.nio.file.Path drafts,
             Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
-        execute(plan, schema, authority, location, stores, drafts, limits, endpoint, true,
+        execute(plan, schema, authority, location, stores, drafts, limits, endpoint, IssuedMode.SINGLE,
                 (table, publish, messages) -> publish.commit(messages));
     }
+
+    /** Private candidate for the exact original fixed-output set; no public capability is installed. */
+    static void appendIssuedFixed(PaimonStagedObject.Plan plan, TableSchema schema, PaimonAppendAuthority authority,
+            ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, java.nio.file.Path drafts,
+            Limits limits, Supplier<SnapshotCommit> endpoint) throws Exception {
+        execute(plan, schema, authority, location, stores, drafts, limits, endpoint, IssuedMode.FIXED,
+                (table, publish, messages) -> publish.commit(messages));
+    }
+
+    private enum IssuedMode { ROWS, SINGLE, FIXED }
 
     @FunctionalInterface
     private interface AppendOperation {
@@ -95,7 +105,7 @@ public final class PaimonCatalogAppendSession {
 
     private static void execute(PaimonStagedObject.Plan plan, TableSchema schema, PaimonAppendAuthority authority,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores, java.nio.file.Path drafts,
-            Limits limits, Supplier<SnapshotCommit> endpoint, boolean issued, AppendOperation operation)
+            Limits limits, Supplier<SnapshotCommit> endpoint, IssuedMode issued, AppendOperation operation)
             throws Exception {
         Objects.requireNonNull(authority);
         Objects.requireNonNull(stores);
@@ -108,11 +118,13 @@ public final class PaimonCatalogAppendSession {
         if (authority.preparations().restore().isPresent()) {
             throw new IllegalStateException("Paimon already has a sealed prepare; replay it instead of writing again");
         }
-        if (!issued) authority.reservations().requireUnissuedRows(plan);
+        if (issued == IssuedMode.ROWS) authority.reservations().requireUnissuedRows(plan);
         // Original physical ACKs are retained under the same durable owner before opening any provider.
         // A later read or verification failure leaves these observations held, not falsely published.
         java.util.List<PaimonAppendAuthority.IssuedObject> original = issued
-                ? authority.reservations().adoptOriginalWorkers(plan) : java.util.List.of();
+                == IssuedMode.SINGLE ? authority.reservations().adoptOriginalWorkers(plan) : java.util.List.of();
+        var fixed = issued == IssuedMode.FIXED ? authority.reservations().adoptOriginalFixedWorkers(plan)
+                : java.util.List.<PaimonAppendAuthority.IssuedFixedBatch>of();
         var accepted = authority.parent().load(plan);
         var parent = PaimonOriginalAppendParent.from(head, plan.root(), plan.root().schemaFingerprint(), accepted);
         var prior = accepted.map(proof -> retained(plan.root().scope(), location,
@@ -129,12 +141,14 @@ public final class PaimonCatalogAppendSession {
                     sdk -> owned(stores, provider -> PaimonSharedObjectFileIO.retained(head.tableRoot(), location,
                             provider, io.freezeStagedMembers())), authority.preparations(), endpoint.get())) {
                 var messages = new java.util.ArrayList<org.apache.paimon.table.sink.CommitMessage>();
-                if (issued) {
+                if (issued == IssuedMode.SINGLE) {
                     for (var worker : original) {
                         messages.add(PaimonIssuedMessage.decode(worker.receipt(), plan.root().schemaId(),
                                 plan.parentSnapshot()));
                     }
                     for (var worker : original) io.admitVerified(worker.slot(), worker.receipt().object());
+                } else if (issued == IssuedMode.FIXED) {
+                    admitFixed(plan, decoder, fixed, io, messages);
                 }
                 if (head.snapshotId() == 0) seedOriginalSchema(io, decoder, head);
                 // The official SDK may retry both false CAS and callback exceptions. The original
@@ -235,6 +249,33 @@ public final class PaimonCatalogAppendSession {
             remaining--;
         }
         if (remaining != 0) throw new IOException("Paimon row stream ended before accepted snapshot count");
+    }
+
+    private static void admitFixed(PaimonStagedObject.Plan plan, TableSchema decoder,
+            java.util.List<PaimonAppendAuthority.IssuedFixedBatch> fixed, PaimonSharedObjectFileIO io,
+            java.util.List<org.apache.paimon.table.sink.CommitMessage> messages) throws IOException {
+        var options = new CoreOptions(org.apache.paimon.options.Options.fromMap(decoder.options()));
+        String seed = Sha256Digests.sha256Hex(JsonSerdeUtil.toJson(decoder));
+        if (options.bucket() <= 0 || !decoder.primaryKeys().isEmpty() || !decoder.partitionKeys().isEmpty()
+                || !PaimonManifestClosure.ordinaryCompaction(options)
+                || !PaimonManifestClosure.ordinaryStorage(options)) {
+            throw new IllegalArgumentException("Fixed Paimon append requires its exact ordinary SDK schema");
+        }
+        for (var worker : fixed) {
+            if (!seed.equals(worker.receipt().seedSha256())) {
+                throw new IllegalArgumentException("Fixed Paimon publication differs from original SDK seed");
+            }
+            for (var bucket : worker.receipt().results()) {
+                messages.add(PaimonFixedAppendMessages.decode(bucket, options.bucket(),
+                        plan.root().schemaId(), plan.parentSnapshot(), plan.root().scope().tableRoot()));
+            }
+        }
+        for (var worker : fixed) {
+            var receipts = worker.receipt().results().stream().flatMap(bucket -> bucket.outputs().stream()).toList();
+            for (int i = 0; i < receipts.size(); i++) {
+                io.admitVerified(worker.objects().get(i), receipts.get(i).object());
+            }
+        }
     }
 
     private static TableSchema originalSchema(PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication.Root root,
