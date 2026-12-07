@@ -120,14 +120,13 @@ impl Iterator for CheckedInput {
                 if values.is_null(row) {
                     facts.rows.push(None);
                 } else {
-                    if data.is_null(row) || (!uri.is_null(row) && !uri.value(row).is_empty()) {
+                    if data.is_null(row) || !uri.is_null(row) {
                         return Err(bad("Managed Blob byte input cannot reference external objects"));
                     }
                     let value = data.value(row);
                     if range.is_some_and(|(position, size)|
-                        (!position.is_null(row) && position.value(row) != 0)
-                            || (!size.is_null(row) && size.value(row) != value.len() as u64)) {
-                        return Err(bad("Managed Blob byte input differs from its whole payload range"));
+                        !position.is_null(row) || !size.is_null(row)) {
+                        return Err(bad("Lance Blob logical byte values cannot specify an external URI range"));
                     }
                     facts.rows.push(Some(MediaFact { size: value.len() as u64, digest: Sha256::digest(value).into() }));
                 }
@@ -279,9 +278,11 @@ pub(crate) async fn prepare_managed_blob_create(
 
     // Freeze only real SDK metadata bytes, separately from the closed data
     // and media stage; no published version or storage CAS occurs.
-    let transaction_bytes = pb::Transaction::try_from(&transaction)?.encode_to_vec();
-    let manifest_budget = metadata_budget.checked_sub(transaction_bytes.len() as u64)
+    let proto = pb::Transaction::try_from(&transaction)?;
+    let manifest_budget = metadata_budget.checked_sub(proto.encoded_len() as u64)
         .filter(|remaining| *remaining > 0).ok_or_else(|| invalid("Blob transaction exceeds metadata grant"))?;
+    let transaction_bytes = proto.encode_to_vec();
+    drop(proto);
     let manifest_path = stage.root().clone().join("_pangrova").join("prepared").join(format!("{intent_id}.manifest"));
     let metadata = Arc::new(crate::physical_stage::BoundedStore::private_metadata(manifest_path.clone(), manifest_budget));
     let metadata_store = scoped_lance_store(metadata.clone());
@@ -406,43 +407,52 @@ pub(crate) async fn prepare_managed_blob_create(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use arrow_array::{Int64Array, UInt64Array};
     use arrow_schema::Field;
     use arrow_buffer::NullBuffer;
     use lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS;
 
+    pub(crate) fn ordinary_media(full_shape: bool) -> Box<dyn RecordBatchReader + Send> {
+        // Ordinary media: null, valid empty, small inline and independently
+        // addressed managed data. The pinned official Blob logical shape
+        // matches the public upstream Arrow API.
+        let media = vec![7u8; 2 * 1024 * 1024];
+        let data = LargeBinaryArray::from_iter([
+            None, Some(b"".as_slice()), Some(b"abc".as_slice()), Some(media.as_slice()),
+        ]);
+        let uri = StringArray::from(vec![None::<&str>; 4]);
+        let position = UInt64Array::from(vec![None::<u64>; 4]);
+        let size = UInt64Array::from(vec![None::<u64>; 4]);
+        let fields = BLOB_V2_LOGICAL_FIELDS.clone();
+        let mut children: Vec<arrow_array::ArrayRef> = vec![Arc::new(data), Arc::new(uri)];
+        let fields = if full_shape {
+            children.extend([Arc::new(position) as arrow_array::ArrayRef, Arc::new(size)]);
+            fields
+        } else {
+            arrow_schema::Fields::from_iter(fields.iter().take(2).cloned())
+        };
+        let blob = StructArray::new(fields.clone(), children, Some(NullBuffer::from(vec![false, true, true, true])));
+        let field = Field::new("payload", DataType::Struct(fields), true).with_metadata(HashMap::from([
+            ("ARROW:extension:name".to_owned(), "lance.blob.v2".to_owned()),
+            ("lance-encoding:blob-inline-size-threshold".to_owned(), "16".to_owned()),
+        ]));
+        let schema = Arc::new(Schema::new_with_metadata(
+            vec![Field::new("id", DataType::Int64, false), field],
+            HashMap::from([(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned())])));
+        let batch = RecordBatch::try_new(schema.clone(), vec![
+            Arc::new(Int64Array::from(vec![0, 1, 2, 3])), Arc::new(blob),
+        ]).unwrap();
+        Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
     #[test]
     fn actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members() {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
             .enable_all().build().unwrap();
         runtime.block_on(async {
-            // Ordinary media: null, valid empty, small inline and independently
-            // addressed managed data. The pinned official Blob logical shape
-            // matches the public upstream Arrow API.
-            let media = vec![7u8; 2 * 1024 * 1024];
-            let data = LargeBinaryArray::from_iter([
-                None, Some(b"".as_slice()), Some(b"abc".as_slice()), Some(media.as_slice()),
-            ]);
-            let uri = StringArray::from(vec![None::<&str>; 4]);
-            let position = UInt64Array::from(vec![None::<u64>; 4]);
-            let size = UInt64Array::from(vec![None::<u64>; 4]);
-            let fields = BLOB_V2_LOGICAL_FIELDS.clone();
-            let blob = StructArray::new(fields.clone(), vec![
-                Arc::new(data), Arc::new(uri), Arc::new(position), Arc::new(size),
-            ], Some(NullBuffer::from(vec![false, true, true, true])));
-            let field = Field::new("payload", DataType::Struct(fields), true).with_metadata(HashMap::from([
-                ("ARROW:extension:name".to_owned(), "lance.blob.v2".to_owned()),
-                ("lance-encoding:blob-inline-size-threshold".to_owned(), "16".to_owned()),
-            ]));
-            let schema = Arc::new(Schema::new_with_metadata(
-                vec![Field::new("id", DataType::Int64, false), field],
-                HashMap::from([(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned())])));
-            let batch = RecordBatch::try_new(schema.clone(), vec![
-                Arc::new(Int64Array::from(vec![0, 1, 2, 3])), Arc::new(blob),
-            ]).unwrap();
-            let source = Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema));
+            let source = ordinary_media(true);
             let prepared = prepare_managed_blob_create(&std::env::temp_dir(), source,
                 16 * 1024 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024,
                 &"7".repeat(64), Uuid::new_v4(), 123_456).await.unwrap();

@@ -78,6 +78,10 @@ mod managed_blob_stage_store;
 #[cfg(feature = "official-candidate")]
 #[path = "managed_blob_write.rs"]
 mod managed_blob_write;
+#[cfg(feature = "official-candidate")]
+mod managed_blob_lease;
+#[cfg(feature = "official-candidate")]
+mod managed_blob_lease_ffi;
 #[cfg(feature = "qualification")]
 #[path = "modern_dataset_stage.rs"]
 mod modern_dataset_stage;

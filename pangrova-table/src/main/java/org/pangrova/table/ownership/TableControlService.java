@@ -144,6 +144,11 @@ public final class TableControlService implements TableReadAuthority {
                 .toList();
     }
 
+    /** Bounded physical registry scan; the consumer must perform its own state and policy checks. */
+    public java.util.List<TableControlRecord> scanRegistrations(Optional<UUID> after, int limit) {
+        return store.listAfter(after, limit);
+    }
+
     /** Live (non-retired) control records across all catalogs. */
     public java.util.List<TableControlRecord> listLive() {
         return store.listAll().stream()

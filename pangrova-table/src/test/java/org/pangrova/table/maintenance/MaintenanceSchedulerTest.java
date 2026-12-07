@@ -4,6 +4,7 @@ import org.pangrova.table.maintenance.enums.TriggerPriority;
 
 import org.pangrova.table.api.maintenance.CompactionResult;
 import org.pangrova.table.api.maintenance.MaintenanceStatus;
+import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 import org.pangrova.table.api.maintenance.OrphanCleanupResult;
 import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.table.api.maintenance.SnapshotExpirationResult;
@@ -424,6 +425,39 @@ class MaintenanceSchedulerTest {
     }
 
     @Test
+    void periodicScanPassesFilteredPageAndStopsLateLeaderObservation() throws Exception {
+        var cursor = java.util.UUID.randomUUID();
+        var arrived = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var returned = new CountDownLatch(1);
+        spi.scheduledDue = true;
+        scheduler.startPeriodicScan((after, limit) -> {
+            if (after.isEmpty()) return new MaintenanceTableSource.Page(List.of(), java.util.Optional.of(cursor));
+            if (!after.get().equals(cursor)) throw new AssertionError("wrong cursor");
+            arrived.countDown();
+            try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            returned.countDown();
+            return new MaintenanceTableSource.Page(List.of("stale"), java.util.Optional.empty());
+        });
+        try {
+            assertThat(arrived.await(5, TimeUnit.SECONDS)).isTrue();
+            scheduler.stopPeriodicScan();
+            var nextLeader = new CountDownLatch(1);
+            scheduler.startPeriodicScan((after, limit) -> {
+                nextLeader.countDown();
+                return new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty());
+            });
+            release.countDown();
+            assertThat(returned.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(nextLeader.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(spi.scheduledCycle.getCount()).isEqualTo(1);
+            assertThat(scheduler.queueSize()).isZero();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void periodicScanStartStopIsRepeatableAcrossLeaderFlaps() {
         MaintenanceConfig longScan = new MaintenanceConfig(
             Duration.ofMillis(1), Duration.ofHours(6), Duration.ofHours(12),
@@ -432,13 +466,13 @@ class MaintenanceSchedulerTest {
             2, 2, 4, Duration.ofSeconds(5));
         MaintenanceScheduler leaderGated = new MaintenanceScheduler(spi, longScan);
         try {
-            leaderGated.startPeriodicScan(List::of);
+            leaderGated.startPeriodicScan((after, limit) -> new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
             assertThat(leaderGated.isPeriodicScanRunning()).isTrue();
 
             leaderGated.stopPeriodicScan();
             assertThat(leaderGated.isPeriodicScanRunning()).isFalse();
 
-            leaderGated.startPeriodicScan(List::of);
+            leaderGated.startPeriodicScan((after, limit) -> new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
             assertThat(leaderGated.isPeriodicScanRunning()).isTrue();
         } finally {
             leaderGated.close();

@@ -2,6 +2,7 @@
 
 #include <exception>
 #include <optional>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -115,7 +116,7 @@ std::optional<Predicate> parsePredicate(const proto::IndexPredicate& predicate) 
 }  // namespace
 
 BTreeIndexReader::Result BTreeIndexReader::evaluate(
-    const std::string& payload, const proto::IndexPredicate& predicate) {
+    std::string_view payload, const proto::IndexPredicate& predicate) {
   try {
     const auto parsed = parsePredicate(predicate);
     return parsed ? btree::evaluatePayload(payload, *parsed) : Result::kUnknown;

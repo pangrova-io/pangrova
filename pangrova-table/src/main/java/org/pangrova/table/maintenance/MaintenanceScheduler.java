@@ -19,6 +19,8 @@ import java.time.Instant;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -56,7 +58,8 @@ public class MaintenanceScheduler implements AutoCloseable {
     private final ExecutorService taskExecutor;
     private final ScheduledExecutorService scanScheduler;
     private volatile boolean running = true;
-    private volatile ScheduledFuture<?> periodicScanFuture;
+    // Swapping this identity fences observations from an old leader-local scan.
+    private PeriodicScan periodicScan;
 
     /** Monitor lock protecting cross-map check-then-act operations. */
     private final Object lock = new Object();
@@ -105,28 +108,36 @@ public class MaintenanceScheduler implements AutoCloseable {
      */
     public void scanAllTablesWithPriority(Collection<String> tableNames) {
         for (String tableName : tableNames) {
-            Instant lastCompleted;
-            synchronized (lock) {
-                if (!running) return;
-                if (isInFlightUnsafe(tableName)) continue;
-                lastCompleted = lastCompactionTime.get(tableName);
+            if (!scanTable(tableName, null)) return;
+        }
+    }
+
+    /** False means retain this candidate (backpressure), or abandon an obsolete scan. */
+    private boolean scanTable(String tableName, PeriodicScan scan) {
+        Instant lastCompleted;
+        synchronized (lock) {
+            if (!running || (scan != null && periodicScan != scan)) return false;
+            if (isInFlightUnsafe(tableName)) return true;
+            if (scan != null && taskQueue.size() >= config.taskQueueCapacity()) return false;
+            lastCompleted = lastCompactionTime.get(tableName);
+        }
+        TriggerPriority priority;
+        try {
+            priority = evaluatePriority(tableName);
+        } catch (RuntimeException failure) {
+            if (Thread.currentThread().isInterrupted()) return false;
+            LOG.warn("event=maintenance_probe_failed table={}", tableName, failure);
+            return true;
+        }
+        if (priority == null) return true;
+        synchronized (lock) {
+            if (!running || (scan != null && periodicScan != scan)) return false;
+            if (isInFlightUnsafe(tableName) || !Objects.equals(lastCompleted, lastCompactionTime.get(tableName))) {
+                return true;
             }
-            TriggerPriority priority;
-            try {
-                priority = evaluatePriority(tableName);
-            } catch (RuntimeException failure) {
-                if (Thread.currentThread().isInterrupted()) return;
-                LOG.warn("event=maintenance_probe_failed table={}", tableName, failure);
-                continue;
-            }
-            if (priority == null) continue;
-            synchronized (lock) {
-                if (!running) return;
-                if (!isInFlightUnsafe(tableName) && Objects.equals(lastCompleted, lastCompactionTime.get(tableName))) {
-                    enqueueWithBackpressureUnsafe(
-                            new MaintenanceTask(tableName, priority, Instant.now()));
-                }
-            }
+            if (scan != null && taskQueue.size() >= config.taskQueueCapacity()) return false;
+            enqueueWithBackpressureUnsafe(new MaintenanceTask(tableName, priority, Instant.now()));
+            return true;
         }
     }
 
@@ -176,38 +187,82 @@ public class MaintenanceScheduler implements AutoCloseable {
      * @param tableSource provides the set of managed tables to scan
      */
     public void startPeriodicScan(MaintenanceTableSource tableSource) {
-        if (!running) {
-            return;
+        synchronized (lock) {
+            if (!running) return;
+            stopPeriodicScan();
+            periodicScan = new PeriodicScan(Objects.requireNonNull(tableSource, "tableSource"));
+            periodicScan.schedule(config.compactionScanInterval().toMillis());
         }
-        long intervalMs = config.compactionScanInterval().toMillis();
-        stopPeriodicScan();
-        periodicScanFuture = scanScheduler.scheduleAtFixedRate(() -> {
-            try {
-                Collection<String> tables = tableSource.listManagedTables();
-                scanAllTablesWithPriority(tables);
-                processTaskQueue();
-            } catch (Exception e) {
-                LOG.warn("event=periodic_scan_failed error={}", e.getMessage(), e);
-            }
-        }, intervalMs, intervalMs, TimeUnit.MILLISECONDS);
-        LOG.info("event=periodic_scan_started interval={}", config.compactionScanInterval());
     }
 
-    /**
-     * Stops the periodic scan thread if running.
-     */
+    /** Stops further discovery, including the publication of observations still blocked in I/O. */
     public void stopPeriodicScan() {
-        ScheduledFuture<?> future = periodicScanFuture;
-        if (future != null) {
-            future.cancel(false);
-            periodicScanFuture = null;
+        synchronized (lock) {
+            if (periodicScan != null) {
+                periodicScan.future.cancel(false);
+                periodicScan = null;
+            }
         }
     }
 
-    /** True while the leader-gated periodic scan is scheduled. */
     public boolean isPeriodicScanRunning() {
-        ScheduledFuture<?> future = periodicScanFuture;
-        return future != null && !future.isCancelled() && !future.isDone();
+        synchronized (lock) {
+            return periodicScan != null && !periodicScan.future.isDone();
+        }
+    }
+
+    /** Only the single scan thread mutates cursor, page and index. No catalog I/O holds lock. */
+    private final class PeriodicScan implements Runnable {
+        private final MaintenanceTableSource source;
+        private Optional<UUID> cursor = Optional.empty();
+        private MaintenanceTableSource.Page page;
+        private int index;
+        private ScheduledFuture<?> future;
+
+        private PeriodicScan(MaintenanceTableSource source) { this.source = source; }
+
+        private void schedule(long delayMs) {
+            synchronized (lock) {
+                if (running && periodicScan == this) {
+                    future = scanScheduler.schedule(this, delayMs, TimeUnit.MILLISECONDS);
+                }
+            }
+        }
+
+        @Override
+        public void run() {
+            long intervalMs = config.compactionScanInterval().toMillis();
+            long delayMs = intervalMs;
+            try {
+                if (page == null) {
+                    int limit = Math.min(config.taskQueueCapacity(), 256);
+                    var result = source.scanAfter(cursor, limit);
+                    if (result.candidates().size() > limit
+                            || (cursor.isPresent() && result.nextAfter().isPresent()
+                                && result.nextAfter().get().toString().compareTo(cursor.get().toString()) <= 0)) {
+                        throw new IllegalArgumentException("Maintenance catalog page exceeded limit or failed to advance");
+                    }
+                    page = result;
+                }
+                while (index < page.candidates().size()) {
+                    boolean admitted = scanTable(page.candidates().get(index), this);
+                    processTaskQueue();
+                    if (!admitted) {
+                        delayMs = Math.min(1_000L, intervalMs);
+                        return;
+                    }
+                    index++;
+                }
+                cursor = page.nextAfter();
+                page = null;
+                index = 0;
+                if (cursor.isPresent()) delayMs = 0;
+            } catch (RuntimeException e) {
+                LOG.warn("event=periodic_scan_failed error={}", e.getMessage(), e);
+            } finally {
+                schedule(delayMs);
+            }
+        }
     }
 
     @Override

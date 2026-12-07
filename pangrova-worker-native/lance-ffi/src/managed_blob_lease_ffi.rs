@@ -1,0 +1,198 @@
+//! Internal native data plane API for an already issued, locally bounded
+//! managed Blob stage. No bucket access, publication or global handle table.
+use std::{ffi::c_char, path::Path, ptr, slice};
+
+use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use uuid::Uuid;
+
+use crate::{
+    managed_blob_lease::{LanceCBlobStage, TRANSFER_WINDOW},
+    managed_blob_write::prepare_managed_blob_create,
+    modern_read_ffi::{ffi, runtime},
+    write_identity::{hex_digest, parse_required_string},
+};
+
+#[repr(C)]
+pub struct LanceCBlobStageOptions {
+    spill_directory: *const c_char,
+    intent_sha256: [u8; 32],
+    transaction_uuid: [u8; 16],
+    timestamp_nanos: u64,
+    input_bytes: u64,
+    stage_bytes: u64,
+    metadata_bytes: u64,
+}
+
+#[repr(C)]
+pub struct LanceCBlobStageInfo {
+    inventory_sha256: [u8; 32],
+    physical_schema_sha256: [u8; 32],
+    semantic_schema_sha256: [u8; 32],
+    blob_field_id: i32,
+    member_count: u32,
+    total_bytes: u64,
+    version: u64,
+    row_count: u64,
+}
+
+#[repr(C)]
+pub struct LanceCBlobStageMember {
+    path: *const u8,
+    path_len: usize,
+    role: u32,
+    size: u64,
+    sha256: [u8; 32],
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_create(
+    stream: *mut FFI_ArrowArrayStream, options: *const LanceCBlobStageOptions,
+    info: *mut LanceCBlobStageInfo,
+) -> *mut LanceCBlobStage {
+    ffi(ptr::null_mut(), || {
+        if stream.is_null() { return Err("Missing managed Blob Arrow stream".into()); }
+        // Move the stream even if options are invalid. Arrow clears its release
+        // callback in the original slot; all later exits drop the local owner.
+        let moved = unsafe { FFI_ArrowArrayStream::from_raw(stream) };
+        let options = unsafe { options.as_ref() }.ok_or("Missing managed Blob stage options")?;
+        if info.is_null() { return Err("Missing managed Blob stage result".into()); }
+        let directory = parse_required_string(options.spill_directory, "spill_directory", 4096)?;
+        let input = ArrowArrayStreamReader::try_new(moved).map_err(|e| e.to_string())?;
+        let runtime = runtime()?;
+        let prepared = runtime.block_on(prepare_managed_blob_create(
+            Path::new(&directory), Box::new(input),
+            usize::try_from(options.input_bytes).map_err(|e| e.to_string())?,
+            options.stage_bytes, options.metadata_bytes, &hex_digest(&options.intent_sha256),
+            Uuid::from_bytes(options.transaction_uuid), u128::from(options.timestamp_nanos),
+        )).map_err(|e| e.to_string())?;
+        let stage = LanceCBlobStage::new(runtime, prepared)?;
+        let result = LanceCBlobStageInfo {
+            inventory_sha256: stage.inventory, physical_schema_sha256: stage.prepared.physical_schema_sha256,
+            semantic_schema_sha256: stage.prepared.semantic_schema_sha256,
+            blob_field_id: stage.prepared.blob_field_id,
+            member_count: u32::try_from(stage.members.len()).map_err(|e| e.to_string())?,
+            total_bytes: stage.total_bytes, version: stage.prepared.manifest.version,
+            row_count: stage.prepared.manifest.next_row_id,
+        };
+        unsafe { info.write(result); }
+        Ok(Box::into_raw(Box::new(stage)))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_member(
+    stage: *const LanceCBlobStage, ordinal: u32, out: *mut LanceCBlobStageMember,
+) -> i32 {
+    ffi(-1, || {
+        let stage = unsafe { stage.as_ref() }.ok_or("Missing managed Blob stage")?;
+        let member = stage.members.get(ordinal as usize).ok_or("Unknown managed Blob member")?;
+        if out.is_null() { return Err("Missing member output".into()); }
+        unsafe { out.write(LanceCBlobStageMember {
+            path: member.fact.relative_path.as_ptr(), path_len: member.fact.relative_path.len(),
+            role: member.role as u32, size: member.fact.bytes, sha256: member.fact.sha256,
+        }); }
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_read(
+    stage: *const LanceCBlobStage, ordinal: u32, offset: u64, dst: *mut u8, size: usize,
+) -> i32 {
+    ffi(-1, || {
+        let stage = unsafe { stage.as_ref() }.ok_or("Missing managed Blob stage")?;
+        if dst.is_null() || size == 0 || size > TRANSFER_WINDOW { return Err("Invalid managed Blob transfer window".into()); }
+        let dst = unsafe { slice::from_raw_parts_mut(dst, size) };
+        stage.runtime.block_on(stage.read(ordinal as usize, offset, dst))?;
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_close(stage: *mut LanceCBlobStage) {
+    ffi((), || {
+        if !stage.is_null() { unsafe { drop(Box::from_raw(stage)); } }
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, ffi::{CStr, CString}, mem::MaybeUninit, str};
+    use sha2::{Digest, Sha256};
+    use super::*;
+
+    struct Stage(*mut LanceCBlobStage);
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            unsafe { lance_ffi_blob_stage_close(self.0) }
+        }
+    }
+
+    #[test]
+    fn original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage() {
+        let source = crate::managed_blob_write::tests::ordinary_media(false);
+        let mut stream = FFI_ArrowArrayStream::new(source);
+        let directory = CString::new(std::env::temp_dir().to_str().unwrap()).unwrap();
+        let options = LanceCBlobStageOptions {
+            spill_directory: directory.as_ptr(), intent_sha256: [0x77; 32],
+            transaction_uuid: *Uuid::new_v4().as_bytes(), timestamp_nanos: 123_456,
+            input_bytes: 16 << 20, stage_bytes: 32 << 20, metadata_bytes: 8 << 20,
+        };
+        let mut info = MaybeUninit::uninit();
+        let stage = Stage(unsafe { lance_ffi_blob_stage_create(&mut stream, &options, info.as_mut_ptr()) });
+        if stage.0.is_null() {
+            let err = crate::modern_read_ffi::lance_ffi_last_error();
+            assert!(!err.is_null());
+            panic!("{}", unsafe { CStr::from_ptr(err) }.to_string_lossy());
+        }
+        drop(stream);
+        let info = unsafe { info.assume_init() };
+        assert_eq!((info.version, info.row_count), (1, 4));
+        assert!(info.blob_field_id >= 0);
+        assert_ne!(info.physical_schema_sha256, info.semantic_schema_sha256);
+
+        let mut inventory = Sha256::new();
+        inventory.update(b"pangrova.lance.managed-blob.members.v1\0");
+        inventory.update(info.member_count.to_be_bytes());
+        let mut previous = String::new();
+        let mut roles = BTreeSet::new();
+        let mut total = 0_u64;
+        let mut window = vec![0_u8; TRANSFER_WINDOW];
+        for ordinal in 0..info.member_count {
+            let mut member = MaybeUninit::uninit();
+            assert_eq!(unsafe { lance_ffi_blob_stage_member(stage.0, ordinal, member.as_mut_ptr()) }, 0);
+            let member = unsafe { member.assume_init() };
+            let path = str::from_utf8(unsafe { slice::from_raw_parts(member.path, member.path_len) }).unwrap();
+            assert!(previous.as_str() < path);
+            previous = path.to_owned();
+            roles.insert(member.role);
+            match member.role {
+                1 => assert_eq!(path, format!("_pangrova/prepared/{}.manifest", "77".repeat(32))),
+                2 => assert!(path.starts_with("_transactions/0-")),
+                3 => assert!(path.starts_with("data/")),
+                4 => assert!(path.starts_with("_blobs/")),
+                other => panic!("unknown member role {other}"),
+            }
+            let mut data = Sha256::new();
+            let mut offset = 0;
+            while offset < member.size {
+                let n = (member.size - offset).min(window.len() as u64) as usize;
+                assert_eq!(unsafe { lance_ffi_blob_stage_read(stage.0, ordinal, offset, window.as_mut_ptr(), n) }, 0);
+                data.update(&window[..n]);
+                offset += n as u64;
+            }
+            assert_eq!(<[u8; 32]>::from(data.finalize()), member.sha256);
+            inventory.update(member.role.to_be_bytes());
+            inventory.update((path.len() as u32).to_be_bytes());
+            inventory.update(path.as_bytes());
+            inventory.update(member.size.to_be_bytes());
+            inventory.update(member.sha256);
+            total += member.size;
+        }
+        assert_eq!(roles, BTreeSet::from([1, 2, 3, 4]));
+        assert_eq!(<[u8; 32]>::from(inventory.finalize()), info.inventory_sha256);
+        assert_eq!(total, info.total_bytes);
+    }
+}

@@ -73,6 +73,29 @@ class TrainingDatasetReadPlanTest {
     }
 
     @Test
+    void projectsNestedMediaMetadataByRootNameWithoutLosingChildNames() throws Exception {
+        var required = Type.Nullability.NULLABILITY_REQUIRED;
+        var label = Type.newBuilder().setString(Type.String.newBuilder().setNullability(required)).build();
+        var offset = Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(required)).build();
+        var media = Type.newBuilder().setStruct(Type.Struct.newBuilder().setNullability(required)
+                .addTypes(label).addTypes(offset)).build();
+        var schema = NamedStruct.newBuilder().addAllNames(List.of("media", "uri", "offset", "label"))
+                .setStruct(Type.Struct.newBuilder().setNullability(required).addTypes(media).addTypes(label)).build();
+        var published = publication(List.of(FIRST, SECOND), ByteString.EMPTY, java.util.Map.of("cat.db.source", "5"),
+                schema, List.of("media", "label"));
+        var selected = List.of("label", "media");
+        assertThat(nextPage(published, 0, 3, selected).stop()).isEqualTo(3);
+        var plan = Plan.parseFrom(create(published, "read-media", 0, 3, selected).bytes());
+        var root = plan.getRelations(0).getRoot();
+        assertThat(root.getNamesList()).containsExactly("label", "media", "uri", "offset");
+        var detail = root.getInput().getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class)
+                .getTrainingRead();
+        assertThat(TrainingReadContract.validate(detail).getStruct().getTypesList()).containsExactly(label, media);
+        assertThatThrownBy(() -> nextPage(published, 0, 3, List.of("uri")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void readsOnlyPublishedResultRangesForTheWholeProtectedInputVector() throws Exception {
         var sources = java.util.Map.of("cat.db.source", "5", "cat.db.tags", "19");
         var published = publication(List.of(SECOND, FIRST), ByteString.EMPTY, sources);
@@ -262,15 +285,20 @@ class TrainingDatasetReadPlanTest {
                 .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
                 .addTypes(Type.newBuilder().setString(Type.String.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)));
         var schema = NamedStruct.newBuilder().addAllNames(List.of("id", "label")).setStruct(type).build();
+        return publication(objects, scope, snapshots, schema, List.of("id", "label"));
+    }
+
+    private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope,
+            java.util.Map<String, String> snapshots, NamedStruct schema, List<String> columns) {
         String schemaSha = Sha256Digests.sha256Hex(schema.toByteArray());
         var key = new TrainingDatasetLifecycleStore.Key(new TrainingDatasetId("tenant", "cat", "db", "dataset"), 1);
         var source = new TrainingDatasetLifecycleStore.Source("cat.db.source", "5", "ICEBERG", "source-uuid",
                 "s3://acceptance/source", "e".repeat(64));
-        var def = new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id", "label"),
+        var def = new TrainingDatasetLifecycleStore.Definition(key, source, columns,
                 Base64.getEncoder().encodeToString(schema.toByteArray()), schemaSha, NOW.plusSeconds(3600), "pin",
                 TrainingDatasetReadStrategy.MATERIALIZED, "e".repeat(64));
         var intent = new TrainingDatasetLifecycleStore.Intent("trainer", DeferredAuthorizationScope.raw(
-                new QualifiedTableName("cat", "db", "source"), Set.of("id", "label"),
+                new QualifiedTableName("cat", "db", "source"), Set.copyOf(columns),
                 new QualifiedTableName("cat", "db", "dataset")));
         var storage = ArtifactStorageAuthority.newBuilder().setRootUri(ROOT).setRequireS3Version(true)
                 .setExactRevisionScopeSha256(scope)

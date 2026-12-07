@@ -36,7 +36,7 @@ constexpr uint32_t kMaxCompositeComponents = 1024;
 
 class Input {
  public:
-  explicit Input(const std::string& bytes) : bytes_(bytes) {}
+  explicit Input(std::string_view bytes) : bytes_(bytes) {}
 
   size_t remaining() const { return bytes_.size() - position_; }
 
@@ -75,7 +75,7 @@ class Input {
 
   std::string_view readBytes(size_t length) {
     if (length > remaining()) malformed();
-    auto result = std::string_view(bytes_).substr(position_, length);
+    auto result = bytes_.substr(position_, length);
     position_ += length;
     return result;
   }
@@ -130,7 +130,7 @@ class Input {
   }
 
  private:
-  const std::string& bytes_;
+  std::string_view bytes_;
   size_t position_ = 0;
 };
 
@@ -463,7 +463,7 @@ Key requireKey(const std::optional<Key>& key) {
 
 }  // namespace
 
-BTreeIndexReader::Result evaluatePayload(const std::string& payload, const Predicate& query) {
+BTreeIndexReader::Result evaluatePayload(std::string_view payload, const Predicate& query) {
   try {
     if (!validPredicate(query) || query.kind == PredicateKind::kIsNull) return Result::kUnknown;
     for (const auto& key : query.values) validateSqlKey(key);

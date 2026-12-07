@@ -38,6 +38,48 @@ typedef struct LanceCStorage LanceCStorage;
 typedef PangrovaFsVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
+/* Private local stage of an already issued managed Blob CREATE. No storage
+ * write or publish is performed by these operations. All operations on a
+ * handle are serialized by the caller; close consumes it exactly once. */
+struct ArrowArrayStream;
+typedef struct LanceCBlobStage LanceCBlobStage;
+typedef struct LanceCBlobStageOptions {
+  const char* spill_directory;
+  uint8_t intent_sha256[32];
+  uint8_t transaction_uuid[16];
+  uint64_t timestamp_nanos;
+  uint64_t input_bytes;
+  uint64_t stage_bytes;
+  uint64_t metadata_bytes;
+} LanceCBlobStageOptions;
+typedef struct LanceCBlobStageInfo {
+  uint8_t inventory_sha256[32];
+  uint8_t physical_schema_sha256[32];
+  uint8_t semantic_schema_sha256[32];
+  int32_t blob_field_id;
+  uint32_t member_count;
+  uint64_t total_bytes;
+  uint64_t version;
+  uint64_t row_count;
+} LanceCBlobStageInfo;
+typedef struct LanceCBlobStageMember {
+  const uint8_t* path; /* borrowed until close, UTF-8, not NUL-terminated */
+  size_t path_len;
+  uint32_t role; /* 1 manifest, 2 transaction, 3 data, 4 media */
+  uint64_t size;
+  uint8_t sha256[32];
+} LanceCBlobStageMember;
+/* Consumes a valid non-null Arrow C stream on every outcome. Caller owns its
+ * slot, not its release callback after return. Returns NULL on failure. */
+LanceCBlobStage* lance_ffi_blob_stage_create(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, LanceCBlobStageInfo* info);
+int32_t lance_ffi_blob_stage_member(const LanceCBlobStage* stage, uint32_t ordinal,
+    LanceCBlobStageMember* member);
+/* Reads exactly 1..65536 bytes. No caller-supplied path is opened. */
+int32_t lance_ffi_blob_stage_read(const LanceCBlobStage* stage, uint32_t ordinal,
+    uint64_t offset, uint8_t* destination, size_t size);
+void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
+
 /** ABI implemented by the pinned Rust crate and required by Native. */
 #define PANGROVA_LANCE_C_FFI_ABI_VERSION 18u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u

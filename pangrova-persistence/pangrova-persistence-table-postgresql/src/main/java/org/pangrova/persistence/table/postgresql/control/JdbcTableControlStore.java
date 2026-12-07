@@ -112,6 +112,10 @@ public final class JdbcTableControlStore
     private static final String LIST_ALL = "SELECT " + COLUMNS
             + " FROM table_control_registry ORDER BY catalog_name, schema_name, table_name";
 
+    private static final String REGISTRY = "SELECT " + COLUMNS + " FROM table_control_registry ";
+    private static final String FIRST_PAGE = REGISTRY + "ORDER BY table_id LIMIT ?";
+    private static final String NEXT_PAGE = REGISTRY + "WHERE table_id > ? ORDER BY table_id LIMIT ?";
+
     private static final String INSERT_INVALIDATION =
             "INSERT INTO invalidation_log (cache_key, invalidation_type, created_at, updated_at) "
                     + "VALUES (?, ?, NOW(), NOW())";
@@ -188,6 +192,16 @@ public final class JdbcTableControlStore
     @Override
     public List<TableControlRecord> listAll() {
         return query(LIST_ALL, ps -> { }, this::mapAll);
+    }
+
+    @Override
+    public List<TableControlRecord> listAfter(Optional<UUID> after, int limit) {
+        TableControlStore.requirePageLimit(limit);
+        return after.isEmpty() ? query(FIRST_PAGE, ps -> ps.setInt(1, limit), this::mapAll)
+                : query(NEXT_PAGE, ps -> {
+                    ps.setObject(1, after.orElseThrow());
+                    ps.setInt(2, limit);
+                }, this::mapAll);
     }
 
     /**

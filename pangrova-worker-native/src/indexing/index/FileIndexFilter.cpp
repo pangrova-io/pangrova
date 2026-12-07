@@ -173,7 +173,7 @@ inline int saltedBitIndex(uint32_t key, int saltIndex) {
 /// Returns false (skip file) only when the filter definitively
 /// indicates the value is NOT present.
 bool evaluateBloomFilter(
-    const std::string& index_data,
+    std::string_view index_data,
     const std::string& value) {
   if (index_data.size() < static_cast<size_t>(SBBF_HEADER_SIZE)) {
     // Malformed index — conservatively return true (do not skip).
@@ -231,7 +231,7 @@ bool evaluateBloomFilter(
 }  // namespace
 
 bool FileIndexFilter::mayContainValue(
-    const std::string& index_data,
+    std::string_view index_data,
     const std::string& /*column_name*/,
     const std::string& value) {
   return evaluateBloomFilter(index_data, value);

@@ -444,23 +444,19 @@ public class PaimonIssuedWorkerIntegrationTest {
         for (int round = 0; round < 2; round++) {
             var plan = catalog.planAppend("tenant", table);
             var owner = owner(db);
-            var issued = new Issuer(db, journal, catalog, false).issue(plan, owner, 0);
-            var fixed = (OriginalSdkWriteAdmission.PaimonFixed) issued.accepted();
-            assertThat(fixed.allocation().uris()).hasSize(4);
-            long start = round * 16L;
-            Long[] first = java.util.stream.LongStream.range(start, start + 8).boxed().toArray(Long[]::new);
-            Long[] second = java.util.stream.LongStream.range(start + 8, start + 16).boxed().toArray(Long[]::new);
-            byte[] result;
-            try (var runtime = endpoint.runtime(retained, drafts)) {
-                result = IssuedSdkWorkerTestDriver.produceBatches(issued.request(), issued.handle(), runtime,
-                        () -> {}, first, second);
+            // Bootstrap uses one physical task. The successor combines two elected tasks writing
+            // overlapping buckets. A bucket identifies data layout, not the unique winner of an APPEND.
+            var issuer = new Issuer(db, journal, catalog, false);
+            int partitions = round + 1;
+            var fragments = new ArrayList<byte[]>();
+            for (int part = 0; part < partitions; part++) {
+                var issued = issuer.issue(plan, owner, part);
+                // Deliberately repeat IDs in the successor: APPEND must preserve duplicates from
+                // both tasks; neither the winner set nor the SDK data files can be deduped by bucket.
+                fragments.add(fixedReceipt(issued, endpoint, retained, drafts, round * 16L, 16));
+                finish(journal, owner, issued, "FINISHED");
             }
-            var receipt = org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(result);
-            receipt.requireAllocation(fixed.allocation());
-            assertThat(receipt.results()).extracting(
-                    org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.Bucket::bucket).containsExactly(0, 1);
-            finish(journal, owner, issued, "FINISHED");
-            record(db, plan, owner, List.of(result));
+            record(db, plan, owner, fragments);
             var published = catalog.appendIssued(owner, table, drafts);
             assertThat(published.snapshot()).isEqualTo(round + 1L);
             owners.add(owner);
@@ -481,9 +477,32 @@ public class PaimonIssuedWorkerIntegrationTest {
         for (int i = 0; i < versions.size(); i++) {
             var values = new ArrayList<Long>();
             catalog.read(versions.get(i).reference(), pins.get(i), row -> values.add(row.getLong("id")));
-            assertThat(values).containsExactlyInAnyOrderElementsOf(
-                    java.util.stream.LongStream.range(0, (i + 1) * 16L).boxed().toList());
+            var expected = new ArrayList<>(java.util.stream.LongStream.range(0, 16).boxed().toList());
+            if (i > 0) {
+                var appended = java.util.stream.LongStream.range(16, 32).boxed().toList();
+                expected.addAll(appended);
+                expected.addAll(appended);
+            }
+            assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
             catalog.revoke(versions.get(i), pins.get(i));
+        }
+    }
+
+    private static byte[] fixedReceipt(Issued issued, OriginalCatalogEndpoint endpoint,
+            JdbcPaimonRetainedPublications retained, Path drafts, long start, int count) throws Exception {
+        var fixed = (OriginalSdkWriteAdmission.PaimonFixed) issued.accepted();
+        assertThat(fixed.allocation().uris()).hasSize(4);
+        long middle = start + count / 2;
+        Long[] first = java.util.stream.LongStream.range(start, middle).boxed().toArray(Long[]::new);
+        Long[] second = java.util.stream.LongStream.range(middle, start + count).boxed().toArray(Long[]::new);
+        try (var runtime = endpoint.runtime(retained, drafts)) {
+            byte[] result = IssuedSdkWorkerTestDriver.produceBatches(issued.request(), issued.handle(), runtime,
+                    () -> {}, first, second);
+            var receipt = org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(result);
+            receipt.requireAllocation(fixed.allocation());
+            assertThat(receipt.results()).extracting(
+                    org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.Bucket::bucket).containsExactly(0, 1);
+            return result;
         }
     }
 

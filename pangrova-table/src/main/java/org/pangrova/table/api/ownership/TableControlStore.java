@@ -27,6 +27,14 @@ public interface TableControlStore {
 
     List<TableControlRecord> listAll();
 
+    /** Reads at most limit persisted records in unsigned UUID byte order, strictly after the cursor. */
+    List<TableControlRecord> listAfter(Optional<UUID> after, int limit);
+
+    static int requirePageLimit(int limit) {
+        if (limit < 1 || limit > 256) throw new IllegalArgumentException("page limit must be 1..256");
+        return limit;
+    }
+
     void save(TableControlRecord record);
 
     /**

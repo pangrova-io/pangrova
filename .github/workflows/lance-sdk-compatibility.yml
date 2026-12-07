@@ -149,6 +149,14 @@ jobs:
             modern_artifact_storage_ffi::tests::shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-artifact.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-artifact.log"
+          for test in \
+            managed_blob_write::tests::actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members \
+            managed_blob_lease_ffi::tests::original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage; do
+            log="$work/${test%%::*}.log"
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
           "$work/modern-managed-abi-probe" "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT" \
             | tee "$work/ordinary-dataset-cpp.log"
           export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/physical-abi"
@@ -174,6 +182,8 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-abi.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-artifact.log
+            ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_write.log
+            ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_lease_ffi.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-fixture.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-cpp.log

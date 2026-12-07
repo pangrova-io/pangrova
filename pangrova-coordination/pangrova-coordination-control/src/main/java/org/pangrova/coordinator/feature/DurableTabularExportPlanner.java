@@ -231,7 +231,7 @@ final class DurableTabularExportPlanner {
                 throw validation("Training export requires exactly one canonical relational root");
             }
             var schema = SubstraitRelationLayout.rootSchema(plan.getRelations(0).getRoot());
-            if (!schema.getNamesList().equals(compiled.outputNames())
+            if (!SubstraitRelationLayout.topLevelNames(schema).equals(compiled.outputNames())
                     || schema.getStruct().getNullability() != Type.Nullability.NULLABILITY_REQUIRED) {
                 throw validation("Training physical schema differs from compiled projection");
             }

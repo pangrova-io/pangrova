@@ -75,7 +75,8 @@ std::string readIndexArtifact(const proto::IndexEvalHintDetail& hint) {
 
 // IndexSerializer's v1 envelope: header, type-specific payload, CRC32.
 // A future or corrupt artifact must never produce a negative pruning result.
-std::string indexPayload(const std::string& bytes, uint16_t expectedType) {
+// The caller owns the verified artifact through the synchronous pruning decision.
+std::string_view indexPayload(std::string_view bytes, uint16_t expectedType) {
   if (bytes.size() < kIndexHeaderBytes + kIndexTrailerBytes) {
     return {};
   }
@@ -91,7 +92,7 @@ std::string indexPayload(const std::string& bytes, uint16_t expectedType) {
   return bytes.substr(kIndexHeaderBytes, payload);
 }
 
-std::string bloomPayload(const std::string& bytes) {
+std::string_view bloomPayload(std::string_view bytes) {
   const auto payload = indexPayload(bytes, 3);
   if (payload.size() < 16) {
     return {};
@@ -128,7 +129,7 @@ bool canonicalValue(const proto::ComparableValue& value, std::string& result) {
 }
 
 bool bloomProvesAbsent(const proto::IndexPredicate& predicate,
-                      const std::string& bloom) {
+                      std::string_view bloom) {
   auto absent = [&](const proto::ComparableValue& value) {
     std::string key;
     return canonicalValue(value, key) && !key.empty() &&

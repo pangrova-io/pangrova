@@ -38,6 +38,20 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void registryPageOrdersByStableUuidAcrossSignedBoundary() {
+        var first = managed("z").toBuilder().tableId(UUID.fromString("7fffffff-ffff-ffff-ffff-ffffffffffff")).build();
+        var next = managed("a").toBuilder().tableId(UUID.fromString("80000000-0000-0000-0000-000000000000")).build();
+        store.save(next);
+        store.save(first);
+        assertThat(store.listAfter(Optional.empty(), 1)).extracting(TableControlRecord::tableId)
+                .containsExactly(first.tableId());
+        assertThat(store.listAfter(Optional.of(first.tableId()), 1)).extracting(TableControlRecord::tableId)
+                .containsExactly(next.tableId());
+        assertThat(store.listAfter(Optional.of(next.tableId()), 1)).isEmpty();
+        assertThatThrownBy(() -> store.listAfter(Optional.empty(), 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void observationHistoryFollowsAcceptedRevisionsDespiteClockRollbackOrTies() {
         var record = managed("orders");
         var first = new TableVersionObservation(record.tableId(), "v1", null, "SYNC", NOW);

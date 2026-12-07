@@ -14,6 +14,7 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.codec.format.TabularExportManifestCodec;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
+import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.substrait.TrainingReadContract;
 import org.pangrova.protocol.v2.ArtifactObject;
@@ -24,8 +25,9 @@ import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.TrainingReadDetail;
 import org.pangrova.protocol.v2.TrainingReadObjectRange;
 
+import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 
@@ -54,7 +56,8 @@ final class TrainingDatasetReadPlan {
     static TabularExportManifestCodec.Page nextPage(TrainingDatasetStatementService.PublishedPage publication,
             long start, long stop, List<String> columns) {
         validateRange(publication, start, stop);
-        validateProjection(sourceSchema(publication), columns);
+        sourceSchema(publication);
+        projectionIndices(publication.version().definition().columns(), columns);
         return verifiedPage(publication, start, stop);
     }
 
@@ -63,7 +66,8 @@ final class TrainingDatasetReadPlan {
         var manifest = publication.manifest();
         validateRange(publication, start, stop);
         var source = sourceSchema(publication);
-        var output = projection(source, columns);
+        var output = SubstraitRelationLayout.projectSchema(source,
+                projectionIndices(publication.version().definition().columns(), columns));
         var page = verifiedPage(publication, start, stop);
         if (page.stop() != stop) {
             throw new IllegalArgumentException("Training range exceeds the page limit; discover its next page first");
@@ -134,8 +138,7 @@ final class TrainingDatasetReadPlan {
             var source = NamedStruct.parseFrom(Base64.getDecoder().decode(
                     publication.version().definition().outputSchemaBase64()));
             String schemaSha256 = Sha256Digests.sha256Hex(source.toByteArray());
-            if (!source.getNamesList().equals(publication.version().definition().columns())
-                    || source.getStruct().getTypesCount() != source.getNamesCount()
+            if (!SubstraitRelationLayout.topLevelNames(source).equals(publication.version().definition().columns())
                     || !publication.manifest().dependencySet().hasOutputSchema(publication.sourceSnapshots(), schemaSha256)
                     || !Sha256Digests.equalSha256(schemaSha256,
                             publication.version().definition().outputSchemaSha256())
@@ -149,25 +152,23 @@ final class TrainingDatasetReadPlan {
         }
     }
 
-    private static void validateProjection(NamedStruct source, List<String> columns) {
-        if (columns == null || columns.isEmpty() || new HashSet<>(columns).size() != columns.size()) {
+    private static List<Integer> projectionIndices(List<String> sourceColumns, List<String> columns) {
+        if (columns == null || columns.isEmpty()) {
             throw new IllegalArgumentException("Training projection must contain unique source columns");
         }
-        if (!source.getNamesList().containsAll(columns)) {
-            throw new IllegalArgumentException("Unknown training projection column");
+        var ordinals = new HashMap<String, Integer>();
+        for (int index = 0; index < sourceColumns.size(); index++) {
+            ordinals.put(sourceColumns.get(index), index);
         }
-    }
-
-    private static NamedStruct projection(NamedStruct source, List<String> columns) {
-        validateProjection(source, columns);
-        var result = NamedStruct.newBuilder();
-        var types = source.getStruct().toBuilder().clearTypes();
+        var indices = new ArrayList<Integer>(columns.size());
         for (String column : columns) {
-            int index = source.getNamesList().indexOf(column);
-            result.addNames(column);
-            types.addTypes(source.getStruct().getTypes(index));
+            Integer ordinal = ordinals.remove(column);
+            if (ordinal == null) {
+                throw new IllegalArgumentException("Unknown or repeated training projection column");
+            }
+            indices.add(ordinal);
         }
-        return result.setStruct(types).build();
+        return indices;
     }
 
     private static ArtifactObject object(GenerationOutput output) {

@@ -7,7 +7,8 @@ import org.pangrova.table.api.enums.TableControlState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 
-import java.util.Collection;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.List;
 import java.util.Objects;
 
@@ -31,15 +32,18 @@ public final class ControlledTableSource implements MaintenanceTableSource {
     }
 
     @Override
-    public Collection<String> listManagedTables() {
+    public Page scanAfter(Optional<UUID> after, int limit) {
         if (!control.enabled()) {
-            return List.of();
+            return new Page(List.of(), Optional.empty());
         }
-        return control.listLive().stream()
+        var page = control.scanRegistrations(after, limit);
+        var eligible = page.stream()
                 .filter(record -> record.state() == TableControlState.ACTIVE)
                 .filter(this::hasEnabledOperation)
                 .map(TableControlRecord::qualifiedName)
                 .toList();
+        return new Page(eligible, page.size() < limit ? Optional.empty()
+                : Optional.of(page.get(page.size() - 1).tableId()));
     }
 
     private boolean hasEnabledOperation(TableControlRecord record) {

@@ -40,18 +40,18 @@ class ControlledTableSourceTest {
         control.registrations().registerCreated("cat", "s", "managed", "alice",
                 Optional.of(identity("managed")), Optional.of(version()));
 
-        assertThat(source.listManagedTables()).containsExactly("cat.s.managed");
+        assertThat(source.scanAfter(Optional.empty(), 8).candidates()).containsExactly("cat.s.managed");
     }
 
     @Test
     void linkedTableIsExcludedUntilItsPolicyEnablesAnOperation() {
         TableControlRecord record = adopt("linked");
-        assertThat(source.listManagedTables()).isEmpty();
+        assertThat(source.scanAfter(Optional.empty(), 8).candidates()).isEmpty();
 
         policies.applyAdoptionProperties(record,
                 Map.of("maintenance_operations", "COMPACT"), "alice");
 
-        assertThat(source.listManagedTables()).containsExactly("cat.s.linked");
+        assertThat(source.scanAfter(Optional.empty(), 8).candidates()).containsExactly("cat.s.linked");
     }
 
     @Test
@@ -62,7 +62,7 @@ class ControlledTableSourceTest {
         store.save(record.toBuilder().state(TableControlState.STALE)
                 .metadataRevision(record.metadataRevision() + 1).build());
 
-        assertThat(source.listManagedTables()).isEmpty();
+        assertThat(source.scanAfter(Optional.empty(), 8).candidates()).isEmpty();
     }
 
     @Test
@@ -72,8 +72,23 @@ class ControlledTableSourceTest {
         disabled.registrations().registerCreated("cat", "s", "managed", "alice",
                 Optional.of(identity("managed")), Optional.of(version()));
 
-        assertThat(new ControlledTableSource(disabled, policies).listManagedTables())
+        assertThat(new ControlledTableSource(disabled, policies).scanAfter(Optional.empty(), 8).candidates())
                 .isEmpty();
+    }
+
+    @Test
+    void filteredPageCarriesCursorAndPagesUseUnsignedPhysicalIds() {
+        var one = adopt("one");
+        var two = adopt("two");
+        var page = source.scanAfter(Optional.empty(), 1);
+        var sorted = java.util.stream.Stream.of(one, two)
+                .sorted(java.util.Comparator.comparing(r -> r.tableId().toString())).toList();
+        assertThat(page.candidates()).isEmpty();
+        assertThat(page.nextAfter()).contains(sorted.get(0).tableId());
+        policies.applyAdoptionProperties(sorted.get(1), Map.of("maintenance_operations", "COMPACT"), "alice");
+        var next = source.scanAfter(page.nextAfter(), 1);
+        assertThat(next.candidates()).containsExactly(sorted.get(1).qualifiedName());
+        assertThat(source.scanAfter(next.nextAfter(), 1).nextAfter()).isEmpty();
     }
 
     private TableControlRecord adopt(String table) {
