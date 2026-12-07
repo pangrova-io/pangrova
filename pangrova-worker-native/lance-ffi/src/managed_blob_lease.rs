@@ -30,6 +30,7 @@ pub(crate) struct LanceCBlobStage {
     pub(crate) members: Vec<Member>,
     pub(crate) total_bytes: u64,
     pub(crate) inventory: [u8; 32],
+    retiring: bool,
 }
 
 impl LanceCBlobStage {
@@ -83,11 +84,21 @@ impl LanceCBlobStage {
             digest.update(fact.sha256);
             total_bytes = total_bytes.checked_add(fact.bytes).ok_or("Managed Blob total overflow")?;
         }
-        Ok(Self { runtime, prepared, members, total_bytes, inventory: digest.finalize().into() })
+        Ok(Self { runtime, prepared, members, total_bytes, inventory: digest.finalize().into(), retiring: false })
+    }
+
+    pub(crate) fn member(&self, ordinal: usize) -> Result<&Member, String> {
+        if self.retiring { return Err("Managed Blob stage is retiring".into()); }
+        self.members.get(ordinal).ok_or_else(|| "Unknown managed Blob stage ordinal".into())
+    }
+
+    pub(crate) fn retire(&mut self) -> Result<(), String> {
+        self.retiring = true;
+        self.prepared.retire_stage()
     }
 
     pub(crate) async fn read(&self, ordinal: usize, offset: u64, dst: &mut [u8]) -> Result<(), String> {
-        let member = self.members.get(ordinal).ok_or("Unknown managed Blob stage ordinal")?;
+        let member = self.member(ordinal)?;
         if dst.is_empty() || dst.len() > TRANSFER_WINDOW ||
             offset.checked_add(dst.len() as u64).is_none_or(|end| end > member.fact.bytes) {
             return Err("Managed Blob transfer outside original grant or size".into());

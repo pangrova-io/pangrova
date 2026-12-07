@@ -4,6 +4,7 @@ import org.pangrova.table.maintenance.enums.TriggerPriority;
 
 import org.pangrova.table.api.maintenance.CompactionResult;
 import org.pangrova.table.api.maintenance.MaintenanceStatus;
+import org.pangrova.table.api.ownership.TableControlStore;
 import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.table.api.maintenance.TableMaintenance;
@@ -235,7 +236,7 @@ public class MaintenanceScheduler implements AutoCloseable {
             long delayMs = intervalMs;
             try {
                 if (page == null) {
-                    int limit = Math.min(config.taskQueueCapacity(), 256);
+                    int limit = Math.min(config.taskQueueCapacity(), TableControlStore.MAX_PAGE_SIZE);
                     var result = source.scanAfter(cursor, limit);
                     if (result.candidates().size() > limit
                             || (cursor.isPresent() && result.nextAfter().isPresent()

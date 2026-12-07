@@ -55,7 +55,7 @@ final class RetainedTrainingExportSources {
         }
         var expected = members.stream().map(member -> member.hold().source().id()).toList();
         if (Set.copyOf(expected).size() != expected.size() || !scans.keySet().equals(Set.copyOf(expected))
-                || !scans.keySet().equals(relation.sourceSchemas().keySet())) {
+                || !scans.keySet().equals(relation.sourceSchemaNames())) {
             throw invalid("Training export differs from its exact set of compiled retained inputs");
         }
         // Check the entire protected scope before the first connector is allowed to enumerate.
@@ -68,7 +68,7 @@ final class RetainedTrainingExportSources {
                     || !member.deployment().fingerprint().equals(hold.catalogSha256())) {
                 throw invalid("Retained export requires its principal, tenant and exact serving deployment");
             }
-            DatasetSelectedSourceEvidence.requireSelection(hold, scans.get(id), relation.sourceSchemas().get(id));
+            DatasetSelectedSourceEvidence.requireSelection(hold, scans.get(id), relation.requireSourceSchema(id));
         }
         var splits = new LinkedHashMap<String, List<GenerationSplit>>();
         var snapshots = new LinkedHashMap<String, String>();

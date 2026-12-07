@@ -41,6 +41,13 @@ class AuthorizedRelationTest {
         observations.clear();
         relation.planBytes()[0] = 5;
         relation.sourceSchemas().get("catalog.schema.orders")[0] = 6;
+        relation.requireSourceSchema("catalog.schema.orders")[0] = 7;
+        assertThat(relation.requireSourceSchema("catalog.schema.orders")).containsExactly((byte) 2);
+        assertThat(relation.sourceSchemaNames()).containsExactly("catalog.schema.orders");
+        assertThatThrownBy(() -> relation.sourceSchemaNames().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> relation.requireSourceSchema("catalog.schema.other"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Missing authorized source schema");
         assertThat(relation.planBytes()).containsExactly((byte) 1);
         assertThat(relation.sourceSchemas().get("catalog.schema.orders")).containsExactly((byte) 2);
         assertThat(relation.outputNames()).containsExactly("id");

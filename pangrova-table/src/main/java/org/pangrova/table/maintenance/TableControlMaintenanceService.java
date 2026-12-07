@@ -1,6 +1,8 @@
 package org.pangrova.table.maintenance;
 
 import org.pangrova.table.api.enums.OwnershipMode;
+import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.ownership.TableControlStore;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
@@ -66,6 +68,22 @@ public final class TableControlMaintenanceService {
     public TableMaintenancePolicy policyFor(TableControlRecord record) {
         return store.findPolicy(record.tableId())
                 .orElseGet(() -> TableMaintenanceDefaults.defaultsFor(record, clock.instant()));
+    }
+
+    /** Advisory discovery only; execution always rechecks current ownership, authority and policy. */
+    public List<String> candidateNames(List<TableControlRecord> registrations) {
+        if (registrations.isEmpty()) return List.of();
+        TableControlStore.requirePageLimit(registrations.size());
+        var active = registrations.stream().filter(record -> record.state() == TableControlState.ACTIVE).toList();
+        if (active.isEmpty()) return List.of();
+        var ids = active.stream().map(TableControlRecord::tableId).collect(java.util.stream.Collectors.toSet());
+        var explicit = store.findPolicies(ids);
+        var now = clock.instant();
+        return active.stream().filter(record -> {
+            var policy = explicit.get(record.tableId());
+            if (policy == null) policy = TableMaintenanceDefaults.defaultsFor(record, now);
+            return !policy.enabledOperations().isEmpty();
+        }).map(TableControlRecord::qualifiedName).toList();
     }
 
     public void savePolicy(TableMaintenancePolicy policy) {

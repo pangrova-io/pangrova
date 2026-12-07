@@ -91,6 +91,17 @@ class ControlledTableSourceTest {
         assertThat(source.scanAfter(next.nextAfter(), 1).nextAfter()).isEmpty();
     }
 
+    @Test
+    void explicitEmptyManagedPolicyIsNotAMissingPolicy() {
+        var record = control.registrations().registerCreated("cat", "s", "managed", "alice",
+                Optional.of(identity("managed")), Optional.of(version())).orElseThrow();
+        var policy = policies.policyFor(record);
+        policies.savePolicy(new org.pangrova.table.api.maintenance.TableMaintenancePolicy(
+                policy.tableId(), Set.of(), policy.retainLast(), policy.orphanFileAge(), policy.snapshotRetention(),
+                policy.requireStableExternalVersion(), policy.updatedBy(), policy.updatedAt()));
+        assertThat(source.scanAfter(Optional.empty(), 8).candidates()).isEmpty();
+    }
+
     private TableControlRecord adopt(String table) {
         return control.registrations().adopt("cat", "s", table, "alice",
                 Optional.of(identity(table)), Optional.of(version()));

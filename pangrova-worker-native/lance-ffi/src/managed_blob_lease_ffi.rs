@@ -85,7 +85,7 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_member(
 ) -> i32 {
     ffi(-1, || {
         let stage = unsafe { stage.as_ref() }.ok_or("Missing managed Blob stage")?;
-        let member = stage.members.get(ordinal as usize).ok_or("Unknown managed Blob member")?;
+        let member = stage.member(ordinal as usize)?;
         if out.is_null() { return Err("Missing member output".into()); }
         unsafe { out.write(LanceCBlobStageMember {
             path: member.fact.relative_path.as_ptr(), path_len: member.fact.relative_path.len(),
@@ -104,6 +104,17 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_read(
         if dst.is_null() || size == 0 || size > TRANSFER_WINDOW { return Err("Invalid managed Blob transfer window".into()); }
         let dst = unsafe { slice::from_raw_parts_mut(dst, size) };
         stage.runtime.block_on(stage.read(ordinal as usize, offset, dst))?;
+        Ok(0)
+    })
+}
+
+/// Stops all further member reads and verifies disposal of the sealed local
+/// spool. The caller retains the handle on failure and may retry retirement.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_retire(stage: *mut LanceCBlobStage) -> i32 {
+    ffi(-1, || {
+        let stage = unsafe { stage.as_mut() }.ok_or("Missing managed Blob stage")?;
+        stage.retire()?;
         Ok(0)
     })
 }
@@ -134,7 +145,9 @@ mod tests {
     fn original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage() {
         let source = crate::managed_blob_write::tests::ordinary_media(false);
         let mut stream = FFI_ArrowArrayStream::new(source);
-        let directory = CString::new(std::env::temp_dir().to_str().unwrap()).unwrap();
+        let parent = std::env::temp_dir().join(format!("lance-blob-lease-{}", Uuid::new_v4()));
+        std::fs::create_dir(&parent).unwrap();
+        let directory = CString::new(parent.to_str().unwrap()).unwrap();
         let options = LanceCBlobStageOptions {
             spill_directory: directory.as_ptr(), intent_sha256: [0x77; 32],
             transaction_uuid: *Uuid::new_v4().as_bytes(), timestamp_nanos: 123_456,
@@ -194,5 +207,11 @@ mod tests {
         assert_eq!(roles, BTreeSet::from([1, 2, 3, 4]));
         assert_eq!(<[u8; 32]>::from(inventory.finalize()), info.inventory_sha256);
         assert_eq!(total, info.total_bytes);
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 1);
+        assert_eq!(unsafe { lance_ffi_blob_stage_retire(stage.0) }, 0);
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        assert_eq!(unsafe { lance_ffi_blob_stage_retire(stage.0) }, 0);
+        drop(stage);
+        std::fs::remove_dir(parent).unwrap();
     }
 }

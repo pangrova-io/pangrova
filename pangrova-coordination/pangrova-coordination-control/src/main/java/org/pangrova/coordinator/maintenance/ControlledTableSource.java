@@ -1,10 +1,7 @@
 package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.ownership.TableControlService;
-import org.pangrova.table.api.enums.TableControlState;
-import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 
 import java.util.Optional;
@@ -37,17 +34,7 @@ public final class ControlledTableSource implements MaintenanceTableSource {
             return new Page(List.of(), Optional.empty());
         }
         var page = control.scanRegistrations(after, limit);
-        var eligible = page.stream()
-                .filter(record -> record.state() == TableControlState.ACTIVE)
-                .filter(this::hasEnabledOperation)
-                .map(TableControlRecord::qualifiedName)
-                .toList();
-        return new Page(eligible, page.size() < limit ? Optional.empty()
+        return new Page(policies.candidateNames(page), page.size() < limit ? Optional.empty()
                 : Optional.of(page.get(page.size() - 1).tableId()));
-    }
-
-    private boolean hasEnabledOperation(TableControlRecord record) {
-        TableMaintenancePolicy policy = policies.policyFor(record);
-        return !policy.enabledOperations().isEmpty();
     }
 }

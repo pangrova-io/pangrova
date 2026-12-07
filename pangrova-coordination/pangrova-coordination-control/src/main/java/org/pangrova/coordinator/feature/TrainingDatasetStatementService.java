@@ -227,7 +227,7 @@ public final class TrainingDatasetStatementService {
                     DatasetSourceHold.ownerDigest(versionOwner, source.id())).id();
             var member = new DatasetSourceHold(source, deployment, selection.sourceIdentity(), owner);
             DatasetSelectedSourceEvidence.requireSelection(member, scan,
-                    compiled.sourceSchemas().get(source.id()));
+                    compiled.requireSourceSchema(source.id()));
             members.add(member);
         }
         return List.copyOf(members);

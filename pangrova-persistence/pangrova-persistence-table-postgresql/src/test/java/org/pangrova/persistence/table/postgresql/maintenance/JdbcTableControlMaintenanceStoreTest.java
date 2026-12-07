@@ -40,6 +40,21 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void policyPageDistinguishesDefaultFromExplicitlyEmptyWithoutReturningUnrequestedIds() {
+        var disabled = new TableMaintenancePolicy(UUID.randomUUID(), Set.of(), 10, Duration.ofDays(3),
+                Duration.ofDays(7), true, "operator", NOW);
+        var enabled = new TableMaintenancePolicy(UUID.randomUUID(), Set.of(MaintenanceOperation.COMPACT), 10,
+                Duration.ofDays(3), Duration.ofDays(7), true, "operator", NOW);
+        store.savePolicy(disabled);
+        store.savePolicy(enabled);
+        assertThat(store.findPolicies(Set.of(disabled.tableId(), UUID.randomUUID())))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(disabled.tableId(), disabled));
+        assertThat(store.findPolicies(Set.of(enabled.tableId(), disabled.tableId())))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(enabled.tableId(), enabled, disabled.tableId(), disabled));
+        assertThat(store.findPolicies(Set.of())).isEmpty();
+    }
+
+    @Test
     void policySurvivesAStoreRestart() {
         UUID tableId = UUID.randomUUID();
         TableMaintenancePolicy policy = new TableMaintenancePolicy(tableId,

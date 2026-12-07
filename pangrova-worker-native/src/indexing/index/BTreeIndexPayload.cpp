@@ -1,5 +1,6 @@
 #include "indexing/index/BTreeIndexPayload.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -426,6 +427,11 @@ bool validPredicate(const Predicate& predicate) {
   return false;
 }
 
+// Called only after predicate and stored key types have been qualified.
+bool sqlLess(const Key& left, const Key& right) {
+  return compareSqlKeys(left, right).value() < 0;
+}
+
 bool matches(const Key& key, const Predicate& predicate) {
   switch (predicate.kind) {
     case PredicateKind::kEqual:
@@ -444,10 +450,7 @@ bool matches(const Key& key, const Predicate& predicate) {
       return true;
     }
     case PredicateKind::kInList:
-      for (const auto& value : predicate.values) {
-        if (compareSqlKeys(key, value) == 0) return true;
-      }
-      return false;
+      return std::binary_search(predicate.values.begin(), predicate.values.end(), key, sqlLess);
     case PredicateKind::kIsNull:
       return false;
     case PredicateKind::kIsNotNull:
@@ -463,10 +466,15 @@ Key requireKey(const std::optional<Key>& key) {
 
 }  // namespace
 
-BTreeIndexReader::Result evaluatePayload(std::string_view payload, const Predicate& query) {
+BTreeIndexReader::Result evaluatePayload(std::string_view payload, Predicate query) {
   try {
     if (!validPredicate(query) || query.kind == PredicateKind::kIsNull) return Result::kUnknown;
     for (const auto& key : query.values) validateSqlKey(key);
+    // The protocol reader transfers ownership: prepare the IN values once
+    // in place. Stored pages remain checked in their original Java ordering.
+    if (query.kind == PredicateKind::kInList) {
+      std::sort(query.values.begin(), query.values.end(), sqlLess);
+    }
     if (query.lower) validateSqlKey(*query.lower);
     if (query.upper) validateSqlKey(*query.upper);
     const Key* queryKey = query.lower ? &*query.lower : query.upper ? &*query.upper
@@ -496,7 +504,7 @@ BTreeIndexReader::Result evaluatePayload(std::string_view payload, const Predica
           const auto comparison = compareStoredKeys(*previous, key);
           if (!comparison || *comparison > 0) malformed();
         }
-        if (queryKey && matches(key, query)) mayMatch = true;
+        if (!mayMatch && queryKey && matches(key, query)) mayMatch = true;
         previous = std::move(key);
         sawKey = true;
       }

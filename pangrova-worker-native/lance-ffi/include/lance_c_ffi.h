@@ -78,6 +78,10 @@ int32_t lance_ffi_blob_stage_member(const LanceCBlobStage* stage, uint32_t ordin
 /* Reads exactly 1..65536 bytes. No caller-supplied path is opened. */
 int32_t lance_ffi_blob_stage_read(const LanceCBlobStage* stage, uint32_t ordinal,
     uint64_t offset, uint8_t* destination, size_t size);
+/* Stop local reads and confirm that the private spill was removed. Failure
+ * retains the handle for retry. This does not prove or authorize provider GC.
+ * Close always consumes the handle; closing without retire is best effort. */
+int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */

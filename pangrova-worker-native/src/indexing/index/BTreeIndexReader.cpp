@@ -100,7 +100,7 @@ std::optional<Predicate> parsePredicate(const proto::IndexPredicate& predicate) 
             || (!result.values.empty() && !sameKeyType(result.values.front(), *key))) {
           return std::nullopt;
         }
-        result.values.push_back(*key);
+        result.values.push_back(std::move(*key));
       }
       return result;
     }
@@ -118,8 +118,8 @@ std::optional<Predicate> parsePredicate(const proto::IndexPredicate& predicate) 
 BTreeIndexReader::Result BTreeIndexReader::evaluate(
     std::string_view payload, const proto::IndexPredicate& predicate) {
   try {
-    const auto parsed = parsePredicate(predicate);
-    return parsed ? btree::evaluatePayload(payload, *parsed) : Result::kUnknown;
+    auto parsed = parsePredicate(predicate);
+    return parsed ? btree::evaluatePayload(payload, std::move(*parsed)) : Result::kUnknown;
   } catch (const std::exception&) {
     return Result::kUnknown;
   }

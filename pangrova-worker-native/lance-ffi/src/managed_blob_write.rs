@@ -163,9 +163,11 @@ pub(crate) struct PreparedManagedBlob {
     pub(crate) members: Vec<ManagedBlobMember>,
     // The caller receives bounded reads only from this already sealed stage.
     objects: BTreeMap<String, ExactObject>,
-    _stage: Arc<ManagedBlobStageStore>,
+    stage: Arc<ManagedBlobStageStore>,
 }
 impl PreparedManagedBlob {
+    pub(crate) fn retire_stage(&self) -> std::result::Result<(), String> { self.stage.retire() }
+
     pub(crate) async fn read_member_range(
         &self, relative: &str, offset: u64, bytes: usize,
     ) -> Result<bytes::Bytes> {
@@ -313,7 +315,7 @@ pub(crate) async fn prepare_managed_blob_create(
     let mut receipts = HashMap::new();
     let mut objects = BTreeMap::new();
     let mut members = Vec::new();
-    let closed = stage.completed()?;
+    let closed = stage.seal()?;
     for (path, size) in &closed {
         let stat = observe(stage.as_ref(), path, None).await?;
         if stat.size != *size { return Err(invalid("Managed Blob closed member differs from SDK write ledger")); }
@@ -402,7 +404,7 @@ pub(crate) async fn prepare_managed_blob_create(
         manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_id: blob_field,
         transaction_relative_path: format!("_transactions/{transaction_file}"), transaction_bytes,
-        transaction_sha256, members, objects, _stage: stage,
+        transaction_sha256, members, objects, stage,
     })
 }
 

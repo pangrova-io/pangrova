@@ -19,6 +19,8 @@ import java.util.UUID;
 @Internal
 public interface TableControlStore {
 
+    int MAX_PAGE_SIZE = 256;
+
     Optional<TableControlRecord> find(String catalog, String schema, String table);
 
     Optional<TableControlRecord> findById(UUID tableId);
@@ -31,7 +33,7 @@ public interface TableControlStore {
     List<TableControlRecord> listAfter(Optional<UUID> after, int limit);
 
     static int requirePageLimit(int limit) {
-        if (limit < 1 || limit > 256) throw new IllegalArgumentException("page limit must be 1..256");
+        if (limit < 1 || limit > MAX_PAGE_SIZE) throw new IllegalArgumentException("page limit must be 1..256");
         return limit;
     }
 

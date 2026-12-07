@@ -4,6 +4,8 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -18,6 +20,9 @@ import java.util.UUID;
 public interface TableControlMaintenanceStore {
 
     Optional<TableMaintenancePolicy> findPolicy(UUID tableId);
+
+    /** Returns only persisted policies for a bounded discovery page. An empty policy is not an absent one. */
+    Map<UUID, TableMaintenancePolicy> findPolicies(Set<UUID> tableIds);
 
     void savePolicy(TableMaintenancePolicy policy);
 

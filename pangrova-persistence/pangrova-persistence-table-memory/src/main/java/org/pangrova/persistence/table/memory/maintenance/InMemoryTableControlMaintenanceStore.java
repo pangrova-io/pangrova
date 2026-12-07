@@ -11,6 +11,8 @@ import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.common.concurrency.ThreadSafe;
 
 import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -34,6 +36,18 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     @Override
     public Optional<TableMaintenancePolicy> findPolicy(UUID tableId) {
         return Optional.ofNullable(policies.get(tableId));
+    }
+
+    @Override
+    public Map<UUID, TableMaintenancePolicy> findPolicies(Set<UUID> tableIds) {
+        if (tableIds.isEmpty()) return Map.of();
+        org.pangrova.table.api.ownership.TableControlStore.requirePageLimit(tableIds.size());
+        Map<UUID, TableMaintenancePolicy> result = new HashMap<>();
+        for (UUID id : tableIds) {
+            var policy = policies.get(id);
+            if (policy != null) result.put(id, policy);
+        }
+        return Map.copyOf(result);
     }
 
     @Override

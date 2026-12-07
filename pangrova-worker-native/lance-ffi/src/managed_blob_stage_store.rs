@@ -29,12 +29,33 @@ fn error(message: &'static str) -> object_store::Error {
 #[derive(Debug, Default)]
 struct Entry { bytes: u64, completed: bool }
 #[derive(Debug, Default)]
-struct Ledger { entries: BTreeMap<Path, Entry>, allocated: u64 }
+struct Ledger { entries: BTreeMap<Path, Entry>, allocated: u64, sealed: bool }
 
 #[derive(Debug)]
-struct StageDirectory(PathBuf);
+struct StageDirectory(Mutex<Option<PathBuf>>);
+impl StageDirectory {
+    /// Clear ownership only after the private directory is actually absent.
+    /// Retry still addresses the same owner if the filesystem returns an error.
+    fn remove(&self) -> std::io::Result<()> {
+        let mut slot = self.0.lock().map_err(|_| std::io::Error::other("Blob stage owner unavailable"))?;
+        if let Some(path) = slot.as_deref() {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // NotFound for a child is not proof that the root is gone.
+                    if !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+            *slot = None;
+        }
+        Ok(())
+    }
+}
 impl Drop for StageDirectory {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    fn drop(&mut self) { let _ = self.remove(); }
 }
 
 pub(crate) struct ManagedBlobStageStore {
@@ -64,9 +85,10 @@ impl ManagedBlobStageStore {
             builder.mode(0o700);
         }
         builder.create(&directory).map_err(|error| error.to_string())?;
+        let owner = Arc::new(StageDirectory(Mutex::new(Some(directory.clone()))));
         let root = Path::from_absolute_path(&directory).map_err(|error| error.to_string())?;
         Ok(Arc::new(Self {
-            directory: Arc::new(StageDirectory(directory)), root, inner: object_store::local::LocalFileSystem::new(),
+            directory: owner, root, inner: object_store::local::LocalFileSystem::new(),
             limit, ledger: Arc::new(Mutex::new(Ledger::default())),
         }))
     }
@@ -88,7 +110,7 @@ impl ManagedBlobStageStore {
             return Err(error("SDK requested an unallocated managed Blob output namespace"));
         }
         let mut ledger = self.ledger.lock().map_err(|_| error("Blob write ledger unavailable"))?;
-        if ledger.entries.len() >= MAX_STAGE_OBJECTS || ledger.entries.contains_key(object) {
+        if ledger.sealed || ledger.entries.len() >= MAX_STAGE_OBJECTS || ledger.entries.contains_key(object) {
             return Err(error("Blob staged output count or single allocation exceeded"));
         }
         ledger.entries.insert(object.clone(), Entry::default());
@@ -96,12 +118,25 @@ impl ManagedBlobStageStore {
     }
 
     /// Freeze exactly successful SDK-written objects, not directory contents.
-    pub(crate) fn completed(&self) -> Result<BTreeMap<Path, u64>> {
-        let ledger = self.ledger.lock().map_err(|_| error("Blob write ledger unavailable"))?;
+    pub(crate) fn seal(&self) -> Result<BTreeMap<Path, u64>> {
+        let mut ledger = self.ledger.lock().map_err(|_| error("Blob write ledger unavailable"))?;
         if ledger.entries.is_empty() || ledger.entries.values().any(|entry| !entry.completed || entry.bytes == 0) {
             return Err(error("SDK Blob stage has unclosed output owners"));
         }
+        ledger.sealed = true;
         Ok(ledger.entries.iter().map(|(path, entry)| (path.clone(), entry.bytes)).collect())
+    }
+
+    /// This proves local spill cleanup only. Provider receipts and snapshot
+    /// publication remain the responsibility of the original catalog owner.
+    pub(crate) fn retire(&self) -> std::result::Result<(), String> {
+        if !self.ledger.lock().map_err(|_| "Blob stage ledger unavailable")?.sealed {
+            return Err("Cannot retire an unsealed managed Blob stage".into());
+        }
+        if Arc::strong_count(&self.directory) != 1 {
+            return Err("Local managed Blob multipart owners have not yet joined".into());
+        }
+        self.directory.remove().map_err(|error| error.to_string())
     }
 }
 fn reserve(ledger: &Arc<Mutex<Ledger>>, path: &Path, limit: u64, bytes: usize) -> Result<()> {

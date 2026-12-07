@@ -396,6 +396,26 @@ TEST(BTreeIndexReaderTest, FloatEqualityInListAndRangeUseSqlOrdering) {
             BTreeIndexReader::evaluate(nan, predicate));
 }
 
+TEST(BTreeIndexReaderTest, InListMatchesUnorderedDuplicateValuesWithoutChangingPageValidation) {
+  std::vector<int64_t> evenKeys;
+  std::vector<int64_t> oddProbes;
+  for (int64_t i = 0; i < 256; ++i) {
+    evenKeys.push_back(2 * i);
+    oddProbes.push_back(2 * (255 - i) + 1);
+    oddProbes.push_back(oddProbes.back());
+  }
+  const auto bytes = payload({page<int64_t>(evenKeys)});
+  EXPECT_EQ(BTreeIndexReader::Result::kProvenAbsent,
+            BTreeIndexReader::evaluate(bytes, inListInt64(oddProbes)));
+  oddProbes.push_back(0);
+  EXPECT_EQ(BTreeIndexReader::Result::kMayMatch,
+            BTreeIndexReader::evaluate(bytes, inListInt64(oddProbes)));
+  // A hit in the first page does not qualify an out-of-order second page.
+  const auto unordered = payload({page<int64_t>(evenKeys), page<int64_t>({1})});
+  EXPECT_EQ(BTreeIndexReader::Result::kUnknown,
+            BTreeIndexReader::evaluate(unordered, inListInt64(oddProbes)));
+}
+
 TEST(BTreeIndexReaderTest, Int32KeysUseTheirExactWireType) {
   EXPECT_EQ(BTreeIndexReader::Result::kProvenAbsent,
             BTreeIndexReader::evaluate(payload({page<int32_t>({-1, 1})}), equalInt32(2)));

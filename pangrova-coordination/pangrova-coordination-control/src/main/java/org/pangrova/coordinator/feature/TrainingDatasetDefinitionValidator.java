@@ -185,7 +185,7 @@ final class TrainingDatasetDefinitionValidator {
         var observed = relation.sources().stream().map(source -> source.qualifiedName())
                 .collect(java.util.stream.Collectors.toSet());
         if (relation.sources().size() != expected.size() || !observed.equals(expected)
-                || !relation.sourceSchemas().keySet().equals(expected) || relation.outputNames().isEmpty()
+                || !relation.sourceSchemaNames().equals(expected) || relation.outputNames().isEmpty()
                 || new HashSet<>(relation.outputNames()).size() != relation.outputNames().size()) {
             throw invalid("Dataset requires the exact authenticated source set and unique output names");
         }

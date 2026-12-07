@@ -501,7 +501,7 @@ public final class DatasetRetainedSourceAuthority {
                 || !Sha256Digests.matchesSha256(
                         DurableTabularExportPlanner.trainingOutputSchema(relation).toByteArray(),
                         definition.outputSchemaSha256())
-                || relation.sourceSchemas().size() != receipt.members().size()) {
+                || relation.sourceSchemaNames().size() != receipt.members().size()) {
             throw new IllegalStateException("Dataset candidate compiled source/output schema differs");
         }
         var members = new HashMap<String, DatasetSourceHold>();
@@ -510,7 +510,7 @@ public final class DatasetRetainedSourceAuthority {
             var hold = members.get(scan.qualifiedName());
             if (hold == null) throw new IllegalStateException("Dataset compilation contains an unretained source");
             DatasetSelectedSourceEvidence.requireSelection(hold, scan,
-                    relation.sourceSchemas().get(scan.qualifiedName()));
+                    relation.requireSourceSchema(scan.qualifiedName()));
         }
     }
 

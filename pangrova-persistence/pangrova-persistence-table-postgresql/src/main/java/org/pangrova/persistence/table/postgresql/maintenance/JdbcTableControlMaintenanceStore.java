@@ -38,11 +38,13 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setJson;
 @ThreadSafe
 public final class JdbcTableControlMaintenanceStore implements TableControlMaintenanceStore {
 
-    private static final String FIND_POLICY =
+    private static final String SELECT_POLICIES =
             "SELECT table_id, enabled_operations, retain_last, orphan_file_age_seconds, "
                     + "snapshot_retention_seconds, require_stable_external_version, "
                     + "updated_by, updated_at FROM table_control_maintenance_policy "
-                    + "WHERE table_id=?";
+                    + "WHERE ";
+    private static final String FIND_POLICY = SELECT_POLICIES + "table_id=?";
+    private static final String FIND_POLICIES = SELECT_POLICIES + "table_id = ANY (?)";
 
     private static final String UPSERT_POLICY =
             "INSERT INTO table_control_maintenance_policy (table_id, enabled_operations, "
@@ -116,6 +118,31 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
         } catch (SQLException e) {
             throw new TableControlException(
                     "Failed to load maintenance policy for tableId=" + tableId, e);
+        }
+    }
+
+    @Override
+    public Map<UUID, TableMaintenancePolicy> findPolicies(Set<UUID> tableIds) {
+        if (tableIds.isEmpty()) return Map.of();
+        org.pangrova.table.api.ownership.TableControlStore.requirePageLimit(tableIds.size());
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(FIND_POLICIES)) {
+            var ids = conn.createArrayOf("uuid", tableIds.toArray(UUID[]::new));
+            try {
+                ps.setArray(1, ids);
+                try (ResultSet rs = ps.executeQuery()) {
+                    Map<UUID, TableMaintenancePolicy> policies = new LinkedHashMap<>();
+                    while (rs.next()) {
+                        TableMaintenancePolicy policy = mapPolicy(rs);
+                        policies.put(policy.tableId(), policy);
+                    }
+                    return Map.copyOf(policies);
+                }
+            } finally {
+                ids.free();
+            }
+        } catch (SQLException e) {
+            throw new TableControlException("Failed to load maintenance policies for a catalog page", e);
         }
     }
 
