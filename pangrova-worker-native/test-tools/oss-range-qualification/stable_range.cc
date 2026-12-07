@@ -1,6 +1,7 @@
 // Isolated real OSS SDK + canonical retained receipt and shared lease tests.
 #include "OrdinaryOssReadFixture.h"
 #include "engine/resource/oss/OssScopedVersionReader.h"
+#include "engine/resource/oss/OssProviderSession.h"
 #include "engine/resource/ScopedVersionReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/FileContentIdentity.h"
@@ -128,6 +129,29 @@ int main(int argc, char** argv) {
         throw std::runtime_error("Closed source reader left its signer or read budget unsettled");
       }
     }
+    return 0;
+  }
+  if (operation == "artifact-write") {
+    const auto task = fixture(endpoint, true, "artifact", "old", 4);
+    auto session = openScopedOssProviderSession(task.worker_local_storage_bindings(0), argv[2]);
+    const std::string uri = "oss://fixture-bucket/warehouse/generation/asset.bin";
+    const std::array<char, 4> original{'o', 'l', 'd', '!'}, newer{'n', 'e', 'w', '!'};
+    const auto version1 = session->putVersioned(uri, original);
+    const auto version2 = session->putVersioned(uri, newer);
+    if (version1 != "ack-original" || version2 != "ack-new") return 64;
+    auto first = session->openVersion(uri, version1, original.size());
+    auto second = session->openVersion(uri, version2, newer.size());
+    session.reset();
+    if (!AlibabaCloud::OSS::IsSdkInitialized()) return 65;
+    std::array<char, 4> observed{};
+    first->readRange(0, observed.size(), observed.data());
+    if (observed != original) return 66;
+    first.reset();
+    second->readRange(0, observed.size(), observed.data());
+    if (observed != newer) return 67;
+    second.reset();
+    if (AlibabaCloud::OSS::IsSdkInitialized()) return 68;
+    std::cout << "OSS_ARTIFACT_WRITE_RESULT 2 8\n";
     return 0;
   }
   if (operation == "artifact-read") {

@@ -11,7 +11,8 @@ import java.util.UUID;
 /** Cross-domain point lookups and association with the sole durable task journal. */
 @Experimental
 public interface CompactionWorkerTaskAuthority {
-    int MAX_STAGE_REQUEST_BYTES = 65_536;
+    int MAX_STAGE_REQUEST_BYTES =
+            org.pangrova.common.maintenance.CompactionControlLimits.MAX_CANONICAL_STAGE_BYTES;
 
     /** One stable journal event and task identity per maintenance group attempt. */
     static String taskId(UUID groupAttemptId) {

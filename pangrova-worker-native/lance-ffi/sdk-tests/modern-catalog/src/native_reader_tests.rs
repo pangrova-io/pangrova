@@ -771,6 +771,83 @@ fn owned_blob_retains_exact_snapshot_until_range_handle_closes() {
 }
 
 #[test]
+fn selected_blob_field_and_physical_row_keep_the_official_descriptor_range_lazy() {
+    use crate::blob_descriptor::BlobPlacement;
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
+        let doc: Value = serde_json::from_slice(
+            &std::fs::read(root.join("blob-fixtures.json")).unwrap()).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let mut placements = Vec::new();
+        let mut saw_empty = false;
+        let mut saw_null = false;
+        let mut saw_spilled = false;
+        for fixture in doc.as_array().unwrap() {
+            let session = open(input(&root, fixture, &store).await).await.unwrap();
+            let field_id = session.manifest.schema.fields.iter().find(|field| field.name == "payload").unwrap().id;
+            for row in fixture["rows"].as_array().unwrap() {
+                if !row["descriptor"].is_null() && number(&row["descriptor"]["kind"]) == 3 {
+                    continue; // independent external authority is a separate cohort
+                }
+                let address = number(&row["address"]);
+                let stable_row = number(&row["row_id"]);
+                let prepared = session.prepare_blob_at(session.manifest_sha256, address >> 32,
+                    address as u32, stable_row, field_id).await.unwrap();
+                assert!(session.stable_rows.get().is_none());
+                if row["descriptor"].is_null() {
+                    assert!(prepared.is_none());
+                    saw_null = true;
+                    continue;
+                }
+                let prepared = prepared.unwrap();
+                let selection = prepared.selection();
+                assert_eq!(selection.field_id, field_id);
+                assert_eq!(selection.stable_row_id, stable_row);
+                let requirement = prepared.requirement();
+                assert_eq!(requirement.length, number(&row["size"]));
+                let expected = match number(&row["descriptor"]["kind"]) {
+                    0 => BlobPlacement::Inline,
+                    1 => BlobPlacement::Packed,
+                    2 => BlobPlacement::Dedicated,
+                    4 => BlobPlacement::Managed,
+                    5 => BlobPlacement::ManagedWithBase,
+                    _ => unreachable!(),
+                };
+                assert_eq!(requirement.placement, expected);
+                placements.push(expected);
+                let size = requirement.length;
+                let blob = prepared.open().await.unwrap();
+                saw_empty |= size == 0;
+                let mut cursor = blob.cursor(0..size, 17).await.unwrap();
+                let mut hash_value = Sha256::new();
+                let mut bytes = 0u64;
+                while let Some(chunk) = cursor.next().await.unwrap() {
+                    assert!(!chunk.is_empty() && chunk.len() <= 17);
+                    bytes += chunk.len() as u64;
+                    assert_eq!(cursor.position(), bytes);
+                    hash_value.update(chunk);
+                }
+                assert_eq!(bytes, size);
+                assert_eq!(<[u8; 32]>::from(hash_value.finalize()), hash(&row["sha256"]));
+                assert!(cursor.next().await.unwrap().is_none());
+                let sample: Vec<u8> = serde_json::from_value(row["sample"].clone()).unwrap();
+                let read = blob.read_at(number(&row["sample_start"]), sample.len()).await.unwrap();
+                assert_eq!(read.as_ref(), sample.as_slice());
+                // The actual historical compacted fixture spills the stable
+                // row identity into a co-resident carrier; the same selected
+                // single-row read is used, not the global lineage index.
+                saw_spilled |= fixture["label"] == "managed-after";
+            }
+        }
+        for placement in [BlobPlacement::Inline, BlobPlacement::Packed, BlobPlacement::Dedicated,
+            BlobPlacement::Managed, BlobPlacement::ManagedWithBase] {
+            assert!(placements.contains(&placement));
+        }
+        assert!(saw_null && saw_empty && saw_spilled);
+    });
+}
+
+#[test]
 fn native_partition_contract_reads_all_real_history_with_exact_physical_holes_and_c_data() {
     runtime().block_on(async {
         let root = root("PANGROVA_LANCE_SCHEMA_FIXTURE_ROOT");
@@ -2137,16 +2214,20 @@ fn retained_blob_survives_peer_row_deletion_and_streams_over_64_mib() {
         ).unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
         let session = open(input(&root, &fixture, &store).await).await.unwrap();
-        let blob = session.blob(number(&fixture["row_id"]), "payload").await.unwrap().unwrap();
+        let field_id = session.manifest.schema.fields.iter().find(|field| field.name == "payload").unwrap().id;
+        let address = number(&fixture["address"]);
+        let blob = session.prepare_blob_at(session.manifest_sha256, address >> 32, address as u32,
+            number(&fixture["row_id"]), field_id).await.unwrap().unwrap().open().await.unwrap();
+        assert!(session.stable_rows.get().is_none());
         assert!(blob.size() > 64 * 1024 * 1024);
         assert_eq!(blob.size(), number(&fixture["payload_bytes"]));
         const CHUNK: usize = 64 * 1024;
-        let mut stream = blob.stream_range(0..blob.size(), CHUNK).await.unwrap();
+        let mut stream = blob.cursor(0..blob.size(), CHUNK).await.unwrap();
         drop(blob);
         drop(session);
         let mut digest = Sha256::new();
         let mut total = 0u64;
-        while let Some(bytes) = stream.try_next().await.unwrap() {
+        while let Some(bytes) = stream.next().await.unwrap() {
             assert!(!bytes.is_empty() && bytes.len() <= CHUNK);
             total += bytes.len() as u64;
             digest.update(bytes);

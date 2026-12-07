@@ -29,6 +29,10 @@ import java.util.UUID;
 @Experimental
 public final class CompactionStageCodec {
 
+    /** Shared inclusive bound for immutable compaction admission and live preflight. */
+    public static final int MAX_CANONICAL_REQUEST_BYTES =
+            org.pangrova.common.maintenance.CompactionControlLimits.MAX_CANONICAL_STAGE_BYTES;
+
     private CompactionStageCodec() {}
 
     /** Exact metadata-only input; catalog authority is resolved by the actual Worker. */

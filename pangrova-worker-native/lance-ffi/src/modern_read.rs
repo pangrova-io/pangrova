@@ -920,6 +920,57 @@ impl SnapshotReadSession {
         }).await
     }
 
+    /// Native Blob v2 selected-row route: one immutable manifest, exact
+    /// fragment/physical offset, stable row identity and persistent field ID.
+    /// Unlike the older stable-ID-only fixture API this does not build a
+    /// global row-ID index, so the bounded path scales with selected data.
+    pub(crate) async fn prepare_blob_at(
+        self: &Arc<Self>,
+        manifest_sha256: [u8; 32],
+        partition_id: u64,
+        physical_offset: u32,
+        stable_row_id: u64,
+        field_id: i32,
+    ) -> Result<Option<PreparedBlob>> {
+        if manifest_sha256 != self.manifest_sha256 {
+            return Err(invalid("Blob selection differs from its retained manifest"));
+        }
+        self.manifest_object.verify().await?;
+        let field = self.manifest.schema.fields.iter().find(|field| field.id == field_id)
+            .filter(|field| field.is_blob_v2())
+            .ok_or_else(|| invalid("Blob selection requires an exact accepted semantic field ID"))?;
+        let fragment_index = crate::fragment_page::find_fragment(&self.manifest.fragments, partition_id)
+            .ok_or_else(|| invalid("Blob selection requires an accepted fragment"))?;
+        let fragment = &self.manifest.fragments[fragment_index];
+        let metadata = MetadataReadBudget::new(self.metadata_budget);
+        let row = crate::row_lineage::select_exact_stable_row(
+            &self.manifest, &self.objects, self.membership.id(), fragment,
+            physical_offset, stable_row_id, self.row_budget, &metadata,
+        ).await?;
+        let (batch, location) = crate::physical_file::read_visible_blob_row_with_budget(
+            &self.objects, &self.manifest, self.membership.id(), &row, &field.name, metadata,
+        ).await?;
+        if batch.get_array_memory_size() > self.decoded_budget {
+            return Err(invalid("Selected descriptor exceeds its decoded memory grant"));
+        }
+        let descriptors = batch.column(0).as_any().downcast_ref::<StructArray>()
+            .ok_or_else(|| invalid("Exact selected Blob is not an accepted descriptor"))?;
+        let Some(descriptor) = blob_descriptor::decode(batch.schema().field(0), descriptors, 0)? else {
+            return Ok(None);
+        };
+        let target = blob_descriptor::select_from_file(
+            &self.objects, self.membership.id(), &row, &location, &descriptor,
+        )?;
+        Ok(Some(PreparedBlob {
+            target,
+            selection: BlobSelection {
+                manifest_sha256, partition_id, physical_offset,
+                stable_row_id, field_id,
+            },
+            session: self.clone(),
+        }))
+    }
+
     /// Resolve one qualified Blob through exact stable visibility and the
     /// accepted field's actual single carrier. Need no Arrow binary payload,
     /// provider-specific URI opening, listing or whole-object collection.
@@ -961,6 +1012,97 @@ impl SnapshotReadSession {
     }
 }
 
+/// Persistent typed identity of a privately selected Blob descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlobSelection {
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) partition_id: u64,
+    pub(crate) physical_offset: u32,
+    pub(crate) stable_row_id: u64,
+    pub(crate) field_id: i32,
+}
+
+/// One exact descriptor selection. This is a format dependency, not a
+/// provider read permission: opening still needs the original exact receipt.
+pub(crate) struct PreparedBlob {
+    target: blob_descriptor::BlobTarget,
+    selection: BlobSelection,
+    session: Arc<SnapshotReadSession>,
+}
+
+impl PreparedBlob {
+    pub(crate) fn selection(&self) -> &BlobSelection { &self.selection }
+    pub(crate) fn requirement(&self) -> &blob_descriptor::BlobRequirement {
+        self.target.requirement()
+    }
+
+    pub(crate) async fn open(self) -> Result<BlobRead> {
+        self.session.manifest_object.verify().await?;
+        let blob = self.target.resolve(&self.session.objects)?;
+        // Do not fetch any Blob payload when opening a descriptor/handle.
+        blob.object.verify().await?;
+        Ok(BlobRead { blob, session: self.session })
+    }
+
+    /// Production-shaped Native caller retains its existing joined task.
+    /// No private Blob handle may retire a shared storage owner.
+    pub(crate) async fn open_with_joined_task(self, task: &Arc<JoinedReadTask>) -> Result<BlobRead> {
+        require_joined_read_sources(task, &self.session.manifest_object,
+            self.session.objects.receipts.values())?;
+        self.open().await
+    }
+}
+
+const MAX_BLOB_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Pull-based data cursor. No prefetch buffer or whole payload allocation.
+/// A cursor owns exactly one immutable range stream and stops permanently
+/// after EOF, error or explicit close by dropping it.
+pub(crate) struct BlobCursor {
+    stream: BlobRangeStream,
+    position: u64,
+    end: u64,
+    chunk_size: usize,
+    state: BlobCursorState,
+}
+
+#[derive(Clone, Copy)]
+enum BlobCursorState { Active, Eof, Failed }
+
+impl BlobCursor {
+    pub(crate) fn position(&self) -> u64 { self.position }
+
+    pub(crate) async fn next(&mut self) -> Result<Option<bytes::Bytes>> {
+        match self.state {
+            BlobCursorState::Eof => return Ok(None),
+            BlobCursorState::Failed => return Err(invalid("Selected Blob cursor is terminal after a read failure")),
+            BlobCursorState::Active => (),
+        }
+        // The SDK stream only advances on this explicit pull. No independent
+        // consumer task can accumulate unconsumed chunks in background.
+        let result = self.stream.try_next().await;
+        match result {
+            Ok(Some(bytes)) if !bytes.is_empty() && bytes.len() <= self.chunk_size
+                && self.position.checked_add(bytes.len() as u64).is_some_and(|next| next <= self.end) => {
+                    self.position += bytes.len() as u64;
+                    Ok(Some(bytes))
+            }
+            Ok(None) if self.position == self.end => {
+                self.state = BlobCursorState::Eof;
+                Ok(None)
+            }
+            Ok(_) => {
+                self.state = BlobCursorState::Failed;
+                Err(invalid("Selected Blob stream differs from admitted bounded range"))
+            }
+            Err(error) => {
+                self.state = BlobCursorState::Failed;
+                Err(error.into())
+            }
+        }
+    }
+}
+
 /// A resolved range, not an object capability. A consumer cannot widen it or
 /// use the underlying object key for another read. The handle and each
 /// active range stream independently retain the same immutable admission.
@@ -989,6 +1131,40 @@ impl Stream for BlobRangeStream {
 impl BlobRead {
     pub(crate) fn size(&self) -> u64 {
         self.blob.size()
+    }
+
+    pub(crate) async fn cursor(
+        &self, relative: Range<u64>, chunk_size: usize,
+    ) -> Result<BlobCursor> {
+        if chunk_size == 0 || chunk_size > MAX_BLOB_CHUNK.min(self.session.decoded_budget) {
+            return Err(invalid("Blob cursor chunk exceeds its granted decoded memory"));
+        }
+        let position = relative.start;
+        let end = relative.end;
+        let stream = self.stream_range(relative, chunk_size).await?;
+        Ok(BlobCursor { stream, position, end, chunk_size, state: BlobCursorState::Active })
+    }
+
+    /// Stateless bounded random access to this same resolved slice. Like
+    /// sequential reads, this cannot open another provider URI or row.
+    pub(crate) async fn read_at(&self, position: u64, length: usize) -> Result<bytes::Bytes> {
+        if length == 0 {
+            // Zero-byte reads still need to stay within this logical slice.
+            if position > self.size() { return Err(invalid("Blob random range exceeds selected bytes")); }
+            self.session.manifest_object.verify().await?;
+            self.blob.object.verify().await?;
+            return Ok(bytes::Bytes::new());
+        }
+        let end = position.checked_add(length as u64)
+            .ok_or_else(|| invalid("Blob random range overflow"))?;
+        let mut cursor = self.cursor(position..end, length).await?;
+        let bytes = cursor.next().await?
+            .filter(|bytes| bytes.len() == length)
+            .ok_or_else(|| invalid("Blob random range returned incomplete bytes"))?;
+        if cursor.next().await?.is_some() {
+            return Err(invalid("Blob random range returned another page"));
+        }
+        Ok(bytes)
     }
 
     pub(crate) async fn stream_range(

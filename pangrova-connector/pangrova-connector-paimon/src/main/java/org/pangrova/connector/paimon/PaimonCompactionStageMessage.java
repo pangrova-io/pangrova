@@ -7,6 +7,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.stats.SimpleStats;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
@@ -85,7 +86,7 @@ final class PaimonCompactionStageMessage {
         if (expected.size() < MIN_FILES || expected.size() > MAX_FILES || inputs.size() != expected.size()) {
             throw new IOException("Unsupported original Paimon compact group size");
         }
-        var remaining = originalGroup(expected, partition, bucket, totalBuckets);
+        var remaining = originalGroup(table, expected, partition, bucket, totalBuckets);
         var removed = new ArrayList<PaimonManifestClosure.DataFile>();
         var originalObjects = new HashSet<String>();
         long inputRows = 0;
@@ -118,12 +119,12 @@ final class PaimonCompactionStageMessage {
         }
     }
 
-    private static HashMap<String, PaimonManifestClosure.DataFile> originalGroup(
+    private static HashMap<String, PaimonManifestClosure.DataFile> originalGroup(FileStoreTable table,
             List<PaimonManifestClosure.DataFile> expected, BinaryRow partition, int bucket, Integer totalBuckets)
             throws IOException {
         var sample = expected.get(0);
         var selectedPartition = sample.partition();
-        if (sample.bucket() != 0 || sample.totalBuckets() != -1
+        if (!ordinaryLayout(table, sample.bucket(), sample.totalBuckets())
                 || !partition.equals(selectedPartition) || bucket != sample.bucket()
                 || !Objects.equals(totalBuckets, sample.totalBuckets())) {
             throw new IOException("Paimon compact group differs from its original physical layout");
@@ -137,6 +138,14 @@ final class PaimonCompactionStageMessage {
             }
         }
         return remaining;
+    }
+
+    static boolean ordinaryLayout(FileStoreTable table, int bucket, int totalBuckets) {
+        if (table.bucketMode() == BucketMode.BUCKET_UNAWARE) {
+            return bucket == 0 && totalBuckets == -1;
+        }
+        return table.bucketMode() == BucketMode.HASH_FIXED && totalBuckets > 0
+                && totalBuckets == table.coreOptions().bucket() && bucket >= 0 && bucket < totalBuckets;
     }
 
     private static Delta inspect(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,

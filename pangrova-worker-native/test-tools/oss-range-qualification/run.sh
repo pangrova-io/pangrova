@@ -12,6 +12,9 @@ worker=$(cd -- "$here/../.." && pwd)
     "$here/lease_open.cc" "$worker/src/engine/resource/TaskObjectReadBudget.cpp" \
     -pthread -o "$cache/lease-open-probe"
 "$cache/lease-open-probe"
+"${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
+    "$here/put_receipt.cc" -o "$cache/oss-put-receipt-probe"
+"$cache/oss-put-receipt-probe"
 bash "$here/prepare-sdk.sh" "$cache"
 mapfile -t pin < "$here/sdk-source.lock"
 sha="${pin[1]}"
@@ -84,6 +87,7 @@ python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" task-cancel
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-lifecycle
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" cname-task-cancel
 python3 "$here/artifact_fixture.py" "$cache/oss-range-probe"
+python3 "$here/artifact_write_fixture.py" "$cache/oss-range-probe"
 python3 "$here/bench_fixture.py" "$cache/oss-range-probe"
 # Pure shared transport-entry fence, independent of either provider SDK.
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \

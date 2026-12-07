@@ -34,6 +34,7 @@ import java.util.function.LongSupplier;
 @Internal
 public final class WorkerCompactionCoordinator {
     private final WorkerCompactionStageDispatcher stages;
+    private final TaskDispatcher transport;
     private final CompactionPageAuthority pages;
     private final WorkerSelector workers;
     private final WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants;
@@ -47,6 +48,7 @@ public final class WorkerCompactionCoordinator {
             WorkerSelector workers, WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
             LongSupplier controlEpoch, Clock clock) {
         this.pages = Objects.requireNonNull(pages);
+        this.transport = Objects.requireNonNull(transport);
         this.workers = Objects.requireNonNull(workers);
         this.grants = Objects.requireNonNull(grants);
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
@@ -140,7 +142,7 @@ public final class WorkerCompactionCoordinator {
     public WorkerCompactionRunScheduler open(CompactionPlan plan, CompactionMaintenance connector,
             CatalogExecutionBinding catalog, String schema, String table, ExecutionAnchor anchor,
             SecurityContext security, Instant deadline, int maxWorkerActionsPerVisit) {
-        var selector = new WorkerCompactionAdmissionSelector(workers, grants, anchor, security, deadline,
+        var selector = new WorkerCompactionAdmissionSelector(workers, transport, grants, anchor, security, deadline,
                 controlEpoch, clock);
         var executor = new WorkerCompactionStageExecutor(stages, catalog, schema, table, anchor,
                 selector, maxWorkerActionsPerVisit);

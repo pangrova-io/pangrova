@@ -134,6 +134,7 @@ class SnapshotDatasetManifest:
     schema_sha256: str
     columns: tuple[str, ...]
     retention_until_epoch_ms: int
+    source_versions: tuple[DatasetSourceVersion, ...]
 
     def __post_init__(self) -> None:
         for label in ("catalog", "schema", "name"):
@@ -144,6 +145,7 @@ class SnapshotDatasetManifest:
             if not isinstance(value, str) or fullmatch(r"[0-9a-f]{64}", value) is None:
                 raise ValueError(f"{label} must be a lowercase SHA-256 digest")
         object.__setattr__(self, "columns", _projection(self.columns))
+        object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
         _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
 
     @property
@@ -165,6 +167,7 @@ class MaterializedDatasetManifest:
     columns: tuple[str, ...]
     row_count: int
     retention_until_epoch_ms: int
+    source_versions: tuple[DatasetSourceVersion, ...]
 
     def __post_init__(self) -> None:
         for label in ("catalog", "schema", "name", "order_version"):
@@ -175,6 +178,7 @@ class MaterializedDatasetManifest:
             if not isinstance(value, str) or fullmatch(r"[0-9a-f]{64}", value) is None:
                 raise ValueError(f"{label} must be a lowercase SHA-256 digest")
         object.__setattr__(self, "columns", _projection(self.columns))
+        object.__setattr__(self, "source_versions", _canonical_source_versions(self.source_versions))
         _epoch_ms(self.retention_until_epoch_ms, "retention_until_epoch_ms")
         _integer(self.row_count, "row count")
 
@@ -259,13 +263,17 @@ class DatasetRangeCheckpoint:
         """Versioned JSON-compatible metadata, without a Client, credential or read ticket."""
         manifest = self.request.manifest
         return {
-            "checkpoint_version": 1,
+            "checkpoint_version": 2,
             "manifest": {
                 "catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
                 "version": manifest.version, "manifest_sha256": manifest.manifest_sha256,
                 "schema_sha256": manifest.schema_sha256, "order_version": manifest.order_version,
                 "columns": list(manifest.columns), "row_count": manifest.row_count,
                 "retention_until_epoch_ms": manifest.retention_until_epoch_ms,
+                "source_versions": [
+                    {"source_id": source.source_id, "format": source.format, "snapshot": source.snapshot}
+                    for source in manifest.source_versions
+                ],
             },
             "range": {"start": self.request.start, "stop": self.request.stop,
                       "columns": list(self.request.columns)},
@@ -276,17 +284,25 @@ class DatasetRangeCheckpoint:
     def from_dict(cls, payload: dict) -> DatasetRangeCheckpoint:
         """Restore the exact saved value; malformed or unknown encodings fail locally."""
         if (type(payload) is not dict or set(payload) != {"checkpoint_version", "manifest", "range", "next_position"}
-                or type(payload["checkpoint_version"]) is not int or payload["checkpoint_version"] != 1):
+                or type(payload["checkpoint_version"]) is not int or payload["checkpoint_version"] != 2):
             raise ValueError("Unsupported Dataset checkpoint encoding")
         manifest, logical = payload["manifest"], payload["range"]
         if (type(manifest) is not dict or set(manifest) != {
                 "catalog", "schema", "name", "version", "manifest_sha256", "schema_sha256",
-                "order_version", "columns", "row_count", "retention_until_epoch_ms"}
+                "order_version", "columns", "row_count", "retention_until_epoch_ms", "source_versions"}
                 or type(logical) is not dict or set(logical) != {"start", "stop", "columns"}
-                or type(manifest["columns"]) is not list or type(logical["columns"]) is not list):
+                or type(manifest["columns"]) is not list or type(logical["columns"]) is not list
+                or type(manifest["source_versions"]) is not list
+                or not 1 <= len(manifest["source_versions"]) <= _MAX_SOURCE_VERSIONS):
             raise ValueError("Malformed Dataset checkpoint manifest or range")
         try:
-            exact = MaterializedDatasetManifest(**manifest)
+            sources = manifest["source_versions"]
+            if any(type(source) is not dict or set(source) != {"source_id", "format", "snapshot"}
+                   for source in sources):
+                raise ValueError("Malformed Dataset checkpoint source version")
+            exact = MaterializedDatasetManifest(**{
+                **manifest, "source_versions": tuple(DatasetSourceVersion(**source) for source in sources),
+            })
             request = DatasetRangeRequest(exact, logical["start"], logical["stop"], logical["columns"])
             return cls(request, payload["next_position"])
         except (TypeError, ValueError) as exc:

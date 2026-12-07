@@ -12,7 +12,7 @@ from pangrova._dataset_locator import (
     LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page,
     discover_physical_member, read_and_confirm_physical_page,
 )
-from pangrova.dataset import SnapshotDatasetManifest
+from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from test_dataset_client import FixtureRest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -101,7 +101,8 @@ class LocatorPageTest(unittest.TestCase):
         rest = FixtureRest(server)
         try:
             manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
-                                               "c" * 64, ("body",), rest.retention)
+                                               "c" * 64, ("body",), rest.retention,
+                                               (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "1"),))
             receipt = {"read": {
                 "manifestSha256": manifest.manifest_sha256, "readId": "fixture-snapshot",
                 "admissionDeadlineEpochMs": rest.read_expiry,

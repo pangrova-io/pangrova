@@ -68,6 +68,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
 
     private static final String INTERNAL_AUTH_HEADER = "X-Internal-Auth";
     private static final int HTTP_OK = 200;
+    private static final int HTTP_NO_CONTENT = 204;
     private static final int HTTP_EPOCH_AHEAD = 425;
     private static final int HTTP_SERVICE_UNAVAILABLE = 503;
     private static final long EPOCH_CATCHUP_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(15);
@@ -184,6 +185,39 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
             throw new IllegalStateException("COPY frozen source admission is not wired");
         }
         return needsInput ? binder.apply(request) : request;
+    }
+
+    @Override
+    public boolean qualifyCompactionStage(SubmitTaskRequest request, WorkerInfo worker) {
+        if (request.taskRequest().getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE
+                || request.copySourceRead() != null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return false;
+        }
+        try {
+            var stamped = bindControlIdentity(bindWorkerIdentity(request, worker));
+            if (!stamped.taskRequest().equals(request.taskRequest())) return false;
+            verifyControlIdentityStillCurrent(stamped, worker);
+            byte[] body = stamped.canonicalBytes();
+            if (body.length > org.pangrova.protocol.maintenance.CompactionStageCodec.MAX_CANONICAL_REQUEST_BYTES) {
+                return false;
+            }
+            long remaining = stamped.taskRequest().getDeadlineEpochMs() - System.currentTimeMillis();
+            if (remaining <= 0) return false;
+            var builder = HttpRequest.newBuilder(URI.create(taskUrl(stamped, worker) + "/compaction-preflight"))
+                    .header("Content-Type", SubmitTaskRequest.MEDIA_TYPE)
+                    .timeout(Duration.ofMillis(Math.min(remaining, 1000)))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body));
+            injectTraceContext(builder);
+            injectInternalAuth(builder);
+            var qualified = httpClient.send(builder.build(), HttpResponse.BodyHandlers.discarding());
+            verifyControlIdentityStillCurrent(stamped, worker);
+            return qualified.statusCode() == HTTP_NO_CONTENT;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
     }
 
     @Override

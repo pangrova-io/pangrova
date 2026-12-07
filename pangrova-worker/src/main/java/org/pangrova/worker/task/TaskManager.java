@@ -400,6 +400,27 @@ public class TaskManager implements AutoCloseable {
                 && composite.supportsWorkerTask(request);
     }
 
+    /**
+     * Read-only qualification for the exact proposed stage before durable Coordinator enrollment.
+     * This does not reserve an execution, restore ownership, open a connector, or authorize a
+     * later admission. The actual task submission independently rechecks all authority.
+     */
+    public boolean qualifiesCompactionStage(org.pangrova.protocol.v2.TaskRequest request) {
+        if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE
+                || !taskAdmissions.acceptingAdmissions()
+                || request.getDeadlineEpochMs() <= System.currentTimeMillis()) {
+            return false;
+        }
+        try {
+            org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
+            verifyWorkerExecutionIdentity(request.getAttempt());
+            verifyControlEpochForAdmission(request.getAttempt().getControlEpoch());
+            return compactionStageSupported(request);
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
     /** Rejects task admission when its exact query or job owner does not match. */
     public void verifyExecutionOwnerForAdmission(SubmitTaskRequest request) {
         var attempt = request.taskRequest().getAttempt();

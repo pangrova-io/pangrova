@@ -120,6 +120,35 @@ public final class TaskResource implements Closeable {
         this.tracingProvider = tracingProvider;
     }
 
+    /**
+     * Authenticated, bounded read-only compaction placement probe. A 204 acknowledges
+     * only the exact posted canonical stage on this installed Worker incarnation.
+     * No ordinary task or provider resource is admitted as a consequence.
+     */
+    @POST
+    @Path("/compaction-preflight")
+    @Consumes(SubmitTaskRequest.MEDIA_TYPE)
+    public Response qualifyCompaction(InputStream body, @Context HttpServletRequest transport) {
+        int maximum = org.pangrova.protocol.maintenance.CompactionStageCodec.MAX_CANONICAL_REQUEST_BYTES;
+        long declared = transport == null ? -1 : transport.getContentLengthLong();
+        if (declared > maximum) return Response.status(Response.Status.REQUEST_ENTITY_TOO_LARGE).build();
+        if (body == null) return Response.status(Response.Status.BAD_REQUEST).build();
+        try (var admission = taskManager.admitTaskBody()) {
+            if (declared > 0) admission.reserve((int) declared);
+            var bounded = new SizeLimitedInputStream(body, maximum, limit -> new TaskBodyTooLargeException(),
+                    declared > 0 ? ignored -> {} : admission::reserve);
+            var request = org.pangrova.protocol.v2.TaskRequest.parseFrom(bounded);
+            return taskManager.qualifiesCompactionStage(request)
+                    ? Response.noContent().build() : Response.status(Response.Status.CONFLICT).build();
+        } catch (TaskBodyTooLargeException overflow) {
+            return Response.status(Response.Status.REQUEST_ENTITY_TOO_LARGE).build();
+        } catch (org.pangrova.worker.exception.TaskAdmissionException unavailable) {
+            return Response.status(Response.Status.SERVICE_UNAVAILABLE).build();
+        } catch (java.io.IOException | IllegalArgumentException malformed) {
+            return Response.status(Response.Status.BAD_REQUEST).build();
+        }
+    }
+
     /** Submits a new task for execution. */
     @POST
     @Consumes(SubmitTaskRequest.MEDIA_TYPE)

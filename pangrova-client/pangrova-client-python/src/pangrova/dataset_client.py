@@ -22,6 +22,7 @@ from .dataset import (
     DatasetVersionStatus,
     MaterializedDatasetManifest,
     SnapshotDatasetManifest,
+    RecordBatch,
     _MAX_SOURCE_VERSIONS,
     _canonical_source_versions,
     _check_expiry,
@@ -123,26 +124,53 @@ def _published(client: Client, catalog: str, schema: str, name: str, version: in
     return status
 
 
-def get_snapshot_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> SnapshotDatasetManifest:
-    """Load one logical Dataset reference, not an ordered materialized range."""
-    status = _published(client, catalog, schema, name, version)
+def _snapshot_manifest(status: DatasetVersionStatus) -> SnapshotDatasetManifest:
     if status.read_strategy != "SNAPSHOT":
         raise ProtocolError("Dataset is not a logical snapshot")
-    manifest = SnapshotDatasetManifest(catalog, schema, name, version, status.manifest_sha256,
-                                       status.schema_sha256, status.columns, status.retention_until_epoch_ms)
+    if status.manifest_sha256 is None:
+        raise ProtocolError("Published snapshot lacks its immutable manifest")
+    manifest = SnapshotDatasetManifest(status.catalog, status.schema, status.name, status.version,
+        status.manifest_sha256, status.schema_sha256, status.columns, status.retention_until_epoch_ms,
+        status.source_versions)
     _check_expiry(manifest.retention_until)
     return manifest
 
 
-def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str, name: str, version: int) -> MaterializedDatasetManifest:
-    """Load an explicitly versioned ordered materialization, never a mutable latest alias."""
-    status = _published(client, catalog, schema, name, version)
+def _materialized_manifest(status: DatasetVersionStatus) -> MaterializedDatasetManifest:
     if status.read_strategy != "MATERIALIZED":
         raise ProtocolError("Dataset is not an ordered materialization")
-    manifest = MaterializedDatasetManifest(catalog, schema, name, version, status.manifest_sha256,
-        status.schema_sha256, status.order_version, status.columns, status.row_count, status.retention_until_epoch_ms)
+    if status.manifest_sha256 is None or status.order_version is None or status.row_count is None:
+        raise ProtocolError("Published materialization lacks its ordered manifest")
+    manifest = MaterializedDatasetManifest(status.catalog, status.schema, status.name, status.version,
+        status.manifest_sha256, status.schema_sha256, status.order_version, status.columns,
+        status.row_count, status.retention_until_epoch_ms, status.source_versions)
     _check_expiry(manifest.retention_until)
     return manifest
+
+
+def get_dataset_manifest(client: Client, catalog: str, schema: str, name: str,
+                         version: int) -> SnapshotDatasetManifest | MaterializedDatasetManifest:
+    """Discover the exact immutable publication, including its canonical source version vector.
+
+    Returns the actual operation-specific manifest; it never interprets snapshot SQL as an
+    ordered range or fabricates a row count.
+    """
+    status = _published(client, catalog, schema, name, version)
+    if status.read_strategy == "SNAPSHOT":
+        return _snapshot_manifest(status)
+    return _materialized_manifest(status)
+
+
+def get_snapshot_dataset_manifest(client: Client, catalog: str, schema: str,
+                                  name: str, version: int) -> SnapshotDatasetManifest:
+    """Load one logical Dataset reference, not an ordered materialized range."""
+    return _snapshot_manifest(_published(client, catalog, schema, name, version))
+
+
+def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str,
+                                      name: str, version: int) -> MaterializedDatasetManifest:
+    """Load an explicitly versioned ordered materialization, never a mutable latest alias."""
+    return _materialized_manifest(_published(client, catalog, schema, name, version))
 
 
 @contextmanager
@@ -408,3 +436,34 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
                 raise
             if cleanup is not primary:
                 raise primary from cleanup
+
+
+@contextmanager
+def iter_dataset_batches(client_factory: Callable[[], Client],
+                         selection: SnapshotDatasetManifest | DatasetRangeRequest
+                         ) -> Iterator[Iterator[tuple[int | None, int | None, RecordBatch]]]:
+    """Supply Arrow batches to framework-owned consumers using the exact published read contract.
+
+    An explicitly requested materialized range yields (start, stop, batch). An ordinary
+    retained snapshot yields (None, None, batch): its rows are not a stable ordinal space.
+    Both paths use the existing per-read bounds, authenticated admission and close behavior.
+    The consumer owns distribution, training, transformation and checkpoint persistence.
+    """
+    if isinstance(selection, DatasetRangeRequest):
+        with iter_dataset_range(client_factory, selection) as stream:
+            yield stream
+        return
+    if not isinstance(selection, SnapshotDatasetManifest):
+        raise ValueError("An exact snapshot manifest or explicit ordered Dataset range is required")
+
+    with client_factory() as client:
+        with open_snapshot_dataset(client, selection) as stream:
+            def batches():
+                for batch in stream:
+                    try:
+                        yield None, None, batch
+                    finally:
+                        del batch
+
+            with closing(batches()) as converted:
+                yield converted

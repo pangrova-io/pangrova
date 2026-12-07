@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
@@ -28,7 +29,14 @@ import java.util.function.LongSupplier;
 /** Builds one bounded original Worker admission through the shared placement service. */
 @Internal
 public final class WorkerCompactionAdmissionSelector implements WorkerCompactionStageExecutor.AdmissionSelector {
+    private static final int MAX_GROUP_PROBES = 256;
+    private static final int MAX_REJECTED_PER_GROUP = 256;
     private final WorkerSelector workers;
+    private final TaskDispatcher transport;
+    // The scheduler visits at most one bounded page. Retain only a bounded rotating set
+    // of negative observations, never a qualification grant or a cluster-wide inventory.
+    private final java.util.Map<java.util.UUID, java.util.Set<WorkerExecutionIdentity>> rejected =
+            new java.util.LinkedHashMap<>();
     private final QualifiedGrantPolicy grants;
     private final ExecutionAnchor owner;
     private final SecurityContext security;
@@ -37,10 +45,11 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
     private final Clock clock;
 
     /** The host must supply a positive per-request deployment qualification and resource grant. */
-    public WorkerCompactionAdmissionSelector(WorkerSelector workers, QualifiedGrantPolicy grants,
-            ExecutionAnchor owner, SecurityContext security, Instant deadline, LongSupplier controlEpoch,
-            Clock clock) {
+    public WorkerCompactionAdmissionSelector(WorkerSelector workers, TaskDispatcher transport,
+            QualifiedGrantPolicy grants, ExecutionAnchor owner, SecurityContext security, Instant deadline,
+            LongSupplier controlEpoch, Clock clock) {
         this.workers = Objects.requireNonNull(workers);
+        this.transport = Objects.requireNonNull(transport);
         this.grants = Objects.requireNonNull(grants);
         this.owner = Objects.requireNonNull(owner);
         this.security = Objects.requireNonNull(security);
@@ -50,22 +59,42 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
     }
 
     @Override
-    public Optional<WorkerCompactionStageDispatcher.Admission> select(CompactionStageCodec.Work work) {
+    public synchronized Optional<WorkerCompactionStageDispatcher.Admission> select(CompactionStageCodec.Work work) {
         if (!deadline.isAfter(clock.instant())) {
             throw new IllegalStateException("Compaction run admission deadline expired");
         }
+        var attempt = work.attempt().attemptId();
+        var excluded = priorRejections(attempt);
         try {
             var selected = workers.selectMatching(security.getTenantId(),
-                    worker -> grants.grant(worker, security, work).isPresent());
+                    worker -> !excluded.contains(worker.workerExecutionIdentity())
+                            && grants.grant(worker, security, work).isPresent());
             // Recheck the original exact deployment/resource policy after the actual placement.
             var grant = grants.grant(selected, security, work);
             if (grant.isEmpty()) return Optional.empty();
             var request = request(work, owner, security, deadline.toEpochMilli(),
                     controlEpoch.getAsLong(), selected.workerExecutionIdentity(), grant.orElseThrow());
+            // A process can have registered Native capabilities but not this format's
+            // exact installed Worker resources. Do not persist issuance until it qualifies.
+            if (!transport.qualifyCompactionStage(request, selected)) {
+                if (excluded.size() >= MAX_REJECTED_PER_GROUP) excluded.clear();
+                excluded.add(selected.workerExecutionIdentity());
+                return Optional.empty();
+            }
+            rejected.remove(attempt);
             return Optional.of(new WorkerCompactionStageDispatcher.Admission(request, selected));
         } catch (NoAvailableWorkerException unavailable) {
+            // Every candidate was observed unavailable. Reconsider live membership on a later visit.
+            rejected.remove(attempt);
             return Optional.empty();
         }
+    }
+
+    private java.util.Set<WorkerExecutionIdentity> priorRejections(java.util.UUID attempt) {
+        if (!rejected.containsKey(attempt) && rejected.size() >= MAX_GROUP_PROBES) {
+            rejected.remove(rejected.keySet().iterator().next());
+        }
+        return rejected.computeIfAbsent(attempt, ignored -> new java.util.HashSet<>());
     }
 
     static SubmitTaskRequest request(CompactionStageCodec.Work work, ExecutionAnchor owner,

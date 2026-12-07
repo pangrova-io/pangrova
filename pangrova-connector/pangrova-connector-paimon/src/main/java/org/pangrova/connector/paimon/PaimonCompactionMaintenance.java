@@ -7,6 +7,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.pangrova.common.api.annotation.Internal;
@@ -115,7 +116,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                 continuationToken(plan.fingerprint(), cursor.ordinal()))) {
             throw new IllegalArgumentException("Paimon cursor differs from its original plan position");
         }
-        var tasks = runCoordinator(table);
+        var tasks = planSdkGroups(table, snapshot, requireAuthority);
         requireAuthority.run();
         var collected = new ArrayList<CompactionPlan.Group>();
         var hasMore = planGroups(table, snapshot, tasks, plan.budget(), cursor.ordinal(), collected);
@@ -148,6 +149,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
         var inputs = decodeInputs(snapshot, decodeReference(selected.inputReference()),
                 selected.inputInventorySha256());
+        requireGroupScope(table, selected, inputs);
         var scope = retained.publication().root().scope();
         if (!(table.fileIO() instanceof PaimonSharedObjectFileIO exact)) {
             throw new IllegalStateException("Paimon retained planning requires exact shared FileIO");
@@ -157,7 +159,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         long bytes = 0;
         long limit = Math.min(budget.maxInputBytes(), plan.budget().maxInputBytesPerGroup());
         for (var file : inputs.files()) {
-            var described = buildDataFile(table, snapshot, inputs.partition(), file);
+            var described = buildDataFile(table, inputs.partition(), inputs.bucket(), inputs.totalBuckets(), file);
             for (var object : described.alignedObjects()) {
                 requireAuthority.run();
                 if (receipts.size() >= budget.maxInputObjects() || !seen.add(object.uri())) {
@@ -210,8 +212,10 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             var group = page.groups().get(i);
             var receipt = ordered.get(i);
             var inputs = decodeInputs(parent, decodeReference(group.inputReference()), group.inputInventorySha256());
+            requireGroupScope(table, group, inputs);
             var expected = inputs.files().stream()
-                    .map(file -> buildDataFile(table, parent, inputs.partition(), file)).toList();
+                    .map(file -> buildDataFile(table, inputs.partition(), inputs.bucket(), inputs.totalBuckets(), file))
+                .toList();
             var message = verifyStageReceipt(table, parent, expected, receipt, requireAuthority);
             requireDisjointObjects(message.removed(), objects);
             requireDisjointObjects(message.produced(), objects);
@@ -291,8 +295,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         requireIdentity(plan, table);
         var snapshot = requireSnapshotMatching(plan, table);
         var inputs = decodeInputs(snapshot, wire, group.inputInventorySha256());
+        requireGroupScope(table, group, inputs);
         var expected = inputs.files().stream()
-                .map(file -> buildDataFile(table, snapshot, inputs.partition(), file))
+                .map(file -> buildDataFile(table, inputs.partition(), inputs.bucket(), inputs.totalBuckets(), file))
                 .toList();
         String commitUser = table.coreOptions().createCommitUser()
                 + "_compact_" + plan.run().runId();
@@ -373,6 +378,21 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return snapshot;
     }
 
+    private static List<PaimonCompactionInputGroup> planSdkGroups(
+            FileStoreTable table, Snapshot snapshot, Runnable checkpoint) {
+        if (!table.primaryKeys().isEmpty()) {
+            throw new UnsupportedOperationException("Paimon primary-key compaction requires its merge-effect proof");
+        }
+        if (table.bucketMode() == BucketMode.HASH_FIXED) {
+            return PaimonFixedAppendCompactionPlan.plan(table, snapshot, checkpoint);
+        }
+        if (table.bucketMode() != BucketMode.BUCKET_UNAWARE) {
+            throw new UnsupportedOperationException("Paimon compaction requires an exact stable append layout");
+        }
+        return runCoordinator(table).stream().map(task ->
+                new PaimonCompactionInputGroup(task.partition(), 0, -1, task.compactBefore())).toList();
+    }
+
     private static List<AppendCompactTask> runCoordinator(FileStoreTable table) {
         var coordinator = new AppendCompactCoordinator(table, false);
         List<AppendCompactTask> tasks;
@@ -388,9 +408,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return tasks;
     }
 
-    private static PaimonManifestClosure.DataFile buildDataFile(FileStoreTable table, Snapshot parent,
-            BinaryRow partition, DataFileMeta file) {
-        var layout = table.store().pathFactory().createDataFilePathFactory(partition, 0);
+    static PaimonManifestClosure.DataFile buildDataFile(FileStoreTable table,
+            BinaryRow partition, int bucket, int totalBuckets, DataFileMeta file) {
+        var layout = table.store().pathFactory().createDataFilePathFactory(partition, bucket);
         if (layout.isExternalPath()) {
             throw new IllegalStateException("Paimon compaction does not own an external file layout");
         }
@@ -407,17 +427,17 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             aligned.add(new CatalogObjectMembership.Required(path.toString(),
                     i == 0 ? file.fileSize() : -1));
         }
-        var entry = ManifestEntry.create(FileKind.ADD, partition, 0, -1, file);
+        var entry = ManifestEntry.create(FileKind.ADD, partition, bucket, totalBuckets, file);
         String primary = members.get(0).toString();
         return new PaimonManifestClosure.DataFile(primary, file.fileSize(), file.rowCount(),
-                file.schemaId(), partition, 0, -1,
+                file.schemaId(), partition, bucket, totalBuckets,
                 PaimonManifestClosure.physicalFingerprint(entry), aligned);
     }
 
-    private static PaimonManifestClosure.DataFile describeOrUncheck(FileStoreTable table, Snapshot snapshot,
-            BinaryRow partition, DataFileMeta file) {
+    private static PaimonManifestClosure.DataFile describeOrUncheck(FileStoreTable table,
+            PaimonCompactionInputGroup group, DataFileMeta file) {
         try {
-            return buildDataFile(table, snapshot, partition, file);
+            return buildDataFile(table, group.partition(), group.bucket(), group.totalBuckets(), file);
         } catch (RuntimeException failure) {
             if (failure.getCause() instanceof IOException io) {
                 throw new UncheckedIOException(io);
@@ -426,7 +446,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
-    private boolean planGroups(FileStoreTable table, Snapshot snapshot, List<AppendCompactTask> tasks,
+    private boolean planGroups(FileStoreTable table, Snapshot snapshot, List<PaimonCompactionInputGroup> tasks,
             CompactionPlan.Budget spiBudget, long fromOrdinal, List<CompactionPlan.Group> collected) {
         String[] layoutFingerprint = {null};
         int emitted = 0;
@@ -444,26 +464,40 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     private CompactionPlan.Group toSpiGroup(long ordinal, FileStoreTable table, Snapshot snapshot,
-            AppendCompactTask task, String layoutFingerprint) {
+            PaimonCompactionInputGroup task, String layoutFingerprint) {
         var partition = task.partition();
-        var files = task.compactBefore();
+        var files = task.files();
         var expected = files.stream()
-                .map(file -> describeOrUncheck(table, snapshot, partition, file))
+                .map(file -> describeOrUncheck(table, task, file))
                 .toList();
         try {
-            var encoded = PaimonCompactionGroupCodec.encode(table, snapshot, expected, partition, files);
+            var encoded = PaimonCompactionGroupCodec.encode(table, snapshot, expected, partition,
+                    task.bucket(), task.totalBuckets(), files);
             String reference = Base64.getEncoder().encodeToString(encoded.bytes());
-            String partitionFingerprint = partitionFingerprint(partition);
-            var scope = new CompactionPlan.Scope(layoutFingerprint, partitionFingerprint, OptionalInt.empty());
+            var scope = scope(layoutFingerprint, partition, task.bucket(), task.totalBuckets());
             long inputBytes = expected.stream()
                     .mapToLong(PaimonManifestClosure.DataFile::bytes)
                     .reduce(0L, Math::addExact);
             long workingSet = Math.max(inputBytes,
-                    (long) expected.size() * table.coreOptions().targetFileSize(false));
+                    Math.multiplyExact((long) expected.size(), table.coreOptions().targetFileSize(false)));
             return new CompactionPlan.Group(ordinal, scope, encoded.sha256(),
                     reference, expected.size(), inputBytes, workingSet);
         } catch (IOException failure) {
             throw new UncheckedIOException("Paimon compaction group encoding failed", failure);
+        }
+    }
+
+    private static CompactionPlan.Scope scope(String layout, BinaryRow partition, int bucket, int totalBuckets) {
+        return new CompactionPlan.Scope(layout, partitionFingerprint(partition),
+                totalBuckets == -1 ? OptionalInt.empty() : OptionalInt.of(bucket));
+    }
+
+    private static void requireGroupScope(FileStoreTable table, CompactionPlan.Group group,
+            PaimonCompactionGroupCodec.Inputs inputs) {
+        if (!group.scope().equals(scope(layoutFingerprint(table), inputs.partition(),
+                inputs.bucket(), inputs.totalBuckets()))) {
+            throw new IllegalArgumentException(
+                    "Paimon compaction group differs from its original partition and bucket");
         }
     }
 
@@ -484,6 +518,11 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             String.join(",", table.partitionKeys())
         }) {
             Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        if (table.bucketMode() == BucketMode.HASH_FIXED) {
+            Sha256Digests.updateUtf8Frame(digest, "fixed-hash-bucket-layout-v1");
+            Sha256Digests.updateUtf8Frame(digest, Integer.toString(table.coreOptions().bucket()));
+            Sha256Digests.updateUtf8Frame(digest, PaimonTableIdentity.schemaFingerprint(table.schema()));
         }
         return HexFormat.of().formatHex(digest.digest());
     }

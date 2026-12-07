@@ -6,7 +6,10 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
 
 import java.io.IOException;
@@ -35,6 +38,8 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     private final Snapshot parent;
     private final List<PaimonManifestClosure.DataFile> expected;
     private final BinaryRow partition;
+    private final int bucket;
+    private final int totalBuckets;
     private final List<DataFileMeta> inputs;
     private final String commitUser;
     private final Path spillDirectory;
@@ -58,6 +63,8 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
         this.expected = List.copyOf(expected);
         this.partition = Objects.requireNonNull(partition).copy();
+        this.bucket = expected.get(0).bucket();
+        this.totalBuckets = expected.get(0).totalBuckets();
         this.inputs = List.copyOf(inputs);
         this.commitUser = Objects.requireNonNull(commitUser);
         this.spillDirectory = Objects.requireNonNull(spillDirectory);
@@ -74,7 +81,8 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         started = true;
         Runnable active = () -> requireRunning(requireActive);
         active.run();
-        PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, 0, -1, inputs);
+        PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, bucket, totalBuckets,
+                inputs);
         var original = budget.measureInput(table.fileIO(), expected, active);
         active.run();
         try {
@@ -89,7 +97,7 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
                 throw new IOException("Paimon SDK writer differs from the plain append stage");
             }
             active.run();
-            var message = new AppendCompactTask(partition, inputs).doCompact(table, append);
+            var message = compact(append);
             active.run();
             var encoded = PaimonCompactionStageMessage.encode(table, parent, expected, message);
             var produced = budget.measureOutput(table.fileIO(), encoded.produced(), active);
@@ -102,6 +110,21 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         } catch (Exception failure) {
             throw sdkFailure("Paimon SDK append compaction failed", failure);
         }
+    }
+
+    private CommitMessage compact(BaseAppendFileStoreWrite append) throws Exception {
+        if (table.bucketMode() == BucketMode.BUCKET_UNAWARE) {
+            return new AppendCompactTask(partition, inputs).doCompact(table, append);
+        }
+        // Fixed buckets use the official full bucket writer, not the
+        // partition-only AppendCompactTask (which always targets bucket zero).
+        writer.compact(partition, bucket, true);
+        var messages = writer.prepareCommit().stream()
+                .filter(message -> !(message instanceof CommitMessageImpl impl) || !impl.isEmpty()).toList();
+        if (messages.size() != 1) {
+            throw new IOException("Fixed Paimon append bucket did not produce one exact compact effect");
+        }
+        return messages.get(0);
     }
 
     /** Cancellation is cooperative; the SDK may still be running until execute actually exits. */

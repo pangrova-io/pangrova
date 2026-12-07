@@ -40,10 +40,15 @@ foreach(_oss_lease_test lease_open lease_call_start)
   target_link_libraries(pangrova_oss_${_oss_lease_test} PRIVATE Threads::Threads)
 endforeach()
 
+add_executable(pangrova_oss_put_receipt EXCLUDE_FROM_ALL "${_oss_tools}/put_receipt.cc")
+target_include_directories(pangrova_oss_put_receipt PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_compile_options(pangrova_oss_put_receipt PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+
 add_custom_target(pangrova_oss_range_qualification
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "${_oss_work}/artifact"
   COMMAND "$<TARGET_FILE:pangrova_oss_lease_open>"
   COMMAND "$<TARGET_FILE:pangrova_oss_sdk_lifetime>"
+  COMMAND "$<TARGET_FILE:pangrova_oss_put_receipt>"
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/stable_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/stable_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" reopen-source
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" lifecycle
@@ -51,6 +56,7 @@ add_custom_target(pangrova_oss_range_qualification
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" cname-lifecycle
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/lifecycle_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>" cname-task-cancel
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/artifact_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
+  COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/artifact_write_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
   COMMAND "${Python3_EXECUTABLE}" -B "${_oss_tools}/bench_fixture.py" "$<TARGET_FILE:pangrova_oss_range_probe>"
   COMMAND "$<TARGET_FILE:pangrova_oss_lease_call_start>"
   COMMAND bash "${_oss_tools}/record-qualification.sh" "${_oss_work}" "${_oss_archive}"
@@ -58,6 +64,6 @@ add_custom_target(pangrova_oss_range_qualification
     "${CMAKE_BUILD_TYPE}" "${PROTOC_EXECUTABLE}" "$<TARGET_FILE:CURL::libcurl>"
     "$<TARGET_FILE:OpenSSL::SSL>" "$<TARGET_FILE:OpenSSL::Crypto>"
     "${_oss_curl_include}" "${OPENSSL_INCLUDE_DIR}"
-  DEPENDS pangrova_oss_range_probe pangrova_oss_lease_open pangrova_oss_lease_call_start pangrova_oss_sdk_lifetime
+  DEPENDS pangrova_oss_range_probe pangrova_oss_lease_open pangrova_oss_lease_call_start pangrova_oss_sdk_lifetime pangrova_oss_put_receipt
   USES_TERMINAL VERBATIM
 )

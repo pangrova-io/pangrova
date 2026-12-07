@@ -20,6 +20,14 @@ import org.pangrova.query.api.journal.TaskStateEvent;
  */
 public interface TaskDispatcher {
 
+    /**
+     * Obtains a positive live exact compaction qualification before durable admission.
+     * A transport without this route cannot schedule an original compaction stage.
+     */
+    default boolean qualifyCompactionStage(SubmitTaskRequest request, WorkerInfo worker) {
+        return false;
+    }
+
     /** Binds the selected physical Worker before task intent or frozen COPY authority is persisted. */
     default SubmitTaskRequest bindWorkerIdentity(SubmitTaskRequest request, WorkerInfo worker) {
         var expected = worker.workerExecutionIdentity().toProto();

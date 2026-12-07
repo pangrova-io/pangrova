@@ -40,7 +40,7 @@ final class PaimonCompactionGroupCodec {
         @Override public byte[] bytes() { return bytes.clone(); }
     }
 
-    record Inputs(BinaryRow partition, List<DataFileMeta> files) {
+    record Inputs(BinaryRow partition, int bucket, int totalBuckets, List<DataFileMeta> files) {
         Inputs {
             partition = partition.copy();
             files = List.copyOf(files);
@@ -51,7 +51,13 @@ final class PaimonCompactionGroupCodec {
 
     static Encoded encode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
             BinaryRow partition, List<DataFileMeta> files) throws IOException {
-        PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, 0, -1, files);
+        return encode(table, parent, expected, partition, 0, -1, files);
+    }
+
+    static Encoded encode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            BinaryRow partition, int bucket, int totalBuckets, List<DataFileMeta> files) throws IOException {
+        PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, bucket, totalBuckets,
+                files);
         // Preserve the original official planner's order. The SDK starts the
         // rewritten sequence from the first file's minSequenceNumber and
         // consumes the input list in that order; URI ordering belongs only
@@ -68,7 +74,7 @@ final class PaimonCompactionGroupCodec {
                 // Validate and bound actual SDK metadata before handing it to
                 // this codec. The serializer itself materializes one descriptor.
                 byte[] sdk = serializer.serializeToBytes(ManifestEntry.create(
-                        FileKind.ADD, partition, 0, -1, file));
+                        FileKind.ADD, partition, bucket, totalBuckets, file));
                 if (sdk.length <= 0 || sdk.length > MAX_FILE_BYTES
                         || sdk.length > MAX_WIRE_BYTES - bytes.size() - Integer.BYTES) {
                     throw new IOException("Paimon compaction metadata exceeds its immutable wire budget");
@@ -85,7 +91,8 @@ final class PaimonCompactionGroupCodec {
             byte[] wire, String expectedSha256) throws IOException {
         var decoded = decodeMetadata(parent, wire, expectedSha256);
         PaimonCompactionStageMessage.requireOriginalInputs(
-                table, parent, expected, decoded.partition(), 0, -1, decoded.files());
+                table, parent, expected, decoded.partition(), decoded.bucket(), decoded.totalBuckets(),
+                decoded.files());
         return decoded;
     }
 
@@ -115,16 +122,27 @@ final class PaimonCompactionGroupCodec {
         var serializer = new ManifestEntrySerializer();
         var files = new ArrayList<DataFileMeta>(count);
         BinaryRow partition = null;
+        int bucket = 0;
+        int totalBuckets = -1;
         for (int i = 0; i < count; i++) {
             var entry = readFile(in, serializer);
-            if (entry.kind() != FileKind.ADD || entry.bucket() != 0 || entry.totalBuckets() != -1
-                    || (partition != null && !partition.equals(entry.partition()))) {
+            if (entry.kind() != FileKind.ADD || !validLayout(entry.bucket(), entry.totalBuckets())
+                    || (partition != null && (!partition.equals(entry.partition()) || bucket != entry.bucket()
+                            || totalBuckets != entry.totalBuckets()))) {
                 throw new IOException("Paimon compaction group differs from its original plain layout");
             }
-            if (partition == null) partition = entry.partition().copy();
+            if (partition == null) {
+                partition = entry.partition().copy();
+                bucket = entry.bucket();
+                totalBuckets = entry.totalBuckets();
+            }
             files.add(entry.file());
         }
-        return new Inputs(java.util.Objects.requireNonNull(partition), files);
+        return new Inputs(java.util.Objects.requireNonNull(partition), bucket, totalBuckets, files);
+    }
+
+    private static boolean validLayout(int bucket, int totalBuckets) {
+        return totalBuckets == -1 ? bucket == 0 : totalBuckets > 0 && bucket >= 0 && bucket < totalBuckets;
     }
 
     private static ManifestEntry readFile(DataInputStream in, ManifestEntrySerializer serializer) throws IOException {

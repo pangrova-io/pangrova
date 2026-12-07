@@ -56,6 +56,50 @@ The published manifest helpers additionally require PUBLISHED and unexpired
 retention before attempting a read. Lifecycle mutations use the normal
 authorized SQL commands.
 
+## Framework-neutral Arrow batches
+
+A trainer or data-loading framework can discover a published version once using
+`get_dataset_manifest`. Both manifest types preserve the canonical immutable
+`source_versions` vector, including mixed-format source snapshots. The logical
+snapshot still does not have a global row-count or ordering contract.
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset import DatasetRangeRequest, MaterializedDatasetManifest
+from pangrova.dataset_client import get_dataset_manifest, iter_dataset_batches
+
+def connect():
+    return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"])
+
+with connect() as client:
+    manifest = get_dataset_manifest(client, "lake", "analytics", "samples", 1)
+
+for source in manifest.source_versions:
+    print(source.source_id, source.format, source.snapshot)
+
+# Only an ordered materialization provides an explicit ordinal request.
+if isinstance(manifest, MaterializedDatasetManifest):
+    selection = (DatasetRangeRequest(manifest, 0, manifest.row_count, manifest.columns)
+                 if manifest.row_count else None)
+else:
+    selection = manifest
+
+if selection is not None:
+    with iter_dataset_batches(connect, selection) as batches:
+        for start, stop, batch in batches:
+            # Process one Arrow RecordBatch in the external application.
+            # Logical snapshot: start and stop are both None.
+            # Ordered range: start and stop are the verified ordinal interval.
+            print(start, stop, batch.num_rows)
+```
+
+This helper delegates to the existing bounded Flight and range readers. It
+does not select a training framework, assign workers, reorder samples,
+automatically retry or advance application checkpoints. An ordered checkpoint
+also stores its canonical source version vector and uses encoding version 2;
+it can be restored only for the exact saved publication and range.
+
 ## Logical retained snapshot
 
 ```python

@@ -1,0 +1,147 @@
+package org.pangrova.connector.paimon;
+
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.types.DataTypes;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Real SDK fixed append buckets: exact physical scope, joined stage, and independent snapshot inventory. */
+class PaimonFixedAppendCompactionTest {
+    @TempDir java.nio.file.Path directory;
+
+    @Test
+    void fixedBucketStagesPreserveEachPartitionAndBucket() throws Exception {
+        var io = new LocalFileIO();
+        var warehouse = new Path(directory.resolve("warehouse").toString());
+        try (var catalog = new FileSystemCatalog(io, warehouse)) {
+            catalog.createDatabase("db", true);
+            var id = Identifier.create("db", "fixed_append");
+            catalog.createTable(id, Schema.newBuilder().column("region", DataTypes.STRING())
+                    .column("id", DataTypes.BIGINT()).column("value", DataTypes.BIGINT())
+                    .partitionKeys("region").option("bucket", "2").option("bucket-key", "id")
+                    .option("file.format", "parquet").option("compaction.min.file-num", "1000").build(), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            for (int i = 0; i < 3; i++) {
+                append(table, i);
+            }
+            var parent = table.snapshotManager().latestSnapshot();
+            var original = PaimonManifestClosure.inspectAppendCompactedBase(table, parent, io,
+                    PaimonManifestClosure.Budget.maximum(), () -> {});
+            var expectedRows = rows(table);
+            var identity = new TableIdentity("PAIMON", table.uuid(), table.location().toString(),
+                    PaimonTableIdentity.schemaFingerprint(table.schema()));
+            var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                    PaimonReadBinder.version(table, parent).token());
+            var budget = new CompactionPlan.Budget(1, 1_000_000, 16, 16_000_000,
+                    1_000_000_000L, 8, 16_000_000);
+            var physical = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
+            var maintenance = new PaimonCompactionMaintenance(() -> table, physical,
+                    () -> directory.resolve("stage"), () -> {});
+            var plan = maintenance.plan(run, identity, budget, () -> {});
+            var scope = new HashSet<String>();
+            var effects = stagePages(maintenance, plan, scope);
+            assertThat(scope).containsExactlyInAnyOrder("east:0", "east:1", "west:0", "west:1");
+            assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
+            publishAndCheck(table, parent, original, effects, io, expectedRows);
+        }
+    }
+
+    private List<PaimonCompactionStageMessage.Encoded> stagePages(PaimonCompactionMaintenance maintenance,
+            CompactionPlan plan, Set<String> scope) throws Exception {
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        var effects = new ArrayList<PaimonCompactionStageMessage.Encoded>();
+        while (true) {
+            var page = maintenance.nextPage(cursor, () -> {});
+            assertThat(page.groups()).hasSize(1);
+            var group = page.groups().get(0);
+            assertThat(group.scope().bucket()).isPresent();
+            assertThat(maintenance.nextPage(cursor, () -> {})).isEqualTo(page);
+            var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
+            var receipt = maintenance.stage(attempt, () -> {});
+            var restored = maintenance.verifyStagedPage(page, List.of(attempt), List.of(receipt), () -> {}).get(0);
+            assertThat(restored.removed()).hasSize(3);
+            assertThat(restored.produced()).hasSize(1);
+            var output = restored.produced().get(0);
+            assertThat(output.bucket()).isEqualTo(group.scope().bucket().orElseThrow());
+            assertThat(output.totalBuckets()).isEqualTo(2);
+            assertThat(restored.removed()).allMatch(file -> file.partition().equals(output.partition())
+                    && file.bucket() == output.bucket() && file.totalBuckets() == output.totalBuckets());
+            scope.add(output.partition().getString(0) + ":" + output.bucket());
+            effects.add(restored);
+            if (page.next().isEmpty()) return List.copyOf(effects);
+            cursor = page.next().orElseThrow();
+        }
+    }
+
+    private void publishAndCheck(FileStoreTable table, Snapshot parent, PaimonManifestClosure.Selection original,
+            List<PaimonCompactionStageMessage.Encoded> effects, LocalFileIO io, Set<String> expected)
+            throws Exception {
+        var messages = new ArrayList<CommitMessage>();
+        for (var effect : effects) {
+            messages.add(PaimonCommitMessageCodec.decode(effect.wire()));
+        }
+        // Only this local SDK fixture commits; the authoritative production gate is unchanged.
+        try (var commit = table.newCommit("fixed-append-fixture")) {
+            commit.commit(messages);
+        }
+        table.snapshotManager().invalidateCache();
+        var candidate = table.snapshotManager().latestSnapshot();
+        assertThat(candidate.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
+        var current = PaimonManifestClosure.inspectCompactionSelection(table, candidate, io,
+                PaimonManifestClosure.Budget.maximum(), () -> {});
+        var delta = PaimonCompactionDelta.inspect(parent, original, candidate, current, effects, () -> {});
+        assertThat(delta.removed()).hasSize(12);
+        assertThat(delta.produced()).hasSize(4);
+        assertThat(rows(table)).isEqualTo(expected);
+    }
+
+    private void append(FileStoreTable table, long value) throws Exception {
+        var builder = table.newBatchWriteBuilder();
+        try (var io = new IOManagerImpl(directory.resolve("append-spill").toString());
+             var writer = builder.newWrite(); var commit = builder.newCommit()) {
+            writer.withIOManager(io);
+            for (String region : List.of("east", "west")) {
+                for (long id = 0; id < 8; id++) {
+                    writer.write(GenericRow.of(BinaryString.fromString(region), id, value));
+                }
+            }
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
+    private static Set<String> rows(FileStoreTable table) throws Exception {
+        var builder = table.newReadBuilder();
+        var result = new HashSet<String>();
+        try (var it = builder.newRead().createReader(builder.newScan().plan()).toCloseableIterator()) {
+            while (it.hasNext()) {
+                var row = it.next();
+                assertThat(result.add(row.getString(0) + ":" + row.getLong(1) + ":" + row.getLong(2))).isTrue();
+            }
+        }
+        return result;
+    }
+}

@@ -19,6 +19,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TaskStatusWireTest {
+    @org.junit.jupiter.api.Test
+    void everyCanonicalTaskKindHasAnHttpDeliveryRole() {
+        for (var kind : org.pangrova.protocol.v2.TaskKind.values()) {
+            if (kind == org.pangrova.protocol.v2.TaskKind.TASK_KIND_UNSPECIFIED
+                    || kind == org.pangrova.protocol.v2.TaskKind.UNRECOGNIZED) {
+                continue;
+            }
+            var task = SubmitTaskRequest.from(org.pangrova.protocol.v2.TaskRequest.newBuilder()
+                    .setTaskKind(kind).build());
+            org.junit.jupiter.api.Assertions.assertDoesNotThrow(() ->
+                    org.pangrova.protocol.http.TaskRole.valueOf("TASK_ROLE_" + task.taskType()), kind.name());
+        }
+    }
+
     private static final TaskAttemptId ATTEMPT = TaskAttemptId.newBuilder().setTaskId("task")
             .setQueryOrJobId("query").setPlanEpoch(1).setFencingToken(2).setControlEpoch(3).build();
 

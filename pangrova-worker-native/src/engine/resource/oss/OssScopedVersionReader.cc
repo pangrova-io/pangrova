@@ -1,5 +1,7 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
 #include "engine/resource/oss/OssSdkSigner.h"
+#include "engine/resource/oss/OssProviderSession.h"
+#include "engine/resource/oss/OssPutReceipt.h"
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/ExactRangePlan.h"
@@ -8,6 +10,7 @@
 
 #include <alibabacloud/oss/OssClient.h>
 #include <curl/curl.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
@@ -224,17 +227,14 @@ std::chrono::sys_seconds observedLastModified(const StatHeaders& metadata) {
   return std::chrono::sys_seconds{std::chrono::seconds{seconds}};
 }
 
+}  // namespace
+
 class OssScopedVersionReader final : public ScopedObjectVersionReader {
  public:
   OssScopedVersionReader(std::string objectKey, std::string version, uint64_t size,
-      ExactObjectRoute route, const pb::OssExecutionSettings& settings,
-      std::string workerCaBundle)
-      : bucket_(std::move(route.bucket)), objectKey_(std::move(objectKey)),
-        version_(std::move(version)), size_(size),
-        signer_(route.endpoint, route.region, settings.access_key(), settings.secret_key(),
-            settings.security_token(), route.pathStyle(), route.cname()),
-        origin_(exactOrigin(route.endpoint, bucket_, route)),
-        workerCaBundle_(std::move(workerCaBundle)) {
+      std::shared_ptr<const OssProviderSession> session)
+      : objectKey_(std::move(objectKey)), version_(std::move(version)), size_(size),
+        session_(std::move(session)) {
   }
 
   void readRange(uint64_t offset, uint64_t count, char* destination,
@@ -278,17 +278,13 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(context.deadline - Clock::now()).count();
     if (seconds <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     const bool metadata = transfer.metadata != nullptr;
-    sdk::GeneratePresignedUrlRequest request(bucket_, objectKey_, metadata ? sdk::Http::Head : sdk::Http::Get);
+    sdk::GeneratePresignedUrlRequest request(session_->bucket(), objectKey_, metadata ? sdk::Http::Head : sdk::Http::Get);
     request.setVersionId(version_);
     request.setExpires(std::time(nullptr) + seconds);
     if (!metadata) request.HttpMetaData()["x-oss-range-behavior"] = "standard";
     // Official SDK owns the signing algorithm. Presigned URL is an in-process
     // bearer for the original version; never log, return, or expose it.
-    const auto signedResult = signer_.sign(request);
-    if (!signedResult || !signedResult->starts_with(origin_ + "/")) {
-      throw ScopedRangeReadError(RangeStatus::SIGNING);
-    }
-    const auto& signedUrl = *signedResult;
+    const auto signedUrl = session_->sign(request);
     using Curl = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
     using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
     Curl curl(curl_easy_init(), curl_easy_cleanup);
@@ -315,7 +311,7 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     opt(CURLOPT_SSL_VERIFYPEER, 1L);
     opt(CURLOPT_SSL_VERIFYHOST, 2L);
     opt(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
-    if (!workerCaBundle_.empty()) opt(CURLOPT_CAINFO, workerCaBundle_.c_str());
+    if (!session_->workerCaBundle().empty()) opt(CURLOPT_CAINFO, session_->workerCaBundle().c_str());
     opt(CURLOPT_NOSIGNAL, 1L);
     // No hidden replay of a stale pooled connection or HTTP/2 stream.
     // This first private cohort favors a provable single provider call over pooling.
@@ -355,29 +351,219 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     throw ScopedRangeReadError(result == CURLE_OPERATION_TIMEDOUT ? RangeStatus::DEADLINE : transfer.failure);
   }
 
-  const std::string bucket_, objectKey_, version_;
+  const std::string objectKey_, version_;
   const uint64_t size_;
-  // Construct the SDK owner before using libcurl to normalize the route.
-  const OssSdkSigner signer_;
-  const std::string origin_, workerCaBundle_;
+  const std::shared_ptr<const OssProviderSession> session_;
 };
 
+namespace {
 std::unique_ptr<ScopedObjectVersionReader> openOssReader(std::string objectKey,
     std::string version, uint64_t size, ExactObjectRoute route,
     const pb::ObjectStoreExecutionBinding& storage, const std::string& workerCaBundle) {
-  const auto& settings = storage.oss();
-  if (!route.tls || route.bucket.size() < 3 || !label(route.bucket)
-      || !label(route.region) || !clean(settings.access_key(), 4096)
-      || !clean(settings.secret_key(), 4096)
-      || (!settings.security_token().empty() && !clean(settings.security_token(), 4096))
-      || (!workerCaBundle.empty() && (!clean(workerCaBundle, 4096) || workerCaBundle.front() != '/'))) {
-    invalidScope();
-  }
-  return std::make_unique<OssScopedVersionReader>(std::move(objectKey), std::move(version), size,
-      std::move(route), settings, workerCaBundle);
+  const auto uri = "oss://" + route.bucket + "/" + objectKey;
+  auto session = std::make_shared<OssProviderSession>(std::move(route), storage, workerCaBundle);
+  return session->openVersion(uri, std::move(version), size);
 }
 
 }  // namespace
+
+OssProviderSession::OssProviderSession(ExactObjectRoute route,
+    const pb::ObjectStoreExecutionBinding& storage, std::string workerCaBundle)
+    : route_(std::move(route)), warehouse_(storage.warehouse_uri()), workerCaBundle_(std::move(workerCaBundle)),
+      signer_([&] {
+        const auto& settings = storage.oss();
+        if (!route_.tls || route_.bucket.size() < 3 || !label(route_.bucket) || !label(route_.region)
+            || !clean(settings.access_key(), 4096) || !clean(settings.secret_key(), 4096)
+            || (!settings.security_token().empty() && !clean(settings.security_token(), 4096))
+            || (!workerCaBundle_.empty() && (!clean(workerCaBundle_, 4096) || workerCaBundle_.front() != '/'))) {
+          invalidScope();
+        }
+        return std::make_unique<OssSdkSigner>(route_.endpoint, route_.region,
+            settings.access_key(), settings.secret_key(), settings.security_token(), route_.pathStyle(), route_.cname());
+      }()),
+      origin_(exactOrigin(route_.endpoint, route_.bucket, route_)) {
+}
+
+OssProviderSession::~OssProviderSession() = default;
+
+std::string OssProviderSession::requireObjectKey(std::string_view uri) const {
+  const auto [bucket, key] = requireExactObjectLocation(pb::ExactObjectRevisionRef::PROVIDER_OSS, uri, false);
+  const auto [rootBucket, root] = requireExactObjectLocation(
+      pb::ExactObjectRevisionRef::PROVIDER_OSS, warehouse_, true);
+  if (bucket != route_.bucket || rootBucket != bucket ||
+      (!root.empty() && !key.starts_with(std::string(root) + "/"))) invalidScope();
+  return std::string(key);
+}
+
+std::string OssProviderSession::sign(const sdk::GeneratePresignedUrlRequest& request) const {
+  const auto signedResult = signer_->sign(request);
+  if (!signedResult || !signedResult->starts_with(origin_ + "/")) {
+    throw ScopedRangeReadError(RangeStatus::SIGNING);
+  }
+  return *signedResult;
+}
+
+std::unique_ptr<ScopedObjectVersionReader> OssProviderSession::openVersion(
+    std::string_view uri, std::string version, uint64_t size) const {
+  if (!boundedExactObjectField(version, 1024) || version == "null" || version.find(' ') != version.npos) invalidScope();
+  return std::make_unique<OssScopedVersionReader>(requireObjectKey(uri), std::move(version), size, shared_from_this());
+}
+
+std::shared_ptr<const OssProviderSession> openScopedOssProviderSession(
+    const pb::ObjectStoreExecutionBinding& storage, const std::string& workerCaBundle) {
+  if (!storage.has_oss() || storage.has_s3() || !storage.has_catalog() || storage.tenant_id().empty()) invalidScope();
+  const auto [bucket, prefix] = requireExactObjectLocation(
+      pb::ExactObjectRevisionRef::PROVIDER_OSS, storage.warehouse_uri(), true);
+  (void)prefix;
+  const auto& settings = storage.oss();
+  ExactObjectRoute route{std::string(bucket), settings.endpoint(), settings.region(),
+      settings.path_style_access() ? ObjectAddressingMode::PathStyle : ObjectAddressingMode::VirtualHosted,
+      settings.tls_enabled()};
+  using Mode = pb::OssExecutionSettings;
+  switch (settings.addressing_mode()) {
+    case Mode::ADDRESSING_MODE_UNSPECIFIED: break;
+    case Mode::ADDRESSING_MODE_VIRTUAL_HOSTED:
+      if (settings.path_style_access()) invalidScope();
+      break;
+    case Mode::ADDRESSING_MODE_PATH_STYLE:
+      if (!settings.path_style_access()) invalidScope();
+      break;
+    case Mode::ADDRESSING_MODE_CNAME:
+      if (settings.path_style_access() || !route.tls) invalidScope();
+      route.addressing = ObjectAddressingMode::Cname;
+      break;
+    default: invalidScope();
+  }
+  return std::make_shared<OssProviderSession>(std::move(route), storage, workerCaBundle);
+}
+
+std::string OssProviderSession::putVersioned(std::string_view uri, std::span<const char> body) const {
+  constexpr uint64_t kMaximumVersionedPutBytes = 64ULL * 1024 * 1024;
+  if (body.empty() || body.size() > kMaximumVersionedPutBytes) {
+    throw std::invalid_argument("Scoped OSS artifact PUT exceeds bounded Native payload");
+  }
+  const auto size = body.size();
+  const auto objectKey = requireObjectKey(uri);
+  // Compute Content-MD5 for the PUT (base64 of MD5 digest).
+  std::array<unsigned char, EVP_MAX_MD_SIZE> md5digest{};
+  unsigned int md5len = 0;
+  if (EVP_Digest(body.data(), body.size(), md5digest.data(), &md5len, EVP_md5(), nullptr) != 1) {
+    throw std::runtime_error("Cannot compute OSS artifact Content-MD5");
+  }
+  static constexpr char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string contentMd5;
+  contentMd5.reserve(((md5len + 2) / 3) * 4);
+  for (unsigned int i = 0; i < md5len; i += 3) {
+    const unsigned b = (static_cast<unsigned>(md5digest[i]) << 16)
+        | (i + 1 < md5len ? static_cast<unsigned>(md5digest[i + 1]) << 8 : 0)
+        | (i + 2 < md5len ? static_cast<unsigned>(md5digest[i + 2]) : 0);
+    contentMd5.push_back(kBase64[(b >> 18) & 0x3f]);
+    contentMd5.push_back(kBase64[(b >> 12) & 0x3f]);
+    contentMd5.push_back(i + 1 < md5len ? kBase64[(b >> 6) & 0x3f] : '=');
+    contentMd5.push_back(i + 2 < md5len ? kBase64[b & 0x3f] : '=');
+  }
+
+  // Versioned OSS writes acknowledge a new immutable provider generation.
+  // Unlike S3 conditional create, forbid-overwrite is not effective on a
+  // versioned OSS bucket. Durable original-attempt custody remains upstream.
+  sdk::GeneratePresignedUrlRequest request(bucket(), objectKey, sdk::Http::Put);
+  request.setExpires(std::time(nullptr) + 30);
+  request.HttpMetaData()["content-md5"] = contentMd5;
+  request.HttpMetaData()["content-type"] = "application/octet-stream";
+  const auto signedUrl = sign(request);
+
+  // Execute the PUT via libcurl.
+  OssPutReceipt transfer;
+  using Curl = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+  using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+  Curl curl(curl_easy_init(), curl_easy_cleanup);
+  if (!curl) throw std::runtime_error("Cannot initialize OSS artifact PUT transport");
+
+  std::string lengthStr = std::to_string(size);
+  Headers headers(curl_slist_append(nullptr, ("Content-Length: " + lengthStr).c_str()), curl_slist_free_all);
+  if (!headers) throw std::bad_alloc();
+  auto* extended = curl_slist_append(headers.get(), ("Content-MD5: " + contentMd5).c_str());
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+  extended = curl_slist_append(headers.get(), "Content-Type: application/octet-stream");
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+  extended = curl_slist_append(headers.get(), "Accept-Encoding: identity");
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+
+  extended = curl_slist_append(headers.get(), "Expect:");
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+
+  auto opt = [&](CURLoption option, auto value) {
+    if (curl_easy_setopt(curl.get(), option, value) != CURLE_OK) {
+      throw std::runtime_error("OSS artifact PUT option failed");
+    }
+  };
+  opt(CURLOPT_URL, signedUrl.c_str());
+  opt(CURLOPT_PROTOCOLS_STR, "https");
+  opt(CURLOPT_PROXY, "");
+  opt(CURLOPT_NETRC, static_cast<long>(CURL_NETRC_IGNORED));
+  opt(CURLOPT_FOLLOWLOCATION, 0L);
+  opt(CURLOPT_SSL_VERIFYPEER, 1L);
+  opt(CURLOPT_SSL_VERIFYHOST, 2L);
+  opt(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
+  if (!workerCaBundle_.empty()) opt(CURLOPT_CAINFO, workerCaBundle_.c_str());
+  opt(CURLOPT_NOSIGNAL, 1L);
+  opt(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+  opt(CURLOPT_FRESH_CONNECT, 1L);
+  opt(CURLOPT_FORBID_REUSE, 1L);
+  opt(CURLOPT_HTTP_CONTENT_DECODING, 0L);
+  opt(CURLOPT_CUSTOMREQUEST, "PUT");
+  opt(CURLOPT_UPLOAD, 1L);
+  opt(CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(size));
+
+  struct ReadCtx {
+    const char* data;
+    size_t remaining;
+  } readCtx{body.data(), body.size()};
+  opt(CURLOPT_READDATA, &readCtx);
+  opt(CURLOPT_READFUNCTION, +[](char* buffer, size_t size, size_t nmemb, void* ctx) noexcept -> size_t {
+    auto& r = *static_cast<ReadCtx*>(ctx);
+    if (size != 1) return CURL_READFUNC_ABORT;
+    const auto available = std::min(nmemb, r.remaining);
+    if (available == 0) return 0;
+    std::memcpy(buffer, r.data, available);
+    r.data += available;
+    r.remaining -= available;
+    return available;
+  });
+
+  opt(CURLOPT_HTTPHEADER, headers.get());
+  opt(CURLOPT_HEADERFUNCTION, +[](char* data, size_t size, size_t count, void* ctx) noexcept -> size_t {
+    if (size != 1) return 0;
+    return static_cast<OssPutReceipt*>(ctx)->observe({data, count}) ? count : 0;
+  });
+  opt(CURLOPT_HEADERDATA, &transfer);
+  // A successful PutObject has no response body. Do not silently consume
+  // unbounded provider payloads on this small control response.
+  opt(CURLOPT_WRITEFUNCTION, +[](char*, size_t, size_t, void*) noexcept -> size_t { return 0; });
+  opt(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+  opt(CURLOPT_TIMEOUT_MS, 60000L);
+
+  const auto result = curl_easy_perform(curl.get());
+  if (result != CURLE_OK) {
+    throw std::runtime_error("OSS artifact PUT transport failed");
+  }
+  long httpCode = 0;
+  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &httpCode);
+  const auto version = transfer.version();
+  if (httpCode != 200 || !transfer.admitted() || readCtx.remaining != 0
+      || !boundedExactObjectField(version, 1024)) {
+    throw std::runtime_error("OSS artifact PUT lacks an authoritative version");
+  }
+  return version;
+}
 
 std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
     const pb::DataSplit& split, const pb::ObjectStoreExecutionBinding& storage,

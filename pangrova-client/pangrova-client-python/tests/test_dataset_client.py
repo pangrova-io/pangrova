@@ -16,8 +16,11 @@ import pyarrow.flight as flight
 
 from pangrova.client import Client, QueryBatchStream
 from pangrova.errors import ProtocolError, RequestError, QueryError
-from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status
+from pangrova.dataset import (DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest,
+                              DatasetSourceVersion, MaterializedDatasetManifest, SnapshotDatasetManifest)
+from pangrova.dataset_client import (get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range,
+                                     get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status,
+                                     get_dataset_manifest, iter_dataset_batches)
 
 
 class FixtureFlight(flight.FlightServerBase):
@@ -475,6 +478,7 @@ class DatasetClientTest(unittest.TestCase):
             status = get_dataset_version_status(client, "lake", "training", "samples", 7)
         self.assertEqual([source.format for source in status.source_versions], ["ICEBERG", "LANCE", "PAIMON"])
         request = replace(self._request(), columns=("id", "label"))
+        self.assertEqual(request.manifest.source_versions, status.source_versions)
         checkpoint = DatasetRangeCheckpoint.begin(request)
         delivered = sha256()
         expected = sha256()
@@ -594,7 +598,7 @@ class DatasetClientTest(unittest.TestCase):
             checkpoint.advance(True, 2)
         advanced = checkpoint.advance(1, 2)
         for changed in (
-                {"checkpoint_version": True}, {"checkpoint_version": 2}, {"next_position": True},
+                {"checkpoint_version": True}, {"checkpoint_version": 1}, {"checkpoint_version": 3}, {"next_position": True},
                 {"next_position": 0}, {"next_position": 4}, {"extra": "unexpected"},
                 {"range": {"start": 1, "stop": 3, "columns": {"id": True}}},
                 {"manifest": dict(advanced.to_dict()["manifest"], manifest_sha256="wrong")},
@@ -671,6 +675,63 @@ class DatasetClientTest(unittest.TestCase):
         self.rest.manifest.update(readStrategy="SNAPSHOT", readCapability="SNAPSHOT_SQL",
                                   orderVersion=None, epoch=None, splitRowCounts=None, generation=None, jobId=None, columns=["id"])
         return get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
+
+    def test_format_neutral_snapshot_batches_preserve_mixed_source_versions_without_fake_ordinals(self):
+        versions = (
+            DatasetSourceVersion("lake.raw.iceberg", "ICEBERG", "9007199254740993"),
+            DatasetSourceVersion("lake.raw.lance", "LANCE", "17"),
+            DatasetSourceVersion("lake.raw.paimon", "PAIMON", "42"),
+        )
+        self.rest.manifest["sourceVersions"] = [
+            {"sourceId": entry.source_id, "format": entry.format, "snapshot": entry.snapshot}
+            for entry in versions
+        ]
+        with self.rest.client() as client:
+            self._snapshot(client)
+            snapshot = get_dataset_manifest(client, "lake", "training", "samples", 7)
+        self.assertIsInstance(snapshot, SnapshotDatasetManifest)
+        self.assertEqual(snapshot.source_versions, versions)
+        self.assertFalse(hasattr(snapshot, "row_count"))
+        self.assertFalse(hasattr(snapshot, "order_version"))
+        with iter_dataset_batches(self.rest.client, snapshot) as stream:
+            actual = []
+            for start, stop, batch in stream:
+                self.assertIsNone(start)
+                self.assertIsNone(stop)
+                actual.extend(batch.column("id").to_pylist())
+        self.assertEqual(actual, [0, 1, 2])
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        self.assertEqual([event[1] for event in self.rest.events if event[0] == "POST"],
+                         ["/v1/training-datasets/lake/training/samples/versions/7/open-snapshot"])
+
+    def test_format_neutral_ordered_batches_checkpoint_preserves_source_vector(self):
+        self.rest.manifest["sourceVersions"] = [
+            {"sourceId": "lake.raw.iceberg", "format": "ICEBERG", "snapshot": "11"},
+            {"sourceId": "lake.raw.paimon", "format": "PAIMON", "snapshot": "22"},
+        ]
+        with self.rest.client() as client:
+            manifest = get_dataset_manifest(client, "lake", "training", "samples", 7)
+        self.assertIsInstance(manifest, MaterializedDatasetManifest)
+        request = DatasetRangeRequest(manifest, 0, 3, ("id",))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        with iter_dataset_batches(self.rest.client, request) as stream:
+            start, stop, batch = next(stream)
+            self.assertEqual((start, stop, batch.column("id").to_pylist()), (0, 2, [0, 1]))
+            checkpoint = checkpoint.advance(start, stop)
+        restored = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict())))
+        self.assertEqual(restored.request.manifest.source_versions, manifest.source_versions)
+        changed_sources = manifest.source_versions[:-1] + (
+            DatasetSourceVersion("lake.raw.paimon", "PAIMON", "23"),)
+        different = replace(request, manifest=replace(manifest, source_versions=changed_sources))
+        with self.assertRaisesRegex(DatasetReadError, "differs from the exact manifest"):
+            restored.remaining_request(different)
+        with iter_dataset_batches(self.rest.client, restored.remaining_request(request)) as stream:
+            start, stop, batch = next(stream)
+            self.assertEqual((start, stop, batch.column("id").to_pylist()), (2, 3, [2]))
+            restored = restored.advance(start, stop)
+        self.assertTrue(restored.complete)
+        self.assertEqual(restored.request.manifest.source_versions, manifest.source_versions)
+        self.assertEqual([event[0] for event in self.rest.events].count("DELETE"), 2)
 
     def test_snapshot_stream_has_no_ordinal_contract_and_confirms_actual_query_terminal(self):
         with self.rest.client() as client:

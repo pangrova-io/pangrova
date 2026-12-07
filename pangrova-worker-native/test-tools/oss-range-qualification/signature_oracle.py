@@ -14,7 +14,10 @@ def verify(headers, path, bucket, object_key, version, token="fixture-sts", meth
     pairs = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
     query = dict(pairs)
     assert len(query) == len(pairs)
-    assert query["versionId"] == version
+    if version is None:
+        assert method == "PUT" and "versionId" not in query
+    else:
+        assert query["versionId"] == version
     assert query["x-oss-security-token"] == token
     assert query["x-oss-signature-version"] == "OSS4-HMAC-SHA256"
     date = query["x-oss-date"]
@@ -42,7 +45,7 @@ def verify(headers, path, bucket, object_key, version, token="fixture-sts", meth
         f"{name}:{headers[name].strip()}\n" for name in sorted(signed)
     )
     canonical_uri = urllib.parse.quote(f"/{bucket}/{object_key}", safe="/-_.~")
-    assert method in ("GET", "HEAD")
+    assert method in ("GET", "HEAD", "PUT")
     canonical = "\n".join(
         [
             method,

@@ -181,6 +181,21 @@ pub(crate) async fn read_visible_blob_row(
     column: &str,
     metadata_budget: u64,
 ) -> Result<(RecordBatch, DataFileLocation)> {
+    read_visible_blob_row_with_budget(objects, manifest, snapshot, row, column,
+        MetadataReadBudget::new(metadata_budget)).await
+}
+
+/// Share one metadata budget across selected lineage/deletion and the
+/// physical Blob descriptor carrier.
+#[cfg(feature = "snapshot-reader")]
+pub(crate) async fn read_visible_blob_row_with_budget(
+    objects: &AcceptedObjects,
+    manifest: &Manifest,
+    snapshot: &str,
+    row: &crate::row_lineage::SnapshotRow,
+    column: &str,
+    metadata_budget: MetadataReadBudget,
+) -> Result<(RecordBatch, DataFileLocation)> {
     use futures::TryStreamExt;
     objects.require_manifest(manifest)?;
     if !row.belongs_to(objects) || row.snapshot() != snapshot {
@@ -195,7 +210,7 @@ pub(crate) async fn read_visible_blob_row(
         objects.require(deletion.base_id, &path)?.verify().await?;
     }
     let (reader, _, location) =
-        open_blob_carrier(objects, manifest, fragment, &[column], column, metadata_budget).await?;
+        open_blob_carrier_with_budget(objects, manifest, fragment, &[column], column, metadata_budget).await?;
     let (_, mut batches) = read_accepted_indices(&reader, &[address.row_offset()]).await?;
     let batch = batches.try_next().await?
         .filter(|batch| batch.num_rows() == 1 && batch.num_columns() == 1)
@@ -214,6 +229,19 @@ async fn open_blob_carrier(
     columns: &[&str],
     blob_column: &str,
     metadata_budget: u64,
+) -> Result<(FileReader, u32, DataFileLocation)> {
+    open_blob_carrier_with_budget(objects, manifest, fragment, columns, blob_column,
+        MetadataReadBudget::new(metadata_budget)).await
+}
+
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+async fn open_blob_carrier_with_budget(
+    objects: &AcceptedObjects,
+    manifest: &Manifest,
+    fragment: &lance_table::format::Fragment,
+    columns: &[&str],
+    blob_column: &str,
+    metadata_budget: MetadataReadBudget,
 ) -> Result<(FileReader, u32, DataFileLocation)> {
     if !fragment.overlays.is_empty() {
         return Err(Error::invalid_input("Blob row overlays are not supported"));
@@ -255,7 +283,7 @@ async fn open_blob_carrier(
         physical_rows: rows,
     };
     let projection = blob_projection(schema, file)?;
-    let reader = open_scoped_file(
+    let reader = open_scoped_file_with_budget(
         object,
         ConcreteFileVersion::V2_2,
         rows,

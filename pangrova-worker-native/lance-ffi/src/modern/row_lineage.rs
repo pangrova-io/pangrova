@@ -266,6 +266,78 @@ impl PartitionVisibility {
     }
 }
 
+/// Prove one caller-selected physical row against its exact retained
+/// fragment, deletion state and stable row identity. This is not a global
+/// stable-row lookup and never allocates an index for the whole dataset.
+#[cfg(feature = "snapshot-reader")]
+pub(crate) async fn select_exact_stable_row(
+    manifest: &Manifest,
+    objects: &AcceptedObjects,
+    snapshot: &str,
+    fragment: &Fragment,
+    physical_offset: u32,
+    stable_id: u64,
+    row_budget: u64,
+    metadata: &MetadataReadBudget,
+) -> Result<SnapshotRow> {
+    use crate::physical_file::read_accepted_indices;
+    if snapshot.is_empty() || !manifest.uses_stable_row_ids() {
+        return Err(invalid("Exact Blob row requires stable retained lineage"));
+    }
+    let visibility = PartitionVisibility::open(
+        manifest, objects, fragment, row_budget, metadata,
+    ).await?;
+    if u64::from(physical_offset) >= visibility.physical_rows
+        || visibility.deletions.contains(physical_offset)
+    {
+        return Err(invalid("Exact selected row is not visible in its retained fragment"));
+    }
+    let count = visibility.physical_rows;
+    let actual = match fragment.row_id_meta.as_ref()
+        .ok_or_else(|| invalid("Missing retained stable row identity"))? {
+        RowIdMeta::Inline(bytes) => {
+            metadata.charge(bytes.len() as u64)?;
+            let sequence = read_row_ids(bytes)?;
+            if sequence.len() != count {
+                return Err(invalid("Retained inline row IDs differ from accepted physical rows"));
+            }
+            sequence.get(physical_offset as usize)
+                .ok_or_else(|| invalid("Retained inline row identity is absent"))?
+        }
+        RowIdMeta::Column => {
+            let file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?
+                .ok_or_else(|| invalid("Missing retained stable row carrier"))?;
+            let version = file.file_version()?;
+            if !matches!(version, ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 | ConcreteFileVersion::V2_2) {
+                return Err(invalid("Unqualified stable row carrier file version"));
+            }
+            let projection = lineage_projection(file, &[LineageKind::Id])?;
+            let reader = open_scoped_file_with_budget(
+                objects.file(manifest, file)?, version, count, Some(projection), metadata.clone(),
+            ).await?;
+            let (_, mut batches) = read_accepted_indices(&reader, &[physical_offset]).await?;
+            let batch = batches.try_next().await?
+                .filter(|batch| batch.num_rows() == 1 && batch.num_columns() == 1)
+                .ok_or_else(|| invalid("Retained row carrier did not return one selected identity"))?;
+            let value = batch.column(0).as_any().downcast_ref::<UInt64Array>()
+                .filter(|column| column.len() == 1 && !column.is_null(0))
+                .ok_or_else(|| invalid("Retained stable row carrier is not a UInt64 identity"))?.value(0);
+            if batches.try_next().await?.is_some() {
+                return Err(invalid("Retained row carrier returned another identity"));
+            }
+            value
+        }
+    };
+    if actual != stable_id || actual >= manifest.next_row_id {
+        return Err(invalid("Selected physical row differs from retained stable identity"));
+    }
+    Ok(SnapshotRow {
+        authority: objects.authority.clone(),
+        snapshot: snapshot.to_owned(),
+        address: RowAddress::new_from_parts(visibility.partition, physical_offset),
+    })
+}
+
 struct FragmentVersions {
     physical_rows: u64,
     deletions: Arc<DeletionVector>,
