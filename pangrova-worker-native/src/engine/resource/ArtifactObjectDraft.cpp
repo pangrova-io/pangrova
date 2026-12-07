@@ -37,6 +37,17 @@ ArtifactObjectDraft ArtifactObjectDraft::inspect(std::istream& source, std::stri
   return ArtifactObjectDraft(std::move(uri), std::move(identity));
 }
 
+ArtifactObjectDraft ArtifactObjectDraft::inspectReserved(std::istream& source, std::string exactUri,
+    const FileContentIdentity& expected, std::span<char> scratch, const std::function<void()>& checkpoint) {
+  if (!artifactObjectProviderForUri(exactUri) || expected.sha256.size() != 32 || expected.size == 0 || !checkpoint) {
+    throw std::invalid_argument("Original object requires a scoped URI, content identity and live owner");
+  }
+  auto observed = inspectFileContent(source, scratch, checkpoint);
+  if (observed != expected) throw FileContentError("Sealed source differs from original reservation");
+  rewindFileContent(source);
+  return ArtifactObjectDraft(std::move(exactUri), std::move(observed));
+}
+
 bool ArtifactObjectDraft::matches(const ArtifactObjectRevision& revision) const {
   return revision.uri() == uri_ && revision.size() == content_.size
       && revision.sha256() == content_.sha256;

@@ -1,0 +1,67 @@
+// Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
+#pragma once
+
+#include <array>
+#include <memory>
+#include "engine/resource/ScopedArtifactStorage.h"
+#include "lance_c_ffi.h"
+
+namespace pangrova::lance {
+
+// Bound by the original publisher, never inferred from observing an SDK
+// filename. The provider key and the SDK-relative member are separate facts.
+struct SealedBlobMember {
+  uint32_t role;
+  std::string relativePath;
+  resource::FileContentIdentity content;
+};
+
+struct BlobMemberIntent {
+  std::array<uint8_t, 32> intent;
+  std::array<uint8_t, 32> inventory;
+  uint32_t ordinal;
+  uint32_t role;
+  std::string relativePath;
+  std::string datasetUri;
+  std::string originalUri;
+  resource::FileContentIdentity content;
+};
+
+// The host implementing this contract owns the persisted, fenced reservation.
+// start() is one-shot, not a retry; record() must retain a successful PUT even
+// if the live task was cancelled in flight. Failures never erase a queued or
+// ambiguous write. No default implementation impersonates this authority.
+class OriginalBlobMember {
+ public:
+  virtual ~OriginalBlobMember() = default;
+  virtual const BlobMemberIntent& intent() const = 0;
+  virtual void requireCurrent() const = 0;
+  virtual void start() = 0;
+  virtual void record(const resource::ArtifactObjectRevision& revision) = 0;
+  virtual resource::ArtifactObjectRevision acknowledged() const = 0;
+  virtual void confirm(const resource::ArtifactObjectRevision& revision) = 0;
+};
+
+// One task, one process. Never serialize a pointer or a private spill path.
+class LanceBlobStageTransfer final {
+ public:
+  LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options);
+  const LanceCBlobStageInfo& inventory() const noexcept { return info_; }
+  SealedBlobMember member(uint32_t ordinal) const;
+  void transfer(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
+      facebook::velox::memory::MemoryPool& pool, resource::TaskObjectReadBudget& budget,
+      std::span<char> scratch);
+  // An already acknowledged PUT can be verified after restart without a
+  // stage or a second PUT. Confirmation never publishes the dataset.
+  static void verifyRecorded(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
+      resource::TaskObjectReadBudget& budget, std::span<char> scratch);
+  // Success proves local retirement only. Failure permits retry.
+  void retire();
+
+ private:
+  LanceCBlobStageInfo info_{};
+  std::array<uint8_t, 32> intent_{};
+  std::unique_ptr<LanceCBlobStage, decltype(&lance_ffi_blob_stage_close)> stage_{nullptr, lance_ffi_blob_stage_close};
+};
+
+}  // namespace pangrova::lance

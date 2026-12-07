@@ -662,6 +662,16 @@ if(PANGROVA_BUILD_TESTS)
     endif()
   endif()
 
+  # Local original-name transfer/reopen smoke. No provider or catalog is contacted.
+  add_executable(pangrova_lance_original_member_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/LanceOriginalMemberTest.cpp")
+  target_link_libraries(pangrova_lance_original_member_test PRIVATE
+    pangrova_native_core_objects pangrova_native_lance_objects pangrova_native_deps)
+  foreach(_target IN LISTS PANGROVA_OBJECT_TARGETS)
+    target_link_libraries(pangrova_lance_original_member_test PRIVATE ${_target})
+  endforeach()
+  add_test(NAME LanceOriginalMemberTest COMMAND pangrova_lance_original_member_test)
+
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/test/*.cpp")
 
