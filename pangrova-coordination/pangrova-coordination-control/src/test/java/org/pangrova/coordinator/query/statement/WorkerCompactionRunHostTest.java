@@ -47,7 +47,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerCompactionRunHostTest {
     @Test
-    void noRewriteReopensOriginalOwnedRunThenRetiresBothAuthorities() {
+    void noRewriteReopensOriginalOwnedRunThenRetiresBothAuthorities() throws Exception {
         var leases = new InMemoryDistributedLease();
         var anchors = new InMemoryExecutionAnchorStore();
         var history = new TableControlMaintenanceService(new InMemoryTableControlMaintenanceStore());
@@ -71,7 +71,7 @@ class WorkerCompactionRunHostTest {
                     Duration.ofMillis(100), Duration.ofMillis(1));
             var authorities = new WorkerCompactionRunHost.Authorities(coordination, leases, history, "coordinator");
             try (var host = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
-                    Clock.systemUTC(), scheduler, Duration.ofSeconds(5), 1)) {
+                    Clock.systemUTC(), Duration.ofSeconds(5), 1)) {
                 var target = target(history, calls);
                 assertThatThrownBy(() -> host.execute(target))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("metadata unavailable");
@@ -89,6 +89,20 @@ class WorkerCompactionRunHostTest {
                 assertThat(history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
                 assertThat(anchors.current(fence.executionId())).isEmpty();
                 assertThat(leases.currentHolder("table-maintenance:" + target.table().tableId())).isEmpty();
+
+                // A sole visitor thread can take another quantum without scheduling a second task on itself.
+                scheduler.submit(() -> host.awaitNextVisit(Instant.now().plusSeconds(15), Duration.ofMillis(1)))
+                        .get(5, java.util.concurrent.TimeUnit.SECONDS);
+                var entered = new java.util.concurrent.CountDownLatch(1);
+                var pending = scheduler.submit(() -> {
+                    entered.countDown();
+                    host.awaitNextVisit(Instant.now().plusSeconds(60), Duration.ofSeconds(60));
+                });
+                assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                host.close();
+                assertThatThrownBy(() -> pending.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(IllegalStateException.class)
+                        .hasRootCauseMessage("Compaction host closed during a pending visit");
             }
         } finally {
             scheduler.shutdownNow();

@@ -179,7 +179,7 @@ final class QueryBootstrap {
                 coordinationService, moduleBootstrap.getDistributedLease(),
                 metadataBootstrap.catalogRegistry().tableMaintenance(), config.coordinatorId());
         var host = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost(
-                coordinator, authorities, deployment, java.time.Clock.systemUTC(), schedulerExecutor(),
+                coordinator, authorities, deployment, java.time.Clock.systemUTC(),
                 leaseTtl, maxActiveRuns);
         queryExecutionBootstrap.installWorkerCompaction(host);
         moduleBootstrap.installWorkerCompaction(host);

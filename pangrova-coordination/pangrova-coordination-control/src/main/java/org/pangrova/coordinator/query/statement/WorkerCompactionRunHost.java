@@ -25,6 +25,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 
@@ -42,15 +44,14 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     private final String coordinatorId;
     private final Policy policy;
     private final Clock clock;
-    private final java.util.concurrent.ScheduledExecutorService scheduler;
+    private final CountDownLatch shutdown = new CountDownLatch(1);
     private final Duration leaseTtl;
     private final int maxActiveRuns;
     private final Map<UUID, Session> active = new HashMap<>();
-    private volatile boolean closed;
 
     /** Host is installed only by an explicitly qualified serving deployment. */
     public WorkerCompactionRunHost(WorkerCompactionCoordinator coordinator, Authorities authorities,
-            Policy policy, Clock clock, java.util.concurrent.ScheduledExecutorService scheduler,
+            Policy policy, Clock clock,
             Duration leaseTtl, int maxActiveRuns) {
         this.coordinator = Objects.requireNonNull(coordinator);
         this.coordination = Objects.requireNonNull(authorities.coordination());
@@ -59,7 +60,6 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
         this.coordinatorId = Objects.requireNonNull(authorities.coordinatorId());
         this.policy = Objects.requireNonNull(policy);
         this.clock = Objects.requireNonNull(clock);
-        this.scheduler = Objects.requireNonNull(scheduler);
         this.leaseTtl = Objects.requireNonNull(leaseTtl);
         if (leaseTtl.isNegative() || leaseTtl.isZero() || maxActiveRuns <= 0) {
             throw new IllegalArgumentException("Distributed compaction requires bounded host ownership");
@@ -143,7 +143,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
         var limits = policy.qualify(target);
         Session session;
         synchronized (this) {
-            if (closed) throw new IllegalStateException("Distributed compaction host is closed");
+            if (isClosed()) throw new IllegalStateException("Distributed compaction host is closed");
             session = active.get(target.table().tableId());
             if (session == null) {
                 if (limits.isEmpty()) {
@@ -337,13 +337,13 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                             limits.workerActionsPerVisit());
                 }
                 while (!execution.readyToPublish()) {
-                    if (closed || !deadline.isAfter(clock.instant())) {
+                    if (isClosed() || !deadline.isAfter(clock.instant())) {
                         throw new IllegalStateException("Original Worker compaction reached its admitted deadline");
                     }
                     execution.visit(limits.pagesPerVisit(), limits.visitTimeout(), target.requireAuthority());
-                    if (!execution.readyToPublish()) pause();
+                    if (!execution.readyToPublish()) awaitNextVisit(deadline, limits.pollInterval());
                 }
-                if (closed || !deadline.isAfter(clock.instant())) {
+                if (isClosed() || !deadline.isAfter(clock.instant())) {
                     throw new IllegalStateException("Compaction host closed or run expired before publication");
                 }
                 var publication = execution.publish(target.requireAuthority());
@@ -357,7 +357,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 try {
                     var confirmed = history.confirmedTerminal(admission);
                     if (confirmed.isPresent()) return confirmedOutcome(confirmed.orElseThrow());
-                    if (closed || !deadline.isAfter(clock.instant())) yieldOwnership();
+                    if (isClosed() || !deadline.isAfter(clock.instant())) yieldOwnership();
                 } catch (RuntimeException reconciliationFailure) {
                     if (reconciliationFailure != failure) failure.addSuppressed(reconciliationFailure);
                 }
@@ -371,25 +371,6 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 throw new IllegalStateException("Format terminal disposition differs from original settled work");
             }
             return new Outcome(terminal, Optional.empty());
-        }
-
-        private void pause() {
-            try {
-                var wake = scheduler.schedule(() -> {}, limits.pollInterval().toMillis(),
-                        java.util.concurrent.TimeUnit.MILLISECONDS);
-                try {
-                    long remaining = Math.max(1, Duration.between(clock.instant(), deadline).toMillis());
-                    wake.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS);
-                } finally {
-                    wake.cancel(false);
-                }
-            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException unavailable) {
-                throw new IllegalStateException("Compaction scheduler visit wait is unresolved", unavailable);
-            } catch (InterruptedException interrupted) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException("Original compaction visitor interrupted; admission remains owned",
-                        interrupted);
-            }
         }
 
         private void retire() {
@@ -422,11 +403,31 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
         }
     }
 
+    private boolean isClosed() {
+        return shutdown.getCount() == 0;
+    }
+
+    /** A bounded visit waits on its own deadline or host shutdown, never on another executor. */
+    void awaitNextVisit(Instant deadline, Duration interval) {
+        Duration remaining = Duration.between(clock.instant(), deadline);
+        if (remaining.isNegative() || remaining.isZero()) return;
+        Duration wait = remaining.compareTo(interval) < 0 ? remaining : interval;
+        try {
+            if (shutdown.await(wait.toMillis(), TimeUnit.MILLISECONDS)) {
+                throw new IllegalStateException("Compaction host closed during a pending visit");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Original compaction visitor interrupted; admission remains owned",
+                    interrupted);
+        }
+    }
+
     @Override
     public void close() {
         java.util.List<Session> snapshot;
         synchronized (this) {
-            closed = true;
+            shutdown.countDown();
             snapshot = java.util.List.copyOf(active.values());
         }
         for (Session session : snapshot) {
