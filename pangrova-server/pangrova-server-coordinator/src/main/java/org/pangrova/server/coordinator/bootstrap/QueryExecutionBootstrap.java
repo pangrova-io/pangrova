@@ -91,12 +91,6 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.security.audit.AuditEventEmitter auditEmitter;
 
     private RemoteTaskDispatcher remoteTaskDispatcher;
-    private org.pangrova.coordinator.query.statement.ControlledTableMaintenance governedMaintenance;
-
-    void installWorkerCompaction(org.pangrova.coordinator.query.statement.WorkerCompactionRunHost host) {
-        Objects.requireNonNull(governedMaintenance, "governed SQL maintenance")
-                .installWorkerCompaction(host);
-    }
     private org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageImportWrites;
 
     void setStageImportWrites(org.pangrova.coordinator.file.importing.StageImportWriteAdmission admission) {
@@ -290,12 +284,11 @@ final class QueryExecutionBootstrap {
         var showDescribeExecutor = new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog);
         var maintenancePolicyService =
                 catalog.tableMaintenance();
-        var controlledMaintenance =
-                new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
-                        catalog, maintenancePolicyService,
-                        moduleBootstrap != null ? moduleBootstrap.getDistributedLease() : null,
-                        config.coordinatorId(), new OtelExecutionTraceContextFactory());
-        this.governedMaintenance = controlledMaintenance;
+        var controlledMaintenance = moduleBootstrap != null
+                ? moduleBootstrap.controlledMaintenance(catalog, config.coordinatorId())
+                : new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
+                        catalog, maintenancePolicyService, null, config.coordinatorId(),
+                        new OtelExecutionTraceContextFactory());
         if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
             controlledMaintenance.setReclusterDispatcher(
                     new org.pangrova.coordinator.clustering.WorkerReclusterDispatcher(

@@ -151,6 +151,7 @@ final class QueryBootstrap {
     }
 
     private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
+    private boolean workerCompactionClosed;
 
     /**
      * Installs the actual JDBC-backed Worker route only after the deployment has positively
@@ -161,7 +162,8 @@ final class QueryBootstrap {
             org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Policy deployment,
             org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
             int maxActiveRuns, java.time.Duration leaseTtl) {
-        if (workerCompactionHost != null || metadataDataSource == null || coordinationService == null
+        if (workerCompactionClosed || workerCompactionHost != null
+                || metadataDataSource == null || coordinationService == null
                 || moduleBootstrap == null || moduleBootstrap.getDistributedLease() == null
                 || taskStatusReceiver == null || queryExecutionBootstrap == null
                 || !(stateJournal instanceof RecoveredTaskDrainJournal drains)) {
@@ -181,9 +183,15 @@ final class QueryBootstrap {
         var host = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost(
                 coordinator, authorities, deployment, java.time.Clock.systemUTC(),
                 leaseTtl, maxActiveRuns);
-        queryExecutionBootstrap.installWorkerCompaction(host);
+        // Both manual and scheduled execution already share this owner. There is only
+        // one publication point, including a query-only role with no scheduled maintenance.
         moduleBootstrap.installWorkerCompaction(host);
         workerCompactionHost = host;
+    }
+
+    private synchronized void closeWorkerCompaction() {
+        workerCompactionClosed = true;
+        if (workerCompactionHost != null) workerCompactionHost.close();
     }
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
@@ -441,7 +449,7 @@ final class QueryBootstrap {
 
     private void drainSubmissions() {
         sealAdmission();
-        if (workerCompactionHost != null) workerCompactionHost.close();
+        closeWorkerCompaction();
         closePaimonStageOperations();
         if (stageImportPoll != null) stageImportPoll.cancel(false);
         if (stageImports != null) stageImports.close();
