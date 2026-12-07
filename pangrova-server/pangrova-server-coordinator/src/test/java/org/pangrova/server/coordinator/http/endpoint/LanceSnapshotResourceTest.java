@@ -114,6 +114,37 @@ class LanceSnapshotResourceTest {
     }
 
     @Test
+    void conflictingRegistrationReturnsConflictInsteadOfAFalseSuccess() throws Exception {
+        var first = """
+                {"datasetUri":"s3://bucket/conflict","version":2,
+                 "manifestPath":"path-a","manifestSha256":"aa","schemaSha256":"bb"}
+                """;
+        var second = """
+                {"datasetUri":"s3://bucket/conflict","version":2,
+                 "manifestPath":"path-b","manifestSha256":"cc","schemaSha256":"dd"}
+                """;
+        assertThat(post(first).statusCode()).isEqualTo(201);
+        var replay = post(first);
+        assertThat(replay.statusCode()).isEqualTo(201);
+        assertThat(post(second).statusCode()).isEqualTo(409);
+
+        var list = client.send(HttpRequest.newBuilder(
+                URI.create(base + "/v1/lance/snapshots?dataset=s3://bucket/conflict"))
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertThat(list.statusCode()).isEqualTo(200);
+        assertThat(JsonMapperFactory.create().readTree(list.body())
+                .get("results").get(0).get("manifestPath").textValue()).isEqualTo("path-a");
+    }
+
+    private HttpResponse<String> post(String body) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create(base + "/v1/lance/snapshots"))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .build();
+        return client.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    @Test
     void listSnapshotsRequiresDatasetParam() throws Exception {
         var get = HttpRequest.newBuilder(URI.create(base + "/v1/lance/snapshots"))
                 .GET().build();
@@ -138,8 +169,21 @@ class LanceSnapshotResourceTest {
         private final List<RegisteredSnapshot> snapshots = new ArrayList<>();
 
         @Override
-        public synchronized void register(RegisteredSnapshot snapshot) {
+        public synchronized RegisteredSnapshot register(RegisteredSnapshot snapshot) {
+            for (var existing : snapshots) {
+                if (existing.datasetUri().equals(snapshot.datasetUri())
+                        && existing.version() == snapshot.version()) {
+                    if (!existing.manifestPath().equals(snapshot.manifestPath())
+                            || !existing.manifestSha256().equals(snapshot.manifestSha256())
+                            || !existing.schemaSha256().equals(snapshot.schemaSha256())) {
+                        throw new SnapshotConflictException(
+                                "Lance snapshot is already registered with different content");
+                    }
+                    return existing;
+                }
+            }
             snapshots.add(snapshot);
+            return snapshot;
         }
 
         @Override

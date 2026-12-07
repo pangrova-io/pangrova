@@ -32,8 +32,8 @@ public final class PangrovaCli {
     static final int DEFAULT_PORT = 8080;
     static final Duration DEFAULT_QUERY_TIMEOUT = Duration.ofMinutes(30);
     static final java.util.Set<String> CONNECTION_OPTIONS = java.util.Set.of("--host", "--port", "--token",
-            "--token-env", "--user", "--password", "--ssl", "--ssl-trust-store", "--ssl-trust-store-password",
-            "--connect-timeout", "--request-timeout");
+            "--token-env", "--user", "--password", "--password-env", "--ssl", "--ssl-trust-store",
+            "--ssl-trust-store-password", "--connect-timeout", "--request-timeout");
 
     /** Seconds in one hour, for structured timeout parsing. */
     private static final long SECONDS_PER_HOUR = 3600;
@@ -514,7 +514,8 @@ public final class PangrovaCli {
                 "--result-tls-root-ca", "--result-tls-certificate-chain", "--result-tls-private-key",
                 "--file", "--output", "--execution-receipt", "--sql-session-id", "--sql-session-revision",
                 "--idempotency-key", "--sql-session-action", "--sql-session-lifetime-ms", "--query-id",
-                "--timezone", "--locale"));
+                "--timezone", "--locale", "--connect-timeout", "--request-timeout"));
+        allowed.addAll(LineageCommand.OPTIONS);
         allowed.addAll(StageImportCommand.OPTIONS);
         allowed.addAll(DatasetMetadataCommand.OPTIONS);
         allowed.addAll(QueryDiagnosticsCommand.OPTIONS);

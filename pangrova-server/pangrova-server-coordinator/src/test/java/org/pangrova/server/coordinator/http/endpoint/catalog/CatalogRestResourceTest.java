@@ -95,10 +95,12 @@ class CatalogRestResourceTest {
 
     private static final String AUDIENCE = "rest-catalog-tests";
     private static final String TENANT_ID = "rest-catalog-tenant";
+    private static final String OTHER_TENANT_ID = "rest-catalog-other-tenant";
     private static final String ROLE = "rest_catalog_admin";
     private static final String ALICE = "alice";
     private static final String BOB = "bob";
     private static final String CAROL = "carol";
+    private static final String DAVE = "dave";
     private static final String RATE_LIMIT_PROPERTY = "pangrova.http.max-requests-per-minute";
     private static final String UNIT_SEPARATOR = "%1F";
     private static final String UNPUBLISHED_SCHEMA = "unpublished_schema";
@@ -124,6 +126,7 @@ class CatalogRestResourceTest {
     private String aliceToken;
     private String bobToken;
     private String carolToken;
+    private String daveToken;
     private String priorRateLimit;
 
     @BeforeAll
@@ -138,6 +141,7 @@ class CatalogRestResourceTest {
             aliceToken = issuer.token(AUDIENCE, true, ALICE);
             bobToken = issuer.token(AUDIENCE, true, BOB);
             carolToken = issuer.token(AUDIENCE, true, CAROL);
+            daveToken = issuer.token(AUDIENCE, true, DAVE);
 
             seedMetadata();
             var taskTracker = new CoordinatorTaskTracker();
@@ -214,6 +218,29 @@ class CatalogRestResourceTest {
         assertThat(post("/v1/namespaces", """
                 {"namespace":["carol_catalog"],"properties":{"connector":"iceberg"}}""", carolToken).statusCode())
                 .isEqualTo(403);
+    }
+
+    @Test
+    void rootListingHidesCatalogsOutsideTheCallersTenantPolicy() throws Exception {
+        var daveRoot = mapper.readTree(get("/v1/namespaces", daveToken).body());
+        assertThat(names(daveRoot.get("namespaces")))
+                .doesNotContain(List.of("tenant_catalog"))
+                .contains(List.of("test_catalog"));
+
+        var aliceRoot = mapper.readTree(get("/v1/namespaces", aliceToken).body());
+        assertThat(names(aliceRoot.get("namespaces"))).contains(List.of("tenant_catalog"));
+    }
+
+    @Test
+    void otherTenantCannotReadOrProbeATenantScopedCatalog() throws Exception {
+        var withGrants = get("/v1/namespaces/tenant_catalog", daveToken);
+        assertThat(withGrants.statusCode()).as(withGrants.body()).isEqualTo(403);
+        assertThat(head("/v1/namespaces/tenant_catalog", daveToken).statusCode()).isEqualTo(403);
+        assertThat(get("/v1/namespaces?parent=tenant_catalog", daveToken).statusCode()).isEqualTo(403);
+        assertThat(get("/v1/namespaces/tenant_catalog/tables", daveToken).statusCode()).isEqualTo(403);
+
+        assertThat(get("/v1/namespaces/tenant_catalog", aliceToken).statusCode()).isEqualTo(200);
+        assertThat(get("/v1/namespaces?parent=tenant_catalog", aliceToken).statusCode()).isEqualTo(200);
     }
 
     @Test
@@ -718,6 +745,8 @@ class CatalogRestResourceTest {
         metadata.seedSchema("test_catalog", "default");
         metadata.seedSchema("test_catalog", "analytics");
         metadata.seedSchema("test_catalog", "empty_schema");
+        metadata.seedCatalog("tenant_catalog", Map.of("connector", "iceberg"), Set.of(TENANT_ID));
+        metadata.seedSchema("tenant_catalog", "default");
         metadata.seedCatalogWithoutSchemaCapability(CAPABILITY_LESS_CATALOG, Map.of("connector", "iceberg"));
         metadata.seedSchema(CAPABILITY_LESS_CATALOG, CAPABILITY_LESS_SCHEMA);
         metadata.seedTable("test_catalog", "default", "orders",
@@ -740,8 +769,11 @@ class CatalogRestResourceTest {
         var quota = new ResourceQuota(1L << 30, 16, 100, 60_000, 1L << 30, 100, 1L << 40, 1L << 40);
         store.createTenant(new Tenant(TENANT_ID, "REST catalog fixture", TenantStatus.ACTIVE, quota,
                 List.of(), List.of(), null, Map.of(), Instant.EPOCH, "test"));
+        store.createTenant(new Tenant(OTHER_TENANT_ID, "Other tenant", TenantStatus.ACTIVE, quota,
+                List.of(), List.of(), null, Map.of(), Instant.EPOCH, "test"));
         store.addUserToTenant(TENANT_ID, ALICE, TenantRole.ADMIN);
         store.addUserToTenant(TENANT_ID, CAROL, TenantRole.MEMBER);
+        store.addUserToTenant(OTHER_TENANT_ID, DAVE, TenantRole.MEMBER);
         return store;
     }
 
@@ -749,6 +781,7 @@ class CatalogRestResourceTest {
         var roles = new InMemoryRoleStore();
         roles.createRole(Role.of(ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(ALICE, ROLE));
+        roles.grantRoleToUser(UserRoleAssignment.of(DAVE, ROLE));
         var grants = new StaticGrantStore(List.of(
                 PrivilegeGrant.of(ROLE, Privilege.ALL, "CATALOG", "*", null, null, null)));
         return new DynamicRbacAccessControl(grants, roles,
@@ -864,8 +897,13 @@ class CatalogRestResourceTest {
         private final List<Observation> observations = Collections.synchronizedList(new ArrayList<>());
 
         void seedCatalog(String name, Map<String, String> properties) {
+            seedCatalog(name, properties, Set.of());
+        }
+
+        void seedCatalog(String name, Map<String, String> properties, Set<String> allowedTenants) {
             catalogs.put(name, new CatalogDescriptor(name, CatalogType.CONNECTOR,
-                    properties.getOrDefault("connector", "iceberg"), CatalogState.ACTIVE, properties, "", Set.of()));
+                    properties.getOrDefault("connector", "iceberg"), CatalogState.ACTIVE, properties, "",
+                    allowedTenants));
             schemas.put(name, new LinkedHashSet<>());
         }
 

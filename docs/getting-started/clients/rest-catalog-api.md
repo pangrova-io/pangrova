@@ -158,7 +158,10 @@ properties or in a later `GET /v1/namespaces/{namespace}`.
 
 The tenant allowlist is an independent fence from role grants: a caller still needs
 the catalog grant for the operation, and a tenant outside the allowlist cannot reach
-the catalog at all. The policy cannot be changed after creation —
+the catalog at all. Root namespace listing returns only the intersection of the
+caller's RBAC and tenant-allowed catalogs, and a catalog metadata read, `HEAD`, or
+schema listing from another tenant is rejected before any catalog detail is
+disclosed. The policy cannot be changed after creation —
 `POST /v1/namespaces/{namespace}/properties` rejects an update or removal of either
 reserved key with `400`. Re-scope a catalog by creating a new one.
 

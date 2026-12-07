@@ -470,7 +470,15 @@ public final class CoordinatorBootstrap {
         if (metadataDataSource != null && metadataBootstrap != null) {
             var invalidationPoller = CoordinatorInvalidationProgress.createPoller(metadataDataSource,
                     metadataBootstrap.metadataCache(), coordinatorRegistry, config.role(), config.coordinatorId(),
-                    metadataBootstrap.catalogRegistry()::reconcileCatalog);
+                    catalog -> {
+                        var report = metadataBootstrap.catalogRegistry().reconcileCatalog(catalog);
+                        if (!report.loadFailed().isEmpty()) {
+                            // Not acknowledging the entry makes the poller re-apply it, so a
+                            // transient load failure cannot leave this peer without the catalog.
+                            throw new IllegalStateException("Catalog '" + catalog
+                                    + "' failed to load on invalidation; the poller must retry");
+                        }
+                    });
             moduleBootstrap.catalogMaintenance().setInvalidationPoller(invalidationPoller);
             invalidationPoller.validateSchema();
             if (!config.role().isQuery()) {

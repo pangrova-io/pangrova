@@ -72,6 +72,22 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void staleWriterCannotLowerTheCatalogRevisionWithinOneIncarnation() {
+        var current = managed("monotonic").toBuilder()
+                .catalogIncarnationId("inc-1").catalogRevision(3L).build();
+        store.save(current);
+        // A slower reconciler read revision 1 and tries to bind revision 2 afterwards.
+        var stale = current.toBuilder().catalogRevision(2L)
+                .metadataRevision(current.metadataRevision() + 1).build();
+        assertThatThrownBy(() -> store.save(stale))
+                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+
+        var reloaded = store.findById(current.tableId()).orElseThrow();
+        assertThat(reloaded.catalogRevision()).isEqualTo(3L);
+        assertThat(reloaded.metadataRevision()).isEqualTo(current.metadataRevision());
+    }
+
+    @Test
     void recordSurvivesAStoreRestartAndKeepsItsIdentity() {
         TableControlRecord record = managed("orders");
         store.save(record);

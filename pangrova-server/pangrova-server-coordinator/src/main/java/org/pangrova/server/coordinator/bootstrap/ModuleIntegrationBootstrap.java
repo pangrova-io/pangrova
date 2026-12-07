@@ -245,7 +245,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         String lineageNamespace = System.getProperty("pangrova.lineage.namespace", "pangrova");
         lineageResource = new org.pangrova.server.coordinator.http.endpoint.LineageResource(
                 new org.pangrova.persistence.query.postgresql.lineage.JdbcLineageQueryRepository(dataSource),
-                lineageNamespace);
+                new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(dataSource),
+                tenantResolver, lineageNamespace);
         AlertChannelRegistry channelRegistry = new AlertChannelRegistry();
         channelRegistry.register(new LogAlertChannel());
         DataQualityAlerter alerter = new DataQualityAlerter(channelRegistry);
@@ -549,7 +550,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         if (catalogs == null) {
             // Metadata-less mode has no ownership records. Keep the scheduler idle
             // rather than maintaining tables nobody has proved Pangrova may touch.
-            this.maintenanceTableSource = java.util.List::of;
+            this.maintenanceTableSource = (after, limit) -> new org.pangrova.table.api.maintenance
+                    .MaintenanceTableSource.Page(java.util.List.of(), java.util.Optional.empty());
             return AbsentTableMaintenance.createDefaultScheduler();
         }
         org.pangrova.table.maintenance.TableControlMaintenanceService policies =

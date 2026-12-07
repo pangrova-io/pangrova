@@ -70,8 +70,12 @@ public final class JdbcTableControlStore
             + "last_synced_at=EXCLUDED.last_synced_at, "
             + "last_maintained_at=EXCLUDED.last_maintained_at "
             // Monotonic guard: a writer that read an older revision must not be
-            // able to undo a newer state (for example revert QUARANTINED to ACTIVE).
-            + "WHERE table_control_registry.metadata_revision < EXCLUDED.metadata_revision";
+            // able to undo a newer state (for example revert QUARANTINED to ACTIVE)
+            // or bind the record back to an older catalog revision of the same incarnation.
+            + "WHERE table_control_registry.metadata_revision < EXCLUDED.metadata_revision "
+            + "AND (table_control_registry.catalog_incarnation_id IS DISTINCT FROM EXCLUDED.catalog_incarnation_id "
+            + "OR table_control_registry.catalog_revision IS NULL OR EXCLUDED.catalog_revision IS NULL "
+            + "OR table_control_registry.catalog_revision <= EXCLUDED.catalog_revision)";
 
     private static final String FIND_LIVE = "SELECT " + COLUMNS + " FROM table_control_registry "
             + "WHERE state <> 'DROPPED' AND table_id IN (SELECT table_id "

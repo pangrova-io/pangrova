@@ -295,9 +295,7 @@ final class QueryBootstrap {
                 createReaderPinLeases();
         var skipRatios = new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator();
         SqlCompiler compiler = new SqlCompilerFactory(config, metadataBootstrap, readerPinLeases,
-                accessControl, skipRatios,
-                moduleBootstrap == null || moduleBootstrap.getIndexingBootstrap() == null
-                        ? null : moduleBootstrap.getIndexingBootstrap().getMetadataStore())
+                accessControl, skipRatios, indexMetadataStore(moduleBootstrap))
                 .buildSqlCompiler();
         taskScheduler = QueryPlacementFactory.create(
                 moduleBootstrap != null ? moduleBootstrap.getTenantStore() : null, config.query().placementProvider());
@@ -423,6 +421,16 @@ final class QueryBootstrap {
                             queryDispatcher.cancelRetrier()));
             taskTracker.addExecutionDrainListener(speculativeTaskLauncher::executionDrained);
         }
+    }
+
+    /** The write role owns the indexing bootstrap; a query-only role owns the read bootstrap. */
+    static org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore indexMetadataStore(
+            ModuleIntegrationBootstrap moduleBootstrap) {
+        if (moduleBootstrap == null) return null;
+        var indexing = moduleBootstrap.getIndexingBootstrap();
+        if (indexing != null) return indexing.getMetadataStore();
+        var queryIndexing = moduleBootstrap.getIndexQueryBootstrap();
+        return queryIndexing == null ? null : queryIndexing.getMetadataStore();
     }
 
     static IndexAwareSplitFetcher createIndexedReads(ModuleIntegrationBootstrap moduleBootstrap,

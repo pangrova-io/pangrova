@@ -48,6 +48,8 @@ class QueryRoleIndexAccessTest {
             assertThat(reads.lookupIndexes("tenant", "c.s.t", "value"))
                     .extracting(IndexDescriptor::indexId).containsExactly("query-index");
             assertThat(reads.lookupIndexes("another-tenant", "c.s.t", "value")).isEmpty();
+            // The compiler-side statistics store must resolve on the same role, not only the fetcher.
+            assertThat(QueryBootstrap.indexMetadataStore(modules)).isSameAs(store);
         }
     }
 

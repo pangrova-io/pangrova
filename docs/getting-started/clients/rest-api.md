@@ -39,6 +39,11 @@ profile; they do not prescribe a production transport.
 | `POST` | `/v1/query/{queryId}/cancel` | Cancel a running query |
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
 | `GET` | `/v1/query/profile/{queryId}/json` | Get audit totals and retained Native task-attempt counters |
+| `GET` | `/v1/lineage/query` | Query lineage for a query you submitted |
+| `GET` | `/v1/lineage/source` | Your queries that read a dataset |
+| `GET` | `/v1/lineage/target` | Your queries that wrote a dataset |
+| `GET` | `/v1/lance/snapshots` | List registered external Lance snapshot metadata |
+| `POST` | `/v1/lance/snapshots` | Register external Lance snapshot metadata |
 | `GET` | `/v1/health` | Health check (`503` when not ready) |
 
 #### Internal control-plane endpoints
@@ -343,9 +348,12 @@ otherwise depends on the current query state and retained execution evidence.
 ### Query Listing
 
 `GET /v1/query-status` returns a bounded page of the Coordinator's local query
-membership. The page is ordered newest first, with the query id as tie-break, so
-repeated calls with the same parameters return the same projection and consecutive
-pages never repeat or omit a query.
+membership. The page is ordered newest first, with the query id as tie-break. The
+token is a live offset, not a snapshot: repeated calls on an unchanged registry
+return the same projection, but a query submitted, finished, or filtered out by a
+state change between two pages can shift the offset, so a page may repeat or skip
+an entry. Callers that need a stable traversal must re-list and reconcile instead
+of assuming cross-page snapshot isolation.
 
 ```bash
 curl "http://localhost:8080/v1/query-status?pageSize=2&pageToken=0&state=RUNNING"
@@ -394,6 +402,26 @@ reports paging through response headers:
 Both listings reject a `pageToken` outside `0..10000` with HTTP 400. The Coordinator
 retains only `pageToken + pageSize` candidates while projecting a page, so a listing
 request never materializes the whole registry.
+
+### Query lineage
+
+`GET /v1/lineage/query?query_id=...`, `/source?dataset=...`, and `/target?dataset=...`
+return facts from the durable lineage outbox only for queries submitted by the
+authenticated principal in its active tenant. Ownership comes from the durable query
+audit record, so the rule still applies after the live query is evicted: another
+principal or tenant receives `404` for a query lookup and an empty result list for a
+dataset search. A deployment without tenant resolution denies lineage reads.
+
+### External Lance snapshot registration
+
+`POST /v1/lance/snapshots` records an immutable external Lance snapshot declaration
+(`datasetUri`, `version`, `manifestPath`, `manifestSha256`, `schemaSha256`) so planning
+can discover it; `GET /v1/lance/snapshots?dataset=...` lists them by version. Repeating
+an identical registration returns the original stored receipt. Reusing the same dataset
+URI and version with different manifest or schema digests returns `409` and leaves the
+stored registration unchanged. Registration is a deployment-scoped producer operation:
+it requires a trusted authenticated producer and is not yet bound to a governed table
+identity or tenant allowlist, so do not expose it to untrusted tenants.
 
 ### Cancel a Query
 

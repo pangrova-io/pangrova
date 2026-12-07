@@ -87,9 +87,16 @@ final class NativePartitionReadPlanner {
             return false;
         }
         var detail = data.getFileDetail();
-        return detail.getFileFormat() == FileFormat.FILE_FORMAT_LANCE
-                && detail.hasScanPartition() && detail.getScanPartition().hasAcceptedSnapshot()
-                && !detail.getScanPartition().hasExactReadReceipts()
+        if (detail.getFileFormat() != FileFormat.FILE_FORMAT_LANCE || !detail.hasScanPartition()
+                || !detail.getScanPartition().hasAcceptedSnapshot()) {
+            return false;
+        }
+        // Exact receipt planning needs the original revision scope; an ordinary local or
+        // historical Lance snapshot carries none and must keep its existing split contract.
+        if (detail.getScanPartition().getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty()) {
+            return false;
+        }
+        return !detail.getScanPartition().hasExactReadReceipts()
                 && !detail.hasSchemaEvolution() && !detail.hasSchemaDescriptorRef()
                 && detail.getIndexEvalHintsCount() == 0 && detail.getRequiredSubfieldsCount() == 0;
     }

@@ -257,14 +257,24 @@ public final class NativeDatasetControlService implements AutoCloseable {
             byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder()
                     .addWorkerLocalStorageBindings(catalog.storageBinding()).build().toByteArray());
             requireNativeResponse(result, command);
-            // These controls do not yet have a typed failure-drain receipt.
-            // Preserve the original reservation on any unknown/error outcome.
-            release = RuntimeCommandResponse.parseFrom(result).getSuccess();
+            // Success and the documented pre-open rejection outcomes joined their owners.
+            // Any other failure keeps the reservation because drain is unproved.
+            var response = RuntimeCommandResponse.parseFrom(result);
+            release = response.getSuccess() || rejectedBeforeEntry(response);
             return result;
         } finally {
             if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
             if (!release) nativeDrainUnconfirmed.set(true);
         }
+    }
+
+    /** The Native dispatcher rejected the command before it opened any SDK or provider owner. */
+    private static boolean rejectedBeforeEntry(RuntimeCommandResponse response) {
+        if (!response.hasError()) return false;
+        return switch (response.getError().getCode()) {
+            case "UNKNOWN_COMMAND_TYPE", "INVALID_DATASET_CONTROL_REQUEST", "DATASET_CONTROL_FAILED" -> true;
+            default -> false;
+        };
     }
 
     private static boolean planMemoryReleased(byte[] bytes) throws InvalidProtocolBufferException {

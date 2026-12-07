@@ -95,14 +95,26 @@ class JdbcLanceSnapshotRegistryTest {
     }
 
     @Test
-    void duplicateRegistrationIsIdempotent() {
+    void duplicateRegistrationReplaysTheOriginalReceipt() {
         var snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
                 "s3://bucket/ds", 1L, "path", "aabb", "ccdd");
-        registry.register(snapshot);
-        registry.register(snapshot);
+        var original = registry.register(snapshot);
+        var replay = registry.register(snapshot);
 
-        var results = registry.listByDataset("s3://bucket/ds");
-        assertThat(results).hasSize(1);
+        assertThat(replay).isEqualTo(original);
+        assertThat(registry.listByDataset("s3://bucket/ds")).hasSize(1);
+    }
+
+    @Test
+    void conflictingContentForTheSameVersionIsRejected() {
+        registry.register(LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
+                "s3://bucket/ds", 1L, "path-a", "aabb", "ccdd"));
+        var conflicting = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
+                "s3://bucket/ds", 1L, "path-b", "eeff", "0011");
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> registry.register(conflicting))
+                .isInstanceOf(LanceSnapshotRegistry.SnapshotConflictException.class);
+        assertThat(registry.listByDataset("s3://bucket/ds").get(0).manifestPath()).isEqualTo("path-a");
     }
 
     @Test

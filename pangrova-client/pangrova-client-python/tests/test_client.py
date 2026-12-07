@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
+import time
 import ssl
 from pathlib import Path
 import unittest
@@ -108,6 +109,36 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
 
 
 class ClientTest(unittest.TestCase):
+    def test_slow_response_body_cannot_exceed_the_absolute_deadline(self):
+        payload = json.dumps({"ready": True}).encode("utf-8")
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                for byte in payload:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(0.02)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with Client(f"http://127.0.0.1:{server.server_port}",
+                        allow_insecure=True, timeout=0.05) as client:
+                with self.assertRaises(ConnectionError):
+                    client.health()
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
     def test_next_version_observation_uses_real_owner_window_and_distinguishes_drain(self):
         fixture = CoordinatorFixture()
         observations = []

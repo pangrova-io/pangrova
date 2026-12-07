@@ -53,9 +53,16 @@ public final class LanceSnapshotResource {
         var snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
                 request.datasetUri, request.version, request.manifestPath,
                 request.manifestSha256, request.schemaSha256);
-        registry.register(snapshot);
+        LanceSnapshotRegistry.RegisteredSnapshot persisted;
+        try {
+            persisted = registry.register(snapshot);
+        } catch (LanceSnapshotRegistry.SnapshotConflictException conflict) {
+            return Response.status(Response.Status.CONFLICT)
+                    .entity("{\"error\":\"" + conflict.getMessage().replace("\"", "'") + "\"}")
+                    .build();
+        }
         return Response.status(Response.Status.CREATED)
-                .entity(SnapshotResponse.from(snapshot)).build();
+                .entity(SnapshotResponse.from(persisted)).build();
     }
 
     public record SnapshotRegistrationRequest(String datasetUri, long version, String manifestPath,

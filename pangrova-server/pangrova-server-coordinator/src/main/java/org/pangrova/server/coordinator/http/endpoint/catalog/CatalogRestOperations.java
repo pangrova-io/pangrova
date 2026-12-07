@@ -40,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -150,6 +151,7 @@ public final class CatalogRestOperations {
             return List.of();
         }
         String catalog = levels.get(0);
+        requireCatalogAccess(actor, catalog);
         accessControl.checkCanShowSchemas(actor.user(), catalog);
         return metadataService.listSchemas(session(actor, catalog, null), catalog).stream()
                 .map(schema -> List.of(catalog, schema))
@@ -208,12 +210,12 @@ public final class CatalogRestOperations {
     /** Gets namespace metadata. Returns null when the namespace does not exist. */
     public GetNamespaceResponse getNamespace(Actor actor, String namespace) {
         NamespaceRef ref = namespace(namespace);
-        requireCatalogAccess(actor, ref.catalog());
         if (ref.catalogLevel()) {
-            return metadataService.getCatalogDescriptor(ref.catalog())
+            return visibleCatalog(actor, ref.catalog())
                     .map(descriptor -> new GetNamespaceResponse(ref.levels(), descriptor.properties()))
                     .orElse(null);
         }
+        requireCatalogAccess(actor, ref.catalog());
         accessControl.checkCanAccessSchema(actor.user(), ref.catalog(), ref.schema());
         try {
             return new GetNamespaceResponse(ref.levels(), schemaProperties(actor, ref.catalog(), ref.schema()));
@@ -370,7 +372,11 @@ public final class CatalogRestOperations {
     /** Views are not served by this catalog API; an empty list would misreport them as absent. */
     public void listViews(Actor actor, String namespace) {
         NamespaceRef ref = namespace(namespace);
-        requireCatalogAccess(actor, ref.catalog());
+        // The route stays 501 even for an unknown catalog; an existing catalog is still
+        // fenced by its tenant policy and the caller's grant before that answer.
+        metadataService.getCatalogDescriptor(ref.catalog())
+                .ifPresent(descriptor -> requireTenantPolicy(descriptor, actor));
+        accessControl.checkCanAccessCatalog(actor.user(), ref.catalog());
         throw unsupported("Listing views is not supported by this catalog API");
     }
 
@@ -464,16 +470,39 @@ public final class CatalogRestOperations {
         return metadataService.getCatalogDescriptor(catalog).isPresent();
     }
 
+    /**
+     * Requires both the catalog RBAC grant and the deployment's declared tenant policy.
+     * The RBAC check alone would let a broadly granted user reach another tenant's catalog.
+     */
     private void requireCatalogAccess(Actor actor, String catalog) {
+        visibleCatalog(actor, catalog).orElseThrow(() ->
+                new CatalogNotFoundException("Catalog '" + catalog + "' not found"));
+    }
+
+    /** Returns the current descriptor only when the caller may both see and access it. */
+    private Optional<CatalogDescriptor> visibleCatalog(Actor actor, String catalog) {
+        var descriptor = metadataService.getCatalogDescriptor(catalog);
+        if (descriptor.isEmpty()) {
+            return descriptor;
+        }
+        requireTenantPolicy(descriptor.orElseThrow(), actor);
         accessControl.checkCanAccessCatalog(actor.user(), catalog);
+        return descriptor;
     }
 
     private boolean canAccessCatalog(Actor actor, String catalog) {
         try {
-            accessControl.checkCanAccessCatalog(actor.user(), catalog);
-            return true;
+            return visibleCatalog(actor, catalog).isPresent();
         } catch (AccessDeniedException denied) {
             return false;
+        }
+    }
+
+    private static void requireTenantPolicy(CatalogDescriptor descriptor, Actor actor) {
+        if (!descriptor.allowedTenants().isEmpty()
+                && !descriptor.allowedTenants().contains(actor.tenantId())) {
+            throw new AccessDeniedException(
+                    "Catalog '" + descriptor.name() + "' is not available to this tenant");
         }
     }
 

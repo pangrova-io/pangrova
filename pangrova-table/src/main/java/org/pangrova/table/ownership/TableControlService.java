@@ -468,6 +468,11 @@ public final class TableControlService implements TableReadAuthority {
                     || current.catalogRevision() == deployment.revision()) {
                 continue;
             }
+            // Revisions only move forward. A slower ALTER completing after a newer one
+            // must not bind controlled tables back to its obsolete revision.
+            if (current.catalogRevision() > deployment.revision()) {
+                continue;
+            }
             store.save(current.toBuilder()
                     .catalogRevision(deployment.revision())
                     .metadataRevision(current.metadataRevision() + 1)

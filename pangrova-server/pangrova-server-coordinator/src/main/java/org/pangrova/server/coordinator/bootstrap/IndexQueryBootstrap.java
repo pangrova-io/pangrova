@@ -60,6 +60,11 @@ public final class IndexQueryBootstrap implements AutoCloseable {
         return splitFilter;
     }
 
+    /** Read-side index metadata for planner statistics on a query-only deployment. */
+    public IndexMetadataStore getMetadataStore() {
+        return metadataStore;
+    }
+
     /** Revalidates Native source pins on active-active query coordinators. */
     public void validateSnapshotPin(GenerationJob job) {
         snapshotValidator.accept(job);

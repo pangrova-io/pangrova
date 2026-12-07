@@ -12,8 +12,19 @@ import java.util.Optional;
  */
 public interface LanceSnapshotRegistry {
 
-    /** Records one externally produced snapshot registration. */
-    void register(RegisteredSnapshot snapshot);
+    /**
+     * Records one externally produced snapshot registration and returns the persisted receipt.
+     * An exact replay returns the original registration; different immutable content for the
+     * same dataset version is rejected instead of being silently discarded.
+     */
+    RegisteredSnapshot register(RegisteredSnapshot snapshot);
+
+    /** The same dataset version was already registered with different immutable content. */
+    final class SnapshotConflictException extends RuntimeException {
+        public SnapshotConflictException(String message) {
+            super(message);
+        }
+    }
 
     /** Returns all registered snapshots for the given dataset URI. */
     List<RegisteredSnapshot> listByDataset(String datasetUri);

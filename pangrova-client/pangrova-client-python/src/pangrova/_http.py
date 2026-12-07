@@ -170,6 +170,10 @@ class RestTransport:
                         time.sleep(delay)
                         continue
                 raise ConnectionError(f"Coordinator {method} request could not complete") from exc
+            # The socket timeout bounds each operation, not the whole exchange: a server
+            # trickling bytes can still exceed the caller's budget, so enforce it here.
+            if time.monotonic() > deadline:
+                raise ConnectionError(f"Coordinator {method} response exceeded its request deadline")
             if retryable and status not in accepted and status in _RETRYABLE_STATUS and attempt + 1 < attempts:
                 delay = _backoff(attempt)
                 if delay < deadline - time.monotonic():

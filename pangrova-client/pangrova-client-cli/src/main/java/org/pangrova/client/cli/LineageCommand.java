@@ -48,8 +48,7 @@ sealed interface LineageCommand {
 
     private static void requireOnly(Map<String, String> params, Set<String> allowed) {
         for (String option : params.keySet()) {
-            if (!allowed.contains(option) && !PangrovaCli.CONNECTION_OPTIONS.contains(option)
-                    && !QUERY_ID.equals(option)) {
+            if (!allowed.contains(option) && !PangrovaCli.CONNECTION_OPTIONS.contains(option)) {
                 throw new IllegalArgumentException("Lineage does not accept " + option);
             }
         }

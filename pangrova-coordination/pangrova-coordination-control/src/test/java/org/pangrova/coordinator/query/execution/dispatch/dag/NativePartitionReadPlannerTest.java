@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -24,7 +25,8 @@ class NativePartitionReadPlannerTest {
                         .setPartitionId(3)
                         .setPhysicalRows(7)
                         .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder()
-                                .setMembershipId("a".repeat(64))));
+                                .setMembershipId("a".repeat(64))
+                                .setExactRevisionScopeSha256(ByteString.copyFrom(new byte[32]))));
     }
 
     private static DataSplit.Builder ordinarySplit() {
@@ -39,8 +41,17 @@ class NativePartitionReadPlannerTest {
     }
 
     @Test
-    void admitsAnOrdinaryUnplannedLanceSplit() {
+    void admitsAnOrdinaryUnplannedLanceSplitWithItsExactRevisionScope() {
         assertThat(NativePartitionReadPlanner.eligible(ordinarySplit().build())).isTrue();
+    }
+
+    @Test
+    void leavesScopeLessOrdinaryLanceSnapshotsOnTheExistingSplitContract() {
+        var scopeLess = withDetail(ordinaryDetail().setScanPartition(
+                ordinaryDetail().getScanPartition().toBuilder()
+                        .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder()
+                                .setMembershipId("a".repeat(64)))));
+        assertThat(NativePartitionReadPlanner.eligible(scopeLess)).isFalse();
     }
 
     @Test
