@@ -39,6 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBackend {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerCompactionTaskBackend.class);
     private static final long CLOSE_TIMEOUT_MS = 30_000;
+    private static final long LEASE_CLOSE_POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
     private static final int MAX_ERROR_LENGTH = 4096;
 
     private final List<CompactionWorkerResources> providers;
@@ -109,12 +110,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     @Override public boolean awaitFinished(long handle, int waitMillis) throws InterruptedException {
         var session = requireSession(handle);
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, waitMillis));
-        while (!session.isFinished()) {
-            long remaining = deadline - System.nanoTime();
-            if (remaining <= 0) return false;
-            session.terminal.await(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS);
-        }
-        return true;
+        return session.awaitTerminal(deadline);
     }
 
     @Override public byte[] getTaskStatus(long handle) {
@@ -144,16 +140,13 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         // Keep the actual executor available for retained resource-close retries. Seal it only
         // once every session has really exited; failure leaves the owned backend retryable.
         for (var session : sessions.values()) {
-            while (!session.isFinished()) {
-                long remaining = deadline - System.nanoTime();
-                if (remaining <= 0) throw new IllegalStateException("Compaction stage leases have not drained");
-                try {
-                    session.terminal.await(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)),
-                            TimeUnit.NANOSECONDS);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw new IllegalStateException("Interrupted awaiting compaction stage leases", interrupted);
+            try {
+                if (!session.awaitTerminal(deadline)) {
+                    throw new IllegalStateException("Compaction stage leases have not drained");
                 }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Interrupted awaiting compaction stage leases", interrupted);
             }
         }
         ExecutorDrain.shutdownAndAwait(executor,
@@ -291,6 +284,18 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
                 }
             }
             return status != null;
+        }
+
+        /** A poll timeout is not physical drain; revisit the retained lease until the caller's deadline. */
+        private boolean awaitTerminal(long deadline) throws InterruptedException {
+            while (!isFinished()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) return false;
+                if (terminal.await(Math.min(remaining, LEASE_CLOSE_POLL_NANOS), TimeUnit.NANOSECONDS)) {
+                    return true;
+                }
+            }
+            return true;
         }
 
         private TaskReport requireStatus() {

@@ -143,6 +143,8 @@ class WorkerCompactionStageTest {
             long handle = backend.create(request);
             backend.start(handle);
             assertThat(closeAttempted.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            // A caller timeout cannot retire a stage while its physical lease still fails to close.
+            assertThat(backend.awaitFinished(handle, 120)).isFalse();
             assertThat(backend.isFinished(handle)).isFalse();
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> backend.release(handle))
                     .hasMessageContaining("not actually closed");
