@@ -181,7 +181,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 new QualifiedTableName("lake", "raw", "source"), Set.of("id"), Privilege.SELECT,
                 AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
                 Map.of("id", Optional.empty()))), new TablePermission(
-                new QualifiedTableName("lake", "ml", "physical_manifest"),
+                    new QualifiedTableName("lake", "ml", "physical_manifest"),
                 Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
         var intent = new Intent("owner", scope);
         var store = store(db);
@@ -296,7 +296,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 new QualifiedTableName("lake", "raw", "source"), Set.of("id"), Privilege.SELECT,
                 AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
                 Map.of("id", Optional.empty()))), new TablePermission(
-                new QualifiedTableName("lake", "ml", "streamed_manifest"),
+                    new QualifiedTableName("lake", "ml", "streamed_manifest"),
                 Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
         var intent = new Intent("owner", authScope);
         var store = store(db);
@@ -403,8 +403,9 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         Instant expired = NOW.plusSeconds(61);
         assertThat(store.acknowledgeSourceRelease(store.claimSourceReleases(key, expired).get(0), expired).state())
                 .isEqualTo(TrainingDatasetState.RETIRED);
-        System.out.printf("streamed Dataset members=%d pages=%d descriptorBytes=%d sampledHeapBefore=%d "
-                        + "sampledHeapPeak=%d heapLimit=%d%n",
+        org.slf4j.LoggerFactory.getLogger(JdbcDatasetSourceHoldsTest.class).info(
+                "streamed Dataset members={} pages={} descriptorBytes={} sampledHeapBefore={} "
+                        + "sampledHeapPeak={} heapLimit={}",
                 memberCount, pages, inputBytes, before, sampled.get(), memory.getHeapMemoryUsage().getMax());
     }
 

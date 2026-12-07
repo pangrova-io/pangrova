@@ -154,7 +154,9 @@ final class DatasetPhysicalMemberSpool implements AutoCloseable {
                 visitor.accept(new DatasetPhysicalManifest.Member(memberId, GenerationSplit.of(objectId,
                         readFrame(DatasetPhysicalManifest.MAX_DESCRIPTOR_BYTES))));
             }
-            if (channel.position() != channel.size()) throw new IOException("Unexpected physical Dataset staging bytes");
+            if (channel.position() != channel.size()) {
+                throw new IOException("Unexpected physical Dataset staging bytes");
+            }
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot replay exact physical Dataset staging", failure);
         }
