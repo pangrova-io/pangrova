@@ -122,6 +122,7 @@ public final class DatasetPhysicalManifest {
     public record PlanIdentity(String logicalManifestSha256, String schemaSha256, String normalizedPlanSha256,
             String qualifiedSource, String snapshot, String sourceIdentity, String catalogSha256,
             String storageScopeSha256) {
+        /** Derives the plan identity from a published Dataset version and selected storage scope. */
         public static PlanIdentity forVersion(TrainingDatasetLifecycleStore.Version version,
                 String normalizedPlanSha256, String storageScopeSha256) {
             var snapshot = version.snapshot().orElseThrow();
@@ -165,6 +166,7 @@ public final class DatasetPhysicalManifest {
         private final TrainingDatasetLifecycleStore.Version version;
         private final ExactSourceReadContract.PhysicalLocatorPublication publication;
 
+        /** Binds verification to the Dataset version and selected storage scope. */
         public MemberVerifier(TrainingDatasetLifecycleStore.Version version, String storageScopeSha256) {
             this.version = Objects.requireNonNull(version);
             var source = version.definition().source();
@@ -172,6 +174,7 @@ public final class DatasetPhysicalManifest {
                     source.format(), source.location(), storageScopeSha256);
         }
 
+        /** Verifies the member descriptor and commitment, returning its exact object revision. */
         public ExactObjectRevision require(Member member) {
             var source = version.definition().source();
             byte[] descriptor = member.split().canonicalSplitBytes();

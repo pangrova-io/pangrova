@@ -671,7 +671,8 @@ public final class TrainingDatasetStatementService {
      * This API does not activate a read, return a Flight endpoint or qualify additional storage formats.
      */
     @org.pangrova.common.api.annotation.Internal
-    DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(Key key, String manifestSha256, QuerySession caller) {
+    DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(
+            Key key, String manifestSha256, QuerySession caller) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
             var read = snapshotRead(key, caller, manifestSha256);
             if (caller.queryAuthority().orElseThrow().isClosed()) {

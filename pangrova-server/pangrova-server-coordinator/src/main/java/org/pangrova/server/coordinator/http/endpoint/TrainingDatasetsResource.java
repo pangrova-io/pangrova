@@ -55,6 +55,7 @@ public final class TrainingDatasetsResource {
         this(reads, tenants, traces, clock, false);
     }
 
+    /** Binds Dataset reads and optionally enables private physical qualification. */
     public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled) {
         this.physicalQualificationEnabled = physicalQualificationEnabled;
@@ -172,6 +173,7 @@ public final class TrainingDatasetsResource {
                 });
     }
 
+    /** Opens a bounded physical page for private deployment qualification. */
     @POST
     @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-page")
     public void openPhysicalPage(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
@@ -207,7 +209,8 @@ public final class TrainingDatasetsResource {
                 || !request.path("manifestSha256").isTextual()
                 || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())
                 || !request.has("checkpointToken")) {
-            throw new IllegalArgumentException("Physical Dataset qualification requires the exact manifest and checkpoint");
+            throw new IllegalArgumentException(
+                    "Physical Dataset qualification requires the exact manifest and checkpoint");
         }
         JsonNode token = request.path("checkpointToken");
         if ((!token.isNull() && !token.isTextual()) || (page && token.isNull())) {

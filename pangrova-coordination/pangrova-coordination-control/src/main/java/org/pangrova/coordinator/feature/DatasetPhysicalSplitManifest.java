@@ -222,7 +222,8 @@ final class DatasetPhysicalSplitManifest {
                             ExactSourceReadContract.require(split));
                     DatasetPhysicalSplitPlan.requireQualified(context, route, publication, file);
                     if (!member.memberId().equals(DatasetPhysicalSplitPlan.memberId(context, file))) {
-                        throw new IllegalStateException("Physical Dataset member differs from its committed descriptor");
+                        throw new IllegalStateException(
+                                "Physical Dataset member differs from its committed descriptor");
                     }
                     return new DatasetPhysicalSplitPlan.Member(member.memberId(), file);
                 } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
