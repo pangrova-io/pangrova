@@ -257,7 +257,6 @@ public final class TrainingDatasetStatementService {
         }
         var publication = compileVersion(candidate, version, stored, session);
         var definition = publication.definition();
-        var connector = publication.contexts().get(0).connector();
         var compiled = publication.relation();
         var intent = publication.intent();
         var selectedAtPublication = exactSelection(compiled, definition.primary());
@@ -271,6 +270,9 @@ public final class TrainingDatasetStatementService {
                     vectorFingerprint(version.definition(), candidate, intent, publication.members()),
                     publication.members().get(0).readIdentity(), clock.instant()), intent, clock.instant());
         }
+        if (definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
+            return submitRetainedExport(version, candidate, publication, principal(session));
+        }
         var primary = publication.contexts().get(0);
         retention.verifySourceContext(primary);
         if (!version.definition().source().equals(retention.observe(primary, definition.strategy(),
@@ -280,16 +282,31 @@ public final class TrainingDatasetStatementService {
         ProtectedSourceSchemaVerifier.verifySelected(definition.primary().name(), selectedAtPublication, compiled);
         requireSourceDeployment(version);
         validateRetainedSource(version);
-        if (definition.strategy() == TrainingDatasetReadStrategy.SNAPSHOT) {
-            String sourceReadIdentity = selectedAtPublication.sourceIdentity();
-            return lifecycle.markSnapshotPublished(key,
-                    new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
-                            sourceReadIdentity), sourceReadIdentity, clock.instant()), intent, clock.instant());
+        String sourceReadIdentity = selectedAtPublication.sourceIdentity();
+        return lifecycle.markSnapshotPublished(key,
+                new SnapshotPublication(snapshotFingerprint(version.definition(), candidate, intent,
+                        sourceReadIdentity), sourceReadIdentity, clock.instant()), intent, clock.instant());
+    }
+
+    private Version submitRetainedExport(Version version, TrainingDatasetVersion logical, CompiledVersion publication,
+            String principal) {
+        var key = version.definition().key();
+        var statuses = DatasetRetainedSourceAuthority.validate(version, logical, lifecycle.sourceHolds(key));
+        DatasetRetainedSourceAuthority.requirePinned(version, statuses);
+        if (!statuses.stream().map(SourceHoldStatus::hold).toList().equals(publication.members())) {
+            throw invalid("Training export retained sources changed after compilation");
         }
-        var prepared = planner.prepare(publication.exportDefinition(), definition.primary().snapshot(), connector,
-                principal(session), compiled, version.definition().sourceCatalogSha256());
-        retention.validate(version.definition().source(), version.definition().pinOwner(), connector,
-                version.definition().sourceCatalogSha256());
+        var inputs = new ArrayList<RetainedTrainingExportSources.Member>();
+        for (int i = 0; i < statuses.size(); i++) {
+            var member = statuses.get(i);
+            var context = publication.contexts().get(i);
+            retention.verifySourceContext(context);
+            retention.validate(version, member);
+            inputs.add(new RetainedTrainingExportSources.Member(member.hold(), context.connector(),
+                    context.deployment()));
+        }
+        var prepared = planner.prepareRetained(publication.exportDefinition(), principal, publication.relation(), inputs);
+        statuses.forEach(member -> retention.validate(version, member));
         return lifecycle.bindExport(key, prepared.request(), prepared.job(), prepared.dispatch(), prepared.pages(),
                 java.util.Base64.getEncoder().encodeToString(prepared.storageAuthority().toByteArray()),
                 clock.instant());

@@ -18,6 +18,10 @@
  */
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.common.text.Utf8Order;
+import java.util.Map;
+
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
@@ -30,7 +34,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
-import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
@@ -71,7 +75,7 @@ import java.util.Set;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
-/** Shared single-source, secure relational Native export planner. */
+/** Shared protected relational Native export planner. */
 final class DurableTabularExportPlanner {
 
     private static final int MAX_ATTEMPTS = 5;
@@ -108,17 +112,30 @@ final class DurableTabularExportPlanner {
             ConnectorSession connectorSession,
             String requestedBy,
             AuthorizedRelation compiled) {
-        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, null);
+        if (feature.kind() != CatalogExportKind.FEATURE_VIEW) {
+            throw validation("Training export requires exact retained inputs");
+        }
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of());
     }
 
-    /** Training publication supplies its admitted catalog deployment (null only for legacy definitions). */
-    Prepared prepare(
-            ExportDefinition feature,
-            String sourceSnapshot,
-            ConnectorSession connectorSession,
-            String requestedBy,
-            AuthorizedRelation compiled,
-            String expectedCatalogSha256) {
+    /** Restricted training path: callers must validate every retained owner before and after preparation. */
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members) {
+        if (feature.kind() != CatalogExportKind.TRAINING_DATASET || members.isEmpty()
+                || members.size() > DatasetSourceHold.MAX_SOURCES) {
+            throw validation("Training export requires its canonical retained input cohort");
+        }
+        members = members.stream().sorted((a, b) ->
+                Utf8Order.compareUnsigned(a.hold().source().id(), b.hold().source().id())).toList();
+        var primary = members.get(0);
+        if (!feature.sourceTable().equals(primary.hold().source().id())) {
+            throw validation("Training export primary differs from its canonical source vector");
+        }
+        return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members);
+    }
+
+    private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
+            String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -126,26 +143,26 @@ final class DurableTabularExportPlanner {
         var source = parseSource(feature.sourceTable());
         if (!feature.tenantId().equals(connectorSession.getProperties().get("tenant_id"))
                 || !requestedBy.equals(connectorSession.getUser())
-                || compiled.sources().size() != 1
-                || !compiled.sources().get(0).qualifiedName().equals(source.toString())) {
+                || (members.isEmpty() && (compiled.sources().size() != 1
+                    || !compiled.sources().get(0).qualifiedName().equals(source.toString())))) {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Tabular export must bind the current authenticated principal, tenant and exact compiled source");
         }
-        var deployment = feature.kind() == CatalogExportKind.TRAINING_DATASET
-                ? RetainedCatalogDeployment.open(catalogs, source.catalog(), feature.tenantId())
-                        .requireExpected(expectedCatalogSha256)
-                : null;
-        var sourcePlan = planSource(source, sourceSnapshot, connectorSession, compiled, deployment);
+        var deployment = members.isEmpty() ? null : members.get(0).deployment();
+        var sourcePlan = members.isEmpty() ? planFeatureSource(source, sourceSnapshot, connectorSession, compiled)
+                : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner,
+                        catalogs, baseArtifactUri + "/v2");
         var storageScope = sourcePlan.storageScope();
         var splits = sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
-        var allocation = storageScope == null ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
-                : TrainingExportPartitionPlanner.plan(compiled, splits);
+        var allocation = storageScope == null || splits.size() != 1
+                ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
+                : TrainingExportPartitionPlanner.plan(compiled, splits.get(source.toString()));
         // Non-independent training and feature exports both freeze the compiler's exact
         // stage-local scan allocation. Only the proven independent scan may resize partitions.
         var fixedAllocation = allocation.isEmpty()
                 ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
-                        source.toString(), splits))
+                        splits))
                 : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
         String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
                 .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
@@ -157,14 +174,14 @@ final class DurableTabularExportPlanner {
                 : Sha256Digests.sha256Hex(physicalSchema.toByteArray());
         ExportIdentity identity = exportIdentity(feature, sourceSnapshot, requestedBy, compiled,
                 authorizationScope, storageScopeDigest, physicalSchemaSha256,
-                allocationDigest);
+                allocationDigest, sourcePlan.snapshots(), sourcePlan.vectorIdentity());
         ArtifactWriteBinding output = outputBinding(
                 plan, identity.artifactId(), identity.generation(), identity.sourceId(),
                 sourceSnapshot, identity.stagingUri(), identity.dependencies());
         ArtifactStorageAuthority storage = null;
         if (storageScope != null) {
             storage = TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession, identity.stagingUri());
-            requireStorageDeployment(storage, deployment);
+            RetainedTrainingExportSources.requireStorageDeployment(storage, deployment);
             if (!storage.getCatalog().equals(storageScope.getCatalog())
                     || storage.getRequireS3Version() != storageScope.getRequireS3Version()) {
                 throw validation("Training Dataset storage deployment changed during export preparation");
@@ -186,8 +203,8 @@ final class DurableTabularExportPlanner {
                     .setObjectStoreWriteBytes(TabularOutputCohortContract.MAX_PAGE_WRITE_BYTES));
         }
         OperatorBinding sink = sinkBuilder.build();
-        var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), source.toString(),
-                splits, sink, MAX_ATTEMPTS, allocation, fixedAllocation);
+        var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
+                MAX_ATTEMPTS, allocation, fixedAllocation);
         List<GenerationPage> pages = prepared.pages();
         Instant now = Instant.now();
         GenerationJob job = buildJob(
@@ -196,35 +213,15 @@ final class DurableTabularExportPlanner {
                 identity, prepared.graph(), requestedBy, authorizationScope);
         CatalogExportRequest request = exportRequest(feature, identity, requestedBy, now);
         if (deployment != null) deployment.verifyCurrent();
+        members.forEach(member -> member.deployment().verifyCurrent());
         return new Prepared(request, job, dispatch, pages, storage);
     }
 
-    private SourcePlan planSource(QualifiedTableName source, String sourceSnapshot, ConnectorSession session,
-            AuthorizedRelation compiled, RetainedCatalogDeployment deployment) {
-        if (deployment == null) {
-            sourceSchemaVerifier.verify(source, sourceSnapshot, session, compiled);
-            return new SourcePlan(splitPlanner.enumerate(source, sourceSnapshot, session), null);
-        }
-        var selected = compiled.sources().get(0).readBinding().orElseThrow(
-                () -> validation("Training materialization lacks its exact compiled source selection"));
-        ProtectedSourceSchemaVerifier.verifySelected(source, selected, compiled);
-        var storageScope = TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
-        requireStorageDeployment(storageScope, deployment);
-        return new SourcePlan(splitPlanner.enumerateSelected(source, sourceSnapshot, session, selected, deployment),
-                storageScope);
-    }
-
-    private record SourcePlan(List<GenerationSplit> splits, ArtifactStorageAuthority storageScope) {
-        private SourcePlan {
-            splits = List.copyOf(splits);
-        }
-    }
-
-    private static void requireStorageDeployment(ArtifactStorageAuthority storage,
-            RetainedCatalogDeployment deployment) {
-        if (!deployment.fingerprint().equals(Sha256Digests.sha256Hex(storage.getCatalog().toByteArray()))) {
-            throw validation("Training Dataset storage scope differs from its admitted source deployment");
-        }
+    private RetainedTrainingExportSources.Selection planFeatureSource(QualifiedTableName source, String snapshot,
+            ConnectorSession session, AuthorizedRelation compiled) {
+        sourceSchemaVerifier.verify(source, snapshot, session, compiled);
+        return RetainedTrainingExportSources.Selection.single(source, snapshot,
+                splitPlanner.enumerate(source, snapshot, session), null);
     }
 
     static NamedStruct trainingOutputSchema(AuthorizedRelation compiled) {
@@ -247,7 +244,7 @@ final class DurableTabularExportPlanner {
     private ExportIdentity exportIdentity(
             ExportDefinition feature, String sourceSnapshot, String principal, AuthorizedRelation compiled,
             DeferredAuthorizationScope authorizationScope, String storageScopeDigest, String physicalSchemaSha256,
-            String allocationDigest) {
+            String allocationDigest, Map<String, String> snapshots, String vectorIdentity) {
         String tenantId = feature.tenantId();
         String artifactId = feature.artifactId();
         String generation = Sha256Digests.sha256Hex(
@@ -260,7 +257,8 @@ final class DurableTabularExportPlanner {
                         + (storageScopeDigest.isEmpty() ? "" : "\ntraining-storage-v1:" + storageScopeDigest
                                 + "\ntraining-tabular-output-ordered-chunks-v1"
                                 + "\ntraining-output-schema-v1:" + physicalSchemaSha256
-                                + "\ntraining-partition-allocation-v1:" + allocationDigest))
+                                + "\ntraining-partition-allocation-v1:" + allocationDigest
+                                + (vectorIdentity.isEmpty() ? "" : "\nretained-export-input-vector-v1:" + vectorIdentity)))
                         .getBytes(StandardCharsets.UTF_8));
         String tenantScope = Sha256Digests.sha256Hex(tenantId).substring(0, 32);
         String artifactDigest = Sha256Digests.sha256Hex(artifactId);
@@ -270,8 +268,7 @@ final class DurableTabularExportPlanner {
                 + "/exports/" + artifactDigest + "/generation-" + generation;
         GenerationDependencySet dependencies = physicalSchemaSha256.isEmpty()
                 ? GenerationDependencySet.sourceSnapshot(feature.sourceTable(), sourceSnapshot)
-                : GenerationDependencySet.sourceSnapshotWithOutputSchema(
-                        feature.sourceTable(), sourceSnapshot, physicalSchemaSha256);
+                : GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots, physicalSchemaSha256);
         return new ExportIdentity(
                 tenantId, feature.sourceTable(), artifactId, generation,
                 jobId, stagingUri, dependencies);

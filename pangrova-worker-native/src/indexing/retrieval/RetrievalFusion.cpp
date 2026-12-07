@@ -154,18 +154,14 @@ resource::OwnerVector<RankedRow> finish(
     const AggregateMap& aggregates,
     size_t output_limit,
     FusionWork& work) {
-  // Keep the same exact ranking and selection algorithm, but rank borrowed
-  // entries, not N independently allocated result objects and key strings.
+  // All source contributions are final. A loser from any prefix cannot
+  // re-enter its top K when more final scores are added. Select in windows
+  // bounded by 2*K rather than allocating a second pointer for every key.
   using Entry = AggregateMap::value_type;
+  const auto limit = std::min(output_limit, aggregates.size());
+  const auto window = limit + std::min(limit, aggregates.size() - limit);
   resource::OwnerVector<const Entry*> ranked(&work.memory);
-  ranked.reserve(aggregates.size());
-  for (const auto& entry : aggregates) {
-    work.poll();
-    if (!std::isfinite(entry.second.score)) {
-      throw std::invalid_argument("retrieval fusion produced a non-finite score");
-    }
-    ranked.push_back(&entry);
-  }
+  ranked.reserve(window);
   const auto better = [&](const Entry* left, const Entry* right) {
     work.poll();
     if (left->second.score != right->second.score) {
@@ -173,11 +169,22 @@ resource::OwnerVector<RankedRow> finish(
     }
     return left->first < right->first;
   };
-  if (ranked.size() > output_limit) {
-    auto boundary = ranked.begin() + static_cast<ptrdiff_t>(output_limit);
-    std::nth_element(ranked.begin(), boundary, ranked.end(), better);
-    ranked.resize(output_limit);
+  const auto retain_best = [&] {
+    if (ranked.size() > limit) {
+      std::nth_element(ranked.begin(), ranked.begin() + static_cast<ptrdiff_t>(limit),
+                       ranked.end(), better);
+      ranked.resize(limit);
+    }
+  };
+  for (const auto& entry : aggregates) {
+    work.poll();
+    if (!std::isfinite(entry.second.score)) {
+      throw std::invalid_argument("retrieval fusion produced a non-finite score");
+    }
+    if (ranked.size() == window) retain_best();
+    ranked.push_back(&entry);
   }
+  retain_best();
   std::sort(ranked.begin(), ranked.end(), better);
 
   resource::OwnerVector<RankedRow> result(&work.memory);

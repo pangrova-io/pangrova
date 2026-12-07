@@ -289,6 +289,65 @@ class MaintenanceSchedulerTest {
     }
 
     @Test
+    void blockedStatusProbeCannotBlockWritesAndCannotEnqueueAfterInterveningCompaction() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        StubTableMaintenance delayed = new StubTableMaintenance() {
+            @Override
+            public MaintenanceStatus getMaintenanceStatus(String table) {
+                entered.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Probe did not resume");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                return MaintenanceStatus.reported(table, 1, 50, 1000L, 5, 15, 500L, 0);
+            }
+        };
+        var executor = Executors.newFixedThreadPool(2);
+        try (MaintenanceScheduler separate = new MaintenanceScheduler(delayed, config)) {
+            var scan = executor.submit(() -> separate.scanAllTablesWithPriority(List.of("observed")));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                executor.submit(() -> {
+                    separate.onWriteComplete("other", stubWriteResult());
+                    separate.onWriteComplete("observed", stubWriteResult());
+                }).get(5, TimeUnit.SECONDS);
+                awaitIdle(separate, "observed");
+                assertThat(delayed.callsFor("observed")).isOne();
+            } finally {
+                release.countDown();
+            }
+            scan.get(5, TimeUnit.SECONDS);
+            assertThat(separate.queueSize()).isZero();
+            awaitIdle(separate, "other");
+            assertThat(delayed.callsFor("other")).isOne();
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void unavailableTableDoesNotPreventAnotherTablesScheduledPolicyCycle() throws Exception {
+        StubTableMaintenance partial = new StubTableMaintenance() {
+            @Override
+            public MaintenanceStatus getMaintenanceStatus(String table) {
+                if (table.equals("unavailable")) throw new IllegalStateException("Catalog offline");
+                return super.getMaintenanceStatus(table);
+            }
+        };
+        partial.scheduledDue = true;
+        try (MaintenanceScheduler separate = new MaintenanceScheduler(partial, config)) {
+            separate.scanAllTablesWithPriority(List.of("unavailable", "available"));
+            assertThat(separate.queueSize()).isOne();
+            separate.processTaskQueue();
+            assertThat(partial.scheduledCycle.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
     void scheduledDueTriggersThePolicyCycle() throws Exception {
         spi.scheduledDue = true;
 

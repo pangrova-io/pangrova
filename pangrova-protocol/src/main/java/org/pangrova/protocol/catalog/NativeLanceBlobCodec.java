@@ -56,7 +56,8 @@ public final class NativeLanceBlobCodec {
         }
         var selection = LanceBlobSelection.newBuilder()
                 .setAcceptedSnapshot(SourceSnapshotCodec.encode(snapshot, catalog))
-                .setSemanticSchemaSha256(field.schema()).setPartitionId(partition.getPartitionId()).setPhysicalOffset(rowOffset)
+                .setSemanticSchemaSha256(field.schema()).setPartitionId(partition.getPartitionId())
+                .setPhysicalOffset(rowOffset)
                 .setStableRowId(stableRowId).setFieldId(field.fieldId())
                 .setManifest(NativeDatasetReadReceiptCodec.encodeObject(snapshot.datasetUri(), closure.manifest()))
                 .setMetadataBudgetBytes(MAX_METADATA_BYTES).setDecodedByteBudget(MAX_DECODED_BYTES)

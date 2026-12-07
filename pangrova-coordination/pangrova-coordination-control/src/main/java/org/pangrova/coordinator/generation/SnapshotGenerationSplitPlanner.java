@@ -98,6 +98,17 @@ public final class SnapshotGenerationSplitPlanner {
      */
     public List<GenerationSplit> enumerateSelected(QualifiedTableName table, String snapshotToken,
             ConnectorSession session, ConnectorReadSelection selected, RetainedCatalogDeployment deployment) {
+        return enumerateSelected(table, snapshotToken, session, selected, deployment, selectedBudget());
+    }
+
+    /** One deadline, split capacity and metadata-byte budget across all sources of a protected export. */
+    public static SplitPlanningBudget selectedBudget() {
+        return new SplitPlanningBudget(System.nanoTime() + ENUMERATION_TIMEOUT.toNanos(), MAX_SPLITS);
+    }
+
+    public List<GenerationSplit> enumerateSelected(QualifiedTableName table, String snapshotToken,
+            ConnectorSession session, ConnectorReadSelection selected, RetainedCatalogDeployment deployment,
+            SplitPlanningBudget budget) {
         var owned = deployment.queryCatalog(session);
         var catalog = owned.handle();
         var descriptor = catalog.getDescriptor();
@@ -116,7 +127,6 @@ public final class SnapshotGenerationSplitPlanner {
         metadata.validateReadBinding(session, selected);
         var authorizer = NativeSplitAuthorizer.prepare(catalog, session);
         var expectedCatalog = CatalogExecutionBindingFactory.from(descriptor);
-        var budget = new SplitPlanningBudget(System.nanoTime() + ENUMERATION_TIMEOUT.toNanos(), MAX_SPLITS);
         List<GenerationSplit> result = new ArrayList<>();
         Set<String> objectIds = new HashSet<>();
         var source = catalog.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(), session, metadata,

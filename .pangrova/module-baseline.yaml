@@ -1597,6 +1597,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.generation.execution.binding
       - org.pangrova.generation.execution.template
+      - org.pangrova.generation.execution.validation
       - org.pangrova.generation.publication
       - org.pangrova.generation.publication.enums
       - org.pangrova.generation.publication.read
@@ -2571,6 +2572,7 @@ artifacts:
         - pangrova-persistence-query-postgresql
         - pangrova-persistence-security-postgresql
         - pangrova-protocol
+        - pangrova-query
         - pangrova-security-api
         - pangrova-security-codec
         - pangrova-testing-kit

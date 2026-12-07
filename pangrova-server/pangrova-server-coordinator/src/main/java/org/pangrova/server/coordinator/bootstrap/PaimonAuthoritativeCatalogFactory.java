@@ -421,7 +421,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         /** Commit the original elected SDK Worker receipts through the same journal and parent CAS. */
         public PaimonRetainedPublication appendIssued(ExecutionAnchor owner, UUID table, Path drafts) throws Exception {
             var input = jdbc.appendInput(owner, table);
-            if (input.replay()) throw new IllegalStateException("Paimon append is already prepared; replay it");
+            if (input.replay()) return recoverPrepared(owner, input);
             format.requireSeedOutput(input.intent(), input.seed());
             var plan = input.plan();
             format.appendIssued(plan, input.seed(), jdbc.session(owner), resolved(current(deployment),
@@ -433,6 +433,12 @@ public final class PaimonAuthoritativeCatalogFactory {
         public PaimonRetainedPublication replay(ExecutionAnchor owner, UUID table) throws Exception {
             var input = jdbc.appendInput(owner, table);
             if (!input.replay()) throw new IllegalStateException("No Paimon prepared append to replay");
+            return recoverPrepared(owner, input);
+        }
+
+        /** Resume the durable decision before obtaining any storage resources or new SDK drafts. */
+        private PaimonRetainedPublication recoverPrepared(ExecutionAnchor owner,
+                JdbcPaimonCatalogAuthority.AppendInput input) throws Exception {
             format.requireSeedOutput(input.intent(), input.seed());
             var authority = jdbc.session(owner);
             if (!format.retry(input.plan(), input.originalParent(), authority.preparations(),

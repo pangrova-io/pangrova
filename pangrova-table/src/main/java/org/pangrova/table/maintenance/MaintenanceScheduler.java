@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -82,7 +83,7 @@ public class MaintenanceScheduler implements AutoCloseable {
      */
     public void onWriteComplete(String tableName, WriteResult result) {
         synchronized (lock) {
-            if (isInFlightUnsafe(tableName)) {
+            if (!running || isInFlightUnsafe(tableName)) {
                 return;
             }
             if (!isIntervalElapsed(tableName, config.compactionInterval())) {
@@ -98,19 +99,32 @@ public class MaintenanceScheduler implements AutoCloseable {
     /**
      * Periodic scan: evaluate priority for each table and enqueue if needed.
      *
-     * <p>Synchronized to make the isInFlight + evaluatePriority + enqueue sequence atomic
-     * for each table within a single scan pass.</p>
+     * <p>Connector and policy lookups can block on remote I/O. They are advisory and must
+     * never hold the scheduler lock. Recheck table ownership and completed compaction
+     * before admitting the observation; the executor retains its normal policy checks.</p>
      */
     public void scanAllTablesWithPriority(Collection<String> tableNames) {
-        synchronized (lock) {
-            for (String tableName : tableNames) {
-                if (isInFlightUnsafe(tableName)) {
-                    continue;
-                }
-                TriggerPriority priority = evaluatePriority(tableName);
-                if (priority != null) {
+        for (String tableName : tableNames) {
+            Instant lastCompleted;
+            synchronized (lock) {
+                if (!running) return;
+                if (isInFlightUnsafe(tableName)) continue;
+                lastCompleted = lastCompactionTime.get(tableName);
+            }
+            TriggerPriority priority;
+            try {
+                priority = evaluatePriority(tableName);
+            } catch (RuntimeException failure) {
+                if (Thread.currentThread().isInterrupted()) return;
+                LOG.warn("event=maintenance_probe_failed table={}", tableName, failure);
+                continue;
+            }
+            if (priority == null) continue;
+            synchronized (lock) {
+                if (!running) return;
+                if (!isInFlightUnsafe(tableName) && Objects.equals(lastCompleted, lastCompactionTime.get(tableName))) {
                     enqueueWithBackpressureUnsafe(
-                        new MaintenanceTask(tableName, priority, Instant.now()));
+                            new MaintenanceTask(tableName, priority, Instant.now()));
                 }
             }
         }
@@ -123,7 +137,7 @@ public class MaintenanceScheduler implements AutoCloseable {
      */
     public void enqueueWithBackpressure(MaintenanceTask task) {
         synchronized (lock) {
-            enqueueWithBackpressureUnsafe(task);
+            if (running) enqueueWithBackpressureUnsafe(task);
         }
     }
 

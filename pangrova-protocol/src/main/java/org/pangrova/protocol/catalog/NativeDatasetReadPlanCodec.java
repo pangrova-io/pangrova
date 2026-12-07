@@ -176,7 +176,8 @@ public final class NativeDatasetReadPlanCodec {
         private final int fieldId;
         private final Checksum schema;
 
-        private BlobFieldAdmission(ScanPartitionDetail manifest, Requirements requirements, int fieldId, Checksum schema) {
+        private BlobFieldAdmission(
+                ScanPartitionDetail manifest, Requirements requirements, int fieldId, Checksum schema) {
             this.manifest = manifest;
             this.requirements = requirements;
             this.fieldId = fieldId;

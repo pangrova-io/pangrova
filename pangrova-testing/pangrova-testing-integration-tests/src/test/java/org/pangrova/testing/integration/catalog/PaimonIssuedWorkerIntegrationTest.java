@@ -162,7 +162,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                     "native.storage.s3.endpoint", fixture.wire().endpoint(), "native.storage.s3.region", "us-west-1",
                     "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
                     "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");
-            verifyFixedStorage(db, scratch, properties);
+            verifyFixedStorage(db, scratch, properties, () -> fixture.wire().requests().size());
         });
     }
 
@@ -204,7 +204,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true",
                 "native.storage.oss.access-key", "fixture", "native.storage.oss.secret-key", "fixture");
         if (fixed) {
-            verifyFixedStorage(db, scratch, properties);
+            verifyFixedStorage(db, scratch, properties, () -> wire.requests().size());
             return;
         }
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
@@ -409,7 +409,8 @@ public class PaimonIssuedWorkerIntegrationTest {
                         .create(Optional.of(db)).control()).orElseThrow();
     }
 
-    private static void verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties)
+    private static void verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties,
+            java.util.function.IntSupplier providerRequests)
             throws Exception {
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 properties, "", Set.of("tenant"));
@@ -425,7 +426,8 @@ public class PaimonIssuedWorkerIntegrationTest {
         try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
                 Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
                 var endpoint = new OriginalCatalogEndpoint(db)) {
-            fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, retained, drafts);
+            fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, retained, drafts,
+                    providerRequests);
         }
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
@@ -434,7 +436,9 @@ public class PaimonIssuedWorkerIntegrationTest {
 
     /** Actual SQL registration, durable original issuance, real Arrow page sessions, exact SDK publication/reads. */
     private static void fixedGenerations(DataSource db, UUID table, Catalog catalog, JdbcQueryStateJournal journal,
-            OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained, Path drafts) throws Exception {
+            OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained, Path drafts,
+            java.util.function.IntSupplier providerRequests) throws Exception {
+        var owners = new ArrayList<ExecutionAnchor>();
         var versions = new ArrayList<PaimonRetainedPublication>();
         var pins = new ArrayList<SnapshotPinOwner>();
         for (int round = 0; round < 2; round++) {
@@ -459,6 +463,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             record(db, plan, owner, List.of(result));
             var published = catalog.appendIssued(owner, table, drafts);
             assertThat(published.snapshot()).isEqualTo(round + 1L);
+            owners.add(owner);
             assertThat(catalog.replay(owner, table)).isEqualTo(published);
             var pin = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "fixed-original-" + round);
             catalog.pin(published, pin);
@@ -466,6 +471,13 @@ public class PaimonIssuedWorkerIntegrationTest {
             pins.add(pin);
             catalog = discover(db).open(plan.root().deployment());
         }
+        // Re-enter after a coordinator restart and a later publication. Do not create SDK drafts
+        // or ask storage what is current: the original durable decision is the only result.
+        int requestsBeforeReplay = providerRequests.getAsInt();
+        for (int i = 0; i < versions.size(); i++) {
+            assertThat(catalog.appendIssued(owners.get(i), table, drafts)).isEqualTo(versions.get(i));
+        }
+        assertThat(providerRequests.getAsInt()).isEqualTo(requestsBeforeReplay);
         for (int i = 0; i < versions.size(); i++) {
             var values = new ArrayList<Long>();
             catalog.read(versions.get(i).reference(), pins.get(i), row -> values.add(row.getLong("id")));
