@@ -17,6 +17,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /** Validates durable artifact metadata against the canonical v2 protocol contract. */
 @org.pangrova.common.api.annotation.Internal
@@ -144,13 +146,18 @@ public final class GenerationDispatchProtocolValidator {
 
     /** Requires every exact persisted source allocation to match the executable storage contract. */
     public static List<DataSplit> parseSplits(
-            GenerationJob job, List<GenerationSplit> stored) {
+            GenerationJob job, List<GenerationSplit> stored, List<String> stageSourceKeys) {
+        var sources = committedSources(job);
+        Set<String> stageSources = Set.copyOf(stageSourceKeys);
+        if (sources.size() > 1 && !sources.keySet().containsAll(stageSources)) {
+            throw new IllegalArgumentException("Ordered tabular stage differs from its committed source vector");
+        }
         var result = new ArrayList<DataSplit>(stored.size());
         var splitIds = new HashSet<String>();
         for (GenerationSplit durable : stored) {
             try {
                 DataSplit split = DataSplit.parseFrom(durable.canonicalSplitBytes());
-                validateSplitIdentity(job, durable, split);
+                validateSplitIdentity(sources, stageSources, durable, split);
                 DataSplitProtoCodec.fileDetail(split);
                 if (!splitIds.add(split.getSplitId())) {
                     throw new IllegalArgumentException("Duplicate durable canonical split identity");
@@ -164,13 +171,22 @@ public final class GenerationDispatchProtocolValidator {
         return List.copyOf(result);
     }
 
-    private static void validateSplitIdentity(
-            GenerationJob job, GenerationSplit durable, DataSplit split) {
+    private static Map<String, String> committedSources(GenerationJob job) {
+        if (job.artifactType().equals(org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT)
+                && job.executionKind() == org.pangrova.generation.api.enums.GenerationExecutionKind.EXPORT) {
+            var inputs = job.dependencySet().tabularInputs();
+            if (inputs.isPresent()) return inputs.orElseThrow().snapshots();
+        }
+        return Map.of(job.sourceId(), job.sourceSnapshot());
+    }
+
+    private static void validateSplitIdentity(Map<String, String> sources, Set<String> stageSources,
+            GenerationSplit durable, DataSplit split) {
         if (!split.getUnknownFields().asMap().isEmpty()
                 || split.getSplitId().isBlank()
                 || split.getConnectorId().isBlank()
-                || !split.getSourceId().equals(job.sourceId())
-                || !split.getSourceSnapshot().equals(job.sourceSnapshot())
+                || !split.getSourceSnapshot().equals(sources.get(split.getSourceId()))
+                || (sources.size() > 1 && !stageSources.contains(split.getSourceId()))
                 || split.getOpaqueLocation().isBlank()
                 || !split.getDataObjectId().equals(durable.dataObjectId())) {
             throw new IllegalArgumentException(

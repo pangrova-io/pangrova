@@ -1,5 +1,9 @@
 package org.pangrova.coordinator.feature;
 
+import com.google.protobuf.Any;
+import io.substrait.proto.ExchangeRel;
+import io.substrait.proto.ExtensionLeafRel;
+import io.substrait.proto.SetRel;
 import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
 import io.substrait.proto.PlanRel;
@@ -10,17 +14,25 @@ import io.substrait.proto.Type;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.analysis.StageTransfer;
+import org.pangrova.planner.enums.ShuffleType;
 import org.pangrova.planner.api.fragment.SerializedPlanFragment;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.planner.generation.TabularExportPlanBuilder;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.BatchSerde;
+import org.pangrova.protocol.v2.ExchangeDistribution;
+import org.pangrova.protocol.v2.ExchangeInputDetail;
+import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.OperatorBinding;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -68,6 +80,91 @@ class FeatureExportAllocationTest {
                 .containsExactly(List.of(), List.of());
     }
 
+    @Test
+    void mixedSourceUnionKeepsExactStageLocalScansEvenWithIncomingExchange() {
+        String rightSource = "lake.raw.other";
+        var graph = vectorGraph(rightSource);
+        var left = List.of(partition("left-large", 1_000_000), partition("left-small", 100));
+        var right = List.of(partition(rightSource, "right", 200));
+        var source = Map.of(SOURCE, left, rightSource, right);
+        var allocation = FeatureExportStageGraph.fixedAllocation(graph, source);
+        assertThat(allocation.pages(1).stream().flatMap(List::stream))
+                .containsExactlyInAnyOrderElementsOf(left);
+        // The terminal stage has an incoming exchange *and* an independent local scan.
+        assertThat(allocation.pages(0)).containsExactly(right);
+        assertThat(FeatureExportStageGraph.fixedAllocation(graph,
+                Map.of(rightSource, right, SOURCE, List.of(left.get(1), left.get(0)))).sha256())
+                .isEqualTo(allocation.sha256());
+        var terminal = TabularExportPlanBuilder.build(graph.stages().get(0).serializedPlan().planBytes());
+        var sink = OperatorBinding.newBuilder().setPlanNodeId(terminal.planNodeId())
+                .setCapability(terminal.capability()).build();
+        var prepared = FeatureExportStageGraph.prepare(graph, "vector-job", source, sink, 2,
+                Optional.empty(), Optional.of(allocation));
+        assertThat(prepared.pages().stream().filter(page -> page.stageId() == 0).flatMap(page -> page.splits().stream()))
+                .containsExactlyElementsOf(right);
+        assertThat(prepared.pages().stream().filter(page -> page.stageId() == 1).flatMap(page -> page.splits().stream()))
+                .containsExactlyInAnyOrderElementsOf(left);
+        assertThat(prepared.graph().exchanges()).hasSize(1);
+    }
+
+    @Test
+    void sourceVectorDependencyCommitmentIsExactAndCanonical() {
+        String schema = "a".repeat(64);
+        String right = "lake.raw.other";
+        var sources = Map.of(SOURCE, "42", right, "17");
+        var first = GenerationDependencySet.sourceSnapshotsWithOutputSchema(sources, schema);
+        assertThat(first.hasOutputSchema(Map.of(right, "17", SOURCE, "42"), schema)).isTrue();
+        assertThat(first.dependencies()).hasSize(3);
+        assertThat(first.sha256()).isNotEqualTo(
+                GenerationDependencySet.sourceSnapshotsWithOutputSchema(Map.of(SOURCE, "42", right, "18"), schema)
+                        .sha256());
+        assertThat(GenerationDependencySet.sourceSnapshotsWithOutputSchema(Map.of(SOURCE, "42"), schema))
+                .isEqualTo(GenerationDependencySet.sourceSnapshotWithOutputSchema(SOURCE, "42", schema));
+    }
+
+    private static AuthorizedStageGraph vectorGraph(String rightSource) {
+        var schema = schema();
+        var producer = Rel.newBuilder().setExchange(ExchangeRel.newBuilder().setInput(read(SOURCE, schema))
+                .setPartitionCount(1).setRoundRobin(ExchangeRel.RoundRobin.newBuilder().setExact(true))).build();
+        var detail = ExchangeInputDetail.newBuilder().setPlanNodeId("gather-input").setExchangeId("gather")
+                .setUpstreamStageId(1).setDownstreamStageId(0).setPartitionCount(1)
+                .setDistribution(ExchangeDistribution.EXCHANGE_DISTRIBUTION_SINGLETON)
+                .setBatchSerde(BatchSerde.BATCH_SERDE_ARROW_BATCH).setRequireComplete(true).setOutputSchema(schema)
+                .build();
+        var input = Rel.newBuilder().setExtensionLeaf(ExtensionLeafRel.newBuilder().setDetail(Any.pack(
+                RelationDetailEnvelope.newBuilder().setSchemaVersion(1).setExchangeInput(detail).build()))).build();
+        var terminal = Rel.newBuilder().setSet(SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL)
+                .addInputs(input).addInputs(read(rightSource, schema))).build();
+        return new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT, List.of(
+                stage(0, 1, "OUTPUT", terminal, rightSource), stage(1, 2, "COMPUTE", producer, SOURCE)),
+                List.of(new StageTransfer(1, 0, ShuffleType.SINGLETON, List.of(), "gather",
+                        1, BatchSerde.BATCH_SERDE_ARROW_BATCH, true)));
+    }
+
+    private static AuthorizedStageGraph.SerializedStage stage(int id, int parallelism, String type,
+            Rel relation, String source) {
+        var plan = Plan.newBuilder().addRelations(PlanRel.newBuilder()
+                .setRoot(RelRoot.newBuilder().setInput(relation).addNames("label"))).build();
+        var parts = source.split("\\.");
+        var descriptor = new SplitSourceDescriptor(parts[0], parts[1], parts[2], Constraint.EMPTY,
+                List.of("label"), Optional.empty());
+        return new AuthorizedStageGraph.SerializedStage(id, parallelism, type,
+                new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()), List.of(descriptor),
+                List.of("label"), List.of(), List.of(), 0, 0);
+    }
+
+    private static NamedStruct schema() {
+        return NamedStruct.newBuilder().addNames("label")
+                .setStruct(Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
+                        .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder()
+                                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)))).build();
+    }
+
+    private static Rel read(String source, NamedStruct schema) {
+        return Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(ReadRel.NamedTable.newBuilder().addAllNames(List.of(source.split("\\."))))).build();
+    }
+
     private static AuthorizedStageGraph graph(int parallelism) {
         var schema = NamedStruct.newBuilder().addNames("label")
                 .setStruct(Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
@@ -87,7 +184,11 @@ class FeatureExportAllocationTest {
     }
 
     private static GenerationSplit partition(String id, long rows) {
-        return GenerationSplit.of(id, DataSplit.newBuilder().setDataObjectId(id)
+        return partition(SOURCE, id, rows);
+    }
+
+    private static GenerationSplit partition(String source, String id, long rows) {
+        return GenerationSplit.of(id, DataSplit.newBuilder().setDataObjectId(id).setSourceId(source)
                 .setFileDetail(FileSplitDetail.newBuilder().setScanPartition(
                         ScanPartitionDetail.newBuilder().setPhysicalRows(rows)))
                 .build().toByteArray());

@@ -343,6 +343,64 @@ public class ConnectorPluginInventory implements AutoCloseable {
             source_for(full_name, f"public class {class_name} implements {factory_type} {{ "
                        f'public String getName() {{ return "{provider}"; }} }}')
             factory_classes[provider] = full_name
+        policy = "org.pangrova.connector.runtime.enums.SharedPackagePolicy"
+        classloader_factory = "org.pangrova.connector.runtime.classloader.DefaultConnectorClassLoaderFactory"
+        source_for(policy, "public enum SharedPackagePolicy { NARROW }")
+        source_for(classloader_factory, """import java.net.URL;
+import java.net.URLClassLoader;
+import java.util.Set;
+import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
+public class DefaultConnectorClassLoaderFactory {
+    public DefaultConnectorClassLoaderFactory(SharedPackagePolicy policy, Set<String> packages) { }
+    public URLClassLoader createClassLoader(String name, URL[] urls, ClassLoader parent) {
+        return new URLClassLoader(urls, parent);
+    }
+}""")
+        storage_type = "org.pangrova.common.enums.StorageType"
+        blob_factory = "org.pangrova.filesystem.api.blob.BlobStorageFactory"
+        object_provider = "org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider"
+        object_providers = "org.pangrova.filesystem.api.object.ObjectStoreProviders"
+        source_for(storage_type, "public enum StorageType { S3, OSS, LOCAL }")
+        source_for(blob_factory, """public interface BlobStorageFactory {
+    int API_VERSION = 1;
+    String providerId();
+    int apiVersion();
+    static BlobStorageFactory select(java.util.Map<String, String> configuration,
+            Iterable<BlobStorageFactory> factories) {
+        for (var factory : factories) {
+            if (factory.providerId().equals(configuration.get("file.storage-backend"))) return factory;
+        }
+        throw new IllegalStateException("Fixture backend not found");
+    }
+}""")
+        source_for(object_provider, """import org.pangrova.common.enums.StorageType;
+public interface ObjectStoreAccessorProvider extends AutoCloseable {
+    StorageType storageType();
+    void close();
+}""")
+        source_for(object_providers, """import org.pangrova.common.enums.StorageType;
+public class ObjectStoreProviders {
+    public static ObjectStoreAccessorProvider open(StorageType type) {
+        for (var provider : java.util.ServiceLoader.load(ObjectStoreAccessorProvider.class)) {
+            if (provider.storageType() == type) return provider;
+            provider.close();
+        }
+        throw new IllegalStateException("Fixture object provider not found");
+    }
+}""")
+        filesystem_classes = {}
+        for provider in ("local", "s3", "oss"):
+            blob = f"{provider.capitalize()}BlobStorageFactory"
+            accessor = f"{provider.capitalize()}ObjectStoreAccessorProvider"
+            blob_class = f"org.pangrova.filesystem.{provider}.blob.{blob}"
+            object_class = f"org.pangrova.filesystem.{provider}.object.{accessor}"
+            source_for(blob_class, f"public class {blob} implements {blob_factory} {{ "
+                       f'public String providerId() {{ return "{provider}"; }} '
+                       "public int apiVersion() { return API_VERSION; } }")
+            source_for(object_class, f"public class {accessor} implements {object_provider} {{ "
+                       f"public {storage_type} storageType() {{ return {storage_type}.{provider.upper()}; }} "
+                       "public void close() { } }")
+            filesystem_classes[provider] = (blob_class, object_class)
         javac = str(Path(os.environ["JAVA_HOME"]) / "bin/javac") if os.environ.get("JAVA_HOME") else "javac"
         subprocess.run([javac, "-d", classes, *sources], check=True, timeout=60)
         native_dir = self.root / "native"
@@ -367,7 +425,20 @@ public class ConnectorPluginInventory implements AutoCloseable {
         bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-linux-x86_64.jar"
         jar(bundle, "fixture.native", entries=[(native_member("linux-x86_64"), raw)])
         common = self.root / "common-dependency.jar"
-        jar(common, "fixture.common", [role_type, factory_type, inventory_type])
+        jar(common, "fixture.common", [role_type, factory_type, inventory_type, storage_type, policy, classloader_factory])
+        filesystem_api = self.root / f"pangrova-filesystem-api-{VERSION}.jar"
+        jar(filesystem_api, "fixture.filesystem.api", [blob_factory, object_provider, object_providers])
+        filesystem_dependencies = {}
+        for provider, (blob_class, object_class) in filesystem_classes.items():
+            artifact = self.root / f"pangrova-filesystem-{provider}-{VERSION}.jar"
+            blob_service = self.root / f"{provider}-blob.txt"
+            blob_service.write_text(blob_class + "\n")
+            object_service = self.root / f"{provider}-object.txt"
+            object_service.write_text(object_class + "\n")
+            jar(artifact, f"fixture.filesystem.{provider}", [blob_class, object_class],
+                [("META-INF/services/" + blob_factory, blob_service),
+                 ("META-INF/services/" + object_provider, object_service)])
+            filesystem_dependencies[provider] = artifact
         connector_dependencies = []
         for provider, factory_class in factory_classes.items():
             artifact = self.root / f"pangrova-connector-{provider}-{VERSION}.jar"
@@ -389,7 +460,9 @@ public class ConnectorPluginInventory implements AutoCloseable {
             artifact = Path(module).name
             (properties / "pom.properties").write_text(f"artifactId={artifact}\nversion={VERSION}\n")
             application = target / f"{artifact}-{VERSION}.jar"
-            dependencies = [common, *iceberg_dependencies, *connector_dependencies]
+            dependencies = [common, *iceberg_dependencies, *connector_dependencies, filesystem_api,
+                            *(artifact for provider, artifact in filesystem_dependencies.items()
+                              if role != "coordinator" or provider != "local")]
             main_classes = [release.ROLE_MAINS[role]]
             if role == "worker":
                 main_classes.append(release.NATIVE_LOADER)
@@ -416,7 +489,9 @@ public class ConnectorPluginInventory implements AutoCloseable {
         self.assertEqual(metadata["archive"]["sha256"], release.sha256(archive))
         with tarfile.open(archive) as packaged:
             for role in ("standalone", "coordinator", "worker", ""):
-                for artifact in (*iceberg_dependencies, *connector_dependencies):
+                for artifact in (*iceberg_dependencies, *connector_dependencies, filesystem_api,
+                                 *(item for provider, item in filesystem_dependencies.items()
+                                   if role != "coordinator" or provider != "local")):
                     location = f"{name}/lib/{role + '/' if role else ''}{artifact.name}"
                     with packaged.extractfile(location) as content:
                         self.assertEqual(hashlib.sha512(artifact.read_bytes()).digest(),

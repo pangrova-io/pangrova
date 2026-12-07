@@ -10,11 +10,14 @@ import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 /** Canonically ordered dependency set and its stable SHA-256 identity. */
 public record GenerationDependencySet(List<GenerationDependency> dependencies, String sha256) {
+
+    public static final int MAX_ORDERED_TABULAR_SOURCES = 16;
 
     private static final Comparator<GenerationDependency> ORDER = Comparator
             .comparing(GenerationDependency::kind, Utf8Order::compareUnsigned)
@@ -90,16 +93,56 @@ public record GenerationDependencySet(List<GenerationDependency> dependencies, S
     /** A tabular physical output schema is independent of the artifact format signature. */
     public static GenerationDependencySet sourceSnapshotWithOutputSchema(
             String sourceId, String snapshot, String schemaSha256) {
-        if (schemaSha256 == null || !schemaSha256.matches("[0-9a-f]{64}")) {
-            throw new IllegalArgumentException("Tabular output schema requires a canonical SHA-256 digest");
+        return sourceSnapshotsWithOutputSchema(Map.of(sourceId, snapshot), schemaSha256);
+    }
+
+    /** Exact canonical source vector for ordered tabular output; singleton commitments remain identical. */
+    public static GenerationDependencySet sourceSnapshotsWithOutputSchema(
+            Map<String, String> snapshots, String schemaSha256) {
+        if (schemaSha256 == null || !schemaSha256.matches("[0-9a-f]{64}")
+                || snapshots == null || snapshots.isEmpty() || snapshots.size() > MAX_ORDERED_TABULAR_SOURCES) {
+            throw new IllegalArgumentException("Tabular output requires a source vector and canonical schema digest");
         }
-        return of(List.of(new GenerationDependency("SOURCE_SNAPSHOT", sourceId, snapshot),
-                new GenerationDependency("TABULAR_OUTPUT_SCHEMA", "named-struct-v1", schemaSha256)));
+        var values = new java.util.ArrayList<GenerationDependency>();
+        snapshots.forEach((sourceId, snapshot) -> values.add(new GenerationDependency(
+                "SOURCE_SNAPSHOT", sourceId, snapshot)));
+        values.add(new GenerationDependency("TABULAR_OUTPUT_SCHEMA", "named-struct-v1", schemaSha256));
+        return of(values);
     }
 
     /** Requires the exact canonical tabular schema dependency, not the format contract digest. */
     public boolean hasOutputSchema(String sourceId, String snapshot, String schemaSha256) {
-        return equals(sourceSnapshotWithOutputSchema(sourceId, snapshot, schemaSha256));
+        return hasOutputSchema(Map.of(sourceId, snapshot), schemaSha256);
+    }
+
+    public boolean hasOutputSchema(Map<String, String> snapshots, String schemaSha256) {
+        return equals(sourceSnapshotsWithOutputSchema(snapshots, schemaSha256));
+    }
+
+    /** Exact ordered tabular inputs recovered from an already committed dependency set. */
+    public record TabularInputs(Map<String, String> snapshots, String outputSchemaSha256) {
+        public TabularInputs {
+            snapshots = Map.copyOf(snapshots);
+        }
+    }
+
+    /**
+     * An absent schema role is ordinary non-ordered generation. If present, the set must
+     * consist solely of the complete bounded source vector and one canonical schema role.
+     */
+    public Optional<TabularInputs> tabularInputs() {
+        if (dependencies.stream().noneMatch(value -> value.kind().equals("TABULAR_OUTPUT_SCHEMA"))) {
+            return Optional.empty();
+        }
+        String schema = dependencyVersion("TABULAR_OUTPUT_SCHEMA", "named-struct-v1").orElseThrow(
+                () -> new IllegalArgumentException("Ordered tabular dependency lacks its canonical schema role"));
+        var sources = new java.util.HashMap<String, String>();
+        dependencies.stream().filter(value -> value.kind().equals("SOURCE_SNAPSHOT"))
+                .forEach(value -> sources.put(value.id(), value.version()));
+        if (!hasOutputSchema(sources, schema)) {
+            throw new IllegalArgumentException("Ordered tabular dependency differs from its complete source vector");
+        }
+        return Optional.of(new TabularInputs(sources, schema));
     }
 
     private static String digest(List<GenerationDependency> dependencies) {

@@ -14,6 +14,8 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.index.CommitListener;
@@ -312,6 +314,35 @@ public final class LanceMetadata implements ConnectorMetadata {
         var current = unpublished(session, table);
         var next = LanceSchemaEvolutionPlan.rename(current, from, to);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
+    }
+
+    /**
+     * Private typed caller for an already admitted exact published field identity. The SQL ALTER
+     * surface remains gated until official field-ID resolution and end-to-end qualification exist.
+     */
+    SourceSnapshot publishQualifiedSchemaChange(ConnectorSession session, ConnectorTableHandle table,
+            SourceSchemaEvolutionIntent.Change change, byte[] originalAuthorizationScope) {
+        var selected = requireTable(session, table);
+        var accepted = store.get().loadSnapshot(selected);
+        var control = nativeControl();
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            SourceSchemaEvolutionIntent intent;
+            if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
+                var next = LanceSchemaEvolutionPlan.rename(accepted.table(), rename.sourceName(), rename.targetName());
+                var schema = control.schemaFingerprint(session, next.columns().stream().map(LanceColumn::metadata)
+                        .toList());
+                intent = LanceSchemaEvolutionPlan.renameIntent(owner.queryId(), accepted, rename, schema);
+            } else if (change instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
+                var next = LanceSchemaEvolutionPlan.drop(accepted.table(), drop.sourceName());
+                var schema = control.schemaFingerprint(session, next.columns().stream().map(LanceColumn::metadata)
+                        .toList());
+                intent = LanceSchemaEvolutionPlan.dropIntent(owner.queryId(), accepted, drop, schema);
+            } else {
+                throw new IllegalArgumentException("Unsupported exact published schema operation");
+            }
+            return control.publishSchemaEvolution(session, intent, originalAuthorizationScope);
+        }
     }
 
     private LanceTableHandle unpublished(ConnectorSession session, ConnectorTableHandle table) {

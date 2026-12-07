@@ -95,7 +95,7 @@ public final class GenerationPartitionBinder {
             throw new IllegalArgumentException("claimed page differs from its persisted stage contract");
         }
         var templates = frozen.requireStage(stage, spec.stageGraph().modelSnapshots());
-        var splits = GenerationDispatchProtocolValidator.parseSplits(job, lease.splits());
+        var splits = GenerationDispatchProtocolValidator.parseSplits(job, lease.splits(), stage.sourceKeys());
         var materialized = PublishedGenerationBindingResolver.materializePrepared(templates,
                 splits, prepared.publications());
         List<OperatorBinding> bindings = bindAttempt(job, spec, lease, now,

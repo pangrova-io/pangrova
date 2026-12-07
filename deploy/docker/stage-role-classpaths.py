@@ -206,6 +206,112 @@ def verify_connector_roles(role, role_dir, names):
                        env=env, cwd=work, check=True, timeout=120)
 
 
+# Physical filesystem providers serve the role, not each table-format plugin.
+# The shared API is the process authority; this inventory only verifies the
+# installed classes and closeable SPI owners, without opening cloud clients.
+FILESYSTEM_ROLES = {
+    "coordinator": ("s3", "oss"),
+    "worker": ("local", "s3", "oss"),
+    "standalone": ("local", "s3", "oss"),
+}
+FILESYSTEM_PROBE = """import java.net.URL;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.ServiceLoader;
+import java.util.Set;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.runtime.classloader.DefaultConnectorClassLoaderFactory;
+import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
+import org.pangrova.filesystem.api.blob.BlobStorageFactory;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+
+public class ReleaseFilesystemProbe {
+    private static void origin(Class<?> type, Path role, String artifact, ClassLoader loader) throws Exception {
+        Path source = Path.of(type.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+        if (type.getClassLoader() != loader || !role.equals(source.getParent())
+                || !source.getFileName().toString().startsWith("pangrova-filesystem-" + artifact + "-")) {
+            throw new IllegalStateException(type.getName() + " loaded outside its staged filesystem owner: " + source);
+        }
+    }
+
+    private static void requireSameProviders(Set<String> actual, Set<String> expected, String contract) {
+        if (!actual.equals(expected)) {
+            throw new IllegalStateException(contract + " staged providers differ: " + actual + " expected " + expected);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path role = Path.of(args[0]).toRealPath();
+        Set<String> required = Set.of(java.util.Arrays.copyOfRange(args, 1, args.length));
+        ClassLoader loader = ObjectStoreProviders.class.getClassLoader();
+        for (Class<?> api : new Class<?>[] {BlobStorageFactory.class, ObjectStoreAccessorProvider.class,
+                ObjectStoreProviders.class}) {
+            origin(api, role, "api", loader);
+        }
+        // A connector classloader receives precisely the shared filesystem API,
+        // not a private copy of the role's provider or cloud SDK classes.
+        var isolation = new DefaultConnectorClassLoaderFactory(SharedPackagePolicy.NARROW, Set.of());
+        try (var plugin = isolation.createClassLoader("release-filesystem-probe", new URL[0], loader)) {
+            for (Class<?> api : new Class<?>[] {BlobStorageFactory.class, ObjectStoreAccessorProvider.class,
+                    ObjectStoreProviders.class}) {
+                if (plugin.loadClass(api.getName()) != api) {
+                    throw new IllegalStateException("Connector has a different filesystem API identity: " + api);
+                }
+            }
+        }
+        var factories = new HashMap<String, BlobStorageFactory>();
+        for (var factory : ServiceLoader.load(BlobStorageFactory.class, loader)) {
+            var id = factory.providerId();
+            if (factory.apiVersion() != BlobStorageFactory.API_VERSION || factories.putIfAbsent(id, factory) != null) {
+                throw new IllegalStateException("Invalid or duplicate staged FILE factory: " + id);
+            }
+            origin(factory.getClass(), role, id, loader);
+        }
+        requireSameProviders(factories.keySet(), required, "FILE");
+
+        var providers = new HashMap<String, Class<?>>();
+        for (var candidate : ServiceLoader.load(ObjectStoreAccessorProvider.class, loader)) {
+            try (candidate) {
+                var id = candidate.storageType().name().toLowerCase(Locale.ROOT);
+                if (providers.putIfAbsent(id, candidate.getClass()) != null) {
+                    throw new IllegalStateException("Duplicate staged object provider: " + id);
+                }
+                origin(candidate.getClass(), role, id, loader);
+            }
+        }
+        requireSameProviders(providers.keySet(), required, "Object");
+        for (String id : required.stream().sorted().toList()) {
+            // Use the actual serving selection path, not just jar entries.
+            var factory = BlobStorageFactory.select(Map.of("file.storage-backend", id), factories.values());
+            try (var provider = ObjectStoreProviders.open(StorageType.valueOf(id.toUpperCase(Locale.ROOT)))) {
+                if (provider.getClass() != providers.get(id) || factory != factories.get(id)) {
+                    throw new IllegalStateException("Filesystem serving selection differs from installed owner: " + id);
+                }
+            }
+            System.out.println("Packaged filesystem verified: " + id);
+        }
+    }
+}
+"""
+
+
+def verify_filesystem_roles(role, role_dir, names):
+    env = dict(os.environ)
+    for key in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
+        env.pop(key, None)
+    java = str(Path(env["JAVA_HOME"]) / "bin/java") if env.get("JAVA_HOME") else "java"
+    role_dir = role_dir.resolve()
+    classpath = os.pathsep.join(str(role_dir / name) for name in names)
+    with tempfile.TemporaryDirectory(prefix="pangrova-filesystem-probe-") as work:
+        source = Path(work) / "ReleaseFilesystemProbe.java"
+        source.write_text(FILESYSTEM_PROBE)
+        subprocess.run([java, "-cp", classpath, str(source), str(role_dir), *FILESYSTEM_ROLES[role]],
+                       env=env, cwd=work, check=True, timeout=120)
+
+
 def stage(project, library):
     iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
@@ -253,6 +359,7 @@ def stage(project, library):
             names.append(name)
         (role_dir / "classpath.list").write_text("\n".join(names) + "\n")
         verify_connector_roles(role, role_dir, names)
+        verify_filesystem_roles(role, role_dir, names)
 
 
 if __name__ == "__main__":

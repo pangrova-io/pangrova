@@ -299,7 +299,7 @@ public final class LanceSchemaEvolutionCandidateProof {
 
     private record Sibling(int parentId, String name) { }
 
-    private static void requireFieldTree(List<FieldEvidence> fields) {
+    static void requireFieldTree(List<FieldEvidence> fields) {
         if (fields.isEmpty() || fields.size() > MAX_FIELDS) {
             throw new IllegalArgumentException("Unqualified field tree bounds");
         }

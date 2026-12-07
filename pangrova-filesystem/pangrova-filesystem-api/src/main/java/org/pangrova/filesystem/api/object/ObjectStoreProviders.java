@@ -12,6 +12,15 @@ import java.util.ServiceLoader;
 public final class ObjectStoreProviders {
     private ObjectStoreProviders() {}
 
+    /**
+     * Opens the provider installed beside the shared filesystem API. An isolated
+     * connector can use this contract without carrying its own cloud provider
+     * implementation or leaking its SDK classloader into the process.
+     */
+    public static ObjectStoreAccessorProvider open(StorageType type) {
+        return open(type, ObjectStoreProviders.class.getClassLoader());
+    }
+
     /** Transfers ownership of the unique requested provider to the caller. */
     public static ObjectStoreAccessorProvider open(StorageType type, ClassLoader loader) {
         return select(type, ServiceLoader.load(ObjectStoreAccessorProvider.class, loader));

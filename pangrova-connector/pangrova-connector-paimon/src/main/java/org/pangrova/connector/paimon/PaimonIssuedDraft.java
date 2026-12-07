@@ -21,44 +21,56 @@ import java.io.ObjectOutputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** One bounded local data draft for the official SDK writer; all accepted reads use the existing shared FileIO. */
+/** Bounded local drafts for official SDK outputs; all accepted reads use the existing shared FileIO. */
 final class PaimonIssuedDraft implements FileIO {
     private static final long serialVersionUID = 1L;
-    private final String root;
+    private final transient PaimonAppendOutputSlots slots;
     private final Path schemaPath;
     private final byte[] seed;
     private final transient PaimonSharedObjectFileIO parent;
     private final java.util.Set<String> admitted;
     private final transient java.nio.file.Path directory;
-    private final long limit;
-    private transient java.nio.file.Path local;
-    private Path sdkPath;
-    private long position;
-    private String digest;
-    private boolean active;
+    private final long fileLimit;
+    private final long spoolLimit;
+    private final transient Map<Path, LocalDraft> locals = new LinkedHashMap<>();
+    private final transient Map<Integer, Integer> allocated = new HashMap<>();
+    private long totalBytes;
     private transient Throwable terminalFailure;
     private boolean closed;
 
     PaimonIssuedDraft(PaimonIssuedWrite allocation, PaimonInitialSchema schema,
             PaimonSharedObjectFileIO parent, java.util.Set<String> admitted, java.nio.file.Path directory,
             long limit) {
-        root = allocation.scope().tableRoot();
+        this(PaimonAppendOutputSlots.single(allocation), schema, parent, admitted, directory, limit, limit);
+    }
+
+    PaimonIssuedDraft(PaimonAppendOutputSlots slots, PaimonInitialSchema schema,
+            PaimonSharedObjectFileIO parent, java.util.Set<String> admitted, java.nio.file.Path directory,
+            long fileLimit, long spoolLimit) {
+        this.slots = Objects.requireNonNull(slots);
+        var allocation = slots.identity();
         schemaPath = new Path(schema.objectUri());
         seed = schema.json().getBytes(StandardCharsets.UTF_8);
         this.parent = parent;
         this.admitted = java.util.Set.copyOf(admitted);
         this.directory = Objects.requireNonNull(directory);
-        if (limit <= 0 || limit > PaimonSharedObjectFileIO.MAX_METADATA_BYTES
+        if (fileLimit <= 0 || fileLimit > PaimonSharedObjectFileIO.MAX_METADATA_BYTES
+                || spoolLimit < fileLimit || spoolLimit > PaimonWriteStage.MAX_SPOOL_BYTES
                 || !directory.isAbsolute() || !Files.isDirectory(directory)
-                || allocation.baseSnapshot() > 0 != (parent != null)
+                || allocation.baseSnapshot() > 0 != (parent != null) || !slots.matchesSeed(schema)
                 || !Sha256Digests.equalSha256(schema.fingerprint(), allocation.root().schemaFingerprint())) {
             throw new IllegalArgumentException("Invalid private Paimon Worker draft authority");
         }
-        this.limit = limit;
+        this.fileLimit = fileLimit;
+        this.spoolLimit = spoolLimit;
     }
 
     @Override public boolean isObjectStore() { return true; }
@@ -85,33 +97,44 @@ final class PaimonIssuedDraft implements FileIO {
 
     @Override public synchronized PositionOutputStream newOutputStream(Path path, boolean overwrite) throws IOException {
         requireOpen();
-        if (overwrite || local != null || !dataPath(path)) {
-            var failure = new IOException("Paimon Worker accepts exactly one new ordinary Parquet draft");
-            fail(failure);
-            throw failure;
-        }
-        sdkPath = path;
-        local = Files.createTempFile(directory, "paimon-worker-", ".parquet");
+        int bucket = slots.sdkBucket(path);
+        int ordinal = allocated.getOrDefault(bucket, 0);
         try {
-            var out = Files.newOutputStream(local);
-            active = true;
-            return new DraftOutput(out);
+            if (overwrite || bucket < 0 || locals.containsKey(path) || admitted.contains(path.toString())) {
+                throw new IOException("Paimon Worker accepts only fresh preallocated ordinary Parquet drafts");
+            }
+            var target = slots.requireSlot(bucket, ordinal);
+            var local = new LocalDraft(target, Files.createTempFile(directory, "paimon-worker-", ".parquet"));
+            locals.put(path, local);
+            allocated.put(bucket, ordinal + 1);
+            var out = Files.newOutputStream(local.path);
+            local.active = true;
+            return new DraftOutput(out, local);
         } catch (IOException | RuntimeException | Error failure) {
             fail(failure);
             throw failure;
         }
     }
 
-    private boolean dataPath(Path path) {
-        return path.getParent() != null && (root + "/bucket-0").equals(path.getParent().toString())
-                && path.getName().endsWith(".parquet") && path.getName().startsWith("data-");
+    private static final class LocalDraft {
+        private final PaimonAppendOutputSlots.Slot target;
+        private final java.nio.file.Path path;
+        private long position;
+        private String digest;
+        private boolean active;
+
+        private LocalDraft(PaimonAppendOutputSlots.Slot target, java.nio.file.Path path) {
+            this.target = target;
+            this.path = path;
+        }
     }
 
     @Override public synchronized FileStatus getFileStatus(Path path) throws IOException {
         requireOpen();
         if (path.equals(schemaPath.getParent())) return new Status(path, 0, true);
         if (parent == null && path.equals(schemaPath)) return new Status(path, seed.length, false);
-        if (path.equals(sdkPath) && digest != null) return new Status(path, position, false);
+        var local = locals.get(path);
+        if (local != null && local.digest != null) return new Status(path, local.position, false);
         if (parent != null) return parent.getFileStatus(path);
         throw new FileNotFoundException("No original Paimon draft object " + path);
     }
@@ -125,7 +148,10 @@ final class PaimonIssuedDraft implements FileIO {
     @Override public synchronized boolean exists(Path path) throws IOException {
         requireOpen();
         // SDK writer-owned new data filenames never query the live object namespace.
-        if (dataPath(path) && !admitted.contains(path.toString())) return path.equals(sdkPath) && digest != null;
+        if (slots.sdkBucket(path) >= 0 && !admitted.contains(path.toString())) {
+            var local = locals.get(path);
+            return local != null && local.digest != null;
+        }
         try {
             getFileStatus(path);
             return true;
@@ -144,12 +170,29 @@ final class PaimonIssuedDraft implements FileIO {
         InputStream open() throws IOException { return Files.newInputStream(path); }
     }
 
+    String targetFingerprint() { return slots.fingerprint(); }
+
+    record CompletedSlot(Path sdkPath, PaimonAppendOutputSlots.Slot target, Completed draft) {}
+
     synchronized Completed completed() throws IOException {
+        var completed = completedSlots();
+        if (completed.size() != 1) throw new IOException("Paimon original single SDK draft differs");
+        return completed.get(0).draft();
+    }
+
+    synchronized List<CompletedSlot> completedSlots() throws IOException {
         requireOpen();
-        if (active || local == null || digest == null || position <= 0 || Files.size(local) != position) {
-            throw new IOException("Paimon Worker SDK draft is absent, incomplete or failed");
+        var result = new ArrayList<CompletedSlot>();
+        for (var entry : locals.entrySet()) {
+            var local = entry.getValue();
+            if (local.active || local.digest == null || local.position <= 0
+                    || Files.size(local.path) != local.position) {
+                throw new IOException("Paimon Worker SDK draft is absent, incomplete or failed");
+            }
+            result.add(new CompletedSlot(entry.getKey(), local.target, new Completed(entry.getKey().getName(),
+                    local.position, local.digest, local.path)));
         }
-        return new Completed(sdkPath.getName(), position, digest, local);
+        return List.copyOf(result);
     }
 
     private synchronized void requireOpen() throws IOException {
@@ -173,13 +216,17 @@ final class PaimonIssuedDraft implements FileIO {
 
     private final class DraftOutput extends PositionOutputStream {
         private final OutputStream out;
+        private final LocalDraft local;
         private final java.security.MessageDigest sha = Sha256Digests.sha256();
         private boolean done;
 
-        private DraftOutput(OutputStream out) { this.out = out; }
+        private DraftOutput(OutputStream out, LocalDraft local) {
+            this.out = out;
+            this.local = local;
+        }
         @Override public long getPos() {
             synchronized (PaimonIssuedDraft.this) {
-                return position;
+                return local.position;
             }
         }
         @Override public void write(int value) throws IOException { write(new byte[]{(byte) value}, 0, 1); }
@@ -188,7 +235,8 @@ final class PaimonIssuedDraft implements FileIO {
         @Override public void write(byte[] data, int offset, int length) throws IOException {
             synchronized (PaimonIssuedDraft.this) {
                 requireOpen();
-                if (done || length < 0 || length > limit - position) {
+                if (done || length < 0 || length > fileLimit - local.position
+                        || length > spoolLimit - totalBytes) {
                     var failure = new IOException("Paimon Worker draft exceeded its exact byte budget");
                     fail(failure);
                     throw failure;
@@ -197,7 +245,8 @@ final class PaimonIssuedDraft implements FileIO {
                     Objects.checkFromIndexSize(offset, length, data.length);
                     out.write(data, offset, length);
                     sha.update(data, offset, length);
-                    position += length;
+                    local.position += length;
+                    totalBytes += length;
                 } catch (IOException | RuntimeException | Error failure) {
                     fail(failure);
                     throw failure;
@@ -232,8 +281,10 @@ final class PaimonIssuedDraft implements FileIO {
                     if (terminalFailure != null) {
                         throw new IOException("Original Paimon Worker draft failed", terminalFailure);
                     }
-                    if (Files.size(local) != position) throw new IOException("Paimon Worker draft length differs");
-                    digest = HexFormat.of().formatHex(sha.digest());
+                    if (Files.size(local.path) != local.position) {
+                        throw new IOException("Paimon Worker draft length differs");
+                    }
+                    local.digest = HexFormat.of().formatHex(sha.digest());
                 } catch (IOException | RuntimeException | Error failure) {
                     fail(failure);
                     if (!(failure instanceof Error) && failure != terminalFailure
@@ -242,7 +293,7 @@ final class PaimonIssuedDraft implements FileIO {
                     }
                     throw failure;
                 } finally {
-                    active = false;
+                    local.active = false;
                 }
             }
         }
@@ -250,12 +301,12 @@ final class PaimonIssuedDraft implements FileIO {
 
     @Override public synchronized void close() throws IOException {
         if (closed) return;
-        if (active) {
+        if (locals.values().stream().anyMatch(local -> local.active)) {
             var failure = new IOException("Paimon Worker SDK writer has not drained");
             fail(failure);
             throw failure;
         }
-        if (local != null) Files.deleteIfExists(local);
+        for (var local : locals.values()) Files.deleteIfExists(local.path);
         if (parent != null) parent.close();
         closed = true;
     }

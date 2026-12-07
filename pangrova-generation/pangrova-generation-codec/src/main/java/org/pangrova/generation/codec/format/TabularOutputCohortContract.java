@@ -115,12 +115,15 @@ public final class TabularOutputCohortContract {
 
     private static void requireSchemaDependency(ArtifactWriteBinding target) {
         String schemaSha256 = Sha256Digests.sha256Hex(target.getTabularOutputSchema().toByteArray());
-        var dependencies = GenerationDependencySet.sourceSnapshotWithOutputSchema(
-                target.getSourceId(), target.getSourceSnapshot(), schemaSha256);
         var actualDependencies = target.getDependenciesList().stream().map(dependency ->
                 new GenerationDependency(
                         dependency.getKind(), dependency.getId(), dependency.getVersion())).toList();
-        if (!dependencies.dependencies().equals(actualDependencies)
+        var dependencies = GenerationDependencySet.of(actualDependencies);
+        var inputs = dependencies.tabularInputs().orElseThrow(
+                () -> invalid("Ordered tabular output schema lacks its canonical dependency commitment"));
+        if (!schemaSha256.equals(inputs.outputSchemaSha256())
+                || !target.getSourceSnapshot().equals(inputs.snapshots().get(target.getSourceId()))
+                || !dependencies.dependencies().equals(actualDependencies)
                 || target.getDependencySetChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || !dependencies.sha256().equals(HexFormat.of().formatHex(
                         target.getDependencySetChecksum().getDigest().toByteArray()))) {

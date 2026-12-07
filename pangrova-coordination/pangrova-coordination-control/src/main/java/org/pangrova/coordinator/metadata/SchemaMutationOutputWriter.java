@@ -42,7 +42,8 @@ final class SchemaMutationOutputWriter {
     }
 
     private ExactReceipt stage(SourceMutationOutput.Kind kind) throws IOException {
-        var output = SourceMutationOutput.expected(original, kind);
+        var frozen = SourceMutationOutput.frozenSchema(original, kind);
+        var output = frozen.output();
         var target = new ReservedObjectTransfer.Intent(output.target(), output.sha256());
         if (!storage.supportsExactVersionReads()
                 || !target.target().equals(location.exactTarget(output.relativePath(), output.target().sizeBytes()))) {
@@ -62,7 +63,7 @@ final class SchemaMutationOutputWriter {
         }
         var reservation = new Reservation(output, target);
         var verified = switch (recorded.state()) {
-            case RESERVED -> submit(output, reservation);
+            case RESERVED -> submit(frozen, reservation);
             case STARTED -> throw new IllegalStateException(
                     "Original mutation output outcome unknown; no resubmission");
             case ACKNOWLEDGED, VERIFIED -> ReservedObjectTransfer.recoverAcknowledged(
@@ -71,13 +72,10 @@ final class SchemaMutationOutputWriter {
         return output.verified(verified.revision(), verified.sha256());
     }
 
-    private ReservedObjectTransfer.Verified submit(SourceMutationOutput output, Reservation reservation)
+    private ReservedObjectTransfer.Verified submit(SourceMutationOutput.Frozen frozen, Reservation reservation)
             throws IOException {
-        var result = original.joined().orElseThrow();
-        var bytes = output.kind() == SourceMutationOutput.Kind.MANIFEST
-                ? result.getCandidate().getCandidateManifestBytes() : result.getTransactionBytes();
-        try (var stream = bytes.newInput()) {
-            return ReservedObjectTransfer.submit(storage, location, output.relativePath(), reservation,
+        try (var stream = frozen.bytes().newInput()) {
+            return ReservedObjectTransfer.submit(storage, location, frozen.output().relativePath(), reservation,
                     stream, "application/octet-stream");
         }
     }

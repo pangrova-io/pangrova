@@ -140,9 +140,22 @@ class RuntimeClasspathTest(unittest.TestCase):
                     self.assertIn("ConnectorPluginInventory.open", record["source"])
                     self.assertIsNone(record["classpath"])
                     self.assertIsNone(record["options"])
+            for role, expected in (("coordinator", ["s3", "oss"]), ("worker", ["local", "s3", "oss"]),
+                                   ("standalone", ["local", "s3", "oss"])):
+                with self.subTest(filesystem_role=role):
+                    stage.verify_filesystem_roles(role, role_dir, names)
+                    record = json.loads(evidence.read_text())
+                    self.assertEqual(record["args"][:2], ["-cp", os.pathsep.join(
+                        str(role_dir / name) for name in names)])
+                    self.assertEqual(record["args"][3:], [str(role_dir), *expected])
+                    self.assertIn("ObjectStoreProviders.open", record["source"])
+                    self.assertIsNone(record["classpath"])
+                    self.assertIsNone(record["options"])
             java.write_text("#!/bin/sh\nexit 1\n")
             with self.assertRaises(subprocess.CalledProcessError):
                 stage.verify_connector_roles("coordinator", role_dir, names)
+            with self.assertRaises(subprocess.CalledProcessError):
+                stage.verify_filesystem_roles("coordinator", role_dir, names)
 
     def test_stager_checks_binary_contents_even_under_unrelated_artifact_names(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")

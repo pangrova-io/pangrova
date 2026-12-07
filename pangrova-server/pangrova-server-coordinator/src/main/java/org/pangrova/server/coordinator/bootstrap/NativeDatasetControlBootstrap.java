@@ -17,13 +17,16 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final WorkerNativeDatasetControl.Dependencies dependencies;
     private final javax.sql.DataSource metadataDataSource;
     private final CurrentModelAuthority modelAuthority;
+    private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
 
     NativeDatasetControlBootstrap(String secret, Supplier<QueryBootstrap> queries,
                                  Supplier<HighAvailabilityCoordinationService> coordination,
-                                 javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority) {
+                                 javax.sql.DataSource metadataDataSource, CurrentModelAuthority modelAuthority,
+                                 org.pangrova.security.api.secret.SecretResolver secrets) {
         this.metadataDataSource = java.util.Objects.requireNonNull(metadataDataSource);
         this.modelAuthority = java.util.Objects.requireNonNull(modelAuthority, "modelAuthority");
+        this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
         client = new NativeDatasetControlClient(secret);
         dependencies = new WorkerNativeDatasetControl.Dependencies(
                 () -> requireStarted(requireStarted(queries.get()).workerManager()).getActiveWorkers(),
@@ -36,7 +39,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
-        return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, sourceCatalog(catalog)));
+        return Optional.of(new WorkerNativeDatasetControl(
+                catalog, dependencies, client, sourceCatalog(catalog), secrets));
     }
 
     synchronized Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> receiptPortForCatalog(
@@ -44,7 +48,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
-        return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, sourceCatalog(catalog)));
+        return Optional.of(new WorkerNativeDatasetControl(
+                catalog, dependencies, client, sourceCatalog(catalog), secrets));
     }
 
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(

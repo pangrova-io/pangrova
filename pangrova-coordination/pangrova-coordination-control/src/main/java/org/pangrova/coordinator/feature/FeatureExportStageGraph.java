@@ -52,20 +52,16 @@ final class FeatureExportStageGraph {
 
         List<List<GenerationSplit>> pages(int stageId) { return byStage.get(stageId); }
 
-        private void requireFor(AuthorizedStageGraph graph, List<GenerationSplit> splits) {
+        private void requireFor(AuthorizedStageGraph graph, Map<String, List<GenerationSplit>> sources) {
             if (!Sha256Digests.equalSha256(graphSha256, graph.sha256())) {
                 throw new IllegalArgumentException("Feature allocation differs from its authorized stage graph");
             }
-            var expected = new java.util.HashSet<>(splits);
-            var consumers = consumerStages(graph);
             for (var stage : graph.stages()) {
                 var allocated = pages(stage.stageId());
-                var rootSplits = allocated.stream().flatMap(List::stream).toList();
-                boolean sourceStage = !consumers.contains(stage.stageId());
-                if (allocated.size() != stage.parallelism()
-                        || (sourceStage && (rootSplits.size() != splits.size()
-                                || !expected.equals(new java.util.HashSet<>(rootSplits))))
-                        || (!sourceStage && !rootSplits.isEmpty())) {
+                var observed = allocated.stream().flatMap(List::stream).toList();
+                var expected = stageSplits(stage, sources);
+                if (allocated.size() != stage.parallelism() || observed.size() != expected.size()
+                        || !new java.util.HashSet<>(observed).equals(new java.util.HashSet<>(expected))) {
                     throw new IllegalArgumentException("Feature allocation changes stage topology or source coverage");
                 }
             }
@@ -75,20 +71,56 @@ final class FeatureExportStageGraph {
     private record WeightedSplit(GenerationSplit split, long work) {}
 
     static FixedAllocation fixedAllocation(AuthorizedStageGraph graph, String sourceId, List<GenerationSplit> splits) {
-        requireAdmitted(graph, sourceId);
-        requireUniqueSplits(splits);
-        var weighted = splits.stream().sorted(Comparator.comparing(GenerationSplit::dataObjectId)
-                        .thenComparing(GenerationSplit::splitSha256))
-                .map(split -> new WeightedSplit(split, scanWork(split))).toList();
-        var consumers = consumerStages(graph);
+        return fixedAllocation(graph, Map.of(sourceId, splits));
+    }
+
+    /** Retain exact local scan ownership, including a stage that also consumes an exchange. */
+    static FixedAllocation fixedAllocation(AuthorizedStageGraph graph, Map<String, List<GenerationSplit>> sources) {
+        requireSourceAllocations(graph, sources);
         var stages = new TreeMap<Integer, List<List<GenerationSplit>>>();
         for (var stage : graph.stages()) {
-            var inputs = consumers.contains(stage.stageId()) ? List.<WeightedSplit>of() : weighted;
-            var allocated = StageSplitPartitions.partitionSplits(inputs, stage.parallelism(), WeightedSplit::work);
+            var weighted = stageSplits(stage, sources).stream()
+                    .sorted(Comparator.comparing(GenerationSplit::dataObjectId)
+                            .thenComparing(GenerationSplit::splitSha256))
+                    .map(split -> new WeightedSplit(split, scanWork(split))).toList();
+            var allocated = StageSplitPartitions.partitionSplits(weighted, stage.parallelism(), WeightedSplit::work);
             stages.put(stage.stageId(), allocated.stream()
                     .map(page -> page.stream().map(WeightedSplit::split).toList()).toList());
         }
         return new FixedAllocation(graph.sha256(), stages);
+    }
+
+    private static List<GenerationSplit> stageSplits(AuthorizedStageGraph.SerializedStage stage,
+            Map<String, List<GenerationSplit>> sources) {
+        var ids = stage.sources().stream().map(source -> source.qualifiedName()).distinct().toList();
+        // Simultaneous multiple local inputs require their compiled partitioning proof.
+        // This fixed allocator must not independently scatter both sides of an unproven join.
+        if (ids.size() > 1 && stage.parallelism() != 1) {
+            throw new IllegalArgumentException("Several local export inputs require one proven partition");
+        }
+        return ids.stream().flatMap(id -> sources.get(id).stream()).toList();
+    }
+
+    private static void requireSourceAllocations(AuthorizedStageGraph graph,
+            Map<String, List<GenerationSplit>> sources) {
+        if (sources.isEmpty()) throw new IllegalArgumentException("Export source allocation is empty");
+        requireAdmitted(graph, sources.keySet());
+        var observed = new java.util.HashSet<String>();
+        sources.forEach((id, splits) -> {
+            for (var split : splits) {
+                try {
+                    var data = DataSplit.parseFrom(split.canonicalSplitBytes());
+                    if (!id.equals(data.getSourceId())) {
+                        throw new IllegalArgumentException("Export split differs from its declared source");
+                    }
+                } catch (InvalidProtocolBufferException failure) {
+                    throw new IllegalArgumentException("Export split lacks canonical scan bytes", failure);
+                }
+                if (!observed.add(split.canonicalSplitBase64())) {
+                    throw new IllegalArgumentException("Feature export repeats a canonical source split");
+                }
+            }
+        });
     }
 
     private static long scanWork(GenerationSplit split) {
@@ -122,17 +154,6 @@ final class FeatureExportStageGraph {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static Set<Integer> consumerStages(AuthorizedStageGraph graph) {
-        return graph.transfers().stream().map(transfer -> transfer.downstreamStageId())
-                .collect(java.util.stream.Collectors.toSet());
-    }
-
-    private static void requireUniqueSplits(List<GenerationSplit> splits) {
-        if (splits.stream().map(GenerationSplit::canonicalSplitBase64).distinct().count() != splits.size()) {
-            throw new IllegalArgumentException("Feature export repeats a canonical source split");
-        }
-    }
-
     static Prepared prepare(AuthorizedStageGraph graph, String jobId, String sourceId,
             List<GenerationSplit> splits, OperatorBinding sink, int maxAttempts,
             Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation) {
@@ -143,18 +164,26 @@ final class FeatureExportStageGraph {
             List<GenerationSplit> splits, OperatorBinding sink, int maxAttempts,
             Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
             Optional<FixedAllocation> fixedAllocation) {
-        requireAdmitted(graph, sourceId);
-        requireUniqueSplits(splits);
+        return prepare(graph, jobId, Map.of(sourceId, splits), sink, maxAttempts,
+                independentAllocation, fixedAllocation);
+    }
+
+    static Prepared prepare(AuthorizedStageGraph graph, String jobId, Map<String, List<GenerationSplit>> sources,
+            OperatorBinding sink, int maxAttempts,
+            Optional<TrainingExportPartitionPlanner.Allocation> independentAllocation,
+            Optional<FixedAllocation> fixedAllocation) {
+        requireSourceAllocations(graph, sources);
         if (independentAllocation.isPresent() && fixedAllocation.isPresent()) {
             throw new IllegalArgumentException("An export cannot use two partition allocation contracts");
         }
-        fixedAllocation.ifPresent(allocation -> allocation.requireFor(graph, splits));
+        fixedAllocation.ifPresent(allocation -> allocation.requireFor(graph, sources));
         independentAllocation.ifPresent(allocation -> {
-            if (graph.stages().size() != 1 || !graph.transfers().isEmpty()) {
+            if (sources.size() != 1 || graph.stages().size() != 1 || !graph.transfers().isEmpty()) {
                 throw new IllegalArgumentException(
                         "Independent Training Dataset partitions cannot change a shuffle topology");
             }
             var allocated = allocation.pages().stream().flatMap(List::stream).toList();
+            var splits = stageSplits(graph.stages().get(0), sources);
             if (allocated.size() != splits.size() || !new java.util.HashSet<>(allocated)
                     .equals(new java.util.HashSet<>(splits))) {
                 throw new IllegalArgumentException("Independent Training Dataset allocation changes source coverage");
@@ -162,7 +191,8 @@ final class FeatureExportStageGraph {
         });
         var stages = new ArrayList<GenerationStageGraph.StagePlan>();
         var pages = new ArrayList<GenerationPage>();
-        var consumers = consumerStages(graph);
+        var frozen = independentAllocation.isPresent() ? null
+                : fixedAllocation.orElseGet(() -> fixedAllocation(graph, sources));
         for (var stage : topologicalStages(graph)) {
             boolean terminal = "OUTPUT".equals(stage.taskType());
             if (terminal && sink.getOutputArtifact().hasTabularOutputSchema()) {
@@ -189,9 +219,7 @@ final class FeatureExportStageGraph {
                     stage.sources().stream().map(source -> source.qualifiedName()).toList(),
                     stage.outputNames(), terminal, stage.coalescibleHashInputs(), stage.splittableHashInputs()));
             var allocations = independentAllocation.map(TrainingExportPartitionPlanner.Allocation::pages)
-                    .orElseGet(() -> fixedAllocation.map(value -> value.pages(stage.stageId()))
-                            .orElseGet(() -> allocate(stage.parallelism(),
-                                    consumers.contains(stage.stageId()) ? List.of() : splits)));
+                    .orElseGet(() -> frozen.pages(stage.stageId()));
             pages.addAll(pages(stage.stageId(), jobId, allocations, kind, maxAttempts, pages.size()));
         }
         var edges = graph.transfers().stream().map(edge -> new GenerationStageGraph.Exchange(edge.exchangeId(),
@@ -241,12 +269,6 @@ final class FeatureExportStageGraph {
         return List.copyOf(ordered);
     }
 
-    private static List<List<GenerationSplit>> allocate(int parallelism, List<GenerationSplit> splits) {
-        return splits.isEmpty()
-                ? java.util.Collections.nCopies(parallelism, List.<GenerationSplit>of())
-                : StageSplitPartitions.partitionSplits(splits, parallelism, ignored -> 1L);
-    }
-
     private static List<GenerationPage> pages(int stageId, String job, List<List<GenerationSplit>> allocations,
             GenerationPageKind kind, int maxAttempts, int ordinalBase) {
         var result = new ArrayList<GenerationPage>(allocations.size());
@@ -285,7 +307,7 @@ final class FeatureExportStageGraph {
             }
             stage.sources().forEach(source -> observed.add(source.qualifiedName()));
         }
-        if (sourceIds.size() > 1 && !observed.equals(sourceIds)) {
+        if (!observed.equals(sourceIds)) {
             throw new IllegalArgumentException("Protected Dataset stage graph omits an enrolled source");
         }
     }

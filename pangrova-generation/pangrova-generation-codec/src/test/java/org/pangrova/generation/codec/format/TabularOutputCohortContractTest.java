@@ -56,6 +56,24 @@ class TabularOutputCohortContractTest {
     }
 
     @Test
+    void orderedCohortAcceptsCompleteCommittedMultiSourceVector() {
+        var target = target();
+        var dependencies = org.pangrova.generation.api.dependency.GenerationDependencySet
+                .sourceSnapshotsWithOutputSchema(java.util.Map.of(
+                        target.getSourceId(), target.getSourceSnapshot(), "lake.raw.other", "17"),
+                        Sha256Digests.sha256Hex(target.getTabularOutputSchema().toByteArray()));
+        var vector = target.toBuilder().clearDependencies()
+                .setDependencySetChecksum(sha256(HexFormat.of().parseHex(dependencies.sha256())));
+        dependencies.dependencies().forEach(dependency -> vector.addDependencies(
+                org.pangrova.protocol.v2.ArtifactDependency.newBuilder().setKind(dependency.kind())
+                        .setId(dependency.id()).setVersion(dependency.version())));
+        var contract = TabularOutputCohortContract.fromBinding(vector.build()).orElseThrow();
+        contract.requireOutputs("page", List.of(chunk(0, 2, "version-one"), chunk(1, 3, "version-two")));
+        assertThat(dependencies.tabularInputs().orElseThrow().snapshots())
+                .containsExactlyInAnyOrderEntriesOf(java.util.Map.of("lake.raw.source", "42", "lake.raw.other", "17"));
+    }
+
+    @Test
     void rejectsBadStorageReceiptAndOversizedOutputsEvenForSingleton() {
         var contract = TabularOutputCohortContract.fromBinding(target()).orElseThrow();
         assertThatThrownBy(() -> contract.requireOutputs("page", List.of(chunk(0, 3, ""))))

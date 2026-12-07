@@ -1,10 +1,16 @@
 package org.pangrova.protocol.catalog;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.LanceMutationCandidate;
+import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
+import org.pangrova.protocol.v2.PrepareRowDeleteResult;
 
 import java.net.URI;
 import java.util.HexFormat;
@@ -12,7 +18,9 @@ import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 
-/** The two immutable metadata outputs of one already joined schema preparation, never a publication grant. */
+/** The two immutable metadata outputs of one already joined bounded mutation, never a publication grant.
+ * Inline SDK deletion carriers are part of the manifest bytes, not a second storage object.
+ */
 public record SourceMutationOutput(String fingerprint, Kind kind, String root, String relativePath,
         ExactObjectRevision.Target target, String sha256) {
     public enum Kind { MANIFEST, TRANSACTION }
@@ -32,23 +40,72 @@ public record SourceMutationOutput(String fingerprint, Kind kind, String root, S
 
     /** Derive only from the original joined SDK response and exact accepted source. */
     public static SourceMutationOutput expected(SourceSchemaMutationAuthority.Issued issued, Kind kind) {
+        return frozenSchema(issued, kind).output();
+    }
+
+    /** Original frozen metadata payload, bounded by the existing Native SDK operation grant. */
+    public record Frozen(SourceMutationOutput output, ByteString bytes) {
+        public Frozen {
+            Objects.requireNonNull(output);
+            Objects.requireNonNull(bytes);
+            var digest = Sha256Digests.sha256();
+            bytes.asReadOnlyByteBufferList().forEach(digest::update);
+            if (bytes.size() != output.target().sizeBytes()
+                    || !Sha256Digests.equalSha256(output.sha256(), HexFormat.of().formatHex(digest.digest()))) {
+                throw new IllegalArgumentException("Frozen output bytes differ from original SDK digest");
+            }
+        }
+    }
+
+    /** The immutable schema candidate payload for the existing V263 physical writer. */
+    public static Frozen frozenSchema(SourceSchemaMutationAuthority.Issued issued, Kind kind) {
         var result = issued.joined().orElseThrow(() -> new IllegalStateException("Original SDK response is absent"));
         var candidate = NativeDatasetMutationCodec.requireCandidate(issued.request(), result);
-        var base = issued.reservation();
+        requireOriginal(issued.reservation(), issued.request().getExecutionId(), issued.request().getCatalog(),
+                issued.request().getSource());
+        return frozen(issued.reservation(), candidate, result.getTransactionBytes(), kind);
+    }
+
+    /**
+     * The ordinary bounded inline row-delete payload. An official SDK external deletion
+     * file is not an implicit output of this cohort: independent candidate proof must establish
+     * that its data dependency set contains only original admitted objects.
+     */
+    public static Frozen frozenRowDeletion(SourcePublicationReservation reservation,
+            PrepareRowDeleteRequest request, PrepareRowDeleteResult result, Kind kind) {
+        var candidate = NativeDatasetMutationCodec.requireCandidate(request, result);
+        requireOriginal(reservation, request.getExecutionId(), request.getCatalog(), request.getSource());
+        return frozen(reservation, candidate, result.getTransactionBytes(), kind);
+    }
+
+    private static void requireOriginal(SourcePublicationReservation reservation, String executionId,
+            org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.LanceMutationSource source) {
+        var accepted = reservation.baseSnapshot().orElseThrow();
+        if (!reservation.executionId().equals(executionId)
+                || !reservation.fingerprint().equals(source.getIntent().getPublicationIntentId())
+                || !reservation.exactRevisionScopeSha256().equals(accepted.exactRevisionScopeSha256())
+                || !SourceSnapshotCodec.encode(accepted, catalog).equals(source.getAcceptedSnapshot())) {
+            throw new IllegalArgumentException("Mutation output belongs to another original publication");
+        }
+    }
+
+    private static Frozen frozen(SourcePublicationReservation base, LanceMutationCandidate candidate,
+            ByteString transaction, Kind kind) {
         var path = kind == Kind.MANIFEST ? base.manifestRelativePath() : candidate.getTransactionRelativePath();
         if (kind == Kind.TRANSACTION && !path.equals("_transactions/" + base.base().version() + "-"
                 + candidate.getIntent().getTransactionUuid() + ".txn")) {
             throw new IllegalArgumentException("Mutation transaction does not match the frozen SDK identity");
         }
-        var bytes = kind == Kind.MANIFEST ? candidate.getCandidateManifestBytes() : result.getTransactionBytes();
+        var bytes = kind == Kind.MANIFEST ? candidate.getCandidateManifestBytes() : transaction;
         var hash = kind == Kind.MANIFEST ? candidate.getCandidateManifestSha256() : candidate.getTransactionSha256();
         var root = base.base().datasetUri();
         var uri = URI.create(root + "/" + path);
         var target = new ExactObjectRevision.Target(
                 StorageType.valueOf(uri.getScheme().toUpperCase(Locale.ROOT)),
                 base.exactRevisionScopeSha256(), uri.getRawPath().substring(1), bytes.size());
-        return new SourceMutationOutput(base.fingerprint(), kind, root, path, target,
-                HexFormat.of().formatHex(hash.getDigest().toByteArray()));
+        return new Frozen(new SourceMutationOutput(base.fingerprint(), kind, root, path, target,
+                HexFormat.of().formatHex(hash.getDigest().toByteArray())), bytes);
     }
 
     /** Validate the original immutable provider receipt and independently observed digest. */

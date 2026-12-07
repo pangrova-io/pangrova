@@ -184,16 +184,34 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     private static final long REQUEST_TIMEOUT_MS = 60_000;
+    private static final long NANOS_PER_SECOND = 1_000_000_000L;
     private final CatalogDescriptor catalog;
     private final Dependencies dependencies;
     private final NativeDatasetControlClient client;
     private final SourcePublicationOperations sourceOperations;
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
+    private final Optional<ManagedSourceMutationStorage> mutationStorage;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
                                      NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.empty());
+    }
+
+    /**
+     * Install the private typed metadata-mutation host using the current coordinator's own
+     * secret resolver and shared filesystem providers, never connector-supplied credentials.
+     */
+    public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            org.pangrova.security.api.secret.SecretResolver secrets) {
+        this(catalog, dependencies, client, sourceCatalog, Optional.of(new ManagedSourceMutationStorage(secrets)));
+    }
+
+    private WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
+            NativeDatasetControlClient client, ManagedSourceCatalog sourceCatalog,
+            Optional<ManagedSourceMutationStorage> mutationStorage) {
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
         this.sourceOperations = new SourcePublicationOperations(sourceCatalog);
@@ -201,6 +219,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 ? Optional.of(exact) : Optional.empty();
         this.schemaMutationAuthority = sourceCatalog instanceof SourceSchemaMutationAuthority mutation
                 ? Optional.of(mutation) : Optional.empty();
+        this.mutationStorage = Objects.requireNonNull(mutationStorage);
         this.client = Objects.requireNonNull(client);
     }
 
@@ -500,6 +519,37 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         return authority.issueSchemaMutation(change, schemaEvolutionRequest(session, change, intent),
                 endpoint().toString(), authorizationScope);
+    }
+
+    @Override
+    public SourceSnapshot publishSchemaEvolution(ConnectorSession session, SourceSchemaEvolutionIntent change,
+            byte[] originalAuthorizationScope) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            if (!query.queryId().equals(change.executionId())
+                    || !security(session).getTenantId().equals(change.base().table().key().tenant())) {
+                throw new IllegalArgumentException("Schema mutation differs from its admitted execution");
+            }
+            var authority = schemaMutationAuthority.orElseThrow();
+            var storage = mutationStorage.orElseThrow();
+            var original = authority.reopenSchemaMutation(change);
+            var intent = original.map(issued -> issued.request().getSource().getIntent())
+                    .orElseGet(WorkerNativeDatasetControl::newSchemaMutationIdentity);
+            return storage.execute(catalog, change.base().reference(), (accessor, location) ->
+                    executeSchemaMutation(session, change, intent, originalAuthorizationScope, location, accessor));
+        } catch (java.io.IOException failure) {
+            throw new NativeDatasetControlRpcException("Schema mutation publication is unconfirmed", failure);
+        }
+    }
+
+    private static LanceMutationIntent newSchemaMutationIdentity() {
+        var now = java.time.Instant.now();
+        long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND), now.getNano());
+        return LanceMutationIntent.newBuilder()
+                .setPublicationIntentId(org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                        java.util.UUID.randomUUID().toString()))
+                .setTransactionUuid(java.util.UUID.randomUUID().toString())
+                .setTimestampEpochNanos(timestamp).build();
     }
 
     /**

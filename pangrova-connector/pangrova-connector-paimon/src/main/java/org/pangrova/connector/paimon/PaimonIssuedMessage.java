@@ -63,7 +63,7 @@ final class PaimonIssuedMessage {
         return original;
     }
 
-    private static void requireFile(DataFileMeta file, long schema) throws IOException {
+    static void requireFile(DataFileMeta file, long schema) throws IOException {
         if (!"parquet".equals(file.fileFormat()) || file.fileSize() <= 0 || file.rowCount() <= 0
                 || file.schemaId() != schema || !file.extraFiles().isEmpty() || file.externalPath().isPresent()
                 || file.deleteRowCount().orElse(0L) != 0 || file.embeddedIndex() != null) {

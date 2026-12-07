@@ -385,7 +385,8 @@ public final class CoordinatorBootstrap {
             ClassLoader cl = getClass().getClassLoader();
             var tableStores = loadTableStores(cl, metadataDataSource);
             nativeDatasetControl = new NativeDatasetControlBootstrap(config.internalAuthSecret(),
-                    () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource, modelAuthority);
+                    () -> query, () -> ha == null ? null : ha.haService(), metadataDataSource,
+                    modelAuthority, secretResolver);
             nativeReadReceiptPorts.bind(nativeDatasetControl::receiptPortForCatalog);
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,

@@ -141,7 +141,9 @@ final class DurableTabularExportPlanner {
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
         var allocation = storageScope == null ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
                 : TrainingExportPartitionPlanner.plan(compiled, splits);
-        var fixedAllocation = feature.kind() == CatalogExportKind.FEATURE_VIEW
+        // Non-independent training and feature exports both freeze the compiler's exact
+        // stage-local scan allocation. Only the proven independent scan may resize partitions.
+        var fixedAllocation = allocation.isEmpty()
                 ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
                         source.toString(), splits))
                 : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
