@@ -4863,6 +4863,36 @@ file {
     field { name: "eof" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "eof" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
   }
+  message_type {
+    name: "LanceBlobStageInventory"
+    field { name: "publication_intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
+    field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionUuid" }
+    field { name: "timestamp_nanos" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "timestampNanos" }
+    field { name: "inventory_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inventorySha256" }
+    field { name: "physical_schema_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "physicalSchemaSha256" }
+    field { name: "semantic_schema_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticSchemaSha256" }
+    field { name: "blob_field_id" number: 7 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
+    field { name: "version" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "version" }
+    field { name: "rows" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
+    field { name: "total_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "totalBytes" }
+    field { name: "members" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member" json_name: "members" }
+    nested_type {
+      name: "Member"
+      field { name: "role" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member.Role" json_name: "role" }
+      field { name: "relative_path" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+      field { name: "size_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "sizeBytes" }
+      field { name: "sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sha256" }
+      enum_type {
+        name: "Role"
+        value { name: "UNSPECIFIED" number: 0 }
+        value { name: "MANIFEST" number: 1 }
+        value { name: "TRANSACTION" number: 2 }
+        value { name: "DATA" number: 3 }
+        value { name: "MEDIA" number: 4 }
+      }
+    }
+    oneof_decl { name: "_blob_field_id" }
+  }
   enum_type {
     name: "RuntimeCommandType"
     value { name: "RUNTIME_COMMAND_TYPE_UNSPECIFIED" number: 0 }

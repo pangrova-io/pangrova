@@ -1,0 +1,92 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
+
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Wire and bounded catalog-target evidence, not official SDK execution or provider receipts. */
+class LanceBlobStageEvidenceTest {
+    private static final String ID = "4a".repeat(32);
+    private static final String MANIFEST = "_pangrova/prepared/" + ID + ".manifest";
+    private static final UUID TX = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
+    private static final LanceBlobStageEvidence.Expected GRANT =
+            new LanceBlobStageEvidence.Expected(TX, 1234567, 65536, 65536);
+
+    @Test
+    void preservesOriginalSdkOrderPathsAndSeparatesTheTwoSchemaIdentities() {
+        var evidence = verify(original());
+        assertThat(evidence.inventory().getMembersList()).extracting(Member::getRelativePath)
+                .containsExactly("_blobs/media", MANIFEST, "_transactions/0-" + TX + ".txn", "data/part.lance");
+        assertThat(evidence.target(0).objectKey()).isEqualTo("warehouse/set/_blobs/media");
+        assertThat(evidence.target(3).sizeBytes()).isEqualTo(10);
+        assertThat(evidence.inventory().getPhysicalSchemaSha256())
+                .isNotEqualTo(evidence.inventory().getSemanticSchemaSha256());
+        assertThat(evidence.inventory().getBlobFieldId()).isZero();
+    }
+
+    @Test
+    void verifiesEveryOriginalMemberNotOnlyTheHeader() {
+        var altered = original().toBuilder();
+        altered.getMembersBuilder(3).setSha256(bytes("cc".repeat(32)));
+        assertThatThrownBy(() -> verify(altered.build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void verifiesOriginalStageAndMetadataGrantsIndependently() {
+        var original = original();
+        var grant = new LanceBlobStageEvidence.Expected(TX, 1234567, 20, 65536);
+        assertThatThrownBy(() -> LanceBlobStageEvidence.verify(reservation(), grant, original.toByteArray()))
+                .hasMessageContaining("inventory");
+    }
+
+    @Test
+    void matchesTheActualOriginalTransactionAndIntentEvenForIdenticalData() {
+        var other = new LanceBlobStageEvidence.Expected(UUID.randomUUID(), 1234567, 65536, 65536);
+        assertThatThrownBy(() -> LanceBlobStageEvidence.verify(reservation(), other, original().toByteArray()))
+                .hasMessageContaining("original CREATE");
+    }
+
+    private static LanceBlobStageEvidence verify(LanceBlobStageInventory report) {
+        return LanceBlobStageEvidence.verify(reservation(), GRANT, report.toByteArray());
+    }
+
+    private static SourcePublicationReservation reservation() {
+        var base = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("db", "media")), "id",
+                "s3://bucket/warehouse/set", 1, 1, 0, 0, bytes("ab".repeat(32)).toByteArray(), new byte[]{1});
+        return new SourcePublicationReservation(base, "ordinary", ID, MANIFEST, Optional.empty(), "11".repeat(32));
+    }
+
+    private static LanceBlobStageInventory original() {
+        return LanceBlobStageInventory.newBuilder().setPublicationIntentSha256(bytes(ID))
+                .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
+                .setVersion(1).setRows(4).setBlobFieldId(0).setTotalBytes(40)
+                .setInventorySha256(bytes("c6d3d6904d0519156ec59bba8dffb051d67bc5f9e55342cb162e479aef61242e"))
+                .setPhysicalSchemaSha256(bytes("ab".repeat(32))).setSemanticSchemaSha256(bytes("ef".repeat(32)))
+                .addMembers(member(Member.Role.MEDIA, "_blobs/media", "hello media"))
+                .addMembers(member(Member.Role.MANIFEST, MANIFEST, "manifest"))
+                .addMembers(member(Member.Role.TRANSACTION, "_transactions/0-" + TX + ".txn", "transaction"))
+                .addMembers(member(Member.Role.DATA, "data/part.lance", "lance data")).build();
+    }
+
+    private static Member member(Member.Role role, String path, String data) {
+        var payload = data.getBytes(StandardCharsets.UTF_8);
+        return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(payload.length)
+                .setSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(payload))).build();
+    }
+
+    private static ByteString bytes(String hex) { return ByteString.copyFrom(HexFormat.of().parseHex(hex)); }
+}

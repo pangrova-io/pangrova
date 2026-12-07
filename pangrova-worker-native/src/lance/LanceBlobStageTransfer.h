@@ -47,6 +47,9 @@ class LanceBlobStageTransfer final {
  public:
   LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options);
   const LanceCBlobStageInfo& inventory() const noexcept { return info_; }
+  // Canonical cross-process observation of the sealed SDK output. Independent
+  // verification and the original issuer are both required before any storage operation.
+  std::string describeSealedInventory() const;
   SealedBlobMember member(uint32_t ordinal) const;
   void transfer(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
       facebook::velox::memory::MemoryPool& pool, resource::TaskObjectReadBudget& budget,
@@ -61,6 +64,8 @@ class LanceBlobStageTransfer final {
  private:
   LanceCBlobStageInfo info_{};
   std::array<uint8_t, 32> intent_{};
+  std::array<uint8_t, 16> transaction_{};
+  uint64_t timestampNanos_ = 0;
   std::unique_ptr<LanceCBlobStage, decltype(&lance_ffi_blob_stage_close)> stage_{nullptr, lance_ffi_blob_stage_close};
 };
 

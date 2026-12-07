@@ -1,6 +1,8 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobStageTransfer.h"
 
+#include "pangrova/protocol/v2/runtime.pb.h"
+
 #include <algorithm>
 #include <istream>
 #include <streambuf>
@@ -108,8 +110,41 @@ void verify(OriginalBlobMember& original, resource::ScopedArtifactStorage& stora
 
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options) {
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
+  std::copy_n(options.transaction_uuid, transaction_.size(), transaction_.begin());
+  timestampNanos_ = options.timestamp_nanos;
   stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
   if (!stage_) throw sdkFailure("Preparing original managed Blob stage");
+}
+
+std::string LanceBlobStageTransfer::describeSealedInventory() const {
+  // SDK spill ledger is bounded at 256 objects, plus manifest and transaction.
+  if (!stage_ || info_.member_count < 3 || info_.member_count > 258) {
+    throw std::runtime_error("Invalid original managed Blob stage member count");
+  }
+  using Inventory = protocol::v2::LanceBlobStageInventory;
+  Inventory result;
+  result.set_publication_intent_sha256(intent_.data(), intent_.size());
+  result.set_transaction_uuid(transaction_.data(), transaction_.size());
+  result.set_timestamp_nanos(timestampNanos_);
+  result.set_inventory_sha256(info_.inventory_sha256, sizeof(info_.inventory_sha256));
+  result.set_physical_schema_sha256(info_.physical_schema_sha256, sizeof(info_.physical_schema_sha256));
+  result.set_semantic_schema_sha256(info_.semantic_schema_sha256, sizeof(info_.semantic_schema_sha256));
+  result.set_blob_field_id(info_.blob_field_id);
+  result.set_version(info_.version);
+  result.set_rows(info_.row_count);
+  result.set_total_bytes(info_.total_bytes);
+  for (uint32_t ordinal = 0; ordinal < info_.member_count; ++ordinal) {
+    const auto fact = member(ordinal);
+    if (fact.relativePath.size() > 1024 || fact.role < 1 || fact.role > 4) {
+      throw std::runtime_error("Unrepresentable original managed Blob member");
+    }
+    auto* value = result.add_members();
+    value->set_role(static_cast<Inventory::Member::Role>(fact.role));
+    value->set_relative_path(fact.relativePath);
+    value->set_size_bytes(fact.content.size);
+    value->set_sha256(fact.content.sha256);
+  }
+  return result.SerializeAsString();
 }
 
 SealedBlobMember LanceBlobStageTransfer::member(uint32_t ordinal) const {
