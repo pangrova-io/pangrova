@@ -769,13 +769,32 @@ class RuntimeScopeTest(unittest.TestCase):
         self.assertNotIn('<artifactId>apache-client</artifactId>', connector)
 
     def test_pinned_iceberg_oss_sdk_and_runtime_share_one_cohort(self):
-        root_pom = (ROOT / 'pom.xml').read_text()
-        self.assertIn('<iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>', root_pom)
-        connector = (ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').read_text()
-        for artifact in ('iceberg-aliyun', 'aliyun-sdk-oss'):
-            self.assertIn(f'<artifactId>{artifact}</artifactId>', root_pom)
-            self.assertIn(f'<artifactId>{artifact}</artifactId>', connector)
-        self.assertIn('<artifactId>aliyun-sdk-oss</artifactId>\n            <scope>provided</scope>', connector)
+        parent = ET.parse(ROOT / 'pom.xml').getroot()
+        connector = ET.parse(ROOT / 'pangrova-connector/pangrova-connector-iceberg/pom.xml').getroot()
+        filesystem = ET.parse(ROOT / 'pangrova-filesystem/pangrova-filesystem-oss/pom.xml').getroot()
+
+        def dependency(pom, section, group, artifact):
+            found = [entry for entry in pom.findall(section + '/{*}dependency')
+                     if entry.findtext('{*}groupId') == group and entry.findtext('{*}artifactId') == artifact]
+            self.assertEqual(len(found), 1, (group, artifact))
+            return found[0]
+
+        for group, artifact, prop, pin in (
+                ('org.apache.iceberg', 'iceberg-aliyun', 'iceberg.version', '1.12.0'),
+                ('com.aliyun.oss', 'aliyun-sdk-oss', 'iceberg-oss-sdk.version', '3.18.5')):
+            managed = dependency(parent, '{*}dependencyManagement/{*}dependencies', group, artifact)
+            self.assertEqual(parent.findtext('{*}properties/{*}' + prop), pin)
+            self.assertEqual(managed.findtext('{*}version'), '${' + prop + '}')
+            installed = dependency(connector, '{*}dependencies', group, artifact)
+            self.assertIsNone(installed.find('{*}version'), 'The connector must use the managed release')
+            self.assertEqual(installed.findtext('{*}scope', 'compile'), 'compile')
+            self.assertEqual(installed.findtext('{*}optional', 'false'), 'false')
+
+        # The official Iceberg FileIO needs the v1 SDK. The shared filesystem
+        # ships its own v2 provider and must not export v1 to unrelated formats.
+        helper = dependency(filesystem, '{*}dependencies', 'com.aliyun.oss', 'aliyun-sdk-oss')
+        self.assertEqual(helper.findtext('{*}scope'), 'provided')
+        self.assertIsNone(helper.find('{*}version'))
 
     def test_native_fixture_uses_bounded_maven_transport_backoff(self):
         action = (ROOT / '.github/actions/prepare-native-java-fixture/action.yml').read_text()

@@ -136,13 +136,12 @@ final class TrainingDatasetReadPlan {
             String schemaSha256 = Sha256Digests.sha256Hex(source.toByteArray());
             if (!source.getNamesList().equals(publication.version().definition().columns())
                     || source.getStruct().getTypesCount() != source.getNamesCount()
-                    || !publication.manifest().dependencySet().hasOutputSchema(publication.manifest().sourceId(),
-                            publication.manifest().sourceSnapshot(), schemaSha256)
+                    || !publication.manifest().dependencySet().hasOutputSchema(publication.sourceSnapshots(), schemaSha256)
                     || !Sha256Digests.equalSha256(schemaSha256,
                             publication.version().definition().outputSchemaSha256())
                     || !Sha256Digests.equalSha256(schemaSha256,
                             publication.version().published().orElseThrow().schemaSha256())) {
-                throw new IllegalArgumentException("Phase-one training reads require an exact scalar schema");
+                throw new IllegalArgumentException("Training read differs from its retained source vector or output schema");
             }
             return source;
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {

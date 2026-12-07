@@ -10,6 +10,7 @@ import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
@@ -37,7 +38,15 @@ public final class NativeDatasetReadPlanCodec {
                 || request.getMetadataBudgetBytes() > MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Invalid bounded retained partition planning request");
         }
-        requireProjection(request.getPhysicalProjectionList());
+        if (request.hasBlobFieldId()) {
+            if (request.getBlobFieldId() < 0 || request.getPhysicalProjectionCount() != 0
+                    || request.getMetadataBudgetBytes() > NativeLanceBlobCodec.MAX_METADATA_BYTES
+                    || request.getSecurity().getPrincipal().isBlank()) {
+                throw new IllegalArgumentException("A retained media field plan requires one bounded field selector");
+            }
+        } else {
+            requireProjection(request.getPhysicalProjectionList());
+        }
         var partition = request.getManifestPartition();
         var source = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), request.getCatalog());
         var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
@@ -153,7 +162,55 @@ public final class NativeDatasetReadPlanCodec {
 
     /** Decode actual SDK-selected requirements without constructing original provider receipts. */
     public static Requirements decode(DatasetPlanPartitionReadRequest request, RuntimeCommandResponse response) {
+        if (request.hasBlobFieldId()) throw new IllegalArgumentException("Expected an ordinary partition projection");
         var source = requireRequest(request);
+        var result = joinedResult(request, response);
+        if (result.hasBlobField()) throw new IllegalArgumentException("Unexpected media requirements in ordinary scan");
+        return requirements(source, result);
+    }
+
+    /** The joined semantic identity and carrier set belong to this one frozen manifest and field. */
+    public static final class BlobFieldAdmission {
+        private final ScanPartitionDetail manifest;
+        private final Requirements requirements;
+        private final int fieldId;
+        private final Checksum schema;
+
+        private BlobFieldAdmission(ScanPartitionDetail manifest, Requirements requirements, int fieldId, Checksum schema) {
+            this.manifest = manifest;
+            this.requirements = requirements;
+            this.fieldId = fieldId;
+            this.schema = schema;
+        }
+
+        ScanPartitionDetail manifest() { return manifest; }
+
+        Requirements requirements() { return requirements; }
+
+        int fieldId() { return fieldId; }
+
+        Checksum schema() { return schema; }
+    }
+
+    /** Only an authenticated SDK observation of the original exact manifest can issue this host-side admission. */
+    public static BlobFieldAdmission decodeBlobField(DatasetPlanPartitionReadRequest request,
+            RuntimeCommandResponse response) {
+        if (!request.hasBlobFieldId()) throw new IllegalArgumentException("Expected a retained media field selector");
+        var source = requireRequest(request);
+        var result = joinedResult(request, response);
+        var field = result.getBlobField();
+        if (!result.hasBlobField() || !field.getUnknownFields().asMap().isEmpty() || !field.hasFieldId()
+                || field.getFieldId() != request.getBlobFieldId()
+                || result.getObjectsCount() < 1 || result.getObjectsCount() > 3) {
+            throw new IllegalArgumentException("Native media dependencies differ from the selected historical field");
+        }
+        NativeDatasetReadReceiptCodec.digest(field.getSemanticSchemaV3Sha256());
+        return new BlobFieldAdmission(request.getManifestPartition(), requirements(source, result),
+                field.getFieldId(), field.getSemanticSchemaV3Sha256());
+    }
+
+    private static DatasetPlanPartitionReadResult joinedResult(DatasetPlanPartitionReadRequest request,
+            RuntimeCommandResponse response) {
         try {
             if (!response.getSuccess()) {
                 throw new IllegalArgumentException("Native read planning did not succeed");
@@ -165,7 +222,7 @@ public final class NativeDatasetReadPlanCodec {
                     || result.getObjectsCount() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
                 throw new IllegalArgumentException("Native requirements differ from the original read plan");
             }
-            return requirements(source, result);
+            return result;
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed Native partition requirements", malformed);
         }

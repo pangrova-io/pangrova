@@ -16,7 +16,7 @@ use crate::{
     blob_descriptor::BlobPlacement,
     canonical::pangrova::protocol::v2::{
         checksum::Algorithm, exact_object_revision_ref::Provider,
-        CatalogExecutionBinding, Checksum, LanceBlobDescriptor, LanceBlobPlanRequest,
+        AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, LanceBlobDescriptor, LanceBlobPlanRequest,
         LanceBlobPlanResult, LanceBlobPlacement, LanceBlobReadRequest, LanceBlobReadResult,
         LanceBlobSelection, LanceReadObjectReceipt, SecurityContext,
     },
@@ -24,7 +24,7 @@ use crate::{
     exact_version_range::ExactVersionReader,
     joined_owner::{complete_command, JoinedExactOwner, JoinedObjectStat, JoinedReadSource, JoinedReadTask, JOINED_RANGE_BYTES},
     managed_reference::{remaining_commit_time, validate},
-    modern_read::{PreparedBlob, ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
+    modern_read::{PartitionObjectRequirement, PreparedBlob, ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
     modern_read_ffi::{ffi, runtime},
     modern_storage_ffi::{into_c_buffer, LanceCBuffer, LanceCStorage},
     physical_file::METADATA_BUDGET,
@@ -183,17 +183,58 @@ fn admitted_source<'a>(
     digest32(selection.complete_membership_sha256.as_ref())?;
     storage.require_binding(catalog, &security.tenant_id)?;
     storage.require_source_revision_scope(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256)?;
+    joined_source(storage, accepted, deadline, selection.object_read_budget_bytes, task)
+}
+
+// Exact manifest planning and subsequent descriptor/data access share the same
+// storage authority, historical version/length validation and drain semantics.
+fn joined_source<'a>(
+    storage: &'a StorageContext, accepted: &'a AcceptedSourceSnapshotRef, deadline: u64,
+    backend_bytes: u64, task: Arc<JoinedReadTask>,
+) -> Result<BlobSource<'a>, String> {
     let url = url::Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
     let (_, root) = object_store::ObjectStoreScheme::parse(&url).map_err(|error| error.to_string())?;
     let remaining = remaining_commit_time(deadline)?;
     Ok(BlobSource {
         storage, root, root_uri: &accepted.dataset_uri, scope: &accepted.exact_revision_scope_sha256,
         task, runtime: runtime()?, grant: Arc::new(ReadGrant {
-            remaining: AtomicU64::new(selection.object_read_budget_bytes),
+            remaining: AtomicU64::new(backend_bytes),
             calls: AtomicU64::new(MAX_BACKEND_CALLS),
             deadline: Instant::now().checked_add(remaining).ok_or("Blob deadline outside monotonic range")?,
         }),
     })
+}
+
+pub(crate) async fn manifest_requirements(
+    storage: &StorageContext, accepted: &AcceptedSourceSnapshotRef, receipt: &LanceReadObjectReceipt,
+    partition_id: u64, physical_rows: u64, field_id: i32, metadata_budget: u64, deadline: u64,
+) -> Result<(Path, Vec<PartitionObjectRequirement>, SemanticSchemaIdentityV3), String> {
+    let task = Arc::new(JoinedReadTask::default());
+    let result = async {
+        if accepted.exact_revision_scope_sha256.len() != 32 || !accepted.dataset_uri.starts_with("s3://")
+            || receipt.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(accepted.size_bytes)
+            || receipt.relative_path != accepted.manifest_relative_path
+            || digest32(receipt.content_sha256.as_ref())? != digest32(accepted.manifest_sha256.as_ref())?
+        {
+            return Err("Blob manifest observation requires its original exact root-local S3 receipt".into());
+        }
+        let source = joined_source(storage, accepted, deadline, metadata_budget, task.clone())?;
+        let manifest = source.open(receipt).await?;
+        let (schema, required) = SnapshotReadSession::observe_blob_manifest(
+            SnapshotReadInput {
+                membership: ReadMembership::CatalogV1 {
+                    id: accepted.membership_id.clone(),
+                    schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?,
+                },
+                version: accepted.version, manifest_sha256: digest32(accepted.manifest_sha256.as_ref())?,
+                manifest, dataset_root: source.root.clone(), bases: HashMap::new(), objects: HashMap::new(),
+            }, partition_id, physical_rows, field_id, metadata_budget,
+        ).await.map_err(|error| error.to_string())?;
+        Ok((source.root, required, schema))
+    }.await;
+    task.close().await.map_err(|error| error.to_string())?;
+    remaining_commit_time(deadline)?;
+    result
 }
 
 async fn plan(

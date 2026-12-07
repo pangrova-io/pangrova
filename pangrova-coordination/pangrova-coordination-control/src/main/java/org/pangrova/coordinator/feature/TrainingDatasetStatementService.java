@@ -565,7 +565,8 @@ public final class TrainingDatasetStatementService {
     /** Reads only the bounded verified range; current owner, storage and source authority are not cached. */
     public PublishedPage publishedPage(Key key, QuerySession session, String manifestSha256,
             long start, long stop, long maxBytes, int maxObjects) {
-        Version version = describe(key, session);
+        var description = describeVersion(key, session);
+        Version version = description.version();
         if (version.definition().strategy() != TrainingDatasetReadStrategy.MATERIALIZED
                 || version.state() != TrainingDatasetState.PUBLISHED
                     || !version.definition().retentionUntil().isAfter(clock.instant())
@@ -584,11 +585,17 @@ public final class TrainingDatasetStatementService {
         if (!version.definition().retentionUntil().isAfter(clock.instant())) {
             throw invalid("Training Dataset retention promise expired while planning its page");
         }
-        return new PublishedPage(version, manifest, page);
+        var snapshots = description.sourceVersions().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                SourceVersion::sourceId, SourceVersion::snapshot));
+        return new PublishedPage(version, manifest, page, snapshots);
     }
 
     public record PublishedPage(Version version, GenerationManifest manifest,
-                                TrainingDatasetLifecycleStore.IndexedPage page) {}
+                                TrainingDatasetLifecycleStore.IndexedPage page, Map<String, String> sourceSnapshots) {
+        public PublishedPage {
+            sourceSnapshots = Map.copyOf(sourceSnapshots);
+        }
+    }
 
     private Version refresh(Version version) {
         if (version.state() != TrainingDatasetState.PUBLISHING || version.export().isEmpty()) {

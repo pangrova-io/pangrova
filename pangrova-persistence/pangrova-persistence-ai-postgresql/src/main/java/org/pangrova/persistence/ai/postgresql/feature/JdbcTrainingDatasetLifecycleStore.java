@@ -553,7 +553,11 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             requireIntent(version, new Intent(dispatch.principal(), dispatch.authorizationScope()));
             requireUnexpired(version, now);
-            JdbcDatasetSourceHolds.requireSingle(connection, version);
+            var expected = JdbcDatasetDefinitions.requireLogical(connection, key).sourceSnapshots();
+            if (!job.dependencySet().hasOutputSchema(expected, version.definition().outputSchemaSha256())) {
+                throw new IllegalArgumentException("Training Dataset export differs from its frozen source vector");
+            }
+            JdbcDatasetSourceHolds.requireExportInputs(connection, version, job.dependencySet(), true);
             var export = new Export(job.artifactId(), job.stagingGeneration(), job.jobId(), storageAuthorityBase64);
             requireExportIdentity(key, version, request, job, dispatch, export);
             if (version.export().isPresent()) {
@@ -586,7 +590,8 @@ public final class JdbcTrainingDatasetLifecycleStore
             GenerationJob job, GenerationDispatchSpec dispatch, Export export) {
         if (!matchesCatalogTarget(key, request)
                 || !matchesExportJob(key, request, job, dispatch, export)
-                || !matchesPinnedSource(version, job)) {
+                || !version.definition().source().id().equals(job.sourceId())
+                || !version.definition().source().snapshot().equals(job.sourceSnapshot())) {
             throw new IllegalArgumentException("Training Dataset export identity differs from its pinned definition");
         }
     }
@@ -614,13 +619,6 @@ public final class JdbcTrainingDatasetLifecycleStore
                 && org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT
                         .equals(job.artifactType())
                 && job.executionKind() == org.pangrova.generation.api.enums.GenerationExecutionKind.EXPORT;
-    }
-
-    private static boolean matchesPinnedSource(Version version, GenerationJob job) {
-        return version.definition().source().id().equals(job.sourceId())
-                && version.definition().source().snapshot().equals(job.sourceSnapshot())
-                && job.dependencySet().hasOutputSchema(job.sourceId(), job.sourceSnapshot(),
-                        version.definition().outputSchemaSha256());
     }
 
     @Override

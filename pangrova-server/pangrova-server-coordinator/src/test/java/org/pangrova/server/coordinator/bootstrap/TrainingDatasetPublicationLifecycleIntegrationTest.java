@@ -170,7 +170,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         }
     }
 
-    private enum Cohort { CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED }
+    private enum Cohort { CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED, PROTECTED_VECTOR }
 
     @Test
     void scheduledReclaimChecksFourOf257OriginalsAndResumesAtDurableDueTime() throws Exception {
@@ -208,11 +208,49 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         verifyPublicationLifecycle(ds, true, Cohort.CURRENT);
     }
 
+    @Test
+    void materializedResultRetainsEveryProtectedInputAndResumesByOutputRange() throws Exception {
+        verifyProtectedVector(MigratedPostgres.create());
+    }
+
+    static void verifyProtectedVector(DataSource ds) throws Exception {
+        verifyPublicationLifecycle(ds, true, Cohort.PROTECTED_VECTOR);
+    }
+
+    @Test
+    void preexistingConfirmedVectorCanBindOnlyAfterExactExportProjectionIsInstalled() throws Exception {
+        var ds = org.pangrova.testing.testkit.postgres.SharedPostgres.isolatedDataSource();
+        var migrations = "classpath:db/migration";
+        org.flywaydb.core.Flyway.configure().dataSource(ds).locations(migrations).target("266").load().migrate();
+        verifyProtectedVectorUpgrade(ds, () -> org.flywaydb.core.Flyway.configure()
+                .dataSource(ds).locations(migrations).target("267").load().migrate());
+    }
+
+    static void verifyProtectedVectorUpgrade(DataSource ds, Runnable upgrade) throws Exception {
+        verifyPublicationLifecycle(ds, true, Cohort.PROTECTED_VECTOR, upgrade);
+    }
+
+    private static DeferredAuthorizationScope sourceScope(boolean vector) {
+        var single = TrainingDatasetReadFenceIntegrationTest.protectedScope("label", "dataset");
+        if (!vector) return single;
+        var permissions = new java.util.ArrayList<>(single.permissions());
+        var source = permissions.get(0);
+        permissions.add(new DeferredAuthorizationScope.TablePermission(new QualifiedTableName("lake", "raw", "tags"),
+                source.columns(), source.privilege(), source.readMode(), source.observedPolicy()));
+        return new DeferredAuthorizationScope(permissions, Optional.empty());
+    }
+
     private static void verifyPublicationLifecycle(DataSource ds, boolean typed, Cohort cohort) throws Exception {
+        verifyPublicationLifecycle(ds, typed, cohort, null);
+    }
+
+    private static void verifyPublicationLifecycle(DataSource ds, boolean typed, Cohort cohort, Runnable upgrade)
+            throws Exception {
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         var id = new TrainingDatasetId("training-tenant", "lake", "ml", "dataset");
         var key = new Key(id, 1);
-        var scope = TrainingDatasetReadFenceIntegrationTest.protectedScope("label", "dataset");
+        boolean vector = cohort == Cohort.PROTECTED_VECTOR;
+        var scope = sourceScope(vector);
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
         var jobs = artifacts.builds(ds);
@@ -231,14 +269,25 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                  "lineage":["lake.raw.source"],"retention_until_epoch_ms":1893456000000,"read_strategy":"MATERIALIZED"}
                 """;
         var hold = new DatasetSourceHold(definition.source(), SHA, "exact-source-selection", definition.pinOwner());
-        lifecycle.createWithSources(new TrainingDatasetVersion(id, 1, "alice", Map.of("lake.raw.source", "42"),
+        var snapshots = vector ? Map.of("lake.raw.source", "42", "lake.raw.tags", "17") : Map.of("lake.raw.source", "42");
+        var tags = new DatasetSourceHold(new Source("lake.raw.tags", "17", "LANCE", "tags-uuid",
+                "s3://warehouse/tags", "tags-schema"), SHA, "exact-tags-selection", "tags-pin");
+        if (vector) {
+            definitionJson = """
+                    {"source_snapshots":{"lake.raw.source":"42","lake.raw.tags":"17"},
+                     "source_query":"SELECT s.label FROM lake.raw.source s JOIN lake.raw.tags t ON s.label=t.label",
+                     "schema":{"label":"BIGINT"},"lineage":["lake.raw.source","lake.raw.tags"],
+                     "retention_until_epoch_ms":1893456000000,"read_strategy":"MATERIALIZED"}
+                    """;
+        }
+        lifecycle.createWithSources(new TrainingDatasetVersion(id, 1, "alice", snapshots,
                 Map.of(), null, new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
                 "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\"]", definitionJson, SHA, now),
-                definition, List.of(hold), false, now);
+                definition, vector ? List.of(tags, hold) : List.of(hold), false, now);
         lifecycle.reservePublication(key, intent, now);
         lifecycle.confirmSourceHold(key, intent, hold, ignored -> {}, now);
         int partitions = cohort == Cohort.FAILED_PAGE ? 2 : 1;
-        var job = job(id, now, partitions);
+        var job = job(id, now, partitions, snapshots);
         var binding = binding(job, typed);
         var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
                 .setOutputArtifact(binding).setResources(OperatorResourceRequirement.newBuilder()
@@ -257,6 +306,21 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 List.of(), List.of(), 3);
         var pages = partitions == 1 ? List.of(page) : List.of(page, new GenerationPage(job.jobId(), "terminal-1",
                 0, 1, 1, GenerationPageKind.RELATIONAL_PARTITION, List.of(), List.of(), 1));
+        if (vector) {
+            String storage = Base64.getEncoder().encodeToString(binding.getStorageAuthority().toByteArray());
+            assertThatThrownBy(() -> lifecycle.bindExport(key, request, job, dispatch, pages, storage, now))
+                    .hasMessageContaining("every enrolled source pin");
+            lifecycle.confirmSourceHold(key, intent, tags, ignored -> {}, now);
+            var wrongJob = job(id, now, partitions, Map.of("lake.raw.source", "42", "lake.raw.tags", "18"));
+            assertThatThrownBy(() -> lifecycle.bindExport(key, request, wrongJob, dispatch, pages, storage, now))
+                    .hasMessageContaining("frozen source vector");
+            if (upgrade != null) {
+                assertThatThrownBy(() -> lifecycle.bindExport(key, request, job, dispatch, pages, storage, now))
+                        .rootCause().hasMessageContaining("Dataset lifecycle requires complete member proof");
+                upgrade.run();
+            }
+            assertThat(lifecycle.find(key).orElseThrow().export()).isEmpty();
+        }
         assertThat(lifecycle.bindExport(key, request, job, dispatch, pages,
                 Base64.getEncoder().encodeToString(binding.getStorageAuthority().toByteArray()), now).state())
                 .isEqualTo(TrainingDatasetState.PUBLISHING);
@@ -344,7 +408,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                                 assertThat(receipt.exactRevision()).isEqualTo(expected.get(1).exactRevision()));
                 return;
             }
-            if (cohort != Cohort.CURRENT) {
+            if (cohort != Cohort.CURRENT && cohort != Cohort.PROTECTED_VECTOR) {
                 artifacts.tabularPublications(ds).publishClaimed(claim, "publisher", 2, Instant.now());
                 var manifest = jobs.findPublishedGeneration(id.tenantId(), job.artifactId(), job.stagingGeneration(),
                         job.sourceSnapshot()).orElseThrow();
@@ -402,7 +466,9 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(indexed.ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
                     .IndexedRange(expected.get(0), 2, 3), new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
                     .IndexedRange(expected.get(1), 0, 4));
-            var pageOne = lifecycle.indexedPage(key, manifest, intent, 2, 7, 8, 2, Instant.now());
+            var reopened = AiInfrastructureStores.trainingDatasets(ds, jobs, artifacts.authority(),
+                    new JdbcExecutionTransactionFence());
+            var pageOne = reopened.indexedPage(key, manifest, intent, 2, 7, 8, 2, Instant.now());
             assertThat(pageOne.stop()).isEqualTo(3);
             assertThat(lifecycle.indexedPage(key, manifest, intent, pageOne.stop(), 7, 9, 2, Instant.now())
                     .ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
@@ -437,7 +503,8 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     .hasMessageContaining("no longer readable");
             assertThat(lifecycle.claimSourceReleases(key, now.plusSeconds(61))).isEmpty();
             executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
-            var released = lifecycle.claimSourceReleases(key, now.plusSeconds(61)).get(0);
+            var releases = lifecycle.claimSourceReleases(key, now.plusSeconds(61));
+            assertThat(releases).hasSize(snapshots.size());
             assertThat(lifecycle.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.RELEASING);
             try (var c = ds.getConnection(); var query = c.createStatement(); var rows = query.executeQuery(
                     "SELECT state FROM tabular_export_generations WHERE tenant_id='training-tenant'")) {
@@ -445,7 +512,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 assertThat(rows.getString(1)).isEqualTo("RETIRED");
             }
             assertThat(lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61), Optional.empty())).isEmpty();
-            lifecycle.acknowledgeSourceRelease(released, now.plusSeconds(61));
+            for (var release : releases) lifecycle.acknowledgeSourceRelease(release, now.plusSeconds(61));
             var reclaims = lifecycle.artifactReclaimCandidates(key, 10, now.plusSeconds(61), Optional.empty());
             assertThat(reclaims).hasSize(2);
             changeSecondRows(ds, 5);
@@ -689,10 +756,11 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .build();
     }
 
-    private static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages) {
+    private static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages,
+            Map<String, String> snapshots) {
         return new GenerationJob(id.tenantId(), "training-export-job", "training-dataset/" + SHA,
                 GenerationOutputTypeIds.TABULAR_EXPORT, "generation", "lake.raw.source", "42",
-                GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshotWithOutputSchema("lake.raw.source", "42",
+                GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots,
                         Sha256Digests.sha256Hex(trainingSchema().toByteArray())),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://warehouse/training-generation",
                 "pangrova.tabular-export.arrow-stream", 1, 0, java.util.HexFormat.of().formatHex(

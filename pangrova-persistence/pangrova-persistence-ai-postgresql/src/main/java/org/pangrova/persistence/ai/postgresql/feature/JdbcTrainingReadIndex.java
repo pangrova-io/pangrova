@@ -145,18 +145,23 @@ final class JdbcTrainingReadIndex {
 
     static void requirePublishedIdentity(Connection connection, Key key, Version version,
             Export export, GenerationManifest manifest) throws SQLException {
-        requirePublishedIdentity(connection, key, version, export, manifest, "ACTIVE");
+        JdbcDatasetSourceHolds.requireExportInputs(connection, version, manifest.dependencySet(), true);
+        requireGenerationIdentity(connection, key, version, export, manifest, "ACTIVE");
     }
 
-    static void requirePublishedIdentity(Connection connection, Key key, Version version,
+    static void requireRetiredIdentity(Connection connection, Key key, Version version,
+            Export export, GenerationManifest manifest) throws SQLException {
+        JdbcDatasetSourceHolds.requireExportInputs(connection, version, manifest.dependencySet(), false);
+        requireGenerationIdentity(connection, key, version, export, manifest, "RETIRED");
+    }
+
+    private static void requireGenerationIdentity(Connection connection, Key key, Version version,
             Export export, GenerationManifest manifest, String generationState) throws SQLException {
         if (!key.id().tenantId().equals(manifest.tenantId()) || !export.jobId().equals(manifest.jobId())
                 || !export.artifactId().equals(manifest.artifactId())
                 || !export.generation().equals(manifest.generation())
                 || !version.definition().source().snapshot().equals(manifest.sourceSnapshot())
-                || !version.definition().source().id().equals(manifest.sourceId())
-                || !manifest.dependencySet().hasOutputSchema(manifest.sourceId(), manifest.sourceSnapshot(),
-                        version.definition().outputSchemaSha256())) {
+                || !version.definition().source().id().equals(manifest.sourceId())) {
             throw new IllegalStateException("Training Dataset manifest belongs to a different export");
         }
         try (var statement = connection.prepareStatement("""

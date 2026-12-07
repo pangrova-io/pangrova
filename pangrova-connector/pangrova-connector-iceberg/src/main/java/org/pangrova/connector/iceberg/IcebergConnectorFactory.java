@@ -18,6 +18,7 @@ import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
 import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
 
+import java.net.URI;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -114,9 +115,11 @@ public class IcebergConnectorFactory implements ConnectorFactory {
             boolean exactTableNameLookup = catalog.getClass() == JdbcCatalog.class
                     && properties.getOrDefault("uri", "").startsWith("jdbc:postgresql:");
             var accepted = IcebergAcceptedReads.NONE;
-            if (IcebergScopedFileIO.isScoped(properties) && context != null && context.managedSourceCatalog().isPresent()) {
+            if (IcebergScopedFileIO.isScoped(properties) && context != null
+                    && context.managedSourceCatalog().isPresent()) {
                 String warehouse = properties.get("warehouse");
-                StorageType type = StorageType.valueOf(java.net.URI.create(warehouse).getScheme().toUpperCase(Locale.ROOT));
+                String scheme = URI.create(warehouse).getScheme();
+                StorageType type = StorageType.valueOf(scheme.toUpperCase(Locale.ROOT));
                 var profile = IcebergStorageProfile.from(warehouse, type, properties);
                 accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
                         ObjectStoreProviders.openExplicit(profile));

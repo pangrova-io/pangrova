@@ -9,7 +9,7 @@ use prost::Message;
 
 use crate::{
     canonical::pangrova::protocol::v2::{
-        checksum::Algorithm, exact_object_revision_ref::Provider, Checksum,
+        checksum::Algorithm, exact_object_revision_ref::Provider, BlobFieldReadRequirements, Checksum,
         DatasetPlanPartitionReadRequest as Request, DatasetPlanPartitionReadResult as Planned,
         LancePartitionObjectRequirement,
     },
@@ -25,6 +25,7 @@ use crate::{
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PROJECTION: usize = 256;
 const MAX_COLUMN_BYTES: usize = 8192;
+const MAX_BLOB_OBSERVATION_BYTES: u64 = 8 * 1024 * 1024;
 
 fn digest32(checksum: Option<&Checksum>) -> Result<[u8; 32], String> {
     let checksum = checksum.ok_or("Read plan lacks its accepted digest")?;
@@ -50,6 +51,15 @@ fn require_projection(columns: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn require_selection(request: &Request) -> Result<(), String> {
+    match request.blob_field_id {
+        Some(id) if id >= 0 && request.physical_projection.is_empty()
+            && (1..=MAX_BLOB_OBSERVATION_BYTES).contains(&request.metadata_budget_bytes) => Ok(()),
+        Some(_) => Err("Blob planning needs one nonnegative field ID, a bounded budget and no projection".into()),
+        None => require_projection(&request.physical_projection),
+    }
 }
 
 pub(crate) async fn plan(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u8>, String> {
@@ -83,7 +93,7 @@ pub(crate) async fn plan(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u
         .revision
         .as_ref()
         .ok_or("Read plan lacks its original manifest revision")?;
-    require_projection(&request.physical_projection)?;
+    require_selection(&request)?;
     if security.tenant_id.is_empty()
         || security.principal.is_empty()
         || request.metadata_budget_bytes == 0
@@ -119,6 +129,25 @@ pub(crate) async fn plan(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u
         return Err("Read plan manifest receipt differs from its accepted membership".into());
     }
     let remaining = remaining_commit_time(request.deadline_epoch_ms)?;
+    if let Some(field_id) = request.blob_field_id {
+        // The command owns any entered blocking callback, even when the
+        // deadline expires. Do not timeout-drop the joining future.
+        #[cfg(feature = "official-candidate")]
+        {
+            let (root, required, schema) = crate::modern_blob_ffi::manifest_requirements(
+                storage, reference, manifest_receipt, partition.partition_id, partition.physical_rows,
+                field_id, request.metadata_budget_bytes, request.deadline_epoch_ms,
+            ).await?;
+            return encode_plan(&request, &root, required, Some(BlobFieldReadRequirements {
+                field_id: Some(field_id),
+                semantic_schema_v3_sha256: Some(Checksum {
+                    algorithm: Algorithm::Sha256 as i32, digest: schema.digest().to_vec(),
+                }),
+            }));
+        }
+        #[cfg(not(feature = "official-candidate"))]
+        return Err(format!("Blob field {field_id} requires the official Lance15 command cohort"));
+    }
     tokio::time::timeout(remaining, plan_partition(storage, &request))
         .await
         .map_err(|_| "Partition read planning deadline exceeded".to_owned())?
@@ -185,6 +214,15 @@ async fn plan_partition(storage: &StorageContext, request: &Request) -> Result<V
     let requirements = reader
         .required_objects()
         .map_err(|error| error.to_string())?;
+    encode_plan(request, &base, requirements, None)
+}
+
+fn encode_plan(
+    request: &Request, base: &Path, requirements: Vec<crate::modern_read::PartitionObjectRequirement>,
+    blob_field: Option<BlobFieldReadRequirements>,
+) -> Result<Vec<u8>, String> {
+    let reference = request.manifest_partition.as_ref().and_then(|part| part.accepted_snapshot.as_ref())
+        .ok_or("Partition plan lacks original accepted membership")?;
     let root = base.as_ref();
     let mut selected: Vec<(String, Option<u64>)> = Vec::with_capacity(requirements.len());
     for requirement in requirements {
@@ -221,6 +259,7 @@ async fn plan_partition(storage: &StorageContext, request: &Request) -> Result<V
         physical_projection: request.physical_projection.clone(),
         objects,
         sdk_joined: true,
+        blob_field,
     }
     .encode_to_vec())
 }
@@ -277,6 +316,24 @@ mod tests {
     }
 
     #[test]
+    fn blob_field_zero_is_distinct_from_projection_or_absence() {
+        let mut request = Request {
+            blob_field_id: Some(0), metadata_budget_bytes: MAX_BLOB_OBSERVATION_BYTES, ..Default::default()
+        };
+        assert!(require_selection(&request).is_ok());
+        request.metadata_budget_bytes += 1;
+        assert!(require_selection(&request).is_err());
+        request.metadata_budget_bytes = 1;
+        request.physical_projection.push("payload".into());
+        assert!(require_selection(&request).is_err());
+        request.physical_projection.clear();
+        request.blob_field_id = Some(-1);
+        assert!(require_selection(&request).is_err());
+        request.blob_field_id = None;
+        assert!(require_selection(&request).is_err());
+    }
+
+    #[test]
     fn requires_an_exact_sha256_accepted_digest() {
         assert!(digest32(None).is_err());
         assert!(digest32(Some(&Checksum {
@@ -314,6 +371,7 @@ mod tests {
                 expected_size_bytes: Some(17),
             }],
             sdk_joined: true,
+            blob_field: None,
         };
         let decoded = DatasetPlanPartitionReadResult::decode(planned.encode_to_vec().as_slice()).unwrap();
         assert!(decoded.sdk_joined);

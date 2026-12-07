@@ -252,7 +252,9 @@ int32_t lance_ffi_scan_partitions(const LanceCStorage* storage,
  * Returns canonical DatasetPlanPartitionReadResult metadata: the accepted
  * manifest partition and final physical projection are echoed verbatim, and the
  * SDK-selected physical objects are listed in strictly ascending relative-path
- * order. No data read and no provider receipt is issued here.
+ * order. A private Blob-field request instead observes the semantic V3 schema
+ * and descriptor dependencies from the same exact retained manifest; it does
+ * not open carriers or payloads. Neither variant issues provider receipts.
  */
 int32_t lance_ffi_plan_partition_read(const LanceCStorage* storage,
                                 const uint8_t* canonical_request, size_t request_len,

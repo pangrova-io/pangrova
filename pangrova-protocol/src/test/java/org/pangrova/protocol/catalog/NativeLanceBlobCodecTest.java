@@ -11,6 +11,13 @@ import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.BlobFieldReadRequirements;
+import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
+import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
+import org.pangrova.protocol.v2.LancePartitionObjectRequirement;
+import org.pangrova.protocol.v2.RuntimeCommandResponse;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.LanceBlobDescriptor;
 import org.pangrova.protocol.v2.LanceBlobPlacement;
 import org.pangrova.protocol.v2.LanceBlobPlanRequest;
@@ -51,8 +58,36 @@ class NativeLanceBlobCodecTest {
                                 new CatalogObjectMembership.Required(payload.uri(), 11)).iterator(),
                         List.of(carrier, payload).iterator()).digest(scope));
         var exact = authority(scope, closure, Map.of(carrier.uri(), carrier, payload.uri(), payload));
-        var selection = NativeLanceBlobCodec.bind(snapshot, catalog, sha("semantic"), 4, 2, 55, 7, exact,
-                List.of(new CatalogObjectMembership.Required(carrier.uri(), 6)));
+        // The caller gives only the historical partition and field. Observed V3 and descriptor
+        // carriers come back from the joined manifest planner, never from a supplied schema checksum.
+        var snapshotRef = SourceSnapshotCodec.encode(snapshot, catalog);
+        var bare = ScanPartitionDetail.newBuilder().setAcceptedSnapshot(snapshotRef)
+                .setPartitionId(4).setPhysicalRows(3).setPhysicalSchemaSha256(snapshotRef.getPhysicalSchemaSha256())
+                .setManifestSha256(snapshotRef.getManifestSha256()).build();
+        var noObjects = new NativeDatasetReadReceiptPort.Requirements(SourceRetentionIdentity.from(snapshot),
+                4, 3, List.of());
+        var historical = NativeDatasetReadReceiptCodec.bind(bare, new NativeDatasetReadReceiptPort.Hydrated(
+                snapshot, noObjects, exact.selectAcceptedExactMembers(snapshot, List.of())));
+        var selectField = DatasetPlanPartitionReadRequest.newBuilder().setManifestPartition(historical)
+                .setCatalog(catalog).setBlobFieldId(0).setDeadlineEpochMs(1000)
+                .setMetadataBudgetBytes(NativeLanceBlobCodec.MAX_METADATA_BYTES)
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader")).build();
+        var observations = DatasetPlanPartitionReadResult.newBuilder().setSdkJoined(true)
+                .setManifestPartition(historical)
+                .setBlobField(BlobFieldReadRequirements.newBuilder().setFieldId(0)
+                        .setSemanticSchemaV3Sha256(sha("semantic")))
+                .addObjects(LancePartitionObjectRequirement.newBuilder().setRelativePath("data/descriptor.lance")
+                        .setExpectedSizeBytes(6)).build();
+        var reply = RuntimeCommandResponse.newBuilder().setSuccess(true)
+                .setPayload(com.google.protobuf.Any.pack(observations)).build();
+        var admission = NativeDatasetReadPlanCodec.decodeBlobField(
+                DatasetPlanPartitionReadRequest.parseFrom(selectField.toByteArray()),
+                RuntimeCommandResponse.parseFrom(reply.toByteArray()));
+        var selection = NativeLanceBlobCodec.bind(snapshot, catalog, admission, 2, 55, exact);
+        assertThat(selection.getFieldId()).isZero();
+        assertThat(selection.getSemanticSchemaSha256()).isEqualTo(sha("semantic"));
+        assertThat(selection.getManifest()).isEqualTo(historical.getExactReadReceipts().getManifest());
+        assertThat(selection.getDescriptorObjects(0).getRelativePath()).isEqualTo("data/descriptor.lance");
         assertThat(selection.getDescriptorObjectsCount()).isEqualTo(1);
         assertThat(selection.getCompleteDataObjects()).isEqualTo(2);
         assertThat(selection.getSelectedMembershipSha256()).isNotEqualTo(selection.getCompleteMembershipSha256());

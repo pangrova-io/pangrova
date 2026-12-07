@@ -314,23 +314,33 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /**
-     * Private media-cell operation. The caller supplies the already admitted semantic
-     * schema, actual format-derived descriptor carrier requirements and existing hold.
-     * This method never creates a hold, grants a public Blob capability or returns a storage URI.
+     * Plan one historical media cell. The caller identifies the retained partition and cell,
+     * not a semantic digest, set of carriers, storage path or credential. The official Native
+     * reader derives the V3 identity and dependencies from the original immutable manifest.
      */
     BlobCell openRetainedBlobCell(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
-            AcceptedSourceSnapshot snapshot, Checksum semanticSchema, Requirements requirements,
-            int rowOffset, long stableRowId, int fieldId) {
+            AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition, int rowOffset, long stableRowId,
+            int fieldId) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             var context = blobOwner(session, key, pin, snapshot);
-            if (rowOffset < 0 || rowOffset >= requirements.physicalRows()) {
+            if (rowOffset < 0 || rowOffset >= partition.getPhysicalRows() || fieldId < 0) {
                 throw new IllegalArgumentException("Blob cell differs from its retained partition");
             }
             var exact = readReceiptAuthority.orElseThrow();
-            var selection = NativeLanceBlobCodec.bind(snapshot, catalogBinding(), semanticSchema,
-                    requirements.partitionId(), rowOffset, stableRowId, fieldId, exact,
-                    requirements.required(snapshot));
+            var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
+                    partition.getPhysicalRows(), List.of());
+            var manifest = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
+            var planField = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(catalogBinding())
+                    .setSecurity(context.security()).setManifestPartition(manifest).setBlobFieldId(fieldId)
+                    .setDeadlineEpochMs(context.deadline()).setMetadataBudgetBytes(NativeLanceBlobCodec.MAX_METADATA_BYTES)
+                    .build();
+            NativeDatasetReadPlanCodec.requireRequest(planField);
+            var fieldResponse = client.call(endpoint(), command(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, planField), context.deadline());
+            var field = NativeDatasetReadPlanCodec.decodeBlobField(planField, fieldResponse);
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            var selection = NativeLanceBlobCodec.bind(snapshot, catalogBinding(), field, rowOffset, stableRowId, exact);
             var request = LanceBlobPlanRequest.newBuilder().setCatalog(catalogBinding())
                     .setSecurity(context.security()).setExecutionId(query.queryId())
                         .setExecutionOwner(context.owner())

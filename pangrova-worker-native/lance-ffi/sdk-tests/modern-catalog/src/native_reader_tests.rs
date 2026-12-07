@@ -1254,11 +1254,47 @@ fn native_private_semantic_membership_reads_actual_blob_snapshot() {
                 digest.update(chunk);
             }
             let sha: [u8; 32] = digest.finalize().into();
+            // This is the positive Worker bootstrap seam: ordinary official SDK
+            // Blob manifest bytes, **no** prior V3 or accepted data-object list.
+            // In particular the memory store here contains only that manifest.
+            let physical = crate::physical_file::physical_shape_digest(&Schema::from(&actual.schema)).unwrap();
+            assert_ne!(physical, identity.digest());
+            let manifest_only = |shape| SnapshotReadInput {
+                membership: ReadMembership::CatalogV1 { id: id.clone(), schema_sha256: shape },
+                version: actual.version, manifest_sha256: sha, manifest: exact.clone(),
+                dataset_root: accepted.dataset_root.clone(), bases: HashMap::new(), objects: HashMap::new(),
+            };
+            let fragment = &fixture["files"][0];
+            let partition = number(&fragment["fragment"]);
+            let count = number(&fragment["rows"]);
+            let field = actual.schema.fields.iter().find(|f| f.name == "payload").unwrap().id;
+            let ordinary = actual.schema.fields.iter().find(|f| f.name == "key").unwrap().id;
+            let (observed, needs) = SnapshotReadSession::observe_blob_manifest(
+                manifest_only(physical), partition, count, field, 8 << 20,
+            ).await.unwrap();
+            assert_eq!(observed, identity); // original independently opened official SDK schema
+            let carrier = accepted.dataset_root.clone().join("data")
+                .join(fragment["files"][0]["path"].as_str().unwrap());
+            assert_eq!(needs.len(), 1); // no inline payload, managed sidecar or unselected fragment read
+            assert_eq!(needs[0].path, carrier);
+            assert!(needs[0].base.is_none());
+            for (shape, expected_rows, requested_field) in [
+                (identity.digest(), count, field), // V3 never satisfies the V1 shape fence
+                (physical, count + 1, field),
+                (physical, count, ordinary),
+            ] {
+                assert!(SnapshotReadSession::observe_blob_manifest(
+                    manifest_only(shape), partition, expected_rows, requested_field, 8 << 20,
+                ).await.is_err());
+            }
+            // Passing a matching V1 shape still cannot admit this table to an
+            // ordinary legacy row reader. Only the observed V3 goes forward.
+            assert!(open(manifest_only(physical)).await.is_err());
             accepted.manifest_sha256 = sha;
             accepted.manifest = exact.clone();
             accepted.membership = ReadMembership::CatalogV3 {
                 id: id.clone(),
-                schema_identity: identity,
+                schema_identity: observed,
             };
             let mut mismatched = input(&root, fixture, &store).await;
             mismatched.manifest_sha256 = sha;

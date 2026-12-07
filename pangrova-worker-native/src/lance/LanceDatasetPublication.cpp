@@ -530,8 +530,11 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
   validateCatalog(request.catalog());
   validateSecurity(request.security());
   validateDeadline(request.deadline_epoch_ms());
+  const bool blob = request.has_blob_field_id();
   require(request.has_manifest_partition() && request.metadata_budget_bytes() > 0 &&
-      request.physical_projection_size() > 0 && request.physical_projection_size() <= 256,
+      (blob ? request.blob_field_id() >= 0 && request.physical_projection_size() == 0 &&
+              request.metadata_budget_bytes() <= 8 * 1024 * 1024
+            : request.physical_projection_size() > 0 && request.physical_projection_size() <= 256),
       "Partition read planning requires a bounded accepted partition request");
   const auto& partition = request.manifest_partition();
   const auto& accepted = partition.accepted_snapshot();
@@ -570,8 +573,14 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
   lance_ffi_buffer_free(planned);
   require(parsed && result.sdk_joined() &&
       canonical(result.manifest_partition()) == canonical(request.manifest_partition()) &&
-      result.physical_projection_size() == request.physical_projection_size(),
+      result.physical_projection_size() == request.physical_projection_size() && result.has_blob_field() == blob,
       "Partition read plan result violates the bounded accepted contract");
+  if (blob) {
+    const auto& field = result.blob_field();
+    require(field.has_field_id() && field.field_id() == request.blob_field_id() &&
+        checksum(field.semantic_schema_v3_sha256()) && result.objects_size() > 0 && result.objects_size() <= 3,
+        "Blob plan lacks its matched semantic field or bounded descriptor dependencies");
+  }
   for (int index = 0; index < request.physical_projection_size(); ++index) {
     require(result.physical_projection(index) == request.physical_projection(index),
         "Partition read plan result differs from the requested physical projection");

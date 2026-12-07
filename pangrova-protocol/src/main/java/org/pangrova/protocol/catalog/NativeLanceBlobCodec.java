@@ -6,7 +6,6 @@ import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
-import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceBlobDescriptor;
 import org.pangrova.protocol.v2.LanceBlobPlacement;
 import org.pangrova.protocol.v2.LanceBlobPlanRequest;
@@ -16,6 +15,8 @@ import org.pangrova.protocol.v2.LanceBlobReadResult;
 import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.protocol.v2.LancePartitionReadReceipts;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.BlobFieldAdmission;
 
 import java.util.List;
 import java.util.Optional;
@@ -31,21 +32,32 @@ public final class NativeLanceBlobCodec {
 
     /** Receipts are selected from the durable accepted closure, never the current object at a path. */
     public static LanceBlobSelection bind(AcceptedSourceSnapshot snapshot, CatalogExecutionBinding catalog,
-            Checksum semanticSchema, long partitionId, int rowOffset, long stableRowId, int fieldId,
-            SourceExactClosureAuthority authority, List<CatalogObjectMembership.Required> requirements) {
+            BlobFieldAdmission field, int rowOffset, long stableRowId, SourceExactClosureAuthority authority) {
+        var partition = field.manifest();
+        if (!partition.getAcceptedSnapshot().equals(SourceSnapshotCodec.encode(snapshot, catalog))
+                || rowOffset < 0 || rowOffset >= partition.getPhysicalRows()) {
+            throw new IllegalArgumentException("Media cell differs from the admitted retained partition");
+        }
+        var requirements = field.requirements().required(snapshot);
         var selected = authority.selectAcceptedExactMembers(snapshot, requirements);
         var closure = selected.closure();
         var scope = new CatalogObjectMembership.Scope(snapshot.exactRevisionScopeSha256(), snapshot.datasetUri());
         var verified = CatalogObjectMembership.verifyExact(
                 scope, requirements.iterator(), selected.receipts().iterator());
-        if (!closure.publication().equals(SourceRetentionIdentity.from(snapshot))
+        var original = partition.getExactReadReceipts();
+        if (original.getCompleteDataObjects() != closure.dataObjects()
+                || !original.getCompleteMembershipSha256().equals(
+                        NativeDatasetReadReceiptCodec.checksum(closure.dataMembershipSha256()))
+                || !original.getManifest().equals(NativeDatasetReadReceiptCodec.encodeObject(
+                        snapshot.datasetUri(), closure.manifest()))
+                || !closure.publication().equals(SourceRetentionIdentity.from(snapshot))
                 || !Sha256Digests.equalSha256(verified.digest(scope), selected.selectedMembershipSha256())) {
             throw new IllegalArgumentException("Blob selection differs from original accepted publication");
         }
         var selection = LanceBlobSelection.newBuilder()
                 .setAcceptedSnapshot(SourceSnapshotCodec.encode(snapshot, catalog))
-                .setSemanticSchemaSha256(semanticSchema).setPartitionId(partitionId).setPhysicalOffset(rowOffset)
-                .setStableRowId(stableRowId).setFieldId(fieldId)
+                .setSemanticSchemaSha256(field.schema()).setPartitionId(partition.getPartitionId()).setPhysicalOffset(rowOffset)
+                .setStableRowId(stableRowId).setFieldId(field.fieldId())
                 .setManifest(NativeDatasetReadReceiptCodec.encodeObject(snapshot.datasetUri(), closure.manifest()))
                 .setMetadataBudgetBytes(MAX_METADATA_BYTES).setDecodedByteBudget(MAX_DECODED_BYTES)
                 .setObjectReadBudgetBytes(MAX_OBJECT_READ_BYTES)

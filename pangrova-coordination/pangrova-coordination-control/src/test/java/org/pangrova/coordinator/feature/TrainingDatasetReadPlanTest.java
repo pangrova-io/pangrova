@@ -73,6 +73,27 @@ class TrainingDatasetReadPlanTest {
     }
 
     @Test
+    void readsOnlyPublishedResultRangesForTheWholeProtectedInputVector() throws Exception {
+        var sources = java.util.Map.of("cat.db.source", "5", "cat.db.tags", "19");
+        var published = publication(List.of(SECOND, FIRST), ByteString.EMPTY, sources);
+        var original = published.page(2, 6);
+        var exact = new TrainingDatasetStatementService.PublishedPage(
+                original.version(), original.manifest(), original.page(), sources);
+        var bytes = TrainingDatasetReadPlan.create(exact, "read-vector", 2, 6, List.of("id")).bytes();
+        var detail = Plan.parseFrom(bytes).getRelations(0).getRoot().getInput().getExtensionLeaf().getDetail()
+                .unpack(RelationDetailEnvelope.class).getTrainingRead();
+        assertThat(detail.getSplitRowCount()).isEqualTo(8);
+        assertThat(detail.getObjectRangesList()).extracting(range -> range.getObject().getS3VersionId())
+                .containsExactly("version-a", "version-b");
+        var skewed = new TrainingDatasetStatementService.PublishedPage(original.version(), original.manifest(),
+                original.page(), java.util.Map.of("cat.db.source", "5", "cat.db.tags", "20"));
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.create(skewed, "read-vector", 2, 6, List.of("id")))
+                .hasMessageContaining("retained source vector");
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.nextPage(original, 2, 6, List.of("id")))
+                .hasMessageContaining("retained source vector");
+    }
+
+    @Test
     void carriesThePublishedOriginalTypedReceiptThroughTheActualReadPlan() throws Exception {
         String scope = "c".repeat(64);
         var original = new ExactObjectRevision(StorageType.S3, scope, "export/generation/a.arrow", "version-a", 100);
@@ -197,7 +218,8 @@ class TrainingDatasetReadPlanTest {
                     .map(range -> new TrainingDatasetLifecycleStore.IndexedRange(
                             range.output(), range.start(), range.stop())).toList();
             return new TrainingDatasetStatementService.PublishedPage(version, manifest,
-                    new TrainingDatasetLifecycleStore.IndexedPage(summary.stop(), summary.fullObjectBytes(), ranges));
+                    new TrainingDatasetLifecycleStore.IndexedPage(summary.stop(), summary.fullObjectBytes(), ranges),
+                    java.util.Map.of(version.definition().source().id(), version.definition().source().snapshot()));
         }
     }
 
@@ -231,6 +253,11 @@ class TrainingDatasetReadPlanTest {
     }
 
     private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope) {
+        return publication(objects, scope, java.util.Map.of("cat.db.source", "5"));
+    }
+
+    private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope,
+            java.util.Map<String, String> snapshots) {
         var type = Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
                 .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
                 .addTypes(Type.newBuilder().setString(Type.String.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)));
@@ -257,7 +284,7 @@ class TrainingDatasetReadPlanTest {
         var format = BuiltInCapabilityCatalog.tabularExportFormat();
         var identity = new TabularExportManifestCodec.Identity("tenant", artifact, GenerationOutputTypeIds.TABULAR_EXPORT,
                 "generation", source.id(), source.snapshot(), GenerationExecutionKind.EXPORT,
-                GenerationDependencySet.sourceSnapshotWithOutputSchema(source.id(), source.snapshot(), schemaSha),
+                GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots, schemaSha),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, format.getFormatId(), format.getMajorVersion(),
                 format.getMinorVersion(), java.util.HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId());
         var summary = TabularExportManifestCodec.summarize(identity, objects);

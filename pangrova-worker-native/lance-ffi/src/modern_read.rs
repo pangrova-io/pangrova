@@ -356,6 +356,15 @@ impl SnapshotReadSession {
         metadata_budget: u64,
         decoded_budget: usize,
     ) -> Result<Arc<Self>> {
+        Self::open_with(input, row_budget, metadata_budget, decoded_budget, |membership, _| Ok(membership)).await
+    }
+
+    // The only alternative resolver is observe_blob_manifest below. It runs
+    // after exact path/bytes/version verification and cannot publish a session.
+    async fn open_with(
+        input: SnapshotReadInput, row_budget: u64, metadata_budget: u64, decoded_budget: usize,
+        resolve: impl FnOnce(ReadMembership, &Manifest) -> Result<ReadMembership>,
+    ) -> Result<Arc<Self>> {
         if input.version == 0
             || row_budget == 0
             || row_budget > MAX_PARTITION_ROWS
@@ -400,7 +409,8 @@ impl SnapshotReadSession {
                 "Accepted manifest version or base inventory differs",
             ));
         }
-        input.membership.require_manifest(&manifest)?;
+        let membership = resolve(input.membership, &manifest)?;
+        membership.require_manifest(&manifest)?;
         require_readable_fragments(&manifest)?;
         let mut roots = HashMap::from([(None, input.dataset_root)]);
         for (&id, definition) in &manifest.base_paths {
@@ -448,7 +458,7 @@ impl SnapshotReadSession {
             stable_rows: OnceCell::new(),
             index_inventory: OnceCell::new(),
             row_budget,
-            membership: input.membership,
+            membership,
             manifest_sha256: hash,
             metadata_budget,
             decoded_budget,
@@ -918,6 +928,45 @@ impl SnapshotReadSession {
                 self.row_budget.min(crate::row_lineage::MAX_STABLE_SCOPE_ROWS), self.metadata_budget,
             )
         }).await
+    }
+
+    /// Manifest-only: authenticates the persisted physical shape and actual
+    /// Lance15 Blob semantics independently. It returns planning evidence,
+    /// never a reader or an authority for an object discovered in a manifest.
+    pub(crate) async fn observe_blob_manifest(
+        input: SnapshotReadInput, partition_id: u64, physical_rows: u64, field_id: i32,
+        metadata_budget: u64,
+    ) -> Result<(SemanticSchemaIdentityV3, Vec<PartitionObjectRequirement>)> {
+        if field_id < 0 || !input.objects.is_empty() || !input.bases.is_empty() {
+            return Err(invalid("Blob observation requires an exact root-local manifest alone"));
+        }
+        let manifest_sha256 = input.manifest_sha256;
+        let session = Self::open_with(input, MAX_PARTITION_ROWS, metadata_budget, MAX_DECODED_BYTES,
+            |original, manifest| {
+                let ReadMembership::CatalogV1 { id, schema_sha256 } = original else {
+                    return Err(invalid("Blob observation needs the catalog's original physical fence"));
+                };
+                manifest.schema.validate()?;
+                if !manifest.schema.fields.iter().any(|f| f.id == field_id && f.is_blob_v2()) {
+                    return Err(invalid("Selected field is not a top-level Lance Blob v2 declaration"));
+                }
+                let schema = Schema::from(&manifest.schema);
+                if crate::physical_file::physical_shape_digest(&schema)? != schema_sha256 {
+                    return Err(invalid("Blob manifest differs from retained physical schema shape"));
+                }
+                Ok(ReadMembership::CatalogV3 { id, schema_identity: SemanticSchemaIdentityV3::from_arrow(&schema) })
+            }).await?;
+        let ReadMembership::CatalogV3 { schema_identity, .. } = &session.membership else {
+            return Err(invalid("Missing independently observed semantic schema"));
+        };
+        // Checks manifest fragment membership, original row bound and row budget;
+        // unlike a projected reader, no carrier/deletion/row-index bytes are read.
+        session.partition_v3(partition_id, physical_rows, manifest_sha256, *schema_identity)?;
+        let selected = session.blob_descriptor_requirements(manifest_sha256, partition_id, field_id)?;
+        if !(1..=3).contains(&selected.len()) || selected.iter().any(|r| r.base.is_some()) {
+            return Err(invalid("Blob observation requires bounded root-local descriptor dependencies"));
+        }
+        Ok((*schema_identity, selected))
     }
 
     /// Resolve the exact selected Blob descriptor's physical prerequisites

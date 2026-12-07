@@ -204,6 +204,8 @@ message DatasetPlanPartitionReadRequest {
   uint64 deadline_epoch_ms = 5;
   // Caller-selected maximum; Worker must reserve it under its actual control owner.
   uint64 metadata_budget_bytes = 6;
+  // Alternative to the ordinary projection: one root-local Blob field in this exact manifest.
+  optional int32 blob_field_id = 7;
 }
 message LancePartitionObjectRequirement {
   string relative_path = 1;
@@ -216,6 +218,13 @@ message DatasetPlanPartitionReadResult {
   repeated LancePartitionObjectRequirement objects = 3;
   // The synchronous metadata owner has joined all entered SDK operations.
   bool sdk_joined = 4;
+  // Only for a Blob plan. objects contains its descriptor and physical row-lineage dependencies.
+  BlobFieldReadRequirements blob_field = 5;
+}
+message BlobFieldReadRequirements {
+  optional int32 field_id = 1;
+  // Official Lance15 semantic V3, recovered from the immutable, verified manifest; never V1/V2.
+  Checksum semantic_schema_v3_sha256 = 2;
 }
 
 // Metadata only. The standard NamedStruct is the same physical schema consumed

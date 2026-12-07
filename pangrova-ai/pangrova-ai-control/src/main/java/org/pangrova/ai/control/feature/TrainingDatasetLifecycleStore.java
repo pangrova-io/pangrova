@@ -114,7 +114,7 @@ public interface TrainingDatasetLifecycleStore {
 
         /** A singleton is a qualification only with its immutable positive definition mode. */
         public boolean qualifiesMemberCount(int count) {
-            return !publicSnapshotVector && (privateSingletonQualification
+            return strategy == TrainingDatasetReadStrategy.SNAPSHOT && !publicSnapshotVector && (privateSingletonQualification
                     ? count == 1 : count >= 2 && count <= DatasetSourceHold.MAX_SOURCES);
         }
     }

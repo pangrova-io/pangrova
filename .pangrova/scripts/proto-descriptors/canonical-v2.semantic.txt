@@ -4342,6 +4342,8 @@ file {
     field { name: "physical_projection" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
     field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "blob_field_id" number: 7 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
+    oneof_decl { name: "_blob_field_id" }
   }
   message_type {
     name: "LancePartitionObjectRequirement"
@@ -4355,6 +4357,13 @@ file {
     field { name: "physical_projection" number: 2 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
     field { name: "objects" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionObjectRequirement" json_name: "objects" }
     field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "blob_field" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.BlobFieldReadRequirements" json_name: "blobField" }
+  }
+  message_type {
+    name: "BlobFieldReadRequirements"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
+    field { name: "semantic_schema_v3_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "semanticSchemaV3Sha256" }
+    oneof_decl { name: "_field_id" }
   }
   message_type {
     name: "DatasetSchemaFingerprintRequest"

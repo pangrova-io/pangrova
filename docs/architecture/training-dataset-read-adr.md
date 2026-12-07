@@ -22,6 +22,14 @@ must agree. A same-name replacement cannot satisfy the original read. Retiring t
 original Dataset can release only that incarnation’s hold, after its retention and
 reader-drain barriers. Session/clock-dependent SQL does not qualify for replay.
 
+A materialized Dataset has an order only for the rows of its published export.
+The durable export must match the complete enrolled source-version map, every
+confirmed retention owner, the protected dispatch, and the exact output schema.
+Range reads resume within the immutable output objects; they do not concatenate
+the physical rows of the input tables. This storage contract does **not** open
+public multi-source `MATERIALIZED` creation or read leases. Those routes still
+require independent Native Worker and Flight qualification.
+
 ## What a retained source receipt proves
 
 The logical catalog records the version selectors. A separate physical receipt binds each
