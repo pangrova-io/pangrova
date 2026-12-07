@@ -230,10 +230,17 @@ final class PaimonSdkSessionTests {
     static void exerciseCompactionAdmission(DataSource db, Path scratch, StorageType provider,
             Runnable afterFirstPublication) throws Exception {
         var objects = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(scratch.resolve("objects")));
+        exerciseCompactionAdmission(db, scratch, objects, "https://fixture.invalid", "region", null,
+                afterFirstPublication);
+    }
+
+    static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
+            String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication) throws Exception {
+        var provider = objects.storageType();
         String warehouse = provider.name().toLowerCase(java.util.Locale.ROOT) + "://session-test/wh";
         String uri = warehouse + "/db/docs";
         var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, provider,
-                uri, "https://fixture.invalid", "region",
+                uri, endpoint, region,
                 Map.of("access-key-id", "fixture", "secret-access-key", "fixture"),
                 Map.of("path-style-access", "true"));
         var definition = new ConnectorTableMetadata(new SchemaTableName("db", "docs"), List.of("id", "region"),
@@ -245,7 +252,7 @@ final class PaimonSdkSessionTests {
         String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 Map.of("warehouse", warehouse, "metastore", "pangrova",
-                        prefix + "endpoint", "https://fixture.invalid", prefix + "region", "region",
+                        prefix + "endpoint", endpoint, prefix + "region", region,
                         prefix + "path-style-access", "true", prefix + "tls-enabled", "true",
                         prefix + "access-key", "fixture", prefix + "secret-key", "fixture"), "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
@@ -293,7 +300,7 @@ final class PaimonSdkSessionTests {
         afterFirstPublication.run();
         inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen,
                 PaimonAcceptedRequest.Kind.APPEND), objects, seed,
-                resumed, schema, location, drafts);
+                resumed, schema, location, drafts, workerTrustMaterial);
     }
 
     private static UUID currentRevision(DataSource db, UUID tableId) throws Exception {
@@ -309,7 +316,8 @@ final class PaimonSdkSessionTests {
 
     private static void inspectCompaction(DataSource db, SourceCatalogDeclaration declaration,
             PaimonAcceptedRequest original, PaimonSdkStorageProbe objects, PaimonInitialSchema seed,
-            JdbcPaimonCatalogAuthority writer, TableSchema schema, ObjectLocation location, Path drafts)
+            JdbcPaimonCatalogAuthority writer, TableSchema schema, ObjectLocation location, Path drafts,
+            Path workerTrustMaterial)
             throws Exception {
         var retained = original.accepted();
         var root = retained.root();
@@ -449,32 +457,46 @@ final class PaimonSdkSessionTests {
             var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
             var originalStage = authority.admit(key, "alice", context);
             int before = objects.puts();
-            var publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
-                    location, objects::provider, drafts, page -> {
+            var workerDirectory = drafts.resolveSibling("worker");
+            PaimonRetainedPublication publishedCompact;
+            try (var worker = workerTrustMaterial == null ? null
+                    : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
+                            objects.storageType())) {
+                publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
+                    location, objects::provider, drafts, worker, (page, endpoint) -> {
                         var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
                         var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
                                 .setCatalogName(root.deployment().catalog()).setConnectorProvider("paimon")
                                 .setCatalogIncarnationId(root.deployment().incarnation())
                                 .setCatalogRevision(root.deployment().revision())
-                                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint.checksum(declaration)).build(),
+                                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
+                                        .checksum(declaration)).build(),
                                 root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
                         var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(run.runId().toString(),
                                 "leader", "coordinator-incarnation", Duration.ofMinutes(5)).orElseThrow();
-                        var worker = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
-                                .setIncarnationId(UUID.randomUUID().toString()).build();
-                        String workerId = UUID.randomUUID().toString();
-                        registerCompactionWorker(db, workerId, worker);
-                        var request = compactionRequest(work, worker, anchor.fencingToken(), root.tenant());
+                        registerCompactionWorker(db, endpoint);
+                        var request = compactionRequest(work, endpoint.identity(), anchor.fencingToken(),
+                                root.tenant());
+                        if (worker != null) {
+                            int beforeProbePuts = objects.puts();
+                            int beforeProbeReads = objects.ranges();
+                            worker.preflight(request);
+                            assertThat(objects.puts()).isEqualTo(beforeProbePuts);
+                            assertThat(objects.ranges()).isEqualTo(beforeProbeReads);
+                        }
                         var seal = CanonicalTaskAdmissionSeals.create(request);
                         var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
-                                System.currentTimeMillis(), "leader"), run.runId().toString(), request.getAttempt().getTaskId(),
-                                workerId, "SCHEDULED", 0, 0, new TaskIssuance("worker", 8081,
+                                System.currentTimeMillis(), "leader"), run.runId().toString(),
+                                request.getAttempt().getTaskId(),
+                                endpoint.workerId(), "SCHEDULED", 0, 0,
+                                new TaskIssuance(endpoint.host(), endpoint.port(),
                                 "coordinator-incarnation", anchor.fencingToken(), seal.toByteArray(), null, null,
                                     new TaskIssuance.DrainIdentity(
                                             Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
                         assertThat(new JdbcCompactionWorkerAuthority(db).enroll(event, request.toByteArray())).isTrue();
                         return new PaimonRetainedCompactionStageProbe.Issued(issued, request, event);
                     });
+            }
             assertThat(objects.puts()).isGreaterThan(before);
             try (var c = db.getConnection(); var q = c.prepareStatement("""
                     SELECT output_object_count,output_file_count,output_bytes,sealed_at
@@ -579,19 +601,21 @@ final class PaimonSdkSessionTests {
         }
     }
 
-    private static void registerCompactionWorker(DataSource db, String workerId, WorkerExecutionIdentity worker)
+    private static void registerCompactionWorker(DataSource db, PaimonRetainedCompactionStageProbe.Endpoint endpoint)
             throws SQLException {
         try (var c = db.getConnection(); var insert = c.prepareStatement("""
                 INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,registered_at_ms,
-                    admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,'worker',8081,8082,?,?,?,?,?)
+                    admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,?,?,8082,?,?,?,?,?)
                 """)) {
-            insert.setString(1, workerId);
-            insert.setLong(2, System.currentTimeMillis());
-            insert.setLong(3, System.currentTimeMillis());
-            insert.setString(4, worker.getAdmissionDomainId());
-            insert.setString(5, worker.getIncarnationId());
-            insert.setString(6, "CjIIAhogRdVbleB2e7KyN0ENsyhXMAxZ2xaezSU0lUC4Od3Gd8giDGFpLW5hdGl2ZS1y"
-                    + "MigBMhZtZXRhZGF0YS1yZWdpc3RyeS10ZXN0");
+            insert.setString(1, endpoint.workerId());
+            insert.setString(2, endpoint.host());
+            insert.setInt(3, endpoint.port());
+            insert.setLong(4, System.currentTimeMillis());
+            insert.setLong(5, System.currentTimeMillis());
+            insert.setString(6, endpoint.identity().getAdmissionDomainId());
+            insert.setString(7, endpoint.identity().getIncarnationId());
+            // Raw issuance-only fixture. Never qualify a Native Worker inventory or scheduler membership.
+            insert.setString(8, "fixture-unqualified-no-native-inventory");
             insert.executeUpdate();
         }
     }

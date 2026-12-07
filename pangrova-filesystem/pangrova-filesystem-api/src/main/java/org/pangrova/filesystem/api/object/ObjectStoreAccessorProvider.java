@@ -14,6 +14,16 @@ public interface ObjectStoreAccessorProvider extends AutoCloseable {
     ObjectStoreAccessor accessor(StorageProfile profile);
 
     /**
+     * Creates an independently owned provider that retains only the supplied
+     * explicit catalog credentials for later credential-free route profiles.
+     * Discovery owners are closed after selection; the returned owner must
+     * not borrow them or fall back to a process credential chain.
+     */
+    default ObjectStoreAccessorProvider openExplicitScope(StorageProfile profile) {
+        throw new UnsupportedOperationException("Explicit catalog scope is unavailable for " + storageType());
+    }
+
+    /**
      * Opens a separately owned immutable namespace with single-attempt conditional creation,
      * verified checksums and fenced version enumeration. Unsupported providers fail closed.
      */

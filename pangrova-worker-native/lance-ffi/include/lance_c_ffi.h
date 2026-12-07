@@ -440,6 +440,14 @@ int32_t lance_ffi_prepare_schema_evolution(
 int32_t lance_ffi_observe_schema_mutation(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 
+/** Private bounded canonical Blob descriptor plan and exact range read.
+ * Each call returns only after its original selected provider task joins. */
+int32_t lance_ffi_blob_plan(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+int32_t lance_ffi_blob_read(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+
 /**
  * Stops new Dataset input and joins the retained writer thread, whose SDK
  * drains its actual encoders/uploads on errors. Retains handle and runtime.

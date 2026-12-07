@@ -12,6 +12,13 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
+import org.pangrova.protocol.v2.LanceBlobPlanRequest;
+import org.pangrova.protocol.v2.LanceBlobPlanResult;
+import org.pangrova.protocol.v2.LanceBlobReadRequest;
+import org.pangrova.protocol.v2.LanceBlobReadResult;
+import org.pangrova.protocol.v2.LanceBlobSelection;
+import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
 import org.pangrova.protocol.v2.ObserveSchemaMutationRequest;
 import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
@@ -141,6 +148,14 @@ public final class NativeDatasetControlService implements AutoCloseable {
                             catalog.storageBinding());
                     return executeMutation(command, catalog, source, intent.deadline());
                 }
+                if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN) {
+                    var request = command.getPayload().unpack(LanceBlobPlanRequest.class);
+                    return executeBlob(command, catalog, request.getSelection(), intent.deadline());
+                }
+                if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ) {
+                    var request = command.getPayload().unpack(LanceBlobReadRequest.class);
+                    return executeBlob(command, catalog, request.getSelection(), intent.deadline());
+                }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
                                 .RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS) {
@@ -210,25 +225,37 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private byte[] executeMutation(RuntimeCommand command, CatalogControlLease catalog,
             org.pangrova.protocol.v2.LanceMutationSource source, long deadline)
             throws InvalidProtocolBufferException {
+        return executeJoined(command, catalog,
+                Math.addExact(source.getMetadataBudgetBytes(), source.getDecodedByteBudget()), deadline);
+    }
+
+    /** Retained media reads reserve the shared memory owner through the joined SDK outcome. */
+    private byte[] executeBlob(RuntimeCommand command, CatalogControlLease catalog, LanceBlobSelection selection,
+            long deadline) throws InvalidProtocolBufferException {
+        var accepted = selection.getAcceptedSnapshot();
+        catalog.requireDatasetLocation(accepted.getDatasetUri());
+        WorkerStorageRevisionScope.requireSourceSnapshot(accepted, catalog.storageBinding());
+        return executeJoined(command, catalog,
+                Math.addExact(selection.getMetadataBudgetBytes(), selection.getDecodedByteBudget()), deadline);
+    }
+
+    private byte[] executeJoined(RuntimeCommand command, CatalogControlLease catalog, long requested, long deadline)
+            throws InvalidProtocolBufferException {
         if (nativeAllocationListener == null || nativeDrainUnconfirmed.get()) {
-            throw new IllegalStateException("Mutation requires a confirmed original Native memory owner");
+            throw new IllegalStateException("Native command requires a confirmed original memory owner");
         }
-        long requested = Math.addExact(source.getMetadataBudgetBytes(), source.getDecodedByteBudget());
         long granted = nativeAllocationListener.reserve(requested);
         boolean release = true;
         try {
-            if (granted != requested) {
-                throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
-            }
+            if (granted != requested) throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
             requireDeadline(deadline);
             release = false;
             byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder()
                     .addWorkerLocalStorageBindings(catalog.storageBinding()).build().toByteArray());
             requireNativeResponse(result, command);
-            var response = RuntimeCommandResponse.parseFrom(result);
-            // Unlike read-only planning, mutation errors do not yet carry an independent
-            // durable join proof. Preserve the reservation for reconciliation on UNKNOWN.
-            release = response.getSuccess();
+            // These controls do not yet have a typed failure-drain receipt.
+            // Preserve the original reservation on any unknown/error outcome.
+            release = RuntimeCommandResponse.parseFrom(result).getSuccess();
             return result;
         } finally {
             if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
@@ -286,6 +313,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     org.pangrova.protocol.v2.PrepareSchemaEvolutionResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION ->
                     ObserveSchemaMutationResult.getDescriptor().getFullName();
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> LanceBlobPlanResult.getDescriptor().getFullName();
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> LanceBlobReadResult.getDescriptor().getFullName();
                 default ->
                                 throw new IllegalArgumentException(
                                         "Not a dataset control operation");
@@ -304,6 +333,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> NativeSchemaMutationObservationCodec.requireResult(
                         command.getPayload().unpack(ObserveSchemaMutationRequest.class),
                         result.getPayload().unpack(ObserveSchemaMutationResult.class));
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> NativeLanceBlobCodec.requirePlan(
+                        command.getPayload().unpack(LanceBlobPlanRequest.class).getSelection(),
+                        result.getPayload().unpack(LanceBlobPlanResult.class));
+                case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> NativeLanceBlobCodec.requireResult(
+                        command.getPayload().unpack(LanceBlobReadRequest.class),
+                        result.getPayload().unpack(LanceBlobReadResult.class));
                 default -> { }
             }
         } catch (InvalidProtocolBufferException malformed) {
@@ -338,6 +373,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> validatePrepareRowDelete(command);
             case RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION -> validatePrepareSchemaEvolution(command);
             case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> validateObserveSchemaMutation(command);
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> validateBlobPlan(command);
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> validateBlobRead(command);
             default ->
                     throw new IllegalArgumentException(
                             "Command is not a dataset metadata operation");
@@ -528,6 +565,28 @@ public final class NativeDatasetControlService implements AutoCloseable {
         NativeSchemaMutationObservationCodec.requireRequest(request);
         return new Intent(preparation.getCatalog(), preparation.getSecurity(), Optional.empty(),
                 request.getDeadlineEpochMs());
+    }
+
+    private Intent validateBlobPlan(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requirePayload(command, LanceBlobPlanRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(LanceBlobPlanRequest.class);
+        NativeLanceBlobCodec.requireRequest(request);
+        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+        tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(request.getCatalog());
+        return new Intent(request.getCatalog(), request.getSecurity(), Optional.empty(), request.getDeadlineEpochMs());
+    }
+
+    private Intent validateBlobRead(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requirePayload(command, LanceBlobReadRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(LanceBlobReadRequest.class);
+        NativeLanceBlobCodec.requireRequest(request);
+        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+        tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(request.getCatalog());
+        return new Intent(request.getCatalog(), request.getSecurity(), Optional.empty(), request.getDeadlineEpochMs());
     }
 
     private static void requireIntentOwner(PrepareDistributedWriteRequest request) {

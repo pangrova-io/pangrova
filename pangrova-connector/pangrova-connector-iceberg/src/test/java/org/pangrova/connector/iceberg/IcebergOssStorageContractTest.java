@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpsServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
@@ -107,11 +108,15 @@ class IcebergOssStorageContractTest {
             var identity = authority.issue("iceberg-oss", "localhost", false);
             var serverContext = TestHttpsEndpoint.serverContext(authority.root(), identity);
             try (var wire = new MetadataWire(serverContext)) {
-                var provider = new OssObjectStoreAccessorProvider(
-                        new StaticCredentialsProvider(ACCESS, "fixture-secret", TOKEN),
+                var admitted = IcebergStorageProfile.from(ROOT, StorageType.OSS, configuration(wire.endpoint()));
+                var route = new StorageProfile(admitted.name(), admitted.type(), admitted.bucket(), admitted.prefix(),
+                        admitted.endpoint(), admitted.region(), Map.of(), admitted.options());
+                var discovery = new OssObjectStoreAccessorProvider(
+                        new StaticCredentialsProvider("other-fixture", "other-secret", "other-token"),
                         TestHttpsEndpoint.trustContext(authority.root()));
-                try (var listing = new IcebergObjectListing(ROOT,
-                        IcebergStorageProfile.from(ROOT, StorageType.OSS, configuration(wire.endpoint())), provider)) {
+                var provider = discovery.openExplicitScope(admitted);
+                discovery.close();
+                try (var listing = new IcebergObjectListing(ROOT, route, provider)) {
                     var listed = StreamSupport.stream(listing.list(ROOT + "/index").spliterator(), false).toList();
                     assertThat(listed).extracting(org.apache.iceberg.io.FileInfo::location)
                             .containsExactly(ROOT + "/index/a", ROOT + "/index/b");

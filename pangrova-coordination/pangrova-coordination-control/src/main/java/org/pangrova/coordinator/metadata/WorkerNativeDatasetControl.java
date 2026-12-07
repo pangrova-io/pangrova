@@ -11,6 +11,14 @@ import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
+import org.pangrova.protocol.v2.LanceBlobPlanRequest;
+import org.pangrova.protocol.v2.LanceBlobPlanResult;
+import org.pangrova.protocol.v2.LanceBlobReadRequest;
+import org.pangrova.protocol.v2.LanceBlobReadResult;
+import org.pangrova.protocol.v2.LanceBlobSelection;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
 import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
@@ -189,6 +197,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final Dependencies dependencies;
     private final NativeDatasetControlClient client;
     private final SourcePublicationOperations sourceOperations;
+    private final ManagedSourceCatalog sourceCatalog;
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
@@ -214,6 +223,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             Optional<ManagedSourceMutationStorage> mutationStorage) {
         this.catalog = Objects.requireNonNull(catalog);
         this.dependencies = Objects.requireNonNull(dependencies);
+        this.sourceCatalog = Objects.requireNonNull(sourceCatalog);
         this.sourceOperations = new SourcePublicationOperations(sourceCatalog);
         this.readReceiptAuthority = sourceCatalog instanceof SourceExactClosureAuthority exact
                 ? Optional.of(exact) : Optional.empty();
@@ -301,6 +311,132 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 new IllegalStateException("Original source receipt authority is not available"))
                 .selectAcceptedExactMembers(snapshot, required);
         return new Hydrated(snapshot, requirements, selected);
+    }
+
+    /**
+     * Private media-cell operation. The caller supplies the already admitted semantic
+     * schema, actual format-derived descriptor carrier requirements and existing hold.
+     * This method never creates a hold, grants a public Blob capability or returns a storage URI.
+     */
+    BlobCell openRetainedBlobCell(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
+            AcceptedSourceSnapshot snapshot, Checksum semanticSchema, Requirements requirements,
+            int rowOffset, long stableRowId, int fieldId) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var context = blobOwner(session, key, pin, snapshot);
+            if (rowOffset < 0 || rowOffset >= requirements.physicalRows()) {
+                throw new IllegalArgumentException("Blob cell differs from its retained partition");
+            }
+            var exact = readReceiptAuthority.orElseThrow();
+            var selection = NativeLanceBlobCodec.bind(snapshot, catalogBinding(), semanticSchema,
+                    requirements.partitionId(), rowOffset, stableRowId, fieldId, exact,
+                    requirements.required(snapshot));
+            var request = LanceBlobPlanRequest.newBuilder().setCatalog(catalogBinding())
+                    .setSecurity(context.security()).setExecutionId(query.queryId())
+                        .setExecutionOwner(context.owner())
+                    .setControlEpoch(context.epoch()).setDeadlineEpochMs(context.deadline()).setSelection(selection)
+                    .build();
+            NativeLanceBlobCodec.requireRequest(request);
+            var response = client.call(endpoint(), command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN,
+                    request), context.deadline());
+            var plan = response.getPayload().unpack(LanceBlobPlanResult.class);
+            NativeLanceBlobCodec.requirePlan(selection, plan);
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            // Hydration independently reselects the same durable immutable payload. The
+            // descriptor is not a license to fetch the latest object at that path.
+            if (!plan.getIsNull()) NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan, exact);
+            return new BlobCell(key, pin, snapshot, selection, plan, context.security(), query.queryId());
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Native Blob plan response is unconfirmed", malformed);
+        }
+    }
+
+    /** A cell contains its original joined plan only; each read gets current authorization and ownership. */
+    final class BlobCell {
+        private final SourceTableKey key;
+        private final SnapshotPinOwner pin;
+        private final AcceptedSourceSnapshot snapshot;
+        private final LanceBlobSelection selection;
+        private final LanceBlobPlanResult plan;
+        private final SecurityContext originalPrincipal;
+        private final String executionId;
+
+        private BlobCell(SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+                LanceBlobSelection selection, LanceBlobPlanResult plan, SecurityContext originalPrincipal,
+                String executionId) {
+            this.key = key;
+            this.pin = pin;
+            this.snapshot = snapshot;
+            this.selection = selection;
+            this.plan = plan;
+            this.originalPrincipal = originalPrincipal;
+            this.executionId = executionId;
+        }
+
+        boolean isNull() { return plan.getIsNull(); }
+
+        long size() {
+            if (isNull()) throw new IllegalStateException("Null Blob has no size");
+            return plan.getBlobDescriptor().getLength();
+        }
+
+        /** One exact bounded page, consumed before requesting the next. No whole Blob collection. */
+        LanceBlobReadResult read(ConnectorSession session, long offset, int length) {
+            var query = session.getQueryAuthority().orElseThrow();
+            try (var ignored = query.enterOperation()) {
+                var context = blobOwner(session, key, pin, snapshot);
+                if (isNull() || !query.queryId().equals(executionId) || !context.security().equals(originalPrincipal)) {
+                    throw new IllegalArgumentException("Blob cell owner or value differs from original admission");
+                }
+                var payload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan,
+                        readReceiptAuthority.orElseThrow());
+                var request = LanceBlobReadRequest.newBuilder().setCatalog(catalogBinding())
+                        .setSecurity(context.security()).setExecutionId(query.queryId())
+                        .setExecutionOwner(context.owner())
+                        .setControlEpoch(context.epoch()).setDeadlineEpochMs(context.deadline()).setSelection(selection)
+                        .setOriginalPlan(plan).setPayload(payload).setRangeOffset(offset)
+                        .setRangeLength(length).build();
+                NativeLanceBlobCodec.requireRequest(request);
+                var response = client.call(endpoint(), command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ,
+                        request), context.deadline());
+                var result = response.getPayload().unpack(LanceBlobReadResult.class);
+                NativeLanceBlobCodec.requireResult(request, result);
+                requireOwner(context.fencer(), context.anchor(), query.queryId());
+                return result;
+            } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+                throw new NativeDatasetControlRpcException("Native Blob read response is unconfirmed", malformed);
+            }
+        }
+    }
+
+    private record BlobOwner(SecurityContext security, ExecutionOwnerIdentity owner, WriteCommitFencer fencer,
+            ExecutionAnchor anchor, long epoch, long deadline) {}
+
+    private BlobOwner blobOwner(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
+            AcceptedSourceSnapshot snapshot) {
+        var security = security(session);
+        var query = session.getQueryAuthority().orElseThrow();
+        if (query.isClosed() || !security.getTenantId().equals(snapshot.tenant())
+                || !key.tenant().equals(snapshot.tenant())) {
+            throw new IllegalStateException("Blob owner differs from retained source");
+        }
+        var identity = SourceRetentionIdentity.from(snapshot);
+        var held = sourceCatalog.validateRetainedSnapshot(key, identity, pin);
+        if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held.reference(), catalogBinding())
+                .equals(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))) {
+            throw new IllegalStateException("Blob snapshot differs from its actual durable hold");
+        }
+        var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Blob read requires durable ownership");
+        var anchor = fencer.currentAnchor(query.queryId());
+        requireOwner(fencer, anchor, query.queryId());
+        long deadline = Math.min(deadline(), anchor.expiresAt().toEpochMilli());
+        long epoch = dependencies.controlEpoch().getAsLong();
+        if (epoch <= 0 || deadline <= System.currentTimeMillis()) {
+            throw new IllegalStateException("Blob execution ownership is no longer current");
+        }
+        return new BlobOwner(security, ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build(),
+                fencer, anchor, epoch, deadline);
     }
 
     @Override public void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation) {

@@ -1517,6 +1517,79 @@ async fn joined_fixture_object(task: &Arc<JoinedReadTask>, original: ExactObject
 }
 
 #[test]
+fn exact_joined_blob_hydrates_only_actual_descriptor_and_selected_payload() {
+    use crate::blob_descriptor::BlobPlacement;
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT");
+        let document: Value = serde_json::from_slice(
+            &std::fs::read(root.join("blob-fixtures.json")).unwrap()).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        for (label, kind) in [("default", 0), ("managed-after", 4)] {
+            let fixture = document.as_array().unwrap().iter()
+                .find(|entry| entry["label"] == label).unwrap();
+            let row = fixture["rows"].as_array().unwrap().iter()
+                .find(|row| !row["descriptor"].is_null() && number(&row["descriptor"]["kind"]) == kind
+                    && number(&row["size"]) > 0).unwrap();
+            let task = Arc::new(JoinedReadTask::default());
+            let mut scoped = input(&root, fixture, &store).await;
+            let mut original_receipts = std::mem::take(&mut scoped.objects);
+            scoped.manifest = joined_fixture_object(&task, scoped.manifest).await;
+            let manifest_sha256 = scoped.manifest_sha256;
+            let mut session = SnapshotReadSession::open_joined(scoped, &task,
+                1_048_576, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
+            let field_id = session.manifest.schema.fields.iter()
+                .find(|field| field.name == "payload").unwrap().id;
+            let address = number(&row["address"]);
+            let partition = address >> 32;
+            let needed = session.blob_descriptor_requirements(manifest_sha256, partition, field_id).unwrap();
+            let mut selected = HashMap::new();
+            for required in needed {
+                let key = (required.base, required.path);
+                let object = original_receipts.remove(&key).unwrap();
+                selected.insert(key, joined_fixture_object(&task, object).await);
+            }
+            session.hydrate_blob_descriptor_receipts(&task, manifest_sha256,
+                partition, field_id, selected).unwrap();
+            let prepared = session.prepare_blob_at(manifest_sha256, partition,
+                address as u32, number(&row["row_id"]), field_id).await.unwrap().unwrap();
+            assert!(session.stable_rows.get().is_none());
+            let required = prepared.requirement();
+            let key = (required.base_id, required.object_path.clone());
+            let blob = if kind == 0 {
+                assert_eq!(required.placement, BlobPlacement::Inline);
+                assert!(session.objects.receipts.contains_key(&key));
+                prepared.open_with_joined_task(&task).await.unwrap()
+            } else {
+                assert_eq!(required.placement, BlobPlacement::Managed);
+                assert!(!session.objects.receipts.contains_key(&key));
+                let payload = original_receipts.remove(&key).unwrap();
+                prepared.open_with_joined_payload(&task, joined_fixture_object(&task, payload).await)
+                    .await.unwrap()
+            };
+            let size = number(&row["size"]);
+            assert_eq!(blob.size(), size);
+            let sample: Vec<u8> = serde_json::from_value(row["sample"].clone()).unwrap();
+            assert_eq!(blob.read_at(number(&row["sample_start"]), sample.len()).await.unwrap().as_ref(),
+                sample.as_slice());
+            let mut cursor = blob.cursor(0..size, 11).await.unwrap();
+            let mut digest = Sha256::new();
+            let mut count = 0u64;
+            while let Some(bytes) = cursor.next().await.unwrap() {
+                assert!(bytes.len() <= 11);
+                count += bytes.len() as u64;
+                digest.update(bytes);
+            }
+            assert_eq!(count, size);
+            assert_eq!(<[u8; 32]>::from(digest.finalize()), hash(&row["sha256"]));
+            drop(cursor);
+            drop(blob);
+            drop(session);
+            task.close().await.unwrap();
+        }
+    });
+}
+
+#[test]
 fn owned_joined_selected_cursors_read_historical_files_until_task_closes() {
     runtime().block_on(async {
         let (root, fixtures) = partition_fixtures();

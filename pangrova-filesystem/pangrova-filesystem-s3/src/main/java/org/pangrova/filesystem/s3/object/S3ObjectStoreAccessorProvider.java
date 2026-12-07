@@ -50,6 +50,12 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
         return new S3ObjectStoreAccessorProvider(S3SdkClients.explicitCredentials(profile));
     }
 
+    @Override
+    public ObjectStoreAccessorProvider openExplicitScope(StorageProfile profile) {
+        if (profile.type() != storageType()) throw new IllegalArgumentException("Expected an explicit S3 profile");
+        return explicit(profile);
+    }
+
     /** Borrows the caller's credential provider; only this factory's clients are owned. */
     public S3ObjectStoreAccessorProvider(AwsCredentialsProvider defaultCredentials) {
         this(defaultCredentials, false);

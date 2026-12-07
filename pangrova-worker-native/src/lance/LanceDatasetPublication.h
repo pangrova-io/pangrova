@@ -22,6 +22,10 @@ class PrepareSchemaEvolutionRequest;
 class PrepareSchemaEvolutionResult;
 class ObserveSchemaMutationRequest;
 class ObserveSchemaMutationResult;
+class LanceBlobPlanRequest;
+class LanceBlobPlanResult;
+class LanceBlobReadRequest;
+class LanceBlobReadResult;
 }
 
 namespace pangrova::lance {
@@ -47,6 +51,10 @@ class LanceDatasetPublication final {
       const protocol::v2::PrepareSchemaEvolutionRequest& request, const std::string& storageBinding);
   static protocol::v2::ObserveSchemaMutationResult observeSchemaMutation(
       const protocol::v2::ObserveSchemaMutationRequest& request, const std::string& storageBinding);
+  static protocol::v2::LanceBlobPlanResult planBlob(
+      const protocol::v2::LanceBlobPlanRequest& request, const std::string& storageBinding);
+  static protocol::v2::LanceBlobReadResult readBlob(
+      const protocol::v2::LanceBlobReadRequest& request, const std::string& storageBinding);
 };
 
 }  // namespace pangrova::lance

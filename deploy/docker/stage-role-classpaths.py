@@ -33,19 +33,22 @@ EXCLUDED_PACKAGES = {
 }
 
 
-# Every shipped role includes the Iceberg connector, which requires these
-# official artifacts. Other locked modules (for example qualification-only
-# Aliyun or test-only Data) are verified when shipped, not forced into a role.
-ICEBERG_RUNTIME_MODULES = ("api", "core", "common", "bundled-guava", "aws", "parquet", "orc")
+# Every shipped role includes the Iceberg connector, including data-file
+# position deletes and the official scoped S3/OSS format FileIO suppliers.
+# Installation does not imply Native provider execution qualification.
+ICEBERG_RUNTIME_MODULES = ("api", "core", "common", "bundled-guava", "aws", "aliyun", "data", "parquet", "orc")
 
 
 class IcebergRelease:
     """Verify the Iceberg bytes actually staged using the publisher lock."""
 
     def __init__(self, project):
-        version = ET.parse(project / "pom.xml").getroot().findtext("{*}properties/{*}iceberg.version")
-        if not version:
-            raise ValueError("Missing pinned Iceberg release in project POM")
+        properties = ET.parse(project / "pom.xml").getroot().find("{*}properties")
+        version = properties.findtext("{*}iceberg.version") if properties is not None else None
+        oss = properties.findtext("{*}iceberg-oss-sdk.version") if properties is not None else None
+        if not version or not oss:
+            raise ValueError("Missing pinned Iceberg/OSS SDK releases in project POM")
+        self.oss_sdk = f"aliyun-sdk-oss-{oss}.jar"
         self.digests = {}
         lock = project / ".pangrova/scripts/iceberg-release.sha512"
         for line in lock.read_text().splitlines():
@@ -69,7 +72,11 @@ class IcebergRelease:
             raise ValueError("Iceberg checksum lock omits required runtime artifacts")
 
     def require_runtime(self, role, names):
+        names = set(names)
         actual = {name for name in names if name.startswith("iceberg-")}
+        sdk = {name for name in names if name.startswith("aliyun-sdk-oss-")}
+        if sdk != {self.oss_sdk}:
+            raise ValueError(f"{role} Iceberg OSS SDK runtime differs from the pinned release: {sorted(sdk)}")
         missing = self.required - actual
         unexpected = actual - self.digests.keys()
         if missing or unexpected:

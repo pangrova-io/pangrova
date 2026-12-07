@@ -40,11 +40,21 @@ public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessor
 
     /** Builds a provider with explicit credentials from the profile; no environment fallback. */
     public static OssObjectStoreAccessorProvider explicit(StorageProfile profile) {
+        return explicit(profile, null);
+    }
+
+    private static OssObjectStoreAccessorProvider explicit(StorageProfile profile, SSLContext tlsContext) {
         var explicit = OssExplicitCredentials.require(profile);
         var credentials = explicit.session()
                 ? new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey(), explicit.token())
                 : new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey());
-        return new OssObjectStoreAccessorProvider(credentials, null);
+        return new OssObjectStoreAccessorProvider(credentials, tlsContext);
+    }
+
+    @Override
+    public ObjectStoreAccessorProvider openExplicitScope(StorageProfile profile) {
+        if (profile.type() != storageType()) throw new IllegalArgumentException("Expected an explicit OSS profile");
+        return explicit(profile, tlsContext);
     }
 
     /** Borrows caller credentials and TLS trust; only the provider's SDK clients are owned. */

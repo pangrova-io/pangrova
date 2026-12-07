@@ -2288,6 +2288,60 @@ TEST(ParseTaskConfigTest, AcceptsOnlyRelationalWorkUnitTabularExports) {
   EXPECT_EQ(config.operator_bindings.at("tabular-export").output_artifact().work_kind(),
             proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION);
 
+  // An actual relational export output can consume immutable sources from
+  // more than one table. Its primary source remains the existing job anchor.
+  auto vector = request;
+  auto* second = addFileSplit(vector);
+  second->set_split_id("split-2");
+  second->set_data_object_id("object-2");
+  second->set_source_id("catalog.schema.other");
+  second->set_source_snapshot("456");
+  second->set_opaque_location("/data/part-1.parquet");
+  auto* ordered = vector.mutable_operator_bindings(0)->mutable_output_artifact();
+  ordered->set_artifact_id("training-dataset/vector");
+  ordered->set_source_id("catalog.schema.items");
+  ordered->set_source_snapshot("123");
+  ordered->set_staging_uri("/warehouse/exports/vector");
+  ordered->set_empty_partition_policy(proto::ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS);
+  ordered->set_tabular_output_cohort(proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
+  auto* frozen = ordered->mutable_tabular_output_schema();
+  frozen->add_names("id");
+  frozen->mutable_struct_()->add_types()->mutable_i64()->set_nullability(
+      substrait::Type::NULLABILITY_REQUIRED);
+  auto* storage = vector.add_worker_local_storage_bindings();
+  auto* catalog = storage->mutable_catalog();
+  catalog->set_catalog_name("catalog");
+  catalog->set_catalog_revision(1);
+  catalog->set_catalog_incarnation_id("deployment-vector");
+  catalog->set_connector_provider("iceberg");
+  catalog->mutable_configuration_fingerprint()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'c'));
+  storage->set_tenant_id(vector.security().tenant_id());
+  storage->set_warehouse_uri("/warehouse");
+  auto* authority = ordered->mutable_storage_authority();
+  *authority->mutable_catalog() = *catalog;
+  authority->set_root_uri(ordered->staging_uri());
+  ordered->clear_dependencies();
+  auto* left = ordered->add_dependencies();
+  left->set_kind("SOURCE_SNAPSHOT");
+  left->set_id("catalog.schema.items");
+  left->set_version("123");
+  auto* right = ordered->add_dependencies();
+  right->set_kind("SOURCE_SNAPSHOT");
+  right->set_id("catalog.schema.other");
+  right->set_version("456");
+  auto* output_schema = ordered->add_dependencies();
+  output_schema->set_kind("TABULAR_OUTPUT_SCHEMA");
+  output_schema->set_id("named-struct-v1");
+  output_schema->set_version(toHex(sha256(frozen->SerializeAsString())));
+  signDependencySet(ordered);
+
+  const auto vector_config = parseTaskConfig(serializeRaw(vector));
+  const auto& vector_output = vector_config.operator_bindings.at("tabular-export").output_artifact();
+  ASSERT_EQ(vector_output.dependencies_size(), 3);
+  EXPECT_EQ(vector_output.dependencies(0).version(), "123");
+  EXPECT_EQ(vector_output.dependencies(1).version(), "456");
+
   auto physical_locator = request;
   *physical_locator.mutable_operator_bindings(0)->mutable_output_artifact()->mutable_row_locator() =
       pangrova::capability::physicalRowLocatorContract();

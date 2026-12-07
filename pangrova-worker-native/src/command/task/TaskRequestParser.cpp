@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -1263,6 +1264,38 @@ void validateArtifact(
   }
 }
 
+// The ordinary dependency checksum validation has already proved canonical
+// order and uniqueness. Ordered exports pin the complete input vector and one
+// independent physical schema, not merely the job's primary source.
+std::unordered_map<std::string, std::string> requireOrderedTabularSources(
+    const proto::ArtifactWriteBinding& output) {
+  constexpr int kMaxOrderedTabularSources = 16;
+  const int sources = output.dependencies_size() - 1;
+  if (sources < 1 || sources > kMaxOrderedTabularSources) {
+    throw std::runtime_error("Frozen tabular output requires a bounded exact source vector");
+  }
+  const auto serialized = output.tabular_output_schema().SerializeAsString();
+  const auto digest = hex(sha256(serialized.data(), serialized.size()));
+  const auto& schema = output.dependencies(sources);
+  if (schema.kind() != "TABULAR_OUTPUT_SCHEMA" ||
+      schema.id() != "named-struct-v1" || schema.version() != digest) {
+    throw std::runtime_error("Frozen tabular output schema is not bound to exact dependency provenance");
+  }
+  std::unordered_map<std::string, std::string> result;
+  for (int index = 0; index < sources; ++index) {
+    const auto& dependency = output.dependencies(index);
+    if (dependency.kind() != "SOURCE_SNAPSHOT" ||
+        !result.emplace(dependency.id(), dependency.version()).second) {
+      throw std::runtime_error("Frozen tabular output source vector differs from exact dependency provenance");
+    }
+  }
+  const auto primary = result.find(output.source_id());
+  if (primary == result.end() || primary->second != output.source_snapshot()) {
+    throw std::runtime_error("Frozen tabular output primary source differs from the committed source vector");
+  }
+  return result;
+}
+
 void validateArtifactWrite(
     const proto::ArtifactWriteBinding& output,
     const proto::ExecutionPolicy& policy,
@@ -1298,18 +1331,9 @@ void validateArtifactWrite(
       (output.tabular_output_cohort() == proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)) {
     throw std::runtime_error("Ordered tabular export requires its exact frozen output schema");
   }
+  std::unordered_map<std::string, std::string> tabular_sources;
   if (output.has_tabular_output_schema()) {
-    const auto serialized = output.tabular_output_schema().SerializeAsString();
-    const auto digest = hex(sha256(serialized.data(), serialized.size()));
-    if (output.dependencies_size() != 2 ||
-        output.dependencies(0).kind() != "SOURCE_SNAPSHOT" ||
-        output.dependencies(0).id() != output.source_id() ||
-        output.dependencies(0).version() != output.source_snapshot() ||
-        output.dependencies(1).kind() != "TABULAR_OUTPUT_SCHEMA" ||
-        output.dependencies(1).id() != "named-struct-v1" ||
-        output.dependencies(1).version() != digest) {
-      throw std::runtime_error("Frozen tabular output schema is not bound to exact dependency provenance");
-    }
+    tabular_sources = requireOrderedTabularSources(output);
   }
   std::unordered_set<std::string> expected_source_ids;
   const bool source_map = output.work_kind() ==
@@ -1333,6 +1357,13 @@ void validateArtifactWrite(
         split.source_snapshot() != output.source_snapshot())) {
       throw std::runtime_error(
           "Output artifact source identity differs from a fenced task split");
+    }
+    if (output.has_tabular_output_schema()) {
+      const auto source = tabular_sources.find(split.source_id());
+      if (source == tabular_sources.end() || source->second != split.source_snapshot()) {
+        throw std::runtime_error(
+            "Ordered tabular output split differs from its committed source vector");
+      }
     }
   }
   const bool reduce = output.work_kind() ==

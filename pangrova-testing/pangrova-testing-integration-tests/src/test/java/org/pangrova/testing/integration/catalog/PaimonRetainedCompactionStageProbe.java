@@ -23,6 +23,7 @@ import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
@@ -42,20 +43,32 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** In-process real Worker/SDK/catalog integration; provider transport remains the exact-version fixture. */
+/** Real Worker/SDK/catalog integration, in-process or across the independent Worker HTTP boundary. */
 final class PaimonRetainedCompactionStageProbe {
+    private static final int LOCAL_FIXTURE_PORT = 8081;
+    private static final int LOCAL_STAGE_WAIT_MILLIS = 120_000;
+
     private PaimonRetainedCompactionStageProbe() {}
 
     @FunctionalInterface
     interface Issuer {
-        Issued issue(CompactionPlanPage page) throws Exception;
+        Issued issue(CompactionPlanPage page, Endpoint endpoint) throws Exception;
+    }
+
+    record Endpoint(String workerId, String host, int port, WorkerExecutionIdentity identity) {
+        static Endpoint local() {
+            return new Endpoint(UUID.randomUUID().toString(), "worker", LOCAL_FIXTURE_PORT,
+                    WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
+                            .setIncarnationId(UUID.randomUUID().toString()).build());
+        }
     }
 
     record Issued(CompactionPageAuthority.Issued page, TaskRequest request, TaskStateEvent event) {}
 
     static PaimonRetainedPublication execute(DataSource db, PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
-            Supplier<ObjectStoreAccessorProvider> stores, Path drafts, Issuer issuer) throws Exception {
+            Supplier<ObjectStoreAccessorProvider> stores, Path drafts, PaimonIndependentCompactionWorker worker,
+            Issuer issuer) throws Exception {
         var admitted = recorded.admission();
         var root = admitted.publication().root();
         assertThat(location.revisionScopeSha256()).isEqualTo(root.scope().namespaceId());
@@ -84,7 +97,7 @@ final class PaimonRetainedCompactionStageProbe {
             var page = planner.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
             assertThat(page.groups()).hasSize(1);
             assertThat(page.groups().get(0).inputFiles()).isGreaterThanOrEqualTo(2);
-            var issued = issuer.issue(page);
+            var issued = issuer.issue(page, worker == null ? Endpoint.local() : worker.endpoint());
             assertThatThrownBy(() -> planner.stage(issued.page().attempts().get(0), () -> {}))
                     .hasMessageContaining("independently issued Worker");
             var expected = CompactionStageCodec.decodeTask(issued.request());
@@ -97,11 +110,17 @@ final class PaimonRetainedCompactionStageProbe {
             CompactionStage.Receipt receipt;
             byte[] compactDrain;
             TaskReport report;
-            try (var backend = new WorkerCompactionTaskBackend(resources, 1, 1)) {
-                long handle = backend.create(request);
-                backend.start(handle);
-                assertThat(backend.awaitFinished(handle, 120_000)).isTrue();
-                report = TaskReport.parseFrom(backend.getTaskStatus(handle));
+            try (var backend = worker == null ? new WorkerCompactionTaskBackend(resources, 1, 1) : null) {
+                long handle;
+                if (worker == null) {
+                    handle = backend.create(request);
+                    backend.start(handle);
+                    assertThat(backend.awaitFinished(handle, LOCAL_STAGE_WAIT_MILLIS)).isTrue();
+                    report = TaskReport.parseFrom(backend.getTaskStatus(handle));
+                } else {
+                    handle = -1;
+                    report = worker.stage(request);
+                }
                 receipt = CompactionStageCodec.requireStageReport(request, report);
                 assertThat(receipt.outputFiles()).isOne();
                 assertThat(receipt.outputBytes()).isPositive();
@@ -113,7 +132,7 @@ final class PaimonRetainedCompactionStageProbe {
                 assertThat(authority.published(recorded)).isEmpty();
                 assertThatThrownBy(() -> authority.openStage(recorded, request).beginStage())
                         .hasMessageContaining("already started");
-                compactDrain = backend.release(handle).orElseThrow();
+                compactDrain = worker == null ? backend.release(handle).orElseThrow() : worker.drain(request);
                 var drain = CanonicalExecutionDrainReports.decode(compactDrain, request.getAttempt());
                 assertThat(drain.getExecutionDrainState()).isEqualTo(
                         ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);

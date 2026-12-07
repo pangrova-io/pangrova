@@ -19,11 +19,12 @@ import java.util.Map;
 import java.util.TreeMap;
 
 /**
- * One bounded ordinary fixed-bucket append cohort. The official Writer compacts
- * a whole physical bucket; never combine different buckets into AppendCompactTask.
- * The independent bounded manifest closure limits inventory before SDK scan materializes it.
+ * One bounded ordinary append cohort for both fixed and unbucketed layouts.
+ * The original manifest closure bounds and independently reconciles the official SDK scan.
+ * Public SDK options define the candidate policy; stable tie-breaks make each group identical
+ * in independent Coordinator and Worker processes. The official SDK owns the actual rewrite.
  */
-final class PaimonFixedAppendCompactionPlan {
+final class PaimonOrdinaryAppendCompactionPlan {
     private static final int MAX_PLANNING_FILES = 16_384;
     private static final Comparator<Layout> LAYOUT_ORDER = (a, b) -> {
         int result = Arrays.compareUnsigned(a.partition().toBytes(), b.partition().toBytes());
@@ -31,8 +32,10 @@ final class PaimonFixedAppendCompactionPlan {
     };
     private static final Comparator<DataFileMeta> FILE_ORDER = Comparator
             .comparingLong(DataFileMeta::minSequenceNumber).thenComparing(DataFileMeta::fileName);
+    private static final Comparator<DataFileMeta> PACK_ORDER = Comparator
+            .comparingLong(DataFileMeta::fileSize).thenComparing(FILE_ORDER);
 
-    private PaimonFixedAppendCompactionPlan() {}
+    private PaimonOrdinaryAppendCompactionPlan() {}
 
     private record Layout(BinaryRow partition, int bucket) {
         Layout {
@@ -41,15 +44,16 @@ final class PaimonFixedAppendCompactionPlan {
     }
 
     static List<PaimonCompactionInputGroup> plan(FileStoreTable table, Snapshot snapshot, Runnable checkpoint) {
-        if (table.bucketMode() != BucketMode.HASH_FIXED || !table.primaryKeys().isEmpty()
+        if ((table.bucketMode() != BucketMode.HASH_FIXED && table.bucketMode() != BucketMode.BUCKET_UNAWARE)
+                || !table.primaryKeys().isEmpty()
                 || snapshot.schemaId() != table.schema().id()
                 || !PaimonManifestClosure.ordinaryCompaction(table.coreOptions())) {
-            throw new UnsupportedOperationException("Paimon fixed planning requires ordinary stable append buckets");
+            throw new UnsupportedOperationException("Paimon planning requires ordinary stable append layouts");
         }
         try {
             return scan(table, snapshot, checkpoint);
         } catch (IOException failure) {
-            throw new UncheckedIOException("Cannot reconstruct fixed Paimon append buckets", failure);
+            throw new UncheckedIOException("Cannot reconstruct original Paimon append inventory", failure);
         }
     }
 
@@ -65,10 +69,10 @@ final class PaimonFixedAppendCompactionPlan {
                     budget, checkpoint);
             case COMPACT -> PaimonManifestClosure.inspectCompactionSelection(table, snapshot, table.fileIO(),
                     budget, checkpoint);
-            default -> throw new UnsupportedOperationException("Unsupported fixed Paimon append parent");
+            default -> throw new UnsupportedOperationException("Unsupported Paimon append parent");
         };
         if (selection.dataFiles().size() > limit) {
-            throw new UnsupportedOperationException("Fixed Paimon plan exceeds one bounded SDK planning batch");
+            throw new UnsupportedOperationException("Paimon plan exceeds one bounded SDK planning batch");
         }
         var remaining = new HashMap<>(selection.dataFiles());
         var groups = new TreeMap<Layout, List<DataFileMeta>>(LAYOUT_ORDER);
@@ -78,23 +82,24 @@ final class PaimonFixedAppendCompactionPlan {
             var entry = entries.next();
             if (entry.kind() != FileKind.ADD
                     || !PaimonCompactionStageMessage.ordinaryLayout(table, entry.bucket(), entry.totalBuckets())) {
-                throw new IOException("Paimon fixed SDK scan does not match its stable original bucket layout");
+                throw new IOException("Paimon SDK scan does not match its stable original bucket layout");
             }
             var descriptor = PaimonCompactionMaintenance.buildDataFile(table, entry.partition(),
                     entry.bucket(), entry.totalBuckets(), entry.file());
             if (!descriptor.equals(remaining.remove(descriptor.uri()))) {
-                throw new IOException("Paimon fixed SDK scan differs from original manifest inventory");
+                throw new IOException("Paimon SDK scan differs from original manifest inventory");
             }
             groups.computeIfAbsent(new Layout(entry.partition(), entry.bucket()), ignored -> new ArrayList<>())
                     .add(entry.file());
         }
         if (!remaining.isEmpty()) {
-            throw new IOException("Paimon fixed SDK scan did not cover original manifest inventory");
+            throw new IOException("Paimon SDK scan did not cover original manifest inventory");
         }
-        return selected(table, groups, checkpoint);
+        return table.bucketMode() == BucketMode.HASH_FIXED
+                ? fixedGroups(table, groups, checkpoint) : unbucketedGroups(table, groups, checkpoint);
     }
 
-    private static List<PaimonCompactionInputGroup> selected(FileStoreTable table,
+    private static List<PaimonCompactionInputGroup> fixedGroups(FileStoreTable table,
             Map<Layout, List<DataFileMeta>> groups, Runnable checkpoint) {
         var result = new ArrayList<PaimonCompactionInputGroup>();
         for (var entry : groups.entrySet()) {
@@ -115,5 +120,48 @@ final class PaimonFixedAppendCompactionPlan {
         }
         checkpoint.run();
         return List.copyOf(result);
+    }
+    /** Same ordinary append eligibility and public size policy as SDK 2.1.1, with total tie-breaks. */
+    private static List<PaimonCompactionInputGroup> unbucketedGroups(FileStoreTable table,
+            Map<Layout, List<DataFileMeta>> groups, Runnable checkpoint) {
+        var result = new ArrayList<PaimonCompactionInputGroup>();
+        var options = table.coreOptions();
+        for (var entry : groups.entrySet()) {
+            checkpoint.run();
+            var eligible = entry.getValue().stream()
+                    .filter(file -> file.fileSize() < options.compactionFileSize(false)).sorted(PACK_ORDER).toList();
+            pack(entry.getKey(), eligible, options, result, checkpoint);
+        }
+        checkpoint.run();
+        return List.copyOf(result);
+    }
+
+    private static void pack(Layout layout, List<DataFileMeta> eligible, org.apache.paimon.CoreOptions options,
+            List<PaimonCompactionInputGroup> result, Runnable checkpoint) {
+        var bin = new ArrayList<DataFileMeta>();
+        long weight = 0;
+        long threshold = Math.multiplyExact(options.targetFileSize(false), 2);
+        for (var file : eligible) {
+            checkpoint.run();
+            if (bin.size() >= PaimonCompactionStageMessage.MAX_FILES) {
+                throw new UnsupportedOperationException("Paimon unbucketed group exceeds its qualified input bound");
+            }
+            bin.add(file);
+            weight = Math.addExact(weight, Math.addExact(file.fileSize(), options.splitOpenFileCost()));
+            if (bin.size() > 1 && weight >= threshold) {
+                emit(layout, bin, result);
+                bin.clear();
+                weight = 0;
+            }
+        }
+        if (bin.size() >= Math.max(2, options.compactionMinFileNum())) {
+            emit(layout, bin, result);
+        }
+    }
+
+    private static void emit(Layout layout, List<DataFileMeta> bin, List<PaimonCompactionInputGroup> result) {
+        // AppendCompactTask reads in the supplied order and begins its sequence at the
+        // first original file. Use the same deterministic order across each process.
+        result.add(new PaimonCompactionInputGroup(layout.partition(), 0, -1, bin));
     }
 }

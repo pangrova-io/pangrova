@@ -254,7 +254,7 @@ class ReleaseDistributionTest(unittest.TestCase):
         iceberg_lock = project / ".pangrova/scripts/iceberg-release.sha512"
         iceberg_lock.parent.mkdir(parents=True)
         lock_lines = []
-        for module in ("api", "core", "common", "bundled-guava", "aws", "parquet", "orc"):
+        for module in ("api", "core", "common", "bundled-guava", "aws", "aliyun", "data", "parquet", "orc"):
             artifact = self.root / f"iceberg-{module}-{iceberg_version}.jar"
             with ZipFile(artifact, "w") as archive:
                 archive.writestr("fixture.txt", module)
@@ -262,9 +262,14 @@ class ReleaseDistributionTest(unittest.TestCase):
             lock_lines.append(f"{hashlib.sha512(artifact.read_bytes()).hexdigest()}  "
                               f"org/apache/iceberg/iceberg-{module}/{iceberg_version}/{artifact.name}")
         iceberg_lock.write_text("\n".join(lock_lines) + "\n")
+        oss_sdk = self.root / "aliyun-sdk-oss-fixture-oss.jar"
+        with ZipFile(oss_sdk, "w") as archive:
+            archive.writestr("fixture.txt", "official OSS client fixture")
+        iceberg_dependencies.append(oss_sdk)
         (project / "pom.xml").write_text(
             f'<project xmlns="http://maven.apache.org/POM/4.0.0"><version>{VERSION}</version>'
-            f'<properties><iceberg.version>{iceberg_version}</iceberg.version></properties></project>')
+            f'<properties><iceberg.version>{iceberg_version}</iceberg.version>'
+            '<iceberg-oss-sdk.version>fixture-oss</iceberg-oss-sdk.version></properties></project>')
         subprocess.run(["git", "init", "-q", project], check=True)
         subprocess.run(["git", "-C", project, "add", "."], check=True)
         subprocess.run(["git", "-C", project, "-c", "user.name=Fixture", "-c",

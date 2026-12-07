@@ -1,0 +1,124 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.LanceBlobDescriptor;
+import org.pangrova.protocol.v2.LanceBlobPlacement;
+import org.pangrova.protocol.v2.LanceBlobPlanRequest;
+import org.pangrova.protocol.v2.LanceBlobPlanResult;
+import org.pangrova.protocol.v2.LanceBlobReadRequest;
+import org.pangrova.protocol.v2.LanceBlobReadResult;
+import org.pangrova.protocol.v2.SecurityContext;
+
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class NativeLanceBlobCodecTest {
+    /** Ordinary small media-cell fixture; actual SDK observations are separately tested in Native. */
+    @Test
+    void exactMediaPagesKeepOriginalSealAndDistinguishNullEmptyAndEof() throws Exception {
+        String route = Sha256Digests.sha256Hex("route");
+        String root = "s3://bucket/db/table";
+        String intent = Sha256Digests.sha256Hex("intent");
+        String manifestPath = "_pangrova/prepared/" + intent + ".manifest";
+        var scope = new CatalogObjectMembership.Scope(route, root);
+        var manifest = receipt(scope, manifestPath, "manifest-v1", "manifest");
+        var carrier = receipt(scope, "data/descriptor.lance", "carrier-v1", "header");
+        var payload = receipt(scope, "data/media.blob", "payload-v1", "xxpictureyy");
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 2),
+                "tenant", "table", 1, root, 3, manifestPath, HexFormat.of().parseHex(manifest.sha256()),
+                sha("physical").getDigest().toByteArray(), manifest.revision().sizeBytes(), "V2", intent, 1, route);
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("lance")
+                .setCatalogIncarnationId("incarnation").setCatalogRevision(2).setConfigurationFingerprint(sha("catalog"))
+                .build();
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), manifest, 2,
+                CatalogObjectMembership.verifyExact(scope,
+                        List.of(new CatalogObjectMembership.Required(carrier.uri(), 6),
+                                new CatalogObjectMembership.Required(payload.uri(), 11)).iterator(),
+                        List.of(carrier, payload).iterator()).digest(scope));
+        var exact = authority(scope, closure, Map.of(carrier.uri(), carrier, payload.uri(), payload));
+        var selection = NativeLanceBlobCodec.bind(snapshot, catalog, sha("semantic"), 4, 2, 55, 7, exact,
+                List.of(new CatalogObjectMembership.Required(carrier.uri(), 6)));
+        assertThat(selection.getDescriptorObjectsCount()).isEqualTo(1);
+        assertThat(selection.getCompleteDataObjects()).isEqualTo(2);
+        assertThat(selection.getSelectedMembershipSha256()).isNotEqualTo(selection.getCompleteMembershipSha256());
+        assertThat(selection.getSemanticSchemaSha256()).isNotEqualTo(
+                selection.getAcceptedSnapshot().getPhysicalSchemaSha256());
+        var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId("owner").setOwnerIncarnation("process")
+                .setFencingToken(1).build();
+        var security = SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader").build();
+        var planRequest = LanceBlobPlanRequest.newBuilder().setSelection(selection).setCatalog(catalog)
+                .setSecurity(security).setExecutionId("query").setExecutionOwner(owner)
+                .setControlEpoch(1).setDeadlineEpochMs(1000).build();
+        assertThat(NativeLanceBlobCodec.requireRequest(planRequest).membershipId()).isEqualTo(intent);
+        var plan = LanceBlobPlanResult.newBuilder().setSdkJoined(true)
+                .setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()))
+                .setBlobDescriptor(LanceBlobDescriptor.newBuilder()
+                        .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_PACKED)
+                        .setRelativePath("data/media.blob").setObjectOffset(2).setLength(7)).build();
+        var originalPayload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan, exact);
+        assertThat(originalPayload.getRevision()).isEqualTo(
+                org.pangrova.protocol.storage.ObjectRevisionCodec.encode(payload.revision()));
+        var read = LanceBlobReadRequest.newBuilder().setSelection(selection).setCatalog(catalog)
+                .setSecurity(security).setExecutionId("query").setExecutionOwner(owner)
+                .setControlEpoch(1).setDeadlineEpochMs(1000).setOriginalPlan(plan).setPayload(originalPayload)
+                .setRangeOffset(0).setRangeLength(3).build();
+        var page = LanceBlobReadResult.newBuilder().setSdkJoined(true).setSelectionSha256(plan.getSelectionSha256())
+                .setPlanSha256(ProtocolChecksums.sha256(plan.toByteArray()))
+                .setBlobSize(7).setRangeOffset(0).setData(ByteString.copyFromUtf8("pic")).build();
+        NativeLanceBlobCodec.requireResult(LanceBlobReadRequest.parseFrom(read.toByteArray()),
+                LanceBlobReadResult.parseFrom(page.toByteArray()));
+        var tail = read.toBuilder().setRangeOffset(3).setRangeLength(4).build();
+        NativeLanceBlobCodec.requireResult(tail, page.toBuilder().setRangeOffset(3)
+                .setData(ByteString.copyFromUtf8("ture")).setEof(true).build());
+        NativeLanceBlobCodec.requireResult(read.toBuilder().setRangeOffset(7).setRangeLength(0).build(),
+                page.toBuilder().setRangeOffset(7).clearData().setEof(true).build());
+        var nullPlan = plan.toBuilder().setIsNull(true).clearBlobDescriptor().build();
+        NativeLanceBlobCodec.requirePlan(selection, nullPlan);
+        var empty = plan.toBuilder().setBlobDescriptor(plan.getBlobDescriptor().toBuilder().setLength(0)).build();
+        NativeLanceBlobCodec.requireResult(read.toBuilder().setOriginalPlan(empty).setRangeOffset(0)
+                        .setRangeLength(0).build(), page.toBuilder().setBlobSize(0).clearData().setEof(true)
+                        .setPlanSha256(ProtocolChecksums.sha256(empty.toByteArray())).build());
+    }
+
+    private static CatalogObjectMembership.ExactReceipt receipt(CatalogObjectMembership.Scope scope,
+            String path, String version, String value) {
+        byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
+        return new CatalogObjectMembership.ExactReceipt(scope.tableRoot() + "/" + path,
+                new ExactObjectRevision(StorageType.S3, scope.namespaceId(), "db/table/" + path, version, bytes.length),
+                Sha256Digests.sha256Hex(value));
+    }
+
+    private static org.pangrova.protocol.v2.Checksum sha(String text) {
+        return ProtocolChecksums.sha256(text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static SourceExactClosureAuthority authority(CatalogObjectMembership.Scope scope,
+            AcceptedSourceClosure closure, Map<String, CatalogObjectMembership.ExactReceipt> receipts) {
+        return (SourceExactClosureAuthority) Proxy.newProxyInstance(
+                SourceExactClosureAuthority.class.getClassLoader(), new Class<?>[] {SourceExactClosureAuthority.class},
+                (proxy, method, args) -> {
+                    if (!method.getName().equals("selectAcceptedExactMembers")) throw new UnsupportedOperationException();
+                    @SuppressWarnings("unchecked")
+                    var keys = (List<CatalogObjectMembership.Required>) args[1];
+                    var selected = keys.stream().map(key -> receipts.get(key.uri())).toList();
+                    var digest = CatalogObjectMembership.verifyExact(scope, keys.iterator(), selected.iterator())
+                            .digest(scope);
+                    return new SourceExactClosureAuthority.SelectedMembers(closure, selected, digest);
+                });
+    }
+}

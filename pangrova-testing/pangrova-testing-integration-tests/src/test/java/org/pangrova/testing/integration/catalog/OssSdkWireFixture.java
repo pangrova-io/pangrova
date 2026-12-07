@@ -27,11 +27,11 @@ final class OssSdkWireFixture {
                     crc.update(bytes, 0, bytes.length);
                     return crc.getValue();
                 })) {
-            exercise.run(new Session(wire, TestHttpsEndpoint.trustContext(ca.root())));
+            exercise.run(new Session(wire, TestHttpsEndpoint.trustContext(ca.root()), ca.root()));
         }
     }
 
-    record Session(OssVersionedObjectFixture wire, SSLContext tls) {
+    record Session(OssVersionedObjectFixture wire, SSLContext tls, Path root) {
         ObjectStoreAccessorProvider provider() {
             return new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("fixture", "fixture"), tls);
         }

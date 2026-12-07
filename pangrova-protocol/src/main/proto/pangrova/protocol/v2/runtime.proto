@@ -104,6 +104,8 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE = 25;
   RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION = 26;
   RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION = 27;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN = 28;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ = 29;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -710,5 +712,80 @@ message ObserveSchemaMutationResult {
     LanceRenameField rename_field = 5;
     LanceDropField drop_field = 6;
   }
+  bool sdk_joined = 7;
+}
+
+// Private bounded single-cell media selection. The original physical snapshot
+// identity and the independently admitted semantic schema fingerprint differ.
+message LanceBlobSelection {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  Checksum semantic_schema_sha256 = 2;
+  uint64 partition_id = 3;
+  uint32 physical_offset = 4;
+  uint64 stable_row_id = 5;
+  int32 field_id = 6;
+  LanceReadObjectReceipt manifest = 7;
+  repeated LanceReadObjectReceipt descriptor_objects = 8;
+  uint64 metadata_budget_bytes = 9;
+  uint64 decoded_byte_budget = 10;
+  Checksum selected_membership_sha256 = 11;
+  uint64 complete_data_objects = 12;
+  Checksum complete_membership_sha256 = 13;
+  uint64 object_read_budget_bytes = 14;
+}
+
+enum LanceBlobPlacement {
+  LANCE_BLOB_PLACEMENT_UNSPECIFIED = 0;
+  LANCE_BLOB_PLACEMENT_INLINE = 1;
+  LANCE_BLOB_PLACEMENT_PACKED = 2;
+  LANCE_BLOB_PLACEMENT_DEDICATED = 3;
+  LANCE_BLOB_PLACEMENT_MANAGED = 4;
+  LANCE_BLOB_PLACEMENT_MANAGED_WITH_BASE = 5;
+}
+
+// Root-relative descriptor, not storage access authority or a public URI.
+message LanceBlobDescriptor {
+  LanceBlobPlacement placement = 1;
+  optional uint32 base_id = 2;
+  string relative_path = 3;
+  uint64 object_offset = 4;
+  uint64 length = 5;
+  optional uint64 expected_object_bytes = 6;
+}
+message LanceBlobPlanRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  LanceBlobSelection selection = 7;
+}
+message LanceBlobPlanResult {
+  Checksum selection_sha256 = 1;
+  bool is_null = 2;
+  LanceBlobDescriptor blob_descriptor = 3;
+  bool sdk_joined = 4;
+}
+message LanceBlobReadRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  LanceBlobSelection selection = 7;
+  LanceBlobPlanResult original_plan = 8;
+  LanceReadObjectReceipt payload = 9;
+  uint64 range_offset = 10;
+  uint32 range_length = 11;
+}
+message LanceBlobReadResult {
+  Checksum selection_sha256 = 1;
+  Checksum plan_sha256 = 2;
+  uint64 range_offset = 3;
+  bytes data = 4;
+  uint64 blob_size = 5;
+  bool eof = 6;
   bool sdk_joined = 7;
 }

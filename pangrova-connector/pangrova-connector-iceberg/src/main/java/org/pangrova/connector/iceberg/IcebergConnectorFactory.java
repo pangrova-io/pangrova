@@ -1,7 +1,6 @@
 package org.pangrova.connector.iceberg;
 
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.common.enums.StorageType;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.Catalog;
@@ -115,17 +114,12 @@ public class IcebergConnectorFactory implements ConnectorFactory {
             boolean exactTableNameLookup = catalog.getClass() == JdbcCatalog.class
                     && properties.getOrDefault("uri", "").startsWith("jdbc:postgresql:");
             var accepted = IcebergAcceptedReads.NONE;
-            if (IcebergScopedFileIO.isS3(properties) && context != null && context.managedSourceCatalog().isPresent()) {
-                var profile = IcebergStorageProfile.from(properties.get("warehouse"),
-                        StorageType.S3, properties);
+            if (IcebergScopedFileIO.isScoped(properties) && context != null && context.managedSourceCatalog().isPresent()) {
+                String warehouse = properties.get("warehouse");
+                StorageType type = StorageType.valueOf(java.net.URI.create(warehouse).getScheme().toUpperCase(Locale.ROOT));
+                var profile = IcebergStorageProfile.from(warehouse, type, properties);
                 accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
-                        S3ObjectStoreAccessorProvider.explicit(profile));
-            } else if (IcebergScopedFileIO.isOss(properties)
-                    && context != null && context.managedSourceCatalog().isPresent()) {
-                var profile = IcebergStorageProfile.from(properties.get("warehouse"),
-                        StorageType.OSS, properties);
-                accepted = new IcebergAcceptedReads(context.managedSourceCatalog(), () ->
-                        OssObjectStoreAccessorProvider.explicit(profile));
+                        ObjectStoreProviders.openExplicit(profile));
             }
             return new IcebergConnector(catalogName, catalog, fileIO, accessibleKeys, exactTableNameLookup, accepted);
         } catch (RuntimeException | Error failure) {

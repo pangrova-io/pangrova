@@ -5,6 +5,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -36,15 +37,32 @@ class ObjectStoreProvidersTest {
         assertThat(other.closes).isOne();
     }
 
+    @Test
+    void explicitCatalogScopeTransfersOnlyTheIndependentOwnerAndClosesDiscovery() {
+        var profile = new StorageProfile("catalog", StorageType.S3, "bucket", "warehouse",
+                "https://storage.example", "us-east-1", Map.of("access-key-id", "fixture"), Map.of());
+        var discovery = new Provider(StorageType.S3);
+        var scoped = new Provider(StorageType.S3);
+        discovery.explicitOwner = scoped;
+        try (var actual = ObjectStoreProviders.explicit(profile, discovery)) {
+            assertThat(actual).isSameAs(scoped);
+            assertThat(discovery.closes).isOne();
+            assertThat(scoped.closes).isZero();
+        }
+        assertThat(scoped.closes).isOne();
+    }
+
     private static final class Provider implements ObjectStoreAccessorProvider {
         private final StorageType type;
         private int closes;
+        private Provider explicitOwner;
 
         private Provider(StorageType type) { this.type = type; }
         @Override public StorageType storageType() { return type; }
         @Override public ObjectStoreAccessor accessor(StorageProfile profile) {
             throw new AssertionError("Selection must not allocate a storage client");
         }
+        @Override public ObjectStoreAccessorProvider openExplicitScope(StorageProfile profile) { return explicitOwner; }
         @Override public void close() { closes++; }
     }
 }

@@ -1087,6 +1087,12 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
     case proto::RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION:
       resp = NativeDatasetControl::observeSchemaMutation(cmd);
       break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN:
+      resp = NativeDatasetControl::planBlob(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ:
+      resp = NativeDatasetControl::readBlob(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER:
       handleInjectRuntimeFilter(cmd, executor_handle, resp);
       break;

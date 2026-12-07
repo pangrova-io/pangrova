@@ -1,15 +1,12 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.append.AppendCompactCoordinator;
-import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestEntry;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
-import org.apache.paimon.table.source.EndOfScanException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
@@ -383,29 +380,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         if (!table.primaryKeys().isEmpty()) {
             throw new UnsupportedOperationException("Paimon primary-key compaction requires its merge-effect proof");
         }
-        if (table.bucketMode() == BucketMode.HASH_FIXED) {
-            return PaimonFixedAppendCompactionPlan.plan(table, snapshot, checkpoint);
-        }
-        if (table.bucketMode() != BucketMode.BUCKET_UNAWARE) {
-            throw new UnsupportedOperationException("Paimon compaction requires an exact stable append layout");
-        }
-        return runCoordinator(table).stream().map(task ->
-                new PaimonCompactionInputGroup(task.partition(), 0, -1, task.compactBefore())).toList();
-    }
-
-    private static List<AppendCompactTask> runCoordinator(FileStoreTable table) {
-        var coordinator = new AppendCompactCoordinator(table, false);
-        List<AppendCompactTask> tasks;
-        try {
-            tasks = coordinator.run();
-        } catch (EndOfScanException empty) {
-            return List.of();
-        }
-        if (coordinator.batchRemainFiles()) {
-            throw new UnsupportedOperationException(
-                    "Paimon compaction plan exceeds one SDK planning batch");
-        }
-        return tasks;
+        return PaimonOrdinaryAppendCompactionPlan.plan(table, snapshot, checkpoint);
     }
 
     static PaimonManifestClosure.DataFile buildDataFile(FileStoreTable table,
@@ -523,6 +498,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             Sha256Digests.updateUtf8Frame(digest, "fixed-hash-bucket-layout-v1");
             Sha256Digests.updateUtf8Frame(digest, Integer.toString(table.coreOptions().bucket()));
             Sha256Digests.updateUtf8Frame(digest, PaimonTableIdentity.schemaFingerprint(table.schema()));
+            Sha256Digests.updateUtf8Frame(digest, table.schema().options().getOrDefault("bucket-key", ""));
+            Sha256Digests.updateUtf8Frame(digest, table.coreOptions().bucketFunctionType().toString());
         }
         return HexFormat.of().formatHex(digest.digest());
     }
@@ -537,7 +514,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private String planFingerprint(TableIdentity identity, Snapshot snapshot) {
         var digest = Sha256Digests.sha256();
         for (String part : new String[] {
-            "pangrova-paimon-compaction-plan-v1", identity.formatTableUuid(), identity.location(),
+            "pangrova-paimon-compaction-plan-v2", identity.formatTableUuid(), identity.location(),
             identity.schemaFingerprint(), Long.toString(snapshot.id()),
             Long.toString(snapshot.schemaId())
         }) {

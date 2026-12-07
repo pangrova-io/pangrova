@@ -920,6 +920,85 @@ impl SnapshotReadSession {
         }).await
     }
 
+    /// Resolve the exact selected Blob descriptor's physical prerequisites
+    /// without opening them, so the authority can hydrate only its original
+    /// accepted carrier/lineage/deletion receipts.
+    pub(crate) fn blob_descriptor_requirements(
+        &self, manifest_sha256: [u8; 32], partition_id: u64, field_id: i32,
+    ) -> Result<Vec<PartitionObjectRequirement>> {
+        use lance_table::format::{RowIdMeta, ROW_ID_FIELD_ID};
+        if manifest_sha256 != self.manifest_sha256 || !self.manifest.uses_stable_row_ids() {
+            return Err(invalid("Blob descriptor plan requires its immutable stable-row manifest"));
+        }
+        let field = self.manifest.schema.fields.iter().find(|field|
+            field.id == field_id && field.is_blob_v2())
+            .ok_or_else(|| invalid("Blob descriptor plan requires its accepted semantic field ID"))?;
+        let fragment_index = crate::fragment_page::find_fragment(&self.manifest.fragments, partition_id)
+            .ok_or_else(|| invalid("Blob descriptor plan requires its accepted fragment"))?;
+        let fragment = &self.manifest.fragments[fragment_index];
+        if !fragment.overlays.is_empty() || fragment.files.len() > MAX_PARTITION_REQUIREMENTS {
+            return Err(invalid("Blob descriptor plan requires one bounded ordinary fragment"));
+        }
+        let mut carriers = fragment.files.iter().filter(|file| file.fields.contains(&field.id));
+        let file = carriers.next().ok_or_else(|| invalid("Blob descriptor carrier is absent"))?;
+        if carriers.next().is_some() || file.file_version()? != lance_file::version::ConcreteFileVersion::V2_2 {
+            return Err(invalid("Blob descriptor carrier is not one exact V2.2 file"));
+        }
+        let mut selected = BTreeMap::new();
+        let mut add = |file: &lance_table::format::DataFile| -> Result<()> {
+            let path = self.objects.file_path(&self.manifest, file)?;
+            let bytes = file.file_size_bytes.get().map(|size| size.get());
+            if let Some(previous) = selected.insert((file.base_id, path), bytes) {
+                if previous != bytes { return Err(invalid("Blob prerequisite sizes disagree")); }
+            }
+            Ok(())
+        };
+        add(file)?;
+        match fragment.row_id_meta.as_ref() {
+            Some(RowIdMeta::Column) => {
+                let file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?
+                    .ok_or_else(|| invalid("Blob stable row prerequisite is absent"))?;
+                add(file)?;
+            }
+            Some(RowIdMeta::Inline(_)) => (),
+            None => return Err(invalid("Blob stable row prerequisite is absent")),
+        }
+        if let Some(deletion) = fragment.deletion_file.as_ref().filter(|file| !file.is_inline()) {
+            let path = self.objects.deletion_path(&self.manifest, fragment.id, deletion)?;
+            if selected.insert((deletion.base_id, path), None).is_some() {
+                return Err(invalid("Blob deletion prerequisite overlaps a data carrier"));
+            }
+        }
+        Ok(selected.into_iter().map(|((base, path), expected_bytes)|
+            PartitionObjectRequirement { base, path, expected_bytes }).collect())
+    }
+
+    /// Freeze the actual required carrier selection under one joined task.
+    /// The original immutable manifest was already read; do not reopen it
+    /// or admit unrelated object receipts.
+    pub(crate) fn hydrate_blob_descriptor_receipts(
+        self: &mut Arc<Self>,
+        task: &Arc<JoinedReadTask>,
+        manifest_sha256: [u8; 32], partition_id: u64, field_id: i32,
+        receipts: HashMap<(Option<u32>, Path), ExactObject>,
+    ) -> Result<()> {
+        let required = self.blob_descriptor_requirements(manifest_sha256, partition_id, field_id)?;
+        require_joined_read_sources(task, &self.manifest_object, receipts.values())?;
+        if required.len() != receipts.len() || required.iter().any(|need|
+            receipts.get(&(need.base, need.path.clone())).is_none_or(|receipt|
+                receipt.location() != &need.path
+                    || need.expected_bytes.is_some_and(|bytes| bytes != receipt.size())))
+        {
+            return Err(invalid("Blob descriptor receipts differ from SDK-selected prerequisites"));
+        }
+        let session = Arc::get_mut(self).ok_or_else(|| invalid("Blob metadata session is already shared"))?;
+        if !session.objects.receipts.is_empty() || session.stable_rows.get().is_some() {
+            return Err(invalid("Blob metadata session already owns selected data receipts"));
+        }
+        session.objects.receipts = receipts;
+        Ok(())
+    }
+
     /// Native Blob v2 selected-row route: one immutable manifest, exact
     /// fragment/physical offset, stable row identity and persistent field ID.
     /// Unlike the older stable-ID-only fixture API this does not build a
@@ -1050,6 +1129,29 @@ impl PreparedBlob {
         require_joined_read_sources(task, &self.session.manifest_object,
             self.session.objects.receipts.values())?;
         self.open().await
+    }
+
+    /// Hydrate exactly one independently retained payload receipt under the
+    /// same task as the descriptor. No mutation of the original accepted
+    /// session, no duplicate lookup, no other path or provider owner.
+    pub(crate) async fn open_with_joined_payload(
+        self, task: &Arc<JoinedReadTask>, payload: ExactObject,
+    ) -> Result<BlobRead> {
+        require_joined_read_sources(task, &self.session.manifest_object,
+            self.session.objects.receipts.values())?;
+        let requirement = self.target.requirement();
+        let key = (requirement.base_id, requirement.object_path.clone());
+        if !payload.belongs_to_joined_task(task) || payload.location() != &key.1
+            || self.session.objects.receipts.contains_key(&key)
+        {
+            return Err(invalid("Blob payload receipt differs from its selected task or dependency"));
+        }
+        self.session.manifest_object.verify().await?;
+        let mut original = self.session.objects.clone();
+        original.receipts.insert(key, payload);
+        let blob = self.target.resolve(&original)?;
+        blob.object.verify().await?;
+        Ok(BlobRead { blob, session: self.session })
     }
 }
 

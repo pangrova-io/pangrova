@@ -776,4 +776,101 @@ proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutatio
   return result;
 }
 
+namespace {
+constexpr uint64_t kMaxBlobPageBytes = 4 * 1024 * 1024;
+
+template <typename Request>
+void validateBlobSelection(const Request& request) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  const auto& selection = request.selection();
+  const auto& accepted = selection.accepted_snapshot();
+  require(request.has_selection() && selection.has_accepted_snapshot() && selection.has_manifest() &&
+      canonical(accepted.catalog()) == canonical(request.catalog()) &&
+      accepted.tenant_id() == request.security().tenant_id() && text(accepted.dataset_uri(), 8192) &&
+      accepted.version() > 0 && accepted.exact_revision_scope_sha256().size() == 32 &&
+      text(request.execution_id()) && selection.field_id() >= 0 &&
+      selection.descriptor_objects_size() > 0 && selection.descriptor_objects_size() <= 3 &&
+      selection.complete_data_objects() >= static_cast<uint64_t>(selection.descriptor_objects_size()) &&
+      selection.metadata_budget_bytes() > 0 && selection.metadata_budget_bytes() <= 64 * 1024 * 1024 &&
+      selection.decoded_byte_budget() > 0 && selection.decoded_byte_budget() <= 64 * 1024 * 1024 &&
+      selection.object_read_budget_bytes() > 0 && selection.object_read_budget_bytes() <= 128 * 1024 * 1024 &&
+      checksum(selection.semantic_schema_sha256()) && checksum(selection.selected_membership_sha256()) &&
+      checksum(selection.complete_membership_sha256()),
+      "Blob command requires its exact original selected retained scope");
+}
+
+void validateBlobPlan(const proto::LanceBlobSelection& selection, const proto::LanceBlobPlanResult& plan) {
+  validateKnownFields(plan);
+  require(plan.sdk_joined() && checksum(plan.selection_sha256()) &&
+      equal(sha256(canonical(selection)), plan.selection_sha256().digest()) &&
+      plan.is_null() == !plan.has_blob_descriptor(), "Blob plan differs from exact selected identity");
+  if (!plan.has_blob_descriptor()) return;
+  const auto& descriptor = plan.blob_descriptor();
+  require(!descriptor.has_base_id() && text(descriptor.relative_path(), 8192) &&
+      descriptor.placement() >= proto::LANCE_BLOB_PLACEMENT_INLINE &&
+      descriptor.placement() <= proto::LANCE_BLOB_PLACEMENT_MANAGED &&
+      descriptor.length() <= std::numeric_limits<uint64_t>::max() - descriptor.object_offset() &&
+      (!descriptor.has_expected_object_bytes() ||
+       descriptor.object_offset() + descriptor.length() <= descriptor.expected_object_bytes()),
+      "Blob plan returned an unsupported selected range");
+}
+
+template <typename Request, typename Result, typename Call>
+Result blobCommand(const Request& request, const std::string& storageBinding, Call call) {
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const auto rc = call(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Blob command failed: ") + (error ? error : "no FFI diagnostic"));
+  }
+  Result result;
+  const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "Blob command returned an invalid bounded envelope");
+  validateKnownFields(result);
+  return result;
+}
+} // namespace
+
+proto::LanceBlobPlanResult LanceDatasetPublication::planBlob(
+    const proto::LanceBlobPlanRequest& request, const std::string& storageBinding) {
+  validateBlobSelection(request);
+  auto result = blobCommand<proto::LanceBlobPlanRequest, proto::LanceBlobPlanResult>(
+      request, storageBinding, lance_ffi_blob_plan);
+  validateBlobPlan(request.selection(), result);
+  return result;
+}
+
+proto::LanceBlobReadResult LanceDatasetPublication::readBlob(
+    const proto::LanceBlobReadRequest& request, const std::string& storageBinding) {
+  validateBlobSelection(request);
+  validateBlobPlan(request.selection(), request.original_plan());
+  const auto& descriptor = request.original_plan().blob_descriptor();
+  require(!request.original_plan().is_null() && request.has_payload() &&
+      request.payload().relative_path() == descriptor.relative_path() &&
+      request.range_length() <= kMaxBlobPageBytes &&
+      request.range_length() <= request.selection().decoded_byte_budget() &&
+      request.range_offset() <= descriptor.length() &&
+      request.range_length() <= descriptor.length() - request.range_offset() &&
+      (request.range_length() > 0 || request.range_offset() == descriptor.length()),
+      "Blob range differs from its retained selected descriptor");
+  auto result = blobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
+      request, storageBinding, lance_ffi_blob_read);
+  require(result.sdk_joined() && checksum(result.selection_sha256()) && checksum(result.plan_sha256()) &&
+      canonical(result.selection_sha256()) == canonical(request.original_plan().selection_sha256()) &&
+      equal(sha256(canonical(request.original_plan())), result.plan_sha256().digest()) &&
+      result.range_offset() == request.range_offset() && result.blob_size() == descriptor.length() &&
+      result.data().size() == request.range_length() &&
+      result.eof() == (request.range_offset() + request.range_length() == descriptor.length()),
+      "Blob range result differs from its exact original plan");
+  return result;
+}
+
 }  // namespace pangrova::lance

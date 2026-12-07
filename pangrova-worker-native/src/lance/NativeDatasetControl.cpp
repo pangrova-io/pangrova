@@ -173,4 +173,30 @@ proto::RuntimeCommandResponse NativeDatasetControl::observeSchemaMutation(const 
     catch (const std::exception& error) { return failure(error, false); }
 }
 
+proto::RuntimeCommandResponse NativeDatasetControl::planBlob(const proto::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<proto::LanceBlobPlanRequest>(command);
+    if (!request.has_selection() || !request.selection().has_accepted_snapshot()) {
+      throw std::invalid_argument("Blob plan requires its exact accepted selection");
+    }
+    const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
+        request.security().tenant_id(), request.selection().accepted_snapshot().dataset_uri());
+    return success(lance::LanceDatasetPublication::planBlob(request, storage));
+  } catch (const std::invalid_argument& error) { return failure(error, true); }
+    catch (const std::exception& error) { return failure(error, false); }
+}
+
+proto::RuntimeCommandResponse NativeDatasetControl::readBlob(const proto::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<proto::LanceBlobReadRequest>(command);
+    if (!request.has_selection() || !request.selection().has_accepted_snapshot()) {
+      throw std::invalid_argument("Blob read requires its exact accepted selection");
+    }
+    const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
+        request.security().tenant_id(), request.selection().accepted_snapshot().dataset_uri());
+    return success(lance::LanceDatasetPublication::readBlob(request, storage));
+  } catch (const std::invalid_argument& error) { return failure(error, true); }
+    catch (const std::exception& error) { return failure(error, false); }
+}
+
 }  // namespace pangrova::jni

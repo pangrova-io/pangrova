@@ -1,0 +1,49 @@
+package org.pangrova.testing.integration.catalog;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.nio.file.Files;
+import java.nio.file.Path;
+
+/** Real official SDK stage across the Worker process boundary, PG issuance and SDK publication. */
+@Isolated
+class PaimonIndependentCompactionWireTest {
+    @TempDir Path directory;
+
+    @Test
+    @Timeout(240)
+    void s3WorkerUsesExactOriginalAuthority() throws Exception {
+        exerciseS3(MigratedPostgres.create(), directory);
+    }
+
+    @Test
+    @Timeout(240)
+    void ossWorkerUsesExactOriginalAuthority() throws Exception {
+        exerciseOss(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseS3(DataSource db, Path directory) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        S3SdkWireFixture.exercise(directory, "session-test", fixture -> {
+            var storage = new S3FormatSdkWireIntegrationTest.OfficialS3(fixture);
+            var coordinator = Files.createDirectory(directory.resolve("coordinator"));
+            PaimonSdkSessionTests.exerciseCompactionAdmission(db, coordinator, storage, fixture.wire().endpoint(),
+                    "us-west-1", directory.resolve("s3-wire-trust.jks"), () -> {});
+        });
+    }
+
+    static void exerciseOss(DataSource db, Path directory) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        OssSdkWireFixture.exercise(directory, "paimon-compact-wire", fixture -> {
+            var storage = new PaimonOssSdkWireTest.OfficialOss(fixture);
+            var coordinator = Files.createDirectory(directory.resolve("coordinator"));
+            PaimonSdkSessionTests.exerciseCompactionAdmission(db, coordinator, storage, fixture.wire().endpoint(),
+                    "cn-hangzhou", fixture.root(), () -> {});
+        });
+    }
+}

@@ -4782,6 +4782,75 @@ file {
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     oneof_decl { name: "change" }
   }
+  message_type {
+    name: "LanceBlobSelection"
+    field { name: "accepted_snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
+    field { name: "semantic_schema_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "semanticSchemaSha256" }
+    field { name: "partition_id" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "partitionId" }
+    field { name: "physical_offset" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "physicalOffset" }
+    field { name: "stable_row_id" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "stableRowId" }
+    field { name: "field_id" number: 6 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "fieldId" }
+    field { name: "manifest" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "descriptor_objects" number: 8 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "descriptorObjects" }
+    field { name: "metadata_budget_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "decoded_byte_budget" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "decodedByteBudget" }
+    field { name: "selected_membership_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "selectedMembershipSha256" }
+    field { name: "complete_data_objects" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "completeDataObjects" }
+    field { name: "complete_membership_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
+    field { name: "object_read_budget_bytes" number: 14 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectReadBudgetBytes" }
+  }
+  message_type {
+    name: "LanceBlobDescriptor"
+    field { name: "placement" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBlobPlacement" json_name: "placement" }
+    field { name: "base_id" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 oneof_index: 0 json_name: "baseId" proto3_optional: true }
+    field { name: "relative_path" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "relativePath" }
+    field { name: "object_offset" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectOffset" }
+    field { name: "length" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "length" }
+    field { name: "expected_object_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 1 json_name: "expectedObjectBytes" proto3_optional: true }
+    oneof_decl { name: "_base_id" }
+    oneof_decl { name: "_expected_object_bytes" }
+  }
+  message_type {
+    name: "LanceBlobPlanRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "selection" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobSelection" json_name: "selection" }
+  }
+  message_type {
+    name: "LanceBlobPlanResult"
+    field { name: "selection_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "selectionSha256" }
+    field { name: "is_null" number: 2 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "isNull" }
+    field { name: "blob_descriptor" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobDescriptor" json_name: "blobDescriptor" }
+    field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
+    name: "LanceBlobReadRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "selection" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobSelection" json_name: "selection" }
+    field { name: "original_plan" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobPlanResult" json_name: "originalPlan" }
+    field { name: "payload" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "payload" }
+    field { name: "range_offset" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeOffset" }
+    field { name: "range_length" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "rangeLength" }
+  }
+  message_type {
+    name: "LanceBlobReadResult"
+    field { name: "selection_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "selectionSha256" }
+    field { name: "plan_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "planSha256" }
+    field { name: "range_offset" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rangeOffset" }
+    field { name: "data" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "data" }
+    field { name: "blob_size" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "blobSize" }
+    field { name: "eof" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "eof" }
+    field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
   enum_type {
     name: "RuntimeCommandType"
     value { name: "RUNTIME_COMMAND_TYPE_UNSPECIFIED" number: 0 }
@@ -4812,6 +4881,8 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE" number: 25 }
     value { name: "RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION" number: 26 }
     value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION" number: 27 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN" number: 28 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ" number: 29 }
   }
   enum_type {
     name: "ExecutorCreationState"
@@ -4857,6 +4928,15 @@ file {
     value { name: "SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN" number: 1 }
     value { name: "SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN" number: 2 }
     value { name: "SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN" number: 3 }
+  }
+  enum_type {
+    name: "LanceBlobPlacement"
+    value { name: "LANCE_BLOB_PLACEMENT_UNSPECIFIED" number: 0 }
+    value { name: "LANCE_BLOB_PLACEMENT_INLINE" number: 1 }
+    value { name: "LANCE_BLOB_PLACEMENT_PACKED" number: 2 }
+    value { name: "LANCE_BLOB_PLACEMENT_DEDICATED" number: 3 }
+    value { name: "LANCE_BLOB_PLACEMENT_MANAGED" number: 4 }
+    value { name: "LANCE_BLOB_PLACEMENT_MANAGED_WITH_BASE" number: 5 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"
