@@ -3,6 +3,8 @@ package org.pangrova.filesystem.oss.blob;
 import java.io.ByteArrayInputStream;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.NonWritableChannelException;
+import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.HexFormat;
@@ -213,6 +215,79 @@ class OssReservedPutCapabilityHttpTest {
             assertThat(http.exactGets).containsExactly(first, tail, first, tail);
             assertThat(http.lastHeadVersion).isEqualTo("prepared-original");
         }
+    }
+
+    @Test
+    void transfersOnlyBoundedRangesFromTheOriginalSealedHandle() throws Exception {
+        try (var http = new OssHttpFixture(directory);
+                var owner = new OssObjectStoreAccessorProvider(
+                        new StaticCredentialsProvider("test-id", "test-secret"), http.trustContext())) {
+            http.versionedMode = true;
+            http.filePlaneMode = true;
+            http.versioning = "Enabled";
+            http.putVersion = "sdk-original";
+            var profile = profile(http, "files");
+            var location = new ObjectLocation(profile, "files");
+            var payload = new byte[3 * 64 * 1024 + 37];
+            new Random(41).nextBytes(payload);
+            var intent = new ReservedObjectTransfer.Intent(location.exactTarget("sdk-member", payload.length),
+                    Sha256Digests.sha256Hex(payload));
+            var reservation = new PreparedReservation(intent, http);
+            var accessor = owner.accessor(profile);
+            var incomplete = new SealedMember(payload, payload.length - 1);
+            assertThatThrownBy(() -> ReservedObjectTransfer.submitPrepared(accessor, location, "sdk-member",
+                    reservation, incomplete, "application/octet-stream"))
+                    .isInstanceOf(java.io.IOException.class).hasMessageContaining("bounded bytes");
+            assertThat(reservation.transitions).isEmpty();
+            assertThat(http.puts).hasValue(0);
+
+            var original = new SealedMember(payload, payload.length);
+            var result = ReservedObjectTransfer.submitPrepared(accessor, location, "sdk-member",
+                    reservation, original, "application/octet-stream");
+            assertThat(result.revision()).isEqualTo(location.exactRevision("sdk-member", "sdk-original", payload.length));
+            assertThat(result.sha256()).isEqualTo(intent.sha256());
+            assertThat(original.rewinds).isEqualTo(2);
+            assertThat(original.position()).isEqualTo(payload.length);
+            assertThat(original.isOpen()).isTrue();
+            assertThat(http.puts).hasValue(1);
+            assertThat(http.exactGetRequests).hasValue(1);
+            assertThat(reservation.transitions).containsExactly("START", "ACK", "VERIFY");
+        }
+    }
+
+    /** Range-only, non-file handle: short reads are legal, speculative reads and writes are not. */
+    private static final class SealedMember implements SeekableByteChannel {
+        private final byte[] payload;
+        private final int available;
+        private int cursor;
+        private int rewinds;
+        private boolean open = true;
+
+        SealedMember(byte[] payload, int available) {
+            this.payload = payload;
+            this.available = available;
+        }
+
+        @Override public int read(ByteBuffer window) {
+            assertThat(window.remaining()).isBetween(1, 64 * 1024).isLessThanOrEqualTo(payload.length - cursor);
+            if (cursor == available) return -1;
+            int n = Math.min(Math.min(window.remaining(), available - cursor), 9983);
+            window.put(payload, cursor, n);
+            cursor += n;
+            return n;
+        }
+        @Override public long size() { return payload.length; }
+        @Override public long position() { return cursor; }
+        @Override public SeekableByteChannel position(long offset) {
+            assertThat(offset).isZero();
+            rewinds++;
+            cursor = 0;
+            return this;
+        }
+        @Override public int write(ByteBuffer value) { throw new NonWritableChannelException(); }
+        @Override public SeekableByteChannel truncate(long size) { throw new NonWritableChannelException(); }
+        @Override public boolean isOpen() { return open; }
+        @Override public void close() { open = false; }
     }
 
     private static String writePreparedSpool(FileChannel spool, long size) throws java.io.IOException {

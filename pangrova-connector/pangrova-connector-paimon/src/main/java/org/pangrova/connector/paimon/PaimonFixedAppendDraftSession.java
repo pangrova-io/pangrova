@@ -4,7 +4,9 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.types.RowKind;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
@@ -18,12 +20,57 @@ import java.util.Map;
 
 /** Actual bounded SDK fixed append drafting, with no provider submit or catalog commit authority. */
 final class PaimonFixedAppendDraftSession {
-    private PaimonFixedAppendDraftSession() {}
+    private final FileStoreTable table;
+    private final PaimonAppendOutputSlots targets;
+    private final PaimonIssuedDraft drafts;
+    private final Map<Integer, Long> observed = new HashMap<>();
+
+    private PaimonFixedAppendDraftSession(FileStoreTable table, PaimonAppendOutputSlots targets,
+            PaimonIssuedDraft drafts) {
+        this.table = table;
+        this.targets = targets;
+        this.drafts = drafts;
+    }
+
+    /** This writer is shared by the page sink and the original SDK draft qualification below. */
+    BatchTableWrite writer() {
+        return table.copy(Map.of("write-only", "true")).newWrite(targets.identity().generation());
+    }
+
+    void write(BatchTableWrite writer, InternalRow row) throws Exception {
+        if (row.getRowKind() != RowKind.INSERT) {
+            throw new IOException("Paimon fixed append requires ordinary INSERT rows");
+        }
+        int bucket = writer.getBucket(row);
+        targets.requireSlot(bucket, 0);
+        writer.write(row, bucket);
+        observed.merge(bucket, 1L, Math::addExact);
+    }
+
+    List<PaimonFixedAppendMessages.Prepared> reconcile(List<CommitMessage> messages) throws IOException {
+        return PaimonFixedAppendMessages.reconcile(table, targets, messages, drafts.completedSlots(), observed);
+    }
 
     static List<PaimonFixedAppendMessages.Prepared> stage(PaimonAppendOutputSlots targets, PaimonInitialSchema seed,
             PaimonIssuedDraft drafts, PaimonOriginalAppendParent parent, Iterator<InternalRow> rows,
             Runnable checkpoint) throws Exception {
         checkpoint.run();
+        var session = open(targets, seed, drafts, parent);
+        List<CommitMessage> messages;
+        try (var writer = session.writer()) {
+            while (rows.hasNext()) {
+                checkpoint.run();
+                session.write(writer, rows.next());
+            }
+            checkpoint.run();
+            messages = writer.prepareCommit();
+        }
+        checkpoint.run();
+        return session.reconcile(messages);
+    }
+
+    static PaimonFixedAppendDraftSession open(PaimonAppendOutputSlots targets, PaimonInitialSchema seed,
+            PaimonIssuedDraft drafts, PaimonOriginalAppendParent parent) {
         var schema = TableSchema.fromJson(seed.json());
         var original = targets.identity();
         if (!targets.matchesSeed(seed) || !seed.fingerprint().equals(original.root().schemaFingerprint())
@@ -38,27 +85,6 @@ final class PaimonFixedAppendDraftSession {
         if (table.bucketMode() != BucketMode.HASH_FIXED || table.coreOptions().bucket() != targets.bucketCount()) {
             throw new IllegalArgumentException("Paimon SDK table differs from the original fixed bucket layout");
         }
-        var observed = new HashMap<Integer, Long>();
-        List<CommitMessage> messages;
-        // Append tasks may write new files only; all compaction belongs to its independent stage.
-        var append = table.copy(Map.of("write-only", "true"));
-        try (var writer = append.newWrite(original.generation())) {
-            while (rows.hasNext()) {
-                checkpoint.run();
-                var row = rows.next();
-                if (row.getRowKind() != RowKind.INSERT) {
-                    throw new IOException("Paimon fixed append requires ordinary INSERT rows");
-                }
-                int bucket = writer.getBucket(row);
-                targets.requireSlot(bucket, 0);
-                writer.write(row, bucket);
-                observed.merge(bucket, 1L, Math::addExact);
-            }
-            checkpoint.run();
-            messages = writer.prepareCommit();
-        }
-        // SDK writer closes before any completed draft may be submitted by a future durable host.
-        checkpoint.run();
-        return PaimonFixedAppendMessages.reconcile(table, targets, messages, drafts.completedSlots(), observed);
+        return new PaimonFixedAppendDraftSession(table, targets, drafts);
     }
 }

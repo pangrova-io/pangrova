@@ -88,6 +88,18 @@ also checks actual SDK-authored implicit and explicit Blob sidecar ranges
 through both provider implementations after current-version replacement.
 It does not qualify remote Lance dataset access or the modern Native reader.
 
+For an immutable object produced by a format SDK, the shared writer can
+borrow a frozen seekable handle instead of making a second temporary file.
+It first checks the reserved length and hashes the original content, then
+rewinds **the same handle** for one provider submission. Both passes request
+at most 64 KiB per read. Truncated content or a digest mismatch before
+submission creates no remote object. The writer records the provider's
+original version before independently reading that version back; recovery
+verifies a recorded acknowledgement and never retries an uncertain upload.
+This contract does not by itself publish a table. A managed Lance Blob
+CREATE also needs a durable owner for every generated data, media and
+metadata object and an atomic transition to the accepted table version.
+
 ## Exact provider object revisions
 
 For remote S3 and native OSS byte access, the shared storage contract now

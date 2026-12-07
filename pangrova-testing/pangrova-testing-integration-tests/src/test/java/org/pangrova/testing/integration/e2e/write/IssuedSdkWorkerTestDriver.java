@@ -75,6 +75,12 @@ public final class IssuedSdkWorkerTestDriver {
     /** Uses the actual private Worker catalog runtime and its genuine task lease. */
     public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle, CatalogResourceResolver resolver,
             long value, Runnable afterBind) throws IOException {
+        return produceBatches(request, handle, resolver, afterBind, new Long[] {value});
+    }
+
+    /** All original pages share one Worker session and one original physical allocation. */
+    public static byte[] produceBatches(TaskRequest request, ConnectorOutputTableHandle handle,
+            CatalogResourceResolver resolver, Runnable afterBind, Long[]... pages) throws IOException {
         String task = request.getAttempt().getTaskId();
         try (var executor = new NativeWriteExecutor(resolver)) {
             executor.bindTask(task, request);
@@ -83,10 +89,14 @@ public final class IssuedSdkWorkerTestDriver {
                 long write = executor.beginWrite(new WriteDescriptor(DmlOperation.valueOf(handle.writeMode()),
                         List.of(new WriteDescriptor.ColumnSchema("id", "BIGINT")),
                         Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));
-                byte[] arrow = NativeWriteBatchStreams.integers("id", 1, value);
-                executor.appendDirectBatch(write, NativeWriteBatchStreams.range(arrow, true), 1, 1);
+                int rows = 0;
+                for (Long[] page : pages) {
+                    byte[] arrow = NativeWriteBatchStreams.integers("id", 1, page);
+                    executor.appendDirectBatch(write, NativeWriteBatchStreams.range(arrow, true), page.length, 1);
+                    rows = Math.addExact(rows, page.length);
+                }
                 var result = executor.commitWrite(write);
-                assertThat(result.rowsWritten()).isEqualTo(1);
+                assertThat(result.rowsWritten()).isEqualTo(rows);
                 var retained = new java.util.concurrent.atomic.AtomicReference<byte[]>();
                 executor.releaseTask(task, retained::set);
                 byte[] receipt = retained.get();

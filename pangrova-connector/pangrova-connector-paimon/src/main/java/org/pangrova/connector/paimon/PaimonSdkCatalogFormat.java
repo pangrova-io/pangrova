@@ -27,7 +27,9 @@ import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
+import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -47,7 +49,7 @@ import java.util.function.Consumer;
 /** Private bundled format service. Does not open the mutable public SDK catalog or qualify a Native route. */
 @Internal
 public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
-    private static final Set<String> OPTIONS = Set.of("partition-by", "bucket", "file.format",
+    private static final Set<String> OPTIONS = Set.of("partition-by", "bucket", "bucket-key", "file.format",
             "manifest.merge-min-count");
     private static final PaimonCatalogAppendSession.Limits LIMITS = new PaimonCatalogAppendSession.Limits(
             256L * 1024 * 1024, PaimonWriteStage.MAX_SPOOL_BYTES, 64L * 1024 * 1024,
@@ -67,9 +69,15 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     }
 
     @Override
+    public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
+            org.pangrova.protocol.maintenance.CompactionStageCodec.Work work, long spoolLimit) {
+        return PaimonWorkerCompactionResources.recognizes(declaration, request, work, spoolLimit);
+    }
+
+    @Override
     public CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
-            String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority authority, Path drafts,
-            long fileLimit, long spoolLimit) {
+            String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
+            Path drafts, long fileLimit, long spoolLimit) {
         return new PaimonWorkerCompactionResources(declaration, tenant, resolvedCatalog, authority, drafts,
                 fileLimit, spoolLimit, ObjectStoreProviders::openExplicit);
     }
@@ -83,29 +91,52 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         var options = new HashMap<>(definition.properties());
         options.putIfAbsent("bucket", "-1");
         options.putIfAbsent("file.format", "parquet");
-        // Keep the private qualification to the actually proved append-only Parquet layout.
-        if (!"-1".equals(options.get("bucket")) || !"parquet".equals(options.get("file.format"))) {
+        if (!"parquet".equals(options.get("file.format"))) {
             throw new IllegalArgumentException("Expected the qualified ordinary Paimon Parquet layout");
         }
         var declaration = new ConnectorTableMetadata(definition.table(), definition.columns(),
                 definition.typedColumns(), options);
         var schema = TableSchema.create(0, PaimonSchemaBuilder.buildPaimonSchema(declaration));
         requireInitial(schema);
-        String json = JsonSerdeUtil.toJson(schema);
+        // The SDK builder and decoder can iterate options in different orders. Freeze
+        // the SDK-reopenable wire once, before enrollment, never rewrite a retained seed.
+        String json = JsonSerdeUtil.toJson(TableSchema.fromJson(JsonSerdeUtil.toJson(schema)));
+        if (!json.equals(JsonSerdeUtil.toJson(TableSchema.fromJson(json)))) {
+            throw new IllegalArgumentException("Paimon SDK declaration does not have stable reopenable bytes");
+        }
         String objectUri = new org.apache.paimon.schema.FileSystemSchemaManager(null,
                 new org.apache.paimon.fs.Path(tableRoot), "main").toSchemaPath(schema.id()).toString();
         return new PaimonInitialSchema(PaimonTableIdentity.schemaFingerprint(schema), objectUri, json,
                 Sha256Digests.sha256Hex(json));
     }
 
+    /** Two bounded roll slots per bucket whenever the complete original inventory permits it. */
+    private static int slotsPerBucket(int buckets) {
+        int maximum = org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.MAX_SLOTS;
+        if (buckets <= 0 || buckets > maximum) throw new IllegalArgumentException("Invalid fixed bucket count");
+        return Math.min(2, maximum / buckets);
+    }
+
+    private static int fixedBuckets(TableSchema schema) {
+        return new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options())).bucket();
+    }
+
     private static void requireInitial(TableSchema schema) {
         SchemaValidation.validateTableSchema(schema);
         if (schema.id() != 0 || schema.fields().isEmpty() || !schema.primaryKeys().isEmpty()
                 || !"parquet".equals(schema.options().get("file.format"))
-                || !"-1".equals(schema.options().get("bucket"))
+                || !qualifiedLayout(schema)
                 || !PaimonManifestClosure.ordinarySchema(schema.logicalRowType())) {
             throw new IllegalArgumentException("Initial Paimon declaration is outside the qualified append cohort");
         }
+    }
+
+    private static boolean qualifiedLayout(TableSchema schema) {
+        var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
+        if (options.bucket() == -1) return !schema.options().containsKey("bucket-key");
+        return options.bucket() > 0 && options.bucket() <= PaimonFixedIssuedOutputs.MAX_SLOTS
+                && schema.partitionKeys().isEmpty() && schema.primaryKeys().isEmpty()
+                && PaimonManifestClosure.ordinaryStorage(options) && PaimonManifestClosure.ordinaryCompaction(options);
     }
 
     @Override public CatalogObjectMembership.Scope scope(Map<String, String> catalog, String tableRoot) {
@@ -161,7 +192,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
     }
 
-    @Override public OriginalSdkWriteAdmission.Paimon allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
+    @Override public OriginalSdkWriteAdmission.PaimonAppend allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
             SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (!output.hasConnector()) {
@@ -176,6 +207,12 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         }
         var allocation = PaimonIssuedPageSink.allocate(request, declaration, selection.root(), selection.revision(),
                 handle);
+        int buckets = fixedBuckets(TableSchema.fromJson(selection.seed().json()));
+        if (buckets > 0) {
+            var slots = PaimonAppendOutputSlots.fixed(allocation, selection.seed(),
+                    slotsPerBucket(buckets));
+            return new OriginalSdkWriteAdmission.PaimonFixed(slots.fixedOutputs(), selection);
+        }
         return new OriginalSdkWriteAdmission.Paimon(allocation, selection);
     }
 
@@ -191,7 +228,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             PaimonTaskReadAccess authority, Path drafts, long spoolLimit) {
         var handle = PaimonWriteLifecycle.boundHandle(request.getExecutionOptions().getWrite().getOutputBinding());
         var admission = allocateWorker(request, declaration, handle.authoritativeAppend().orElseThrow());
-        authority.requireOriginal(admission);
+        admission.requireOriginal(authority);
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, admission.selection().root().scope()
                 .tableRoot());
         PaimonCatalogAppendSession.requireRetainedRoute(admission.selection().root().scope(), location);
@@ -225,6 +262,9 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             throws Exception {
         var schema = TableSchema.fromJson(seed.json());
         requireInitial(schema);
+        if (fixedBuckets(schema) > 0) {
+            throw new IllegalArgumentException("Fixed Paimon append requires the exact issued Worker inventory");
+        }
         if (!Sha256Digests.equalSha256(seed.fingerprint(), plan.root().schemaFingerprint())
                 || !Sha256Digests.equalSha256(seed.fingerprint(), PaimonTableIdentity.schemaFingerprint(schema))) {
             throw new IllegalArgumentException("Paimon initial schema differs from its catalog declaration");
@@ -264,6 +304,12 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             throw new IllegalArgumentException("Issued Paimon append requires its original unpartitioned SDK schema");
         }
         var location = PaimonObjectStoreCatalog.retainedRoute(resolvedCatalog, plan.root().scope().tableRoot());
+        if (fixedBuckets(schema) > 0) {
+            PaimonCatalogAppendSession.appendIssuedFixed(plan, schema, authority, location,
+                    () -> ObjectStoreProviders.openExplicit(location.profile()),
+                    drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));
+            return;
+        }
         PaimonCatalogAppendSession.appendIssued(plan, schema, authority, location,
                 () -> ObjectStoreProviders.openExplicit(location.profile()),
                 drafts, LIMITS, () -> new EmbeddedCommit(plan, publisher));

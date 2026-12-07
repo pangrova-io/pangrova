@@ -54,6 +54,29 @@ public interface PaimonCompactionAuthority {
      */
     List<CatalogObjectMembership.Receipt> originalMembers(Recorded recorded, long start, int limit);
 
+    /** Narrow Worker port: a plugin can only reopen its original issued request, never publish or admit. */
+    @FunctionalInterface
+    interface WorkerAccess {
+        StageReservations openIssuedStage(TaskRequest request);
+    }
+
+    /** Host-only selection of the trusted deployment precedes this exact durable task lookup. */
+    default StageReservations openIssuedStage(TaskRequest request) {
+        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
+        var work = org.pangrova.protocol.maintenance.CompactionStageCodec.decodeTask(request);
+        var key = new SourceTableKey(request.getSecurity().getTenantId(),
+                new org.pangrova.connector.api.metadata.table.SchemaTableName(work.schemaName(), work.tableName()));
+        var recorded = reopenRecorded(key, request.getSecurity().getPrincipal(), work.attempt().plan().run());
+        return openStage(recorded, request);
+    }
+
+    /** Read only the already selected source, not a caller-selected version or arbitrary table. */
+    interface OriginalSource {
+        Recorded recorded();
+        void requireActive();
+        List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit);
+    }
+
     /** Open only for the authenticated, canonically issued Worker task, not a generic maintenance observation. */
     default StageReservations openStage(Recorded recorded, TaskRequest request) {
         throw new UnsupportedOperationException("Paimon physical stage authority is unavailable");
@@ -65,10 +88,8 @@ public interface PaimonCompactionAuthority {
      * the exact original Worker issuance and live maintenance/task ownership.
      * An ordinary APPEND reservation session is not a compaction session.
      */
-    interface StageReservations extends PaimonObjectReservationAuthority {
-        Recorded recorded();
+    interface StageReservations extends PaimonObjectReservationAuthority, OriginalSource {
         CompactionStage.Attempt attempt();
-        void requireActive();
 
         /** One durable physical stage start; an uncertain or prior start must not be re-executed. */
         void beginStage();

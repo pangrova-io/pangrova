@@ -394,6 +394,11 @@ class PaimonStagedFileIOTest {
             owner.reopenRecorded(admission.key(), admission.principal(), admission.run());
         }
 
+        @Override public java.util.List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit) {
+            requireActive();
+            return owner.originalMembers(recorded, start, limit);
+        }
+
         @Override public void beginStage() {
             requireActive();
             if (started) throw new IllegalStateException("Original Worker stage already started");

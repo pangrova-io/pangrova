@@ -136,6 +136,37 @@ public class PaimonIssuedWorkerIntegrationTest {
     }
 
     private static void exercise(DataSource db, Path scratch, boolean dispatch) throws Exception {
+        exercise(db, scratch, dispatch, false);
+    }
+
+    @Test
+    @Timeout(240)
+    void fixedOriginalWorkerStreamsBothBucketsAndReopensCommittedGenerations() throws Exception {
+        exerciseFixed(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseFixed(DataSource db, Path scratch) throws Exception {
+        exercise(db, scratch, false, true);
+    }
+
+    @Test
+    @Timeout(240)
+    void s3FixedOriginalWorkerReopensBothGenerations() throws Exception {
+        exerciseFixedS3(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseFixedS3(DataSource db, Path scratch) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        S3SdkWireFixture.exercise(scratch, "session-test", fixture -> {
+            var properties = Map.of("warehouse", "s3://session-test/wh",
+                    "native.storage.s3.endpoint", fixture.wire().endpoint(), "native.storage.s3.region", "us-west-1",
+                    "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
+                    "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");
+            verifyFixedStorage(db, scratch, properties);
+        });
+    }
+
+    private static void exercise(DataSource db, Path scratch, boolean dispatch, boolean fixed) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         try (var ca = new TestTlsAuthority(scratch);
              var wire = new OssVersionedObjectFixture(TestHttpsEndpoint.serverContext(
@@ -155,7 +186,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 System.setProperty(properties.get(1), "test-fixture");
                 System.setProperty(properties.get(2), "JKS");
                 SSLContext.setDefault(TestHttpsEndpoint.trustContext(ca.root()));
-                verify(db, scratch, wire, dispatch);
+                verify(db, scratch, wire, dispatch, fixed);
             } finally {
                 SSLContext.setDefault(originalContext);
                 for (int i = 0; i < properties.size(); i++) {
@@ -166,11 +197,16 @@ public class PaimonIssuedWorkerIntegrationTest {
         }
     }
 
-    private static void verify(DataSource db, Path scratch, OssVersionedObjectFixture wire, boolean dispatch) throws Exception {
+    private static void verify(DataSource db, Path scratch, OssVersionedObjectFixture wire,
+            boolean dispatch, boolean fixed) throws Exception {
         var properties = Map.of("warehouse", "oss://session-test/wh",
                 "native.storage.oss.endpoint", wire.endpoint(), "native.storage.oss.region", "cn-hangzhou",
                 "native.storage.oss.path-style-access", "true", "native.storage.oss.tls-enabled", "true",
                 "native.storage.oss.access-key", "fixture", "native.storage.oss.secret-key", "fixture");
+        if (fixed) {
+            verifyFixedStorage(db, scratch, properties);
+            return;
+        }
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
                 properties, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
@@ -373,9 +409,76 @@ public class PaimonIssuedWorkerIntegrationTest {
                         .create(Optional.of(db)).control()).orElseThrow();
     }
 
-    private record Issued(UUID event, TaskRequest request, OriginalSdkWriteAdmission.Paimon admission,
+    private static void verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties)
+            throws Exception {
+        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                properties, "", Set.of("tenant"));
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
+        var catalog = discover(db).open(deployment);
+        PaimonInitialRegistrationFixture.grantCreate(db);
+        var created = PaimonInitialRegistrationFixture.create(db, catalog, "tenant",
+                "CREATE TABLE lake.db.docs (id BIGINT) WITH "
+                        + "('file.format'='parquet','manifest.merge-min-count'='1000','bucket'='2','bucket-key'='id')");
+        var retained = new JdbcPaimonRetainedPublications(db);
+        var drafts = Files.createDirectory(scratch.resolve("fixed-drafts"));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16,
+                Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
+                var endpoint = new OriginalCatalogEndpoint(db)) {
+            fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, retained, drafts);
+        }
+        try (var remaining = Files.list(drafts)) {
+            assertThat(remaining).isEmpty();
+        }
+    }
+
+    /** Actual SQL registration, durable original issuance, real Arrow page sessions, exact SDK publication/reads. */
+    private static void fixedGenerations(DataSource db, UUID table, Catalog catalog, JdbcQueryStateJournal journal,
+            OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained, Path drafts) throws Exception {
+        var versions = new ArrayList<PaimonRetainedPublication>();
+        var pins = new ArrayList<SnapshotPinOwner>();
+        for (int round = 0; round < 2; round++) {
+            var plan = catalog.planAppend("tenant", table);
+            var owner = owner(db);
+            var issued = new Issuer(db, journal, catalog, false).issue(plan, owner, 0);
+            var fixed = (OriginalSdkWriteAdmission.PaimonFixed) issued.accepted();
+            assertThat(fixed.allocation().uris()).hasSize(4);
+            long start = round * 16L;
+            Long[] first = java.util.stream.LongStream.range(start, start + 8).boxed().toArray(Long[]::new);
+            Long[] second = java.util.stream.LongStream.range(start + 8, start + 16).boxed().toArray(Long[]::new);
+            byte[] result;
+            try (var runtime = endpoint.runtime(retained, drafts)) {
+                result = IssuedSdkWorkerTestDriver.produceBatches(issued.request(), issued.handle(), runtime,
+                        () -> {}, first, second);
+            }
+            var receipt = org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.decode(result);
+            receipt.requireAllocation(fixed.allocation());
+            assertThat(receipt.results()).extracting(
+                    org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt.Bucket::bucket).containsExactly(0, 1);
+            finish(journal, owner, issued, "FINISHED");
+            record(db, plan, owner, List.of(result));
+            var published = catalog.appendIssued(owner, table, drafts);
+            assertThat(published.snapshot()).isEqualTo(round + 1L);
+            assertThat(catalog.replay(owner, table)).isEqualTo(published);
+            var pin = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "fixed-original-" + round);
+            catalog.pin(published, pin);
+            versions.add(published);
+            pins.add(pin);
+            catalog = discover(db).open(plan.root().deployment());
+        }
+        for (int i = 0; i < versions.size(); i++) {
+            var values = new ArrayList<Long>();
+            catalog.read(versions.get(i).reference(), pins.get(i), row -> values.add(row.getLong("id")));
+            assertThat(values).containsExactlyInAnyOrderElementsOf(
+                    java.util.stream.LongStream.range(0, (i + 1) * 16L).boxed().toList());
+            catalog.revoke(versions.get(i), pins.get(i));
+        }
+    }
+
+    private record Issued(UUID event, TaskRequest request, OriginalSdkWriteAdmission.PaimonAppend accepted,
             PaimonOutputTableHandle handle, PaimonIssuedPageSink.Permit permit) {
-        PaimonIssuedWrite allocation() { return admission.allocation(); }
+        PaimonIssuedWrite allocation() { return accepted.original(); }
+        OriginalSdkWriteAdmission.Paimon admission() { return (OriginalSdkWriteAdmission.Paimon) accepted; }
     }
 
     /** An older private producer's independent retained pin cannot replace the original task's durable root. */
@@ -511,7 +614,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                     .setWorkerExecutionIdentity(identity.toProto())).build();
             // Independent projection/SDK regression, with no invented capability inventory.
             var admission = catalog.allocateWorker(plan, request);
-            var allocation = admission.allocation();
+            var allocation = admission.original();
             assertThat(handle.authoritativeAppend()).contains(admission.selection());
             var codec = new PaimonOutputHandleCodec();
             assertThat(output.getCodecVersion()).isEqualTo(6);
@@ -524,7 +627,7 @@ public class PaimonIssuedWorkerIntegrationTest {
             var otherRequest = request.toBuilder().setDeadlineEpochMs(request.getDeadlineEpochMs() - 1).build();
             assertThatThrownBy(() -> TaskPhysicalWriteInventory.projectSdk(otherRequest, allocation))
                     .hasMessageContaining("exact issued task");
-            var physical = TaskPhysicalWriteInventory.projectSdk(request, allocation);
+            var physical = TaskPhysicalWriteInventory.projectSdk(request, admission.allocation());
             var context = TaskJournalEventContext.create(request.getAttempt(), 0, System.currentTimeMillis());
             var reads = retainRoot ? TaskPhysicalWriteInventory.projectSdkReadRoots(request, admission, null) : null;
             var drain = new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(request.getAttempt().toByteArray()), false);
@@ -573,7 +676,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                         persisted.set(facts.get(0));
                     });
             var dispatched = dispatcher.dispatchSdkWrite(SubmitTaskRequest.from(request), worker, bound -> {
-                var admission = catalog.allocateWorker(plan, bound.taskRequest());
+                var admission = (OriginalSdkWriteAdmission.Paimon) catalog.allocateWorker(plan, bound.taskRequest());
                 assertThat(original.compareAndSet(null, admission)).isTrue();
                 return admission;
             });

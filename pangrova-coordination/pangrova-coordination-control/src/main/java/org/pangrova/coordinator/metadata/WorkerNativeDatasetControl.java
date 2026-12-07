@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
 import org.pangrova.protocol.v2.LanceBlobPlanRequest;
 import org.pangrova.protocol.v2.LanceBlobPlanResult;
@@ -273,8 +274,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
                 .setDeadlineEpochMs(deadline).setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent());
         afterPartitionId.ifPresent(request::setAfterPartitionId);
+        if (!snapshot.exactRevisionScopeSha256().isEmpty()) {
+            var closure = readReceiptAuthority.orElseThrow(() ->
+                    new IllegalStateException("Retained manifest requires the original catalog authority"))
+                    .acceptedExactClosure(snapshot).orElseThrow(() ->
+                            new IllegalStateException("Original immutable manifest receipt is unavailable"));
+            NativeRetainedManifestScan.attach(request, snapshot, closure);
+        }
+        var scan = request.build();
         var response = client.call(endpoint(), command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS,
-                request.build()), deadline);
+                scan), deadline);
+        NativeRetainedManifestScan.requireResult(scan, response);
         return NativeDatasetScanPages.decode(response, binding, snapshot, afterPartitionId, pageSize);
     }
 

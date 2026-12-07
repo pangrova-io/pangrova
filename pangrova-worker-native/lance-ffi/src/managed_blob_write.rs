@@ -153,7 +153,11 @@ pub(crate) struct PreparedManagedBlob {
     pub(crate) manifest: Manifest,
     pub(crate) manifest_bytes: Vec<u8>,
     pub(crate) manifest_sha256: [u8; 32],
+    // The historical catalog shape and independent Lance15 semantic identity
+    // authenticate different facts. They are never interchangeable.
+    pub(crate) physical_schema_sha256: [u8; 32],
     pub(crate) semantic_schema_sha256: [u8; 32],
+    pub(crate) blob_field_id: i32,
     pub(crate) transaction_relative_path: String,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) transaction_sha256: [u8; 32],
@@ -241,9 +245,16 @@ pub(crate) async fn prepare_managed_blob_create(
     let expected_rows = fragments.iter().try_fold(0usize, |sum, fragment|
         fragment.physical_rows.and_then(|rows| sum.checked_add(rows)))
         .ok_or_else(|| invalid("Managed Blob SDK fragments lack exact row counts"))?;
-    if expected_rows != expected.len() || staged_files.is_empty()
-        || !schema.fields.iter().any(|field| field.name == blob_name && field.is_blob_v2())
-    {
+    let blob_field = schema.fields.iter().find(|field| field.name == blob_name && field.is_blob_v2())
+        .filter(|field| field.id >= 0)
+        .ok_or_else(|| invalid("Official managed Blob source event lacks its stable field ID"))?.id;
+    // Only the official operation has the actual descriptor schema. Do not
+    // fingerprint the incoming client logical bytes/URI Arrow struct.
+    let operation_schema: &lance_core::datatypes::Schema = schema;
+    let operation_schema = Schema::from(operation_schema);
+    let physical_schema_sha256 = crate::physical_file::physical_shape_digest(&operation_schema)?;
+    let semantic = SemanticSchemaIdentityV3::from_arrow(&operation_schema);
+    if expected_rows != expected.len() || staged_files.is_empty() {
         return Err(invalid("Managed Blob SDK transaction differs from original media schema or rows"));
     }
     validate_operation(None, &operation)?;
@@ -312,7 +323,25 @@ pub(crate) async fn prepare_managed_blob_create(
         receipts.insert((None, path.clone()), exact.clone());
         objects.insert(relative, exact);
     }
-    let semantic_schema_sha256 = SemanticSchemaIdentityV3::from_arrow(&Schema::from(&reopened.schema)).digest();
+    // Bootstrap through the same retained path as an unknown reader: the
+    // frozen manifest alone, with no carriers, payloads or supplied V3. One
+    // probe suffices for the whole schema. Every descriptor/payload is still
+    // checked separately below, without N additional manifest downloads.
+    let first = reopened.fragments.first().ok_or_else(|| invalid("Missing managed Blob fragment"))?;
+    let rows = first.physical_rows.ok_or_else(|| invalid("Missing managed Blob first fragment row bound"))?;
+    let (observed, needs) = SnapshotReadSession::observe_blob_manifest(
+        SnapshotReadInput {
+            membership: ReadMembership::CatalogV1 { id: intent_id.to_owned(), schema_sha256: physical_schema_sha256 },
+            version: reopened.version, manifest_sha256, manifest: manifest_object.clone(),
+            dataset_root: stage.root().clone(), bases: HashMap::new(), objects: HashMap::new(),
+        }, first.id, rows as u64, blob_field, metadata_budget,
+    ).await?;
+    if observed != semantic || needs.iter().any(|need| {
+        closed.get(&need.path).is_none_or(|actual| need.expected_bytes.is_some_and(|bytes| bytes != *actual))
+    }) {
+        return Err(invalid("Managed Blob readback differs from its original SDK operation and closed member facts"));
+    }
+    let semantic_schema_sha256 = observed.digest();
     let accepted = SnapshotReadSession::open(SnapshotReadInput {
         membership: ReadMembership::CatalogV3 {
             id: intent_id.to_owned(), schema_identity: SemanticSchemaIdentityV3::from_digest(semantic_schema_sha256),
@@ -320,8 +349,6 @@ pub(crate) async fn prepare_managed_blob_create(
         version: reopened.version, manifest_sha256, manifest: manifest_object,
         dataset_root: stage.root().clone(), bases: HashMap::new(), objects: receipts,
     }, MAX_ROWS as u64, metadata_budget, MAX_BATCH_BYTES).await?;
-    let blob_field = reopened.schema.fields.iter().find(|field| field.name == blob_name && field.is_blob_v2())
-        .ok_or_else(|| invalid("Managed Blob candidate lacks its original semantic field"))?.id;
     let mut selected = HashSet::new();
     let mut seen = HashSet::new();
     for fragment in reopened.fragments.iter() {
@@ -371,7 +398,8 @@ pub(crate) async fn prepare_managed_blob_create(
     }
     let transaction_sha256 = Sha256::digest(&transaction_bytes).into();
     Ok(PreparedManagedBlob {
-        manifest: reopened, manifest_bytes, manifest_sha256, semantic_schema_sha256,
+        manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
+        blob_field_id: blob_field,
         transaction_relative_path: format!("_transactions/{transaction_file}"), transaction_bytes,
         transaction_sha256, members, objects, _stage: stage,
     })
@@ -421,7 +449,12 @@ mod tests {
             assert!(prepared.manifest.has_managed_blobs());
             assert_eq!(prepared.manifest.next_row_id, 4);
             assert_eq!(prepared.manifest.version, 1);
-            assert_ne!(prepared.semantic_schema_sha256, [0u8; 32]);
+            let actual_schema = Schema::from(&prepared.manifest.schema);
+            assert_eq!(prepared.physical_schema_sha256, crate::physical_file::physical_shape_digest(&actual_schema).unwrap());
+            assert_eq!(prepared.semantic_schema_sha256, SemanticSchemaIdentityV3::from_arrow(&actual_schema).digest());
+            assert_ne!(prepared.physical_schema_sha256, prepared.semantic_schema_sha256);
+            assert!(prepared.manifest.schema.fields.iter().any(|field|
+                field.id == prepared.blob_field_id && field.name == "payload" && field.is_blob_v2()));
             assert_eq!(prepared.manifest_sha256, <[u8; 32]>::from(Sha256::digest(&prepared.manifest_bytes)));
             assert_eq!(prepared.transaction_sha256, <[u8; 32]>::from(Sha256::digest(&prepared.transaction_bytes)));
             assert!(prepared.transaction_relative_path.starts_with("_transactions/0-"));

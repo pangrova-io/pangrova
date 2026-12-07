@@ -9,7 +9,10 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.protocol.maintenance.CompactionCatalogFormat;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.file.Path;
 import java.util.Iterator;
@@ -20,7 +23,13 @@ import java.util.function.Consumer;
 
 /** Internal bundled format SPI. The host owns journals/authorization; the implementation alone knows the SDK. */
 @Internal
-public interface PaimonCatalogFormat {
+public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess> {
+    @Override default boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration,
+            TaskRequest request, CompactionStageCodec.Work work,
+            long spoolLimit) {
+        return false;
+    }
+
     /** Immutable projection of the already locked and authenticated journal, never client-supplied authority. */
     record JournalIntent(String tableName, String writeMode, long baseSnapshotId, byte[] outputWire,
             String commitFingerprint, boolean ordinary) {
@@ -45,9 +54,9 @@ public interface PaimonCatalogFormat {
     }
 
     /** Exact stage resources for a host-resolved catalog deployment. Does not grant dispatch or publication. */
-    default CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
-            String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority authority, Path drafts,
-            long fileLimit, long spoolLimit) {
+    @Override default CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
+            String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
+            Path drafts, long fileLimit, long spoolLimit) {
         throw new UnsupportedOperationException("Paimon Worker compaction is unavailable");
     }
 
@@ -61,7 +70,7 @@ public interface PaimonCatalogFormat {
     void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed);
 
     /** Allocate the actual bound original NETWORK request against the selected authoritative parent and seed. */
-    OriginalSdkWriteAdmission.Paimon allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
+    OriginalSdkWriteAdmission.PaimonAppend allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
             SourceCatalogDeclaration declaration, PaimonAppendSelection selection);
 
     /** Pure recognition of the private authoritative connector handle; no mutable catalog or filesystem I/O. */

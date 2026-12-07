@@ -354,7 +354,11 @@ explicit exact-version absence observation (already absent, or confirmed
 after the deletion request). Current-owner completion joins every observation
 to its original ordered reservation and commits an immutable receipt with
 retirement. A generic 404, delete marker, uncertain response or request hash
-echo cannot complete it. The existing owner fence also applies throughout
+echo cannot complete it. After a version-specific S3 or OSS deletion loses its
+response or returns a server error, the provider can check that exact version
+once, without replaying the deletion. Only an explicit version-scoped absence
+response completes the receipt; permission denial, owner loss and a still-present
+version do not. The existing owner fence also applies throughout
 bounded byte verification, immediately before provider mutation and before
 accepting the final absence observation. Cancellation stops new I/O and receipt
 issuance; an already in-flight request remains subject to exact reconciliation

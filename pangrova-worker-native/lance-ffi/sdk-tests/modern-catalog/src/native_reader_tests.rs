@@ -1269,6 +1269,24 @@ fn native_private_semantic_membership_reads_actual_blob_snapshot() {
             let count = number(&fragment["rows"]);
             let field = actual.schema.fields.iter().find(|f| f.name == "payload").unwrap().id;
             let ordinary = actual.schema.fields.iter().find(|f| f.name == "key").unwrap().id;
+            // First discovery on the same retained manifest (no carriers in
+            // the store). Traverse actual SDK fragments with page size one.
+            let mut after = None;
+            for (i, entry) in fixture["files"].as_array().unwrap().iter().enumerate() {
+                let page = SnapshotReadSession::retained_partition_page(manifest_only(physical), after, 1, 8 << 20)
+                    .await.unwrap();
+                assert_eq!(page.manifest_sha256, sha);
+                assert_eq!(page.version, actual.version);
+                assert_eq!(page.total_partitions, fixture["files"].as_array().unwrap().len());
+                assert_eq!(page.partitions.len(), 1);
+                assert_eq!(page.partitions[0].partition_id, number(&entry["fragment"]));
+                assert_eq!(page.partitions[0].physical_rows, number(&entry["rows"]));
+                if i + 1 == page.total_partitions { assert!(page.next_partition_id.is_none()); }
+                else { assert_eq!(page.next_partition_id, Some(page.partitions[0].partition_id)); }
+                after = page.next_partition_id;
+            }
+            assert!(SnapshotReadSession::retained_partition_page(
+                manifest_only(identity.digest()), None, 1, 8 << 20).await.is_err());
             let (observed, needs) = SnapshotReadSession::observe_blob_manifest(
                 manifest_only(physical), partition, count, field, 8 << 20,
             ).await.unwrap();

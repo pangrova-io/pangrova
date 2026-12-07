@@ -12,6 +12,7 @@ final class ConnectorPluginInstallation {
     private final PluginClassLoader loader;
     private int factoriesInUse;
     private int catalogs;
+    private int services;
     private boolean accepting = true;
 
     ConnectorPluginInstallation(PluginClassLoader loader) {
@@ -44,12 +45,16 @@ final class ConnectorPluginInstallation {
         catalogs--;
     }
 
+    synchronized void retainService() { services++; }
+
+    synchronized void releaseService() { services--; }
+
     synchronized void close() {
         accepting = false;
-        if (factoriesInUse != 0 || catalogs != 0) {
+        if (factoriesInUse != 0 || catalogs != 0 || services != 0) {
             throw new IllegalStateException("Connector plugin " + loader.getPluginName()
                     + " has undrained factories or catalogs: "
-                    + factoriesInUse + " factory calls, " + catalogs + " catalogs");
+                    + factoriesInUse + " factory calls, " + catalogs + " catalogs, " + services + " services");
         }
         try {
             loader.close();

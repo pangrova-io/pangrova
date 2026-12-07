@@ -9,6 +9,15 @@ import java.util.Objects;
 public sealed interface OriginalSdkWriteAdmission {
     OriginalSdkWriteIssuance allocation();
 
+    /** Paimon task/parent ownership is common; only its format knows which issued output shape it owns. */
+    sealed interface PaimonAppend extends OriginalSdkWriteAdmission {
+        PaimonAppendSelection selection();
+        PaimonIssuedWrite original();
+        void requireOriginal(PaimonTaskReadAccess authority);
+        PaimonAcceptedRequest parent(PaimonTaskReadAccess authority);
+        java.util.List<CatalogObjectMembership.Receipt> members(PaimonTaskReadAccess authority, long start, int limit);
+    }
+
     /** Iceberg exact original file allocation; selected retained-file dependencies are not inferred. */
     record Iceberg(IcebergIssuedWrite allocation) implements OriginalSdkWriteAdmission {
         public Iceberg { Objects.requireNonNull(allocation); }
@@ -16,7 +25,13 @@ public sealed interface OriginalSdkWriteAdmission {
 
     /** Exact fixed multi-output authority and retained parent, independently bound to the same original SDK seed. */
     record PaimonFixed(PaimonFixedIssuedOutputs allocation,
-            PaimonAppendSelection selection) implements OriginalSdkWriteAdmission {
+            PaimonAppendSelection selection) implements PaimonAppend {
+        @Override public PaimonIssuedWrite original() { return allocation.original(); }
+        @Override public void requireOriginal(PaimonTaskReadAccess authority) { authority.requireOriginal(this); }
+        @Override public PaimonAcceptedRequest parent(PaimonTaskReadAccess authority) { return authority.taskParent(this); }
+        @Override public java.util.List<CatalogObjectMembership.Receipt> members(PaimonTaskReadAccess authority,
+                long start, int limit) { return authority.taskMembers(this, start, limit); }
+
         public PaimonFixed {
             Objects.requireNonNull(allocation);
             Objects.requireNonNull(selection);
@@ -31,7 +46,13 @@ public sealed interface OriginalSdkWriteAdmission {
     }
 
     /** The exact Paimon SDK parent from the same immutable output handle (empty only for first append). */
-    record Paimon(PaimonIssuedWrite allocation, PaimonAppendSelection selection) implements OriginalSdkWriteAdmission {
+    record Paimon(PaimonIssuedWrite allocation, PaimonAppendSelection selection) implements PaimonAppend {
+        @Override public PaimonIssuedWrite original() { return allocation; }
+        @Override public void requireOriginal(PaimonTaskReadAccess authority) { authority.requireOriginal(this); }
+        @Override public PaimonAcceptedRequest parent(PaimonTaskReadAccess authority) { return authority.taskParent(this); }
+        @Override public java.util.List<CatalogObjectMembership.Receipt> members(PaimonTaskReadAccess authority,
+                long start, int limit) { return authority.taskMembers(this, start, limit); }
+
         public Paimon {
             Objects.requireNonNull(allocation);
             Objects.requireNonNull(selection);

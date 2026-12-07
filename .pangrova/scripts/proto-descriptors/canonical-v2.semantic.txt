@@ -4322,6 +4322,8 @@ file {
     field { name: "has_cursor" number: 8 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "hasCursor" }
     field { name: "after_partition_id" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "afterPartitionId" }
     field { name: "accepted_snapshot" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
+    field { name: "retained_manifest" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "retainedManifest" }
+    field { name: "metadata_budget_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
   }
   message_type {
     name: "DatasetScanPartitionsResult"
@@ -4333,6 +4335,7 @@ file {
     field { name: "has_more" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "hasMore" }
     field { name: "next_partition_id" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "nextPartitionId" }
     field { name: "accepted_snapshot" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
+    field { name: "retained_manifest" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "retainedManifest" }
   }
   message_type {
     name: "DatasetPlanPartitionReadRequest"

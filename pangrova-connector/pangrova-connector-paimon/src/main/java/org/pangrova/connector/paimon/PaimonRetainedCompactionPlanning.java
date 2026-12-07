@@ -33,7 +33,7 @@ import java.util.function.Supplier;
  * maintenance lease until all subsequent durable ownership steps complete.
  */
 final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompactionSession {
-    private final PaimonCompactionAuthority authority;
+    private final PaimonCompactionAuthority.OriginalSource source;
     private final PaimonCompactionAuthority.Recorded recorded;
     private final PaimonCatalogAppendSession.AcceptedInput input;
     private final PaimonCompactionMaintenance maintenance;
@@ -43,11 +43,11 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private boolean closed;
     private PhysicalStage physicalStage;
 
-    private PaimonRetainedCompactionPlanning(PaimonCompactionAuthority authority,
+    private PaimonRetainedCompactionPlanning(PaimonCompactionAuthority.OriginalSource source,
             PaimonCompactionAuthority.Recorded recorded, PaimonCatalogAppendSession.AcceptedInput input,
             PaimonCompactionMaintenance maintenance, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, TableSchema schema) {
-        this.authority = authority;
+        this.source = source;
         this.recorded = recorded;
         this.input = input;
         this.maintenance = maintenance;
@@ -84,14 +84,36 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
                 Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
                 PaimonManifestClosure.Budget schemaBudget, Runnable checkpoint) throws IOException {
+            var source = new PaimonCompactionAuthority.OriginalSource() {
+                @Override public PaimonCompactionAuthority.Recorded recorded() { return recorded; }
+
+                @Override public void requireActive() {
+                    var original = recorded.admission();
+                    if (!recorded.equals(authority.reopenRecorded(original.key(), original.principal(), original.run()))) {
+                        throw new IllegalStateException("Paimon retained plan differs from its durable original owner");
+                    }
+                }
+
+                @Override public List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit) {
+                    return authority.originalMembers(recorded, start, limit);
+                }
+            };
+            return open(source, location, stores, groupBudget, schemaBudget, checkpoint);
+        }
+
+        PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority.OriginalSource source,
+                ObjectLocation location, Supplier<ObjectStoreAccessorProvider> stores,
+                PaimonCompactionGroupBudget groupBudget, PaimonManifestClosure.Budget schemaBudget,
+                Runnable checkpoint) throws IOException {
+            var recorded = source.recorded();
             if (begun) throw new IllegalStateException("Original Paimon opening already started");
             begun = true;
             checkpoint.run();
-            requireRecorded(authority, recorded);
+            source.requireActive();
             var admission = recorded.admission();
             var publication = admission.publication();
             input = PaimonCatalogAppendSession.openAccepted(admission.source(),
-                    originalMembers(authority, recorded), location, () -> {
+                    originalMembers(source), location, () -> {
                         provider = Objects.requireNonNull(stores.get());
                         return provider;
                     }, checkpoint);
@@ -101,9 +123,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     snapshot, input.io(), schemaBudget);
             var table = FileStoreTableFactory.create(input.io(), new Path(input.head().tableRoot()),
                     bound.schema(), PaimonCatalogAppendSession.environment(input.loader(), null));
-            requireRecorded(authority, recorded);
+            source.requireActive();
             checkpoint.run();
-            session = new PaimonRetainedCompactionPlanning(authority, recorded, input,
+            session = new PaimonRetainedCompactionPlanning(source, recorded, input,
                     new PaimonCompactionMaintenance(table, groupBudget, admission), location, stores, bound.schema());
             input = null; // The session owns the complete accepted input.
             return session;
@@ -420,23 +442,15 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private void requireActive(Runnable checkpoint) {
         if (closed) throw new IllegalStateException("Paimon retained planning session is closed");
         checkpoint.run();
-        requireRecorded(authority, recorded);
+        source.requireActive();
     }
 
-    private static void requireRecorded(PaimonCompactionAuthority authority,
-            PaimonCompactionAuthority.Recorded recorded) {
-        var original = recorded.admission();
-        if (!recorded.equals(authority.reopenRecorded(original.key(), original.principal(), original.run()))) {
-            throw new IllegalStateException("Paimon retained plan differs from its durable original owner");
-        }
-    }
-
-    private static Iterator<CatalogObjectMembership.Receipt> originalMembers(PaimonCompactionAuthority authority,
-            PaimonCompactionAuthority.Recorded recorded) {
+    private static Iterator<CatalogObjectMembership.Receipt> originalMembers(
+            PaimonCompactionAuthority.OriginalSource source) {
         // Reads at most one durable page at a time. The shared SDK view enforces the
         // existing aggregate inventory budget and validates the complete membership digest.
         return new Iterator<>() {
-            private final long count = recorded.admission().publication().memberCount();
+            private final long count = source.recorded().admission().publication().memberCount();
             private long start;
             private Iterator<CatalogObjectMembership.Receipt> page =
                     List.<CatalogObjectMembership.Receipt>of().iterator();
@@ -446,7 +460,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 if (page.hasNext()) return true;
                 if (start == count) return false;
                 int limit = (int) Math.min(count - start, PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE);
-                var rows = authority.originalMembers(recorded, start, limit);
+                var rows = source.originalMembers(start, limit);
                 if (rows.size() != limit) {
                     throw new IllegalStateException("Paimon original maintenance membership page is incomplete");
                 }

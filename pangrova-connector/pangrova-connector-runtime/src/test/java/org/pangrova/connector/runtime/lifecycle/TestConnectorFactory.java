@@ -17,6 +17,10 @@ import java.util.Map;
  * Stand-in provider packaged into a temporary plugin JAR by {@link ConnectorPluginInventoryTest}.
  */
 public final class TestConnectorFactory implements ConnectorFactory {
+    public static final class Label implements java.util.function.Supplier<String> {
+        @Override public String get() { return "plugin-owned"; }
+    }
+
 
     @Override
     public int apiVersion() {

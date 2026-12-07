@@ -195,6 +195,9 @@ mod modern_row_delete_ffi;
 #[path = "modern_schema_evolution_ffi.rs"]
 mod modern_schema_evolution_ffi;
 #[cfg(feature = "official-candidate")]
+#[path = "modern_retained_source.rs"]
+mod modern_retained_source;
+#[cfg(feature = "official-candidate")]
 #[path = "modern_blob_ffi.rs"]
 mod modern_blob_ffi;
 #[cfg(feature = "native-read-abi")]

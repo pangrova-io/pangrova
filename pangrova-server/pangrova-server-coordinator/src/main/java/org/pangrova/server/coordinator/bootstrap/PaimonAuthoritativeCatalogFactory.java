@@ -388,7 +388,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         }
 
         /** Private original allocation for the shared durable dispatcher, never a second latest-table selection. */
-        public OriginalSdkWriteAdmission.Paimon allocateWorker(
+        public OriginalSdkWriteAdmission.PaimonAppend allocateWorker(
                 Planned planned, org.pangrova.protocol.v2.TaskRequest request) {
             requireDeployment(planned.root().deployment());
             var descriptor = current(deployment);

@@ -61,19 +61,66 @@ pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<
         &request.security.as_ref().unwrap().tenant_id,
     )?;
     storage.require_uri(&request.dataset_uri, None)?;
-    let remaining = remaining_commit_time(request.deadline_epoch_ms)?;
-    tokio::time::timeout(remaining, enumerate_page(storage, request))
-        .await
-        .map_err(|_| "Dataset manifest enumeration deadline exceeded".to_owned())?
-}
-
-async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Vec<u8>, String> {
     let reference = request.accepted_snapshot.as_ref().ok_or("Dataset scan lacks accepted membership")?;
     validate(reference, &request.dataset_uri, request.version)?;
     if reference.catalog != request.catalog || reference.tenant_id != request.security.as_ref().unwrap().tenant_id
         || reference.physical_schema_sha256 != request.physical_schema_sha256 {
         return Err("Dataset scan differs from its accepted identity, deployment or schema".into());
     }
+    let remaining = remaining_commit_time(request.deadline_epoch_ms)?;
+    if !reference.exact_revision_scope_sha256.is_empty() {
+        if request.retained_manifest.is_none() || !(1..=8 * 1024 * 1024).contains(&request.metadata_budget_bytes)
+            || (!request.has_cursor && request.after_partition_id != 0) {
+            return Err("Retained partition page requires the original manifest receipt and a bounded grant".into());
+        }
+        #[cfg(feature = "official-candidate")]
+        return enumerate_retained(storage, &request).await;
+        #[cfg(not(feature = "official-candidate"))]
+        return Err("Retained partition enumeration requires its joined native reader".into());
+    }
+    if request.retained_manifest.is_some() || request.metadata_budget_bytes != 0 {
+        return Err("Ordinary partition enumeration cannot consume retained read authority".into());
+    }
+    tokio::time::timeout(remaining, enumerate_page(storage, request))
+        .await
+        .map_err(|_| "Dataset manifest enumeration deadline exceeded".to_owned())?
+}
+
+#[cfg(feature = "official-candidate")]
+async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Result<Vec<u8>, String> {
+    use crate::{joined_owner::JoinedReadTask, modern_read::SnapshotReadSession,
+        modern_retained_source::{joined_source, manifest_input}};
+    let reference = request.accepted_snapshot.as_ref().ok_or("Missing retained snapshot")?;
+    let receipt = request.retained_manifest.as_ref().ok_or("Missing retained manifest receipt")?;
+    storage.require_source_revision_scope(&reference.dataset_uri, &reference.exact_revision_scope_sha256)?;
+    let task = std::sync::Arc::new(JoinedReadTask::default());
+    let result = async {
+        let source = joined_source(storage, reference, request.deadline_epoch_ms, request.metadata_budget_bytes, task.clone())?;
+        let input = manifest_input(&source, reference, receipt).await?;
+        SnapshotReadSession::retained_partition_page(input, request.has_cursor.then_some(request.after_partition_id),
+            request.page_size as usize, request.metadata_budget_bytes).await.map_err(|error| error.to_string())
+    }.await;
+    // Never drop a timed-out future around this owner. Join entered provider
+    // calls before returning metadata, even on a failed/expired request.
+    task.close().await.map_err(|error| error.to_string())?;
+    remaining_commit_time(request.deadline_epoch_ms)?;
+    let page = result?;
+    let manifest = Some(checksum(&page.manifest_sha256));
+    let partitions = page.partitions.into_iter().map(|entry| Partition {
+        partition_id: entry.partition_id, physical_rows: entry.physical_rows,
+        manifest_sha256: manifest.clone(), physical_schema_sha256: reference.physical_schema_sha256.clone(),
+        accepted_snapshot: Some(reference.clone()), exact_read_receipts: None,
+    }).collect();
+    Ok(Page {
+        version: page.version, manifest_sha256: manifest, physical_schema_sha256: reference.physical_schema_sha256.clone(),
+        total_partitions: page.total_partitions as u64, partitions,
+        has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
+        accepted_snapshot: Some(reference.clone()), retained_manifest: Some(receipt.clone()),
+    }.encode_to_vec())
+}
+
+async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Vec<u8>, String> {
+    let reference = request.accepted_snapshot.as_ref().ok_or("Dataset scan lacks accepted membership")?;
     let dataset = managed::open(storage, reference).await?;
     let schema: Schema = dataset.schema().into();
     #[cfg(not(pangrova_sdk_modern_storage))]
@@ -123,6 +170,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
         has_more,
         next_partition_id,
         accepted_snapshot: Some(reference.clone()),
+        retained_manifest: None,
     }
     .encode_to_vec())
 }

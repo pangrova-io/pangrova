@@ -2,6 +2,7 @@ package org.pangrova.persistence.generation.postgresql.job;
 
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.codec.execution.GenerationStageGraphCodec;
+import org.pangrova.generation.codec.execution.GenerationSourceAllocation;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
@@ -60,7 +61,7 @@ final class PostgresGenerationAdmission {
                     "a new artifact job must start empty in " + requiredState);
         }
         List<GenerationPage> validated = validatePages(job, pages);
-        validateStageCohorts(dispatchSpec.stageGraph(), validated);
+        validateStageCohorts(job, dispatchSpec.stageGraph(), validated);
         if (org.pangrova.generation.codec.format.TabularOutputCohortContract.isTrainingArtifact(job.artifactId())) {
             for (var stage : dispatchSpec.stageGraph().stages()) {
                 org.pangrova.generation.codec.format.TabularOutputCohortContract.fromFrozenStage(stage,
@@ -72,7 +73,9 @@ final class PostgresGenerationAdmission {
     }
 
     private static void validateStageCohorts(
-            org.pangrova.generation.api.graph.GenerationStageGraph graph, List<GenerationPage> pages) {
+            GenerationJob job, org.pangrova.generation.api.graph.GenerationStageGraph graph, List<GenerationPage> pages) {
+        var contract = GenerationSourceAllocation.of(job);
+        contract.requireVectorCoverage(graph);
         var stages = graph.stages().stream().collect(Collectors.toMap(stage -> stage.stageId(), stage -> stage));
         var consumers = graph.exchanges().stream().map(edge -> edge.downstreamStageId())
                 .collect(Collectors.toSet());
@@ -82,8 +85,13 @@ final class PostgresGenerationAdmission {
             if (stage == null || stage.pageKind() != page.kind() || page.partitionId() >= stage.parallelism()) {
                 throw new IllegalArgumentException("artifact page changes its persisted stage contract");
             }
-            if (page.kind().isRelational() && consumers.contains(page.stageId()) && !page.splits().isEmpty()) {
-                throw new IllegalArgumentException("relational exchange consumers cannot enumerate source splits");
+            if (page.kind().isRelational() && (contract.isVector() || consumers.contains(page.stageId()))) {
+                // A stage can read local splits AND a remote exchange. The exchange does not own
+                // those splits: only the compiled stage's declared local scans can receive them.
+                if (stage.sourceKeys().isEmpty() && !page.splits().isEmpty()) {
+                    throw new IllegalArgumentException("Exchange-only stages cannot enumerate source splits");
+                }
+                contract.decode(page.splits(), stage.sourceKeys(), true);
             }
             counts.merge(page.stageId(), 1, Integer::sum);
         }

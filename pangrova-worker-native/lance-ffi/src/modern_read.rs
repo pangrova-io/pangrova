@@ -937,25 +937,9 @@ impl SnapshotReadSession {
         input: SnapshotReadInput, partition_id: u64, physical_rows: u64, field_id: i32,
         metadata_budget: u64,
     ) -> Result<(SemanticSchemaIdentityV3, Vec<PartitionObjectRequirement>)> {
-        if field_id < 0 || !input.objects.is_empty() || !input.bases.is_empty() {
-            return Err(invalid("Blob observation requires an exact root-local manifest alone"));
-        }
+        if field_id < 0 { return Err(invalid("Blob field ID must be nonnegative")); }
         let manifest_sha256 = input.manifest_sha256;
-        let session = Self::open_with(input, MAX_PARTITION_ROWS, metadata_budget, MAX_DECODED_BYTES,
-            |original, manifest| {
-                let ReadMembership::CatalogV1 { id, schema_sha256 } = original else {
-                    return Err(invalid("Blob observation needs the catalog's original physical fence"));
-                };
-                manifest.schema.validate()?;
-                if !manifest.schema.fields.iter().any(|f| f.id == field_id && f.is_blob_v2()) {
-                    return Err(invalid("Selected field is not a top-level Lance Blob v2 declaration"));
-                }
-                let schema = Schema::from(&manifest.schema);
-                if crate::physical_file::physical_shape_digest(&schema)? != schema_sha256 {
-                    return Err(invalid("Blob manifest differs from retained physical schema shape"));
-                }
-                Ok(ReadMembership::CatalogV3 { id, schema_identity: SemanticSchemaIdentityV3::from_arrow(&schema) })
-            }).await?;
+        let session = Self::open_retained_metadata(input, metadata_budget).await?;
         let ReadMembership::CatalogV3 { schema_identity, .. } = &session.membership else {
             return Err(invalid("Missing independently observed semantic schema"));
         };
@@ -967,6 +951,31 @@ impl SnapshotReadSession {
             return Err(invalid("Blob observation requires bounded root-local descriptor dependencies"));
         }
         Ok((*schema_identity, selected))
+    }
+
+    /// Enumerate physical fragment coordinates only. This does not open a
+    /// descriptor, data carrier, index or payload, or qualify any row reader.
+    pub(crate) async fn retained_partition_page(
+        input: SnapshotReadInput, after: Option<u64>, page_size: usize, metadata_budget: u64,
+    ) -> Result<ManifestPartitionPage> {
+        Self::open_retained_metadata(input, metadata_budget).await?.partition_page(after, page_size)
+    }
+
+    async fn open_retained_metadata(input: SnapshotReadInput, metadata_budget: u64) -> Result<Arc<Self>> {
+        if !input.objects.is_empty() || !input.bases.is_empty() {
+            return Err(invalid("Retained metadata observation requires only its root-local manifest"));
+        }
+        Self::open_with(input, MAX_PARTITION_ROWS, metadata_budget, MAX_DECODED_BYTES, |original, manifest| {
+            let ReadMembership::CatalogV1 { id, schema_sha256 } = original else {
+                return Err(invalid("Retained metadata needs the catalog's original physical fence"));
+            };
+            manifest.schema.validate()?;
+            let schema = Schema::from(&manifest.schema);
+            if crate::physical_file::physical_shape_digest(&schema)? != schema_sha256 {
+                return Err(invalid("Manifest differs from its retained physical schema shape"));
+            }
+            Ok(ReadMembership::CatalogV3 { id, schema_identity: SemanticSchemaIdentityV3::from_arrow(&schema) })
+        }).await
     }
 
     /// Resolve the exact selected Blob descriptor's physical prerequisites

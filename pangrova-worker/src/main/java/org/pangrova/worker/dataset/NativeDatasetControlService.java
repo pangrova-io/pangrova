@@ -13,6 +13,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
+import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
 import org.pangrova.protocol.v2.LanceBlobPlanRequest;
 import org.pangrova.protocol.v2.LanceBlobPlanResult;
 import org.pangrova.protocol.v2.LanceBlobReadRequest;
@@ -99,6 +100,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     catalog.requireDatasetLocation(request.getDatasetUri());
                     WorkerStorageRevisionScope.requireSourceSnapshot(request.getAcceptedSnapshot(),
                             catalog.storageBinding());
+                    if (request.hasRetainedManifest()) {
+                        return executeJoined(command, catalog, request.getMetadataBudgetBytes(), intent.deadline());
+                    }
                 }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
@@ -324,6 +328,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native metadata response payload type differs from command");
             }
             switch (command.getCommandType()) {
+                case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS -> NativeRetainedManifestScan.requireResult(
+                        command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class), result);
                 case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> {
                     var request = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class);
                     if (request.hasBlobFieldId()) NativeDatasetReadPlanCodec.decodeBlobField(request, result);
@@ -449,6 +455,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         .equals(request.getPhysicalSchemaSha256())) {
             throw new IllegalArgumentException("Dataset scan differs from its accepted identity");
         }
+        NativeRetainedManifestScan.requireMode(request, reference);
         return new Intent(
                 request.getCatalog(),
                 request.getSecurity(),

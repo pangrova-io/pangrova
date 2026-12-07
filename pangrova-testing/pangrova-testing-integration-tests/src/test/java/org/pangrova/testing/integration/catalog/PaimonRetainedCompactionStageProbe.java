@@ -104,9 +104,16 @@ final class PaimonRetainedCompactionStageProbe {
             var request = issued.request();
             var originalDeployment = recorded.admission().declaration();
             var resources = new PaimonWorkerCompactionResources(originalDeployment,
-                    recorded.admission().key().tenant(), originalDeployment.properties(), authority, drafts,
+                    recorded.admission().key().tenant(), originalDeployment.properties(), authority::openIssuedStage, drafts,
                     16_000_000, 128_000_000L, ignored -> stores.get());
             assertThat(resources.supports(request, expected)).isTrue();
+            var originalStage = authority.openIssuedStage(request);
+            assertThat(originalStage.originalMembers(0, 1))
+                    .containsExactlyElementsOf(authority.originalMembers(recorded, 0, 1));
+            assertThatThrownBy(() -> originalStage.originalMembers(0,
+                    PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE + 1))
+                    .isInstanceOf(IllegalArgumentException.class);
+
             CompactionStage.Receipt receipt;
             byte[] compactDrain;
             TaskReport report;
@@ -155,6 +162,9 @@ final class PaimonRetainedCompactionStageProbe {
             }
             var settled = new JdbcCompactionPageAuthority(db).settleAfterDrains(issued.page(), List.of(receipt));
             assertThat(settled.settled()).contains(List.of(receipt));
+            assertThatThrownBy(() -> originalStage.originalMembers(0, 1))
+                    .as("settling the original Worker must fence even a retained source membership read")
+                    .isInstanceOf(RuntimeException.class);
             var completed = authority.completedStages(recorded);
             var recovered = completed.page(page);
             assertThat(recovered.receipts()).containsExactly(receipt);

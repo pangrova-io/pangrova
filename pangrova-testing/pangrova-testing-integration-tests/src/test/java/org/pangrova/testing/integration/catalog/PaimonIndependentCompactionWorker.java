@@ -1,15 +1,8 @@
 package org.pangrova.testing.integration.catalog;
 
 import com.sun.net.httpserver.HttpServer;
-import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
-import org.pangrova.connector.paimon.PaimonWorkerCompactionResources;
-import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.observability.noop.NoOpMetricsProvider;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -41,7 +34,6 @@ import org.pangrova.worker.task.TransportRefs;
 import org.pangrova.worker.task.memory.MemoryRefs;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.postgresql.ds.PGSimpleDataSource;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -109,18 +101,41 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                 exchange.getResponseBody().write(ack);
             }
         });
+        var descriptor = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
+        var deployment = new org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse(descriptor.name(),
+                descriptor.provider(), descriptor.incarnationId(), descriptor.revision(), descriptor.properties(),
+                descriptor.allowedTenants(), descriptor.storageContract());
+        var expected = "/v1/internal/catalog-deployments/lake?incarnation=" + descriptor.incarnationId()
+                + "&revision=" + descriptor.revision();
+        collector.createContext("/v1/internal/catalog-deployments/", exchange -> {
+            try (exchange) {
+                if (!"GET".equals(exchange.getRequestMethod())
+                        || !expected.equals(exchange.getRequestURI().toASCIIString())
+                        || !("Bearer " + secret).equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1);
+                    return;
+                }
+                var bytes = org.pangrova.common.json.JsonMapperFactory.writer().writeValueAsBytes(deployment);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
         collector.start();
         Process process = null;
         try {
             String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
             var args = directory.resolve("worker.args");
-            String tls = provider == StorageType.S3
-                    ? "-Djavax.net.ssl.trustStore=" + quote(trust.toString()) + "\n"
-                        + "-Djavax.net.ssl.trustStoreType=JKS\n-Djavax.net.ssl.trustStorePassword=test-fixture\n"
-                    : "";
+            var trustStore = trust;
+            if (provider == StorageType.OSS) {
+                trustStore = directory.resolve("oss-worker-trust.jks");
+                TestHttpsEndpoint.writeTrustStore(trustStore, trust, "test-fixture".toCharArray());
+            }
+            String tls = "-Djavax.net.ssl.trustStore=" + quote(trustStore.toString()) + "\n"
+                    + "-Djavax.net.ssl.trustStoreType=JKS\n-Djavax.net.ssl.trustStorePassword=test-fixture\n";
             Files.writeString(args, tls + "-Xmx1g\n-cp\n" + quote(cp) + "\n" + WorkerProcess.class.getName() + "\n"
                     + quote(directory.toString()) + "\n" + collector.getAddress().getPort() + "\n"
-                    + provider.name() + "\n" + quote(trust.toString()) + "\n");
+                    + "\n");
             var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "@" + args).redirectErrorStream(true).redirectOutput(directory.resolve("worker.log").toFile());
             // Only isolated test database credentials, never serving deployment credentials.
@@ -227,24 +242,16 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
         /** Opens the fixture-owned database and object SDK resources from the persisted declaration. */
         public static void main(String[] args) throws Exception {
             Path directory = Path.of(args[0]);
-            var provider = StorageType.valueOf(args[2]);
             var db = new PGSimpleDataSource();
             db.setURL(System.getenv("PANGROVA_TEST_PG_URL"));
             db.setUser(System.getenv("PANGROVA_TEST_PG_USER"));
             db.setPassword(System.getenv("PANGROVA_TEST_PG_PASSWORD"));
             String secret = System.getenv("PANGROVA_TEST_HTTP_SECRET");
-            var descriptor = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-            var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
-            var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
-                    descriptor.allowedTenants());
-            var authority = new JdbcPaimonCompactionAuthority(db, deployment);
-            var tls = provider == StorageType.OSS ? TestHttpsEndpoint.trustContext(Path.of(args[3])) : null;
-            var resolved = new PaimonWorkerCompactionResources(declaration, "tenant", declaration.properties(),
-                    authority, Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT,
-                    profile -> {
-                        if (profile.type() != provider) throw new IllegalArgumentException("Unexpected fixture provider");
-                        return objectProvider(profile.type(), tls);
-                    });
+            var catalogs = org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
+                    "http://127.0.0.1:" + args[1], secret, WorkerProcess.class.getClassLoader());
+            var resolved = catalogs.compactionResources(org.pangrova.protocol.catalog.PaimonCatalogFormat.class,
+                    (deployment, tenant) -> new JdbcPaimonCompactionAuthority(db, deployment)::openIssuedStage,
+                    Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT);
             var node = new RootMemoryPool("paimon", NODE_BYTES).createNodePool(WORKER_ID, NODE_BYTES);
             var resources = new ResourceManager(new MemoryArbitrator(NODE_BYTES, 0, new TenantResourceTracker()),
                     new ThreadBudgetTracker(8, 4, 2), new SpillManager());
@@ -274,18 +281,9 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                 server.stop();
                 incarnation.closeAfterDrain(manager::close);
                 reporter.close();
+                catalogs.close();
             }
         }
 
-        private static ObjectStoreAccessorProvider objectProvider(StorageType type, javax.net.ssl.SSLContext tls) {
-            return switch (type) {
-                case S3 -> new S3ObjectStoreAccessorProvider(
-                        software.amazon.awssdk.auth.credentials.StaticCredentialsProvider.create(
-                                AwsBasicCredentials.create("fixture", "fixture")));
-                case OSS -> new OssObjectStoreAccessorProvider(
-                        new StaticCredentialsProvider("fixture", "fixture"), tls);
-                default -> throw new IllegalArgumentException("Unexpected fixture provider");
-            };
-        }
     }
 }

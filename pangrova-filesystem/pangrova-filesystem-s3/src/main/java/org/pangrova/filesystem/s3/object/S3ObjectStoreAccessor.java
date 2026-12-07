@@ -15,6 +15,8 @@ import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
+import org.pangrova.filesystem.s3.transfer.S3MutationOutcome;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
@@ -654,27 +656,35 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 absent.orElseThrow());
         }
         try {
-            var deleted = client.deleteObject(DeleteObjectRequest.builder().bucket(request.bucket())
-                    .expectedBucketOwner(request.expectedBucketOwner())
-                    .key(request.key()).versionId(request.versionId())
-                    .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
-            if (deleted.sdkHttpResponse().statusCode() != HTTP_NO_CONTENT
-                    || Boolean.TRUE.equals(deleted.deleteMarker())
-                    || (deleted.versionId() != null && !receipt.versionId().equals(deleted.versionId()))) {
-                throw precondition("S3 delete did not acknowledge the requested data version");
-            }
+            var confirmed = ExactObjectReclaimVerifier.deleteAndConfirmAbsence(requireOwner,
+                    () -> deleteVerifiedVersion(request), S3ObjectStoreAccessor::classifyDeleteFailure,
+                    () -> confirmExactAbsence(request));
+            return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
+                    confirmed);
         } catch (S3Exception failure) {
-            if (exactAbsenceReason(failure).isEmpty()) {
-                throw translate("Failed to reclaim exact S3 storage generation", failure);
-            }
+            throw translate("Failed to reclaim exact S3 storage generation", failure);
         } catch (SdkException failure) {
             throw storageFailure("Failed to reclaim exact S3 storage generation", failure);
         }
-        ExactObjectReclaimVerifier.checkpoint(requireOwner);
-        var confirmed = confirmExactAbsence(request);
-        ExactObjectReclaimVerifier.checkpoint(requireOwner);
-        return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
-                confirmed);
+    }
+
+    private void deleteVerifiedVersion(GetObjectRequest request) {
+        var deleted = client.deleteObject(DeleteObjectRequest.builder().bucket(request.bucket())
+                .expectedBucketOwner(request.expectedBucketOwner())
+                .key(request.key()).versionId(request.versionId())
+                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
+        if (deleted.sdkHttpResponse().statusCode() != HTTP_NO_CONTENT || Boolean.TRUE.equals(deleted.deleteMarker())
+                || (deleted.versionId() != null && !request.versionId().equals(deleted.versionId()))) {
+            throw precondition("S3 delete did not acknowledge the requested data version");
+        }
+    }
+
+    private static ExactDeleteFailure classifyDeleteFailure(RuntimeException failure) {
+        if (failure instanceof S3Exception service && exactAbsenceReason(service).isPresent()) {
+            return ExactDeleteFailure.EXACT_ABSENCE;
+        }
+        return failure instanceof SdkException sdk && S3MutationOutcome.isAmbiguous(sdk)
+                ? ExactDeleteFailure.AMBIGUOUS : ExactDeleteFailure.TERMINAL;
     }
 
     private Optional<ExactObjectAbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision

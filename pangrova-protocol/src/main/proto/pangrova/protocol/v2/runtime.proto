@@ -180,6 +180,9 @@ message DatasetScanPartitionsRequest {
   bool has_cursor = 8;
   uint64 after_partition_id = 9;
   AcceptedSourceSnapshotRef accepted_snapshot = 10;
+  // Exact retained sources use the accepted immutable manifest revision, not latest or object listing.
+  LanceReadObjectReceipt retained_manifest = 11;
+  uint64 metadata_budget_bytes = 12;
 }
 
 message DatasetScanPartitionsResult {
@@ -191,6 +194,8 @@ message DatasetScanPartitionsResult {
   bool has_more = 6;
   uint64 next_partition_id = 7;
   AcceptedSourceSnapshotRef accepted_snapshot = 8;
+  // Echoed only after the original retained revision was opened, validated and all SDK reads joined.
+  LanceReadObjectReceipt retained_manifest = 9;
 }
 
 // Private modern read planning. The original selected envelope contains ONLY

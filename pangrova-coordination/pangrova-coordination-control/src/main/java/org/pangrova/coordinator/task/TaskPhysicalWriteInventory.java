@@ -81,10 +81,8 @@ public final class TaskPhysicalWriteInventory {
     public static ManagedSourceReadSet projectSdkReadRoots(TaskRequest request, OriginalSdkWriteAdmission admission,
             ManagedSourceReadSet ordinary) {
         org.pangrova.protocol.catalog.PaimonAppendSelection selected = null;
-        if (admission instanceof OriginalSdkWriteAdmission.Paimon paimon) {
+        if (admission instanceof OriginalSdkWriteAdmission.PaimonAppend paimon) {
             selected = paimon.selection();
-        } else if (admission instanceof OriginalSdkWriteAdmission.PaimonFixed fixed) {
-            selected = fixed.selection();
         }
         if (selected == null || selected.parent().isEmpty()) return ordinary;
         var parent = selected.parent().orElseThrow();

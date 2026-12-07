@@ -106,6 +106,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.PaimonCompactionAuthority",
             "org.pangrova.protocol.catalog.PaimonInitialSchema",
             "org.pangrova.protocol.catalog.PaimonIssuedWrite",
+            "org.pangrova.protocol.catalog.PaimonObjectReservationAuthority",
             "org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs",
             "org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt",
             "org.pangrova.protocol.catalog.PaimonRetainedFileRead",
@@ -114,7 +115,10 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.PaimonStagedObject",
             "org.pangrova.protocol.catalog.PaimonTaskReadAccess",
             "org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt",
-            "org.pangrova.protocol.execution.AiTaskLifecycle");
+            "org.pangrova.protocol.execution.AiTaskLifecycle",
+            "org.pangrova.protocol.maintenance.CompactionCatalogFormat",
+            "org.pangrova.protocol.maintenance.CompactionStageCodec",
+            "org.pangrova.protocol.maintenance.CompactionWorkerResources");
 
     /** Packages shared by both BROAD and NARROW (engine data-plane essentials). */
     public static final Set<String> BASELINE_SHARED_PACKAGES = Set.of(

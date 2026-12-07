@@ -232,13 +232,20 @@ final class WorkerCatalogRegistry implements AutoCloseable {
 
     /** Borrow the exact current request declaration without opening a mutable connector. */
     DeclarationLease acquirePrivateDeclaration(CatalogExecutionBinding binding, String tenantId) {
+        return acquirePrivateDeclaration(binding, tenantId, declaration -> {});
+    }
+
+    /** Qualify the immutable raw declaration before any secret resolution or physical access. */
+    DeclarationLease acquirePrivateDeclaration(CatalogExecutionBinding binding, String tenantId,
+            java.util.function.Consumer<SourceCatalogDeclaration> qualify) {
         synchronized (catalogLock) {
             requireOpen();
             privateDeclarations = Math.incrementExact(privateDeclarations);
         }
         try {
-            var selected = resolveDeclaration(binding, tenantId);
-            return new DeclarationLease(selected);
+            var accepted = verifyDeclaration(binding, tenantId);
+            qualify.accept(accepted.declaration());
+            return new DeclarationLease(resolveDeclaration(accepted, tenantId));
         } catch (RuntimeException | Error failure) {
             releasePrivateDeclaration();
             throw failure;
@@ -252,6 +259,25 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     private ResolvedDeclaration resolveDeclaration(CatalogExecutionBinding binding, String tenantId) {
+        return resolveDeclaration(verifyDeclaration(binding, tenantId), tenantId);
+    }
+
+    private ResolvedDeclaration resolveDeclaration(VerifiedDeclaration accepted, String tenantId) {
+        var declaration = accepted.declaration();
+        var resolved = resolveSecrets(declaration.properties(), tenantId);
+        CatalogStorageRoutingContract.validateResolved(accepted.storageContract(), declaration.properties(), resolved);
+        return new ResolvedDeclaration(declaration, resolved, accepted.factory(), accepted.storageContract());
+    }
+
+    /** Metadata-only preflight. Never resolve a tenant secret or create a connector just to recognize a request. */
+    SourceCatalogDeclaration inspectDeclaration(CatalogExecutionBinding binding, String tenantId) {
+        synchronized (catalogLock) {
+            requireOpen();
+        }
+        return verifyDeclaration(binding, tenantId).declaration();
+    }
+
+    private VerifiedDeclaration verifyDeclaration(CatalogExecutionBinding binding, String tenantId) {
         CatalogDeploymentResponse deployment =
                 deployments.fetch(
                         binding.getCatalogName(),
@@ -265,15 +291,16 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         var storage = CatalogStorageRoutingContract.requireInstalledIdentity(
                 plugins.registry().storageContract(deployment.connectorProvider()), deployment.storageContract());
         CatalogStorageRoutingContract.validateRaw(storage, deployment.properties());
-        Map<String, String> resolved = resolveSecrets(deployment.properties(), tenantId);
-        CatalogStorageRoutingContract.validateResolved(storage, deployment.properties(), resolved);
         var identity = new SourceCatalogDeployment(deployment.catalogName(),
                 deployment.catalogIncarnationId(), deployment.catalogRevision());
         var declaration = new SourceCatalogDeclaration(identity,
                 deployment.connectorProvider(), deployment.properties(), deployment.allowedTenants(),
                 deployment.storageContract());
-        return new ResolvedDeclaration(declaration, resolved, factory, storage);
+        return new VerifiedDeclaration(declaration, factory, storage);
     }
+
+    private record VerifiedDeclaration(SourceCatalogDeclaration declaration, ConnectorFactory factory,
+            ConnectorStorageContract storageContract) {}
 
     record ResolvedDeclaration(SourceCatalogDeclaration declaration,
             Map<String, String> resolved, ConnectorFactory factory, ConnectorStorageContract storageContract) {

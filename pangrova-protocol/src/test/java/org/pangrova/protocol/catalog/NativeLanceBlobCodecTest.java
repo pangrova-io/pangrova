@@ -14,6 +14,8 @@ import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.BlobFieldReadRequirements;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadRequest;
 import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
+import org.pangrova.protocol.v2.DatasetScanPartitionsRequest;
+import org.pangrova.protocol.v2.DatasetScanPartitionsResult;
 import org.pangrova.protocol.v2.LancePartitionObjectRequirement;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
@@ -61,9 +63,23 @@ class NativeLanceBlobCodecTest {
         // The caller gives only the historical partition and field. Observed V3 and descriptor
         // carriers come back from the joined manifest planner, never from a supplied schema checksum.
         var snapshotRef = SourceSnapshotCodec.encode(snapshot, catalog);
+        // The first page can be opened without already knowing a partition id, and without listing objects.
+        var discover = DatasetScanPartitionsRequest.newBuilder().setCatalog(catalog).setAcceptedSnapshot(snapshotRef)
+                .setDatasetUri(root).setVersion(snapshot.version()).setPhysicalSchemaSha256(snapshotRef.getPhysicalSchemaSha256())
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader"))
+                .setPageSize(1).setDeadlineEpochMs(1000);
+        NativeRetainedManifestScan.attach(discover, snapshot, closure);
+        var discovery = DatasetScanPartitionsRequest.parseFrom(discover.build().toByteArray());
+        assertThat(discovery.getRetainedManifest().getRevision().getVersionId()).isEqualTo("manifest-v1");
         var bare = ScanPartitionDetail.newBuilder().setAcceptedSnapshot(snapshotRef)
                 .setPartitionId(4).setPhysicalRows(3).setPhysicalSchemaSha256(snapshotRef.getPhysicalSchemaSha256())
                 .setManifestSha256(snapshotRef.getManifestSha256()).build();
+        var discovered = DatasetScanPartitionsResult.newBuilder().setVersion(snapshot.version())
+                .setAcceptedSnapshot(snapshotRef).setRetainedManifest(discovery.getRetainedManifest())
+                .setPhysicalSchemaSha256(snapshotRef.getPhysicalSchemaSha256()).setManifestSha256(snapshotRef.getManifestSha256())
+                .setTotalPartitions(1).addPartitions(bare).build();
+        NativeRetainedManifestScan.requireResult(discovery, RuntimeCommandResponse.newBuilder().setSuccess(true)
+                .setPayload(com.google.protobuf.Any.pack(discovered)).build());
         var noObjects = new NativeDatasetReadReceiptPort.Requirements(SourceRetentionIdentity.from(snapshot),
                 4, 3, List.of());
         var historical = NativeDatasetReadReceiptCodec.bind(bare, new NativeDatasetReadReceiptPort.Hydrated(

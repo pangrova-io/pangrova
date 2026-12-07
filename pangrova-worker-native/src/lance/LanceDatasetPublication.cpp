@@ -606,6 +606,20 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       accepted.size_bytes() > 0 && checksum(accepted.manifest_sha256()) &&
       canonical(accepted.physical_schema_sha256()) == canonical(request.physical_schema_sha256()),
       "Dataset scan requires its exact accepted catalog membership");
+  const bool retained = !accepted.exact_revision_scope_sha256().empty();
+  require(request.has_retained_manifest() == retained &&
+      (retained ? request.metadata_budget_bytes() > 0 && request.metadata_budget_bytes() <= 8 * 1024 * 1024
+                : request.metadata_budget_bytes() == 0),
+      "Retained partition listing requires its original manifest receipt and bounded grant");
+  if (retained) {
+    const auto& receipt = request.retained_manifest();
+    require(receipt.relative_path() == accepted.manifest_relative_path() &&
+        canonical(receipt.content_sha256()) == canonical(accepted.manifest_sha256()) &&
+        receipt.has_revision() && receipt.revision().has_size_bytes() &&
+        receipt.revision().size_bytes() == accepted.size_bytes() &&
+        receipt.revision().scope_sha256() == accepted.exact_revision_scope_sha256(),
+        "Retained partition listing differs from its original manifest identity");
+  }
   ensureRuntime();
   LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
@@ -626,6 +640,29 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       canonical(result.manifest_sha256()) != canonical(request.accepted_snapshot().manifest_sha256()) ||
       canonical(result.physical_schema_sha256()) != canonical(request.physical_schema_sha256())) {
     throw std::runtime_error("Dataset partition result violates the bounded manifest contract");
+  }
+  validateKnownFields(result);
+  require(result.has_retained_manifest() == retained &&
+      (!retained || canonical(result.retained_manifest()) == canonical(request.retained_manifest())),
+      "Partition listing differs from its joined original manifest receipt");
+  if (retained) {
+    require(result.total_partitions() >= static_cast<uint64_t>(result.partitions_size()) &&
+        (!result.has_more() || result.partitions_size() == static_cast<int>(request.page_size())) &&
+        (result.has_more() || result.next_partition_id() == 0),
+        "Retained partition continuation is inconsistent with its bounded page");
+    bool havePrevious = request.has_cursor();
+    uint64_t previous = request.after_partition_id();
+    for (const auto& part : result.partitions()) {
+      require((!havePrevious || part.partition_id() > previous) && !part.has_exact_read_receipts() &&
+          canonical(part.accepted_snapshot()) == canonical(accepted) &&
+          canonical(part.manifest_sha256()) == canonical(accepted.manifest_sha256()) &&
+          canonical(part.physical_schema_sha256()) == canonical(accepted.physical_schema_sha256()),
+          "Retained partition coordinates differ from their frozen source");
+      previous = part.partition_id();
+      havePrevious = true;
+    }
+    require(!result.has_more() || (havePrevious && result.next_partition_id() == previous),
+        "Retained partition continuation is not the last returned fragment");
   }
   return result;
 }

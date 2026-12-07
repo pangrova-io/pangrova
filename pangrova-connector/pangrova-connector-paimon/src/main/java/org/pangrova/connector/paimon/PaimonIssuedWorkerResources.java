@@ -23,7 +23,7 @@ import java.util.Objects;
 final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
     private static final int MEMBER_PAGE_SIZE = 256;
 
-    private final OriginalSdkWriteAdmission.Paimon admission;
+    private final OriginalSdkWriteAdmission.PaimonAppend admission;
     private final PaimonOutputTableHandle handle;
     private final ConnectorSession session;
     private final PaimonTaskReadAccess authority;
@@ -32,7 +32,7 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
     private final long spoolLimit;
     private final PaimonIssuedPageSink.Permit permit;
 
-    PaimonIssuedWorkerResources(OriginalSdkWriteAdmission.Paimon admission, PaimonOutputTableHandle handle,
+    PaimonIssuedWorkerResources(OriginalSdkWriteAdmission.PaimonAppend admission, PaimonOutputTableHandle handle,
             ConnectorSession session, PaimonTaskReadAccess authority, ObjectLocation location, Path drafts,
             long spoolLimit) {
         this.admission = Objects.requireNonNull(admission);
@@ -45,7 +45,7 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
             throw new IllegalArgumentException("Invalid Paimon original Worker spool bound");
         }
         this.spoolLimit = spoolLimit;
-        permit = new PaimonIssuedPageSink.Permit(admission.allocation());
+        permit = new PaimonIssuedPageSink.Permit(admission.original());
     }
 
     @Override public ConnectorPageSink createPageSink(ConnectorTransactionHandle transaction,
@@ -53,15 +53,19 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
         if (!session.equals(current) || !handle.equals(output)) {
             throw new IllegalArgumentException("Paimon sink differs from the bound original task");
         }
-        authority.requireOriginal(admission);
+        admission.requireOriginal(authority);
         var selected = admission.selection();
-        var parent = selected.parent().map(ignored -> authority.taskParent(admission));
+        var parent = selected.parent().map(ignored -> admission.parent(authority));
         if (!parent.map(request -> request.accepted()).equals(selected.parent())) {
             throw new IllegalStateException("Paimon borrowed parent differs from the original task");
         }
         var members = selected.parent().map(this::members)
                 .orElseGet(() -> List.<CatalogObjectMembership.Receipt>of().iterator());
         try {
+            if (admission instanceof OriginalSdkWriteAdmission.PaimonFixed fixed) {
+                return PaimonIssuedPageSink.openFixed(permit, fixed, authority, handle, parent, members, location,
+                        () -> ObjectStoreProviders.openExplicit(location.profile()), drafts, spoolLimit);
+            }
             return PaimonIssuedPageSink.open(permit, handle, selected.seed(), parent, members, location,
                     () -> ObjectStoreProviders.openExplicit(location.profile()),
                     drafts, spoolLimit);
@@ -90,7 +94,7 @@ final class PaimonIssuedWorkerResources implements ConnectorPageSinkProvider {
                 if (!hasNext()) throw new NoSuchElementException();
                 if (!page.hasNext()) {
                     int count = (int) Math.min(MEMBER_PAGE_SIZE, parent.memberCount() - offset);
-                    var next = authority.taskMembers(admission, offset, count);
+                    var next = admission.members(authority, offset, count);
                     if (next.size() != count) {
                         throw new IllegalStateException("Paimon original task membership is incomplete");
                     }

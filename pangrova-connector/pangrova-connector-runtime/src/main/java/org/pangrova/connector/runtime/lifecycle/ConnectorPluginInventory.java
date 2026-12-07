@@ -163,6 +163,42 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         return Optional.of(providers.get(0).get());
     }
 
+    /**
+     * Opens a service only from the exact factory artifact admitted for this role. Dependencies
+     * and unrelated bundled providers cannot supply it. An active isolated lease pins its loader.
+     */
+    @Internal
+    public synchronized <T> Optional<ConnectorServiceLease<T>> acquireService(String provider, Class<T> service) {
+        Objects.requireNonNull(service);
+        if (ConnectorFactory.class.isAssignableFrom(service)) {
+            throw new IllegalArgumentException("Connector factories must use the scoped factory registry");
+        }
+        var selected = registry().find(provider);
+        if (selected.isEmpty()) return Optional.empty();
+        var factory = selected.orElseThrow();
+        if (factory instanceof IsolatedFactory isolated) {
+            var installation = isolated.installation();
+            return installation.invoke(() -> findService(isolated.delegate().getClass(), service).map(instance -> {
+                var lease = new ConnectorServiceLease<>(instance, installation.loader(), installation::releaseService);
+                installation.retainService();
+                return lease;
+            }));
+        }
+        var owner = factory.getClass();
+        return ConnectorServiceLease.withContext(owner.getClassLoader(), () -> findService(owner, service)
+                .map(instance -> new ConnectorServiceLease<>(instance, owner.getClassLoader(), () -> {})));
+    }
+
+    private static <T> Optional<T> findService(Class<?> factory, Class<T> service) {
+        var matching = ServiceLoader.load(service, factory.getClassLoader()).stream()
+                .filter(provider -> sameArtifact(factory, provider.type())).limit(2).toList();
+        if (matching.size() > 1) {
+            throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
+                    "Multiple artifact-owned services for " + service.getName());
+        }
+        return matching.isEmpty() ? Optional.empty() : Optional.of(matching.get(0).get());
+    }
+
     private static boolean sameArtifact(Class<?> factory, Class<?> service) {
         var owner = factory.getProtectionDomain().getCodeSource();
         var candidate = service.getProtectionDomain().getCodeSource();

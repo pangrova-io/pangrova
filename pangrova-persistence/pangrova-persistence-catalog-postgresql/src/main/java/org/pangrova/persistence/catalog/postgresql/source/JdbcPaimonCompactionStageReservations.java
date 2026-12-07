@@ -52,6 +52,16 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
         transaction(c -> null);
     }
 
+    @Override public List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit) {
+        var source = recorded.admission().publication();
+        if (start < 0 || start > source.memberCount() || limit < 1
+                || limit > PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE) {
+            throw new IllegalArgumentException("Invalid Paimon Worker source membership page");
+        }
+        // The exact task, its deadline, live run and original source are checked in this same transaction.
+        return transaction(c -> JdbcPaimonAcceptedRequests.members(c, source, start, limit));
+    }
+
     @Override public void beginStage() {
         transaction(c -> {
             try (var insert = c.prepareStatement("""

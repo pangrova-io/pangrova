@@ -80,14 +80,7 @@ class ConnectorPluginInventoryTest {
                     assertThat(accessor.exists("file")).isTrue();
                     assertThatThrownBy(() -> accessor.exists("unavailable"))
                             .isInstanceOf(IOException.class).hasMessage("fixture IO failure");
-                    try (var input = accessor.openInputStream("file")) {
-                        assertThat(input.available()).isEqualTo(1);
-                        assertThat(input.readAllBytes()).containsExactly(2);
-                    }
-                    try (var output = accessor.openOutputStream("new-file")) {
-                        output.write(new byte[] {3});
-                        output.flush();
-                    }
+                    verifyIsolatedStreams(accessor);
                 }
 
                 var source = connector.getPageSourceProvider().createPageSource(
@@ -106,6 +99,18 @@ class ConnectorPluginInventoryTest {
                 connector.shutdown();
             }
             assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+        }
+    }
+
+    private static void verifyIsolatedStreams(org.pangrova.connector.api.index.FileSystemAccessor accessor)
+            throws IOException {
+        try (var input = accessor.openInputStream("file")) {
+            assertThat(input.available()).isEqualTo(1);
+            assertThat(input.readAllBytes()).containsExactly(2);
+        }
+        try (var output = accessor.openOutputStream("new-file")) {
+            output.write(new byte[] {3});
+            output.flush();
         }
     }
 
@@ -259,6 +264,37 @@ class ConnectorPluginInventoryTest {
     }
 
     @Test
+    void leasedServicePinsItsArtifactAndRestoresCallerDuringRetryableDrain() throws Exception {
+        writePluginJar("service", true);
+        var caller = Thread.currentThread().getContextClassLoader();
+        var plugins = open(ConnectorRole.COORDINATOR);
+        try (var lease = plugins.acquireService("test-plugin", java.util.function.Supplier.class).orElseThrow()) {
+            assertThat(plugins.acquireService("missing", java.util.function.Supplier.class)).isEmpty();
+            assertThat(lease.<Boolean>call(service -> Thread.currentThread().getContextClassLoader()
+                    == service.getClass().getClassLoader())).isTrue();
+            assertThatThrownBy(plugins::close).hasMessageContaining("1 services");
+            var seen = new java.util.concurrent.atomic.AtomicReference<ClassLoader>();
+            var checkpoint = ConnectorServiceLease.hostCallback(
+                    () -> seen.set(Thread.currentThread().getContextClassLoader()));
+            assertThat(lease.<Boolean>call(service -> {
+                checkpoint.run();
+                return "plugin-owned".equals(service.get())
+                        && Thread.currentThread().getContextClassLoader() == service.getClass().getClassLoader();
+            })).isTrue();
+            assertThat(seen.get()).isSameAs(caller);
+            assertThatThrownBy(() -> lease.closeAfter(() -> {
+                throw new IllegalStateException("physical drain failed");
+            })).hasMessage("physical drain failed");
+            assertThatThrownBy(() -> lease.call(java.util.function.Supplier::get)).hasMessageContaining("closing");
+            assertThatThrownBy(plugins::close).hasMessageContaining("1 services");
+            lease.closeAfter(() -> assertThat(Thread.currentThread().getContextClassLoader()).isNotSameAs(caller));
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(caller);
+        } finally {
+            plugins.close();
+        }
+    }
+
+    @Test
     void shutdownReleasesJarResourcesAndClosesAdmission() throws Exception {
         writePluginJar("external", true);
         var plugins = open(ConnectorRole.COORDINATOR);
@@ -320,6 +356,11 @@ class ConnectorPluginInventoryTest {
             jar.putNextEntry(new JarEntry("META-INF/services/" + ConnectorFactory.class.getName()));
             jar.write((TestConnectorFactory.class.getName() + "\n").getBytes(StandardCharsets.UTF_8));
             jar.closeEntry();
+            if (includeFactory) {
+                jar.putNextEntry(new JarEntry("META-INF/services/java.util.function.Supplier"));
+                jar.write((TestConnectorFactory.Label.class.getName() + "\n").getBytes(StandardCharsets.UTF_8));
+                jar.closeEntry();
+            }
             jar.putNextEntry(new JarEntry("plugin-test-resource"));
             jar.write(1);
             jar.closeEntry();

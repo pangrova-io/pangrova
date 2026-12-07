@@ -29,6 +29,11 @@ import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.enums.GenerationPageKind;
+import org.pangrova.generation.api.enums.GenerationExchangeDistribution;
+import org.pangrova.generation.api.page.GenerationSplit;
+import org.pangrova.generation.execution.validation.GenerationDispatchProtocolValidator;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
 import org.pangrova.generation.api.graph.template.GenerationStageTemplate;
 import org.pangrova.generation.api.identity.GenerationJobKey;
@@ -170,6 +175,88 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         }
     }
 
+    @Test
+    void retainedVectorMixedExchangePersistsOnlyItsOwnLocalScan() throws Exception {
+        verifyMixedExchange(MigratedPostgres.create());
+    }
+
+    // Exercises the durable graph/page boundary, not native relational execution.
+    static void verifyMixedExchange(DataSource ds) throws Exception {
+        var id = new TrainingDatasetId("mixed-exports", "lake", "ml", "dataset");
+        var scope = sourceScope(true);
+        GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var jobs = artifacts.builds(ds);
+        String left = "lake.raw.source", right = "lake.raw.tags";
+        var job = job(id, Instant.now(), 2, Map.of(left, "42", right, "17"));
+        var input = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_COMPUTE,
+                new byte[]{1}, GenerationStageTemplate.of(new byte[0], List.of(), List.of()),
+                List.of(left), List.of(), false);
+        var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
+                .setOutputArtifact(binding(job, true)).setResources(OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreWriteBytes(4096))).build();
+        var sink = GenerationStageGraph.StagePlan.of(1, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                new byte[]{2}, GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
+                List.of(right), List.of(), true);
+        var exchange = new GenerationStageGraph.Exchange("gather", 0, 1, GenerationExchangeDistribution.SINGLETON,
+                List.of(), 1, "BATCH_SERDE_ARROW_BATCH", true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION, GenerationGraphPurpose.RELATIONAL_EXPORT,
+                List.of(input, sink), List.of(exchange), List.of());
+        var dispatch = GenerationDispatchSpecFactory.create(job.jobId(), graph, id.tenantId(), "alice", scope,
+                new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
+        var producer = new GenerationPage(job.jobId(), "compute", 0, 0, 0, GenerationPageKind.RELATIONAL_COMPUTE,
+                List.of(physicalSplit(left, "42", "left.parquet")), List.of(), 3);
+        var rightSplit = physicalSplit(right, "17", "right.parquet");
+        var terminal = new GenerationPage(job.jobId(), "mixed", 1, 0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                List.of(rightSplit), List.of(), 3);
+        var misrouted = new GenerationPage(job.jobId(), "mixed", 1, 0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                producer.splits(), List.of(), 3);
+        assertThatThrownBy(() -> jobs.createJob(job, dispatch, List.of(producer, misrouted)))
+                .hasMessageContaining("split identity");
+        var stale = new GenerationPage(job.jobId(), "mixed", 1, 0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                List.of(physicalSplit(right, "18", "right.parquet")), List.of(), 3);
+        assertThatThrownBy(() -> jobs.createJob(job, dispatch, List.of(producer, stale)))
+                .hasMessageContaining("split identity");
+        var missing = GenerationStageGraph.StagePlan.of(1, 1, sink.pageKind(), sink.planBytes(), sink.template(),
+                List.of(), List.of(), true);
+        var partial = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION, graph.purpose(),
+                List.of(input, missing), List.of(exchange), List.of());
+        var missingInput = GenerationDispatchSpecFactory.create(job.jobId(), partial, id.tenantId(), "alice", scope,
+                new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
+        assertThatThrownBy(() -> jobs.createJob(job, missingInput, List.of(producer, terminal)))
+                .hasMessageContaining("source vector");
+        assertThat(jobs.findJob(id.tenantId(), job.jobId())).isEmpty();
+        jobs.createJob(job, dispatch, List.of(producer, terminal));
+        var reopened = artifacts.builds(ds).loadAuthorizedDispatchSpec(id.tenantId(), job.jobId());
+        assertThat(reopened.stageGraph()).isEqualTo(graph);
+        try (var connection = ds.getConnection(); var query = connection.prepareStatement(
+                "SELECT source_object_id,split_bytes,split_sha256 FROM artifact_build_page_sources "
+                        + "WHERE tenant_id=? AND job_id=? AND page_id=? ORDER BY source_ordinal")) {
+            query.setString(1, id.tenantId());
+            query.setString(2, job.jobId());
+            query.setString(3, terminal.pageId());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                var persisted = new GenerationSplit(rows.getString(1),
+                        Base64.getEncoder().encodeToString(rows.getBytes(2)), rows.getString(3));
+                var decoded = GenerationDispatchProtocolValidator.parseSplits(job, List.of(persisted),
+                        reopened.stageGraph().stages().get(1).sourceKeys());
+                assertThat(decoded).singleElement().satisfies(split -> {
+                    assertThat(split.getSourceId()).isEqualTo(right);
+                    assertThat(split.getSourceSnapshot()).isEqualTo("17");
+                });
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
+    private static GenerationSplit physicalSplit(String id, String snapshot, String object) {
+        return GenerationSplit.of(object, DataSplit.newBuilder().setSourceId(id).setSourceSnapshot(snapshot)
+                .setConnectorId("iceberg").setDataObjectId(object).setSplitId(object)
+                .setOpaqueLocation("s3://warehouse/" + object).setLength(32)
+                .setFileDetail(FileSplitDetail.newBuilder()).build().toByteArray());
+    }
+
     private enum Cohort { CURRENT, ZERO_ROWS, UNPUBLISHED, FAILED_PAGE, HISTORICAL, BOUNDED, PROTECTED_VECTOR }
 
     @Test
@@ -294,7 +381,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                         .setObjectStoreWriteBytes(4096))).build();
         var stage = GenerationStageGraph.StagePlan.of(0, partitions, GenerationPageKind.RELATIONAL_PARTITION,
                 new byte[]{1}, GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
-                List.of(), List.of(), true);
+                vector ? snapshots.keySet().stream().sorted().toList() : List.of(), List.of(), true);
         var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
                 GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
         var dispatch = GenerationDispatchSpecFactory.create(job.jobId(), graph, id.tenantId(), "alice", scope,
