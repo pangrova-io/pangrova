@@ -172,6 +172,7 @@ COPY pangrova-worker-native/bin/lance-ffi-provenance.py /workspace/pangrova-work
 COPY pangrova-worker-native/lance-ffi/ /workspace/pangrova-worker-native/lance-ffi/
 COPY pangrova-protocol/src/main/proto/ /workspace/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /workspace/pangrova-protocol/src/main/proto-imports/
+COPY .pangrova/scripts/proto-descriptors/ /workspace/.pangrova/scripts/proto-descriptors/
 RUN awk -F '"' '/^channel = / { if ($2 == ENVIRON["RUSTUP_TOOLCHAIN"]) found=1 } END { exit !found }' \
     lance-ffi/rust-toolchain.toml
 RUN bash -c 'source /opt/pangrova-production/env.sh \

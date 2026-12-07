@@ -108,7 +108,8 @@ public final class CompactionStageCodec {
         var group = new CompactionPlan.Group(g.getOrdinal(), scope, g.getInputInventorySha256(),
                 g.getInputReference(), g.getInputFiles(), g.getInputBytes(), g.getWorkingSetBytes());
         return new Work(admission.getCatalog(), admission.getSchemaName(), admission.getTableName(),
-                admission.getPageOrdinal(), new CompactionStage.Attempt(plan, group, uuid(admission.getGroupAttemptId())));
+                admission.getPageOrdinal(),
+                new CompactionStage.Attempt(plan, group, uuid(admission.getGroupAttemptId())));
     }
 
     /** Ensures a stage-only task is distinct from relational, CDC, or publication work. */

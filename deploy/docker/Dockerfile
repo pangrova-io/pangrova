@@ -5,6 +5,7 @@ WORKDIR /workspace
 COPY pangrova-worker-native/ /expected/pangrova-worker-native/
 COPY pangrova-protocol/src/main/proto/ /expected/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /expected/pangrova-protocol/src/main/proto-imports/
+COPY .pangrova/scripts/proto-descriptors/ /expected/.pangrova/scripts/proto-descriptors/
 COPY pangrova-protocol/src/main/resources/function-contracts/ /expected/pangrova-protocol/src/main/resources/function-contracts/
 COPY pangrova-protocol/tools/function-contracts/ /expected/pangrova-protocol/tools/function-contracts/
 COPY deploy/docker/verify-native-source.sh /verify-native-source.sh

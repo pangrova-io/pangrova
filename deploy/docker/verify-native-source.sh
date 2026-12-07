@@ -10,6 +10,7 @@ expected="$1"
 native_checkout="$2"
 for relative in \
     pangrova-protocol/src/main/proto pangrova-protocol/src/main/proto-imports \
+    .pangrova/scripts/proto-descriptors \
     pangrova-protocol/src/main/resources/function-contracts pangrova-protocol/tools/function-contracts \
     pangrova-worker-native/src pangrova-worker-native/cmake pangrova-worker-native/bin \
     pangrova-worker-native/patches pangrova-worker-native/tools/function-contracts \
