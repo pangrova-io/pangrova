@@ -408,7 +408,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 memberCount, pages, inputBytes, before, sampled.get(), memory.getHeapMemoryUsage().getMax());
     }
 
-    private static org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member streamedMember(int index,
+    static org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member streamedMember(int index,
             int payloadBytes, org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String root,
             Source source, String manifest, String scopeSha) {
         String name = "member-" + index + ".parquet";

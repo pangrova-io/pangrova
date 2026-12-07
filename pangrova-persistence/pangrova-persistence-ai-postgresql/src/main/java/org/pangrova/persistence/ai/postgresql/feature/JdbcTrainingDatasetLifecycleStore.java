@@ -13,6 +13,7 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -432,7 +433,7 @@ public final class JdbcTrainingDatasetLifecycleStore
         });
         if (selection.header().isPresent()) {
             var header = selection.header().orElseThrow();
-            if (!header.storageScopeSha256().equals(storageScopeSha256)) {
+            if (!Sha256Digests.equalSha256(header.storageScopeSha256(), storageScopeSha256)) {
                 throw new IllegalStateException("Physical Dataset manifest differs from its existing immutable seal");
             }
             return header;
@@ -475,7 +476,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             var version = requirePhysicalManifestOwner(connection, key, intent, now);
             var header = requirePhysicalHeader(version,
                     JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow());
-            if (!planSha256.equals(header.planSha256())) {
+            if (!Sha256Digests.equalSha256(planSha256, header.planSha256())) {
                 throw new IllegalStateException("Physical Dataset plan differs from the exact sealed owner");
             }
             try {
@@ -489,14 +490,14 @@ public final class JdbcTrainingDatasetLifecycleStore
     @Override
     public Optional<DatasetPhysicalManifest.LocatedPage> pageContaining(Key key, Intent intent, String planSha256,
             String memberId, Instant now) {
-        if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(memberId)) {
+        if (!Sha256Digests.isSha256Hex(memberId)) {
             throw new IllegalArgumentException("Invalid physical Dataset member identity");
         }
         return transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, now);
             var header = requirePhysicalHeader(version,
                     JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow());
-            if (!planSha256.equals(header.planSha256())) {
+            if (!Sha256Digests.equalSha256(planSha256, header.planSha256())) {
                 throw new IllegalStateException("Physical Dataset plan differs from the exact sealed owner");
             }
             try {
