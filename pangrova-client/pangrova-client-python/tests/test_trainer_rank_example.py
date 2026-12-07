@@ -1,5 +1,8 @@
 """Rank-owned application cursor coverage over real PyArrow Flight loopback."""
 import json
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +15,7 @@ from test_dataset_client import FixtureFlight, FixtureRest
 
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples" / "python"
 sys.path.insert(0, str(EXAMPLES))
-from trainer_rank import RankCursors, RankLayout
+from trainer_rank import RankAssignment, RankCursors, RankLayout
 
 
 class TrainerRankFixture(unittest.TestCase):
@@ -67,6 +70,71 @@ class TrainerRankExampleTest(TrainerRankFixture):
         self.assertEqual(list(range(16)), sorted(consumed))
         self.assertEqual(8, self.flight.calls)
 
+    def test_whole_version_rank_local_partitions_resume_after_partial_flight_consumption(self):
+        manifest = self.requests[0].manifest
+        consumed = []
+        for rank in range(3):
+            layout = RankLayout.for_slots(2, {"RANK": str(rank), "WORLD_SIZE": "3"})
+            assignment = RankAssignment.whole_version(layout, manifest, ("id",))
+            progress = RankCursors(layout, assignment, self.folder.name)
+            # Confirm only the first batch for one local slot. The other slot may
+            # not even have opened a Flight. Resume checks both independently.
+            with iter_dataset_range(self.rest.client, progress.cursors[0].remaining_request()) as stream:
+                start, stop, batch = next(stream)
+                consumed.extend(batch.column(0).to_pylist())
+                progress.consumed(0, start, stop)
+            resumed = RankCursors(layout, assignment, self.folder.name, resume=True)
+            for slot, cursor in enumerate(resumed.cursors):
+                remaining = cursor.remaining_request()
+                if remaining is None:
+                    continue
+                with iter_dataset_range(self.rest.client, remaining) as stream:
+                    for start, stop, batch in stream:
+                        consumed.extend(batch.column(0).to_pylist())
+                        resumed.consumed(slot, start, stop)
+            self.assertTrue(all(c.complete for c in RankCursors(layout, assignment, self.folder.name,
+                                                               resume=True).cursors))
+        self.assertEqual(list(range(16)), sorted(consumed))
+
+    def test_idle_ranks_have_no_reads_but_retain_exact_manifest_and_topology(self):
+        manifest = self.requests[0].manifest
+        layout = RankLayout(999_999, 1_000_000, 2)
+        for rows in (16, 0):
+            with self.subTest(rows=rows), tempfile.TemporaryDirectory() as folder:
+                source = replace(manifest, row_count=rows)
+                assignment = RankAssignment.whole_version(layout, source, ("id",))
+                self.assertEqual((None, None), assignment.local)
+                RankCursors(layout, assignment, folder)
+                saved = RankCursors(layout, assignment, folder, resume=True)
+                self.assertEqual([None, None], saved.cursors)
+                with self.assertRaisesRegex(ValueError, "Idle slots"):
+                    saved.consumed(0, 0, 1)
+                for altered in (RankAssignment.whole_version(layout, source, ("label",)),
+                                RankAssignment.whole_version(layout, replace(source, version=8), ("id",))):
+                    with self.assertRaisesRegex(ValueError, "Checkpoint layout"):
+                        RankCursors(layout, altered, folder, resume=True)
+        self.assertEqual(0, self.flight.calls)
+
+    def test_fresh_rank_processes_resume_only_unconfirmed_rows_after_prefetch(self):
+        def launch(phase):
+            def run(rank):
+                result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--consume-rank", phase,
+                                         str(self.rest.http.server_port), str(rank), self.folder.name],
+                                        timeout=45, capture_output=True, text=True)
+                self.assertEqual(0, result.returncode, result.stderr)
+                return json.loads(result.stdout)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                return list(pool.map(run, range(2)))
+
+        first = launch("stop-after-batch")
+        self.assertEqual([[0, 1, 4, 5], [8, 9, 12, 13]], first)
+        self.assertEqual(4, self.flight.calls)
+        resumed = launch("resume")
+        self.assertEqual([[2, 3, 6, 7], [10, 11, 14, 15]], resumed)
+        self.assertEqual(8, self.flight.calls)
+        self.assertEqual([[], []], launch("resume"))
+        self.assertEqual(8, self.flight.calls)
+
     def test_restart_requires_existing_exact_topology(self):
         layout = RankLayout(0, 2, 2)
         with self.assertRaises(FileNotFoundError):
@@ -77,3 +145,35 @@ class TrainerRankExampleTest(TrainerRankFixture):
         for changed, requests in [(RankLayout(0, 1, 4), self.requests), (layout, self.requests[::-1])]:
             with self.assertRaises(ValueError):
                 RankCursors(changed, requests, self.folder.name, resume=True)
+
+def _consume_rank(phase, port, rank, folder):
+    """A real new process with only server address, topology and durable rank state."""
+    from pangrova import Client
+
+    def connect():
+        return Client("http://127.0.0.1:" + port, allow_insecure=True)
+
+    layout = RankLayout.for_slots(2, {"RANK": rank, "WORLD_SIZE": "2"})
+    with connect() as client:
+        manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+    assigned = RankAssignment.whole_version(layout, manifest, ("id",))
+    progress = RankCursors(layout, assigned, folder, resume=phase == "resume")
+    confirmed = []
+    for slot, cursor in enumerate(progress.cursors):
+        request = cursor.remaining_request()
+        if request is not None:
+            with iter_dataset_range(connect, request) as pages:
+                for start, stop, batch in pages:
+                    confirmed.extend(batch.column(0).to_pylist())
+                    progress.consumed(slot, start, stop)
+                    if phase == "stop-after-batch":
+                        next(pages)  # fetched but deliberately not consumed or checkpointed
+                        break
+    print(json.dumps(confirmed))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 6 and sys.argv[1] == "--consume-rank":
+        _consume_rank(*sys.argv[2:])
+    else:
+        unittest.main()

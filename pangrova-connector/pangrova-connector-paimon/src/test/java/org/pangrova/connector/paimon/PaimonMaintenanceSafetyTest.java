@@ -107,6 +107,35 @@ class PaimonMaintenanceSafetyTest {
     }
 
     @Test
+    void sdkQuietDeleteDoesNotTurnAStillPresentOrphanIntoASuccess() throws Exception {
+        FileStoreTable original = (FileStoreTable) catalog.getTable(tableId);
+        var configured = new org.apache.paimon.fs.local.LocalFileIO() {
+            @Override public boolean delete(org.apache.paimon.fs.Path path, boolean recursive)
+                    throws java.io.IOException {
+                if (path.getName().equals("unconfirmed.parquet")) {
+                    return false;
+                }
+                return super.delete(path, recursive);
+            }
+        };
+        var table = org.apache.paimon.table.FileStoreTableFactory.create(configured,
+                original.location(), original.schema(), original.catalogEnvironment());
+        Path directory = Files.createDirectories(Path.of(table.location().toUri()).resolve("bucket-0"));
+        Path orphan = Files.writeString(directory.resolve("unconfirmed.parquet"), "old unreferenced object");
+        Files.setLastModifiedTime(orphan, java.nio.file.attribute.FileTime.fromMillis(0));
+
+        long cutoff = System.currentTimeMillis() - 25L * 3_600_000L;
+        assertThat(PaimonProcedureExecutor.cleanOrphans(table, cutoff, true).getDeletedFileCount())
+                .isEqualTo(1);
+        assertThatThrownBy(() -> PaimonProcedureExecutor.cleanOrphans(table, cutoff, false))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("candidate is still present");
+        assertThat(orphan).exists();
+        assertThat(PaimonProcedureExecutor.cleanOrphans(original, cutoff, false).getDeletedFileCount())
+                .isEqualTo(1);
+        assertThat(orphan).doesNotExist();
+    }
+
+    @Test
     void removeOrphanFilesDryRunReportsWithoutDeleting() throws Exception {
         FileStoreTable table = (FileStoreTable) catalog.getTable(tableId);
         // Paimon scans bucket-* directories directly under the table root for orphan data files.

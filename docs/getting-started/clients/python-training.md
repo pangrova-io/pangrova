@@ -282,20 +282,24 @@ python examples/python/pytorch_arrow.py --dataset lake.analytics.samples \
   --column id --column feature --workers 2
 ```
 
-With `torchrun`, every rank receives the **same** global JSON file, ordered
-by global `RANK` (not node-local rank), then by local DataLoader worker ID.
-The array must contain `WORLD_SIZE * max(1, workers)` inputs. For example,
-for two ranks with two workers each on a one-million-row Dataset, use
-`[[0,250000],[250000,500000],[500000,750000],[750000,1000000]]`. Rank 0
-gets the first two ranges, rank 1 the last two. The reader does not invent
-a balanced plan, pad an epoch, or synchronize model steps. For synchronous
-training the application must also plan compatible step counts.
+To read **the whole ordered materialization**, omit `--ranges`. For a fixed
+world size and loader count, each process computes only its own ordinal
+intervals from the immutable manifest. The global rank (not node-local
+rank) and local worker index uniquely determine each interval. Every row
+belongs to one slot, without padding. Empty slots, including an empty
+version, open no Flight stream. This balances row counts, not bytes, tokens,
+or training steps; the application still coordinates synchronous training.
 
 ```bash
 torchrun --standalone --nproc-per-node=2 examples/python/pytorch_arrow.py \
-  --dataset lake.analytics.samples --version 1 --ranges /approved/four-ranges.json \
+  --dataset lake.analytics.samples --version 1 \
   --column id --column feature --workers 2 --checkpoint-dir /state/samples-epoch-1
 ```
+
+For caller-defined subsets, supply the same `--ranges` file on every rank,
+ordered by global rank then local loader, with one nonempty range per slot.
+Automatic whole-version and explicit subset assignments have different
+checkpoint identities and cannot resume one another.
 
 Each worker opens its own authenticated clients and emits bounded tensors,
 preserving BIGINT IDs as int64. Only the rank's **consuming process** records

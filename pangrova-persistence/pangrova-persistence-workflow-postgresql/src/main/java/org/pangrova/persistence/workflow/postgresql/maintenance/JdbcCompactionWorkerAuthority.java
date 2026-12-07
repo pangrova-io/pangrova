@@ -131,7 +131,8 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                         || pageOrdinal != work.pageOrdinal()
                         || groupOrdinal != work.attempt().group().ordinal()
                         || !groupAttemptId.equals(work.attempt().attemptId())
-                        || !rows.getString("seal_sha256").equals(Sha256Digests.sha256Hex(seal.toByteArray()))
+                        || !Sha256Digests.equalSha256(rows.getString("seal_sha256"),
+                                Sha256Digests.sha256Hex(seal.toByteArray()))
                         || !java.util.Arrays.equals(rows.getBytes("admission_seal"), seal.toByteArray())) {
                     throw stale();
                 }
@@ -172,7 +173,8 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                         || !groupAttemptId.equals(work.attempt().attemptId())
                         || !runId.equals(work.attempt().plan().run().runId())
                         || pageOrdinal != work.pageOrdinal() || groupOrdinal != work.attempt().group().ordinal()
-                        || !rows.getString("seal_sha256").equals(Sha256Digests.sha256Hex(seal.toByteArray()))
+                        || !Sha256Digests.equalSha256(rows.getString("seal_sha256"),
+                                Sha256Digests.sha256Hex(seal.toByteArray()))
                         || !receipt.outputInventorySha256().equals(output.outputInventorySha256())
                         || !receipt.receiptReference().equals(output.receiptReference())
                         || receipt.outputFiles() != output.outputFiles()
@@ -321,8 +323,8 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                         || !owner.getOwnerId().equals(rows.getString("coordinator_id"))
                         || !owner.getOwnerIncarnation().equals(rows.getString("coordinator_incarnation"))
                         || owner.getFencingToken() != rows.getLong("coordinator_fencing_token")
-                        || !sealSha.equals(rows.getString("seal_sha256"))
-                        || !attemptSha.equals(rows.getString("attempt_sha256"))
+                        || !Sha256Digests.equalSha256(sealSha, rows.getString("seal_sha256"))
+                        || !Sha256Digests.equalSha256(attemptSha, rows.getString("attempt_sha256"))
                         || !java.util.Arrays.equals(canonicalRequest, rows.getBytes("canonical_request"))) {
                     throw stale();
                 }

@@ -14,6 +14,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.connector.paimon.read.PaimonRowExtractor;
 import org.pangrova.connector.paimon.schema.PaimonSchemaBuilder;
@@ -144,23 +145,31 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         return new CatalogObjectMembership.Scope(location.revisionScopeSha256(), tableRoot);
     }
 
-    @Override public byte[] planOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
+    /** Same immutable allocation for a catalog-owned journal and an ordinary connector plan. */
+    static PaimonOutputTableHandle planAppendHandle(PaimonAppendSelection selection) {
         var root = selection.root();
         var schema = TableSchema.fromJson(selection.seed().json());
         requireInitial(schema);
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
         var allocation = java.util.UUID.randomUUID();
         String suffix = "pg-" + allocation + "-";
-        var handle = new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle(root.schema(), root.table(),
+        return new PaimonOutputTableHandle(root.schema(), root.table(),
                 root.scope().tableRoot(), root.tableUuid().toString(), root.schemaFingerprint(),
                 JsonSerdeUtil.toFlatJson(schema.logicalRowType()),
-                new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle.Layout(schema.primaryKeys(),
+                new PaimonOutputTableHandle.Layout(schema.primaryKeys(),
                         schema.partitionKeys()),
-                new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle.WriteSemantics(Map.of(), "INSERT",
+                new PaimonOutputTableHandle.WriteSemantics(Map.of(), "INSERT",
                         selection.workerBaseSnapshot(),
-                        new org.pangrova.connector.paimon.handle.PaimonOutputTableHandle.StagedFileNames(allocation,
+                        new PaimonOutputTableHandle.StagedFileNames(allocation,
                                 options.dataFilePrefix() + suffix, options.changelogFilePrefix() + suffix),
                         java.util.Optional.empty(), java.util.Optional.of(selection)));
+    }
+
+    @Override public byte[] planOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
+        if (!declaration.deployment().equals(selection.root().deployment())) {
+            throw new IllegalArgumentException("Paimon output belongs to another deployment");
+        }
+        var handle = planAppendHandle(selection);
         var codec = new org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec();
         byte[] payload = codec.serialize(handle);
         var deployment = declaration.deployment();

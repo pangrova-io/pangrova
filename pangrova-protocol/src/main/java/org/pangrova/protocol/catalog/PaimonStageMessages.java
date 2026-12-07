@@ -9,6 +9,8 @@ import org.pangrova.common.json.JsonMapperFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.util.Arrays;
 import java.util.Objects;
 
 /** Explicit JSON control envelope with bounded wire bytes. No class name or polymorphic deserialization on the wire. */
@@ -41,9 +43,77 @@ public final class PaimonStageMessages {
         return MAPPER.readValue(bytes, type);
     }
 
+    /** Encodes under the wire budget, not into an unbounded intermediate JSON tree or byte array. */
+    public static Frame encode(Object value, int limit) throws IOException {
+        var buffer = new FrameBuffer(limit);
+        MAPPER.writeValue(buffer, value);
+        return buffer.finish();
+    }
+
     public static byte[] write(Object data, int limit) throws IOException {
-        byte[] bytes = MAPPER.writeValueAsBytes(data);
-        if (bytes.length > limit) throw new IOException("Stage message exceeds its bound");
-        return bytes;
+        var frame = encode(data, limit);
+        return Arrays.copyOf(frame.bytes, frame.size);
+    }
+
+    /** Immutable, single-owner transfer from the encoder or HTTP body subscriber. */
+    public static final class Frame {
+        private final byte[] bytes;
+        private final int size;
+
+        private Frame(byte[] bytes, int size) {
+            this.bytes = bytes;
+            this.size = size;
+        }
+
+        public int size() { return size; }
+
+        public void writeTo(OutputStream output) throws IOException { output.write(bytes, 0, size); }
+
+        public <T> T read(Class<T> type) throws IOException {
+            return MAPPER.readValue(bytes, 0, size, type);
+        }
+    }
+
+    /** Collect serialized or received bytes with a hard cap on both length and backing capacity. */
+    public static final class FrameBuffer extends OutputStream {
+        private final int limit;
+        private byte[] bytes;
+        private int size;
+
+        public FrameBuffer(int limit) {
+            if (limit <= 0) throw new IllegalArgumentException("Stage frame requires a positive limit");
+            this.limit = limit;
+            this.bytes = new byte[Math.min(limit, 256)];
+        }
+
+        @Override public void write(int value) throws IOException {
+            grow(1);
+            bytes[size++] = (byte) value;
+        }
+
+        @Override public void write(byte[] input, int offset, int length) throws IOException {
+            Objects.checkFromIndexSize(offset, length, input.length);
+            grow(length);
+            System.arraycopy(input, offset, bytes, size, length);
+            size += length;
+        }
+
+        private void grow(int length) throws IOException {
+            if (bytes == null) throw new IOException("Stage frame is already finished");
+            if (length > limit - size) throw new IOException("Stage message exceeds its bound");
+            int needed = size + length;
+            if (needed > bytes.length) {
+                int grown = bytes.length + Math.min(bytes.length, limit - bytes.length);
+                bytes = Arrays.copyOf(bytes, Math.max(needed, grown));
+            }
+        }
+
+        /** Transfer this body to its reader without copying the received bytes. */
+        public Frame finish() throws IOException {
+            if (bytes == null || size == 0) throw new IOException("Missing stage frame");
+            var frame = new Frame(bytes, size);
+            bytes = null;
+            return frame;
+        }
     }
 }

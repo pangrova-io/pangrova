@@ -1,6 +1,5 @@
 package org.pangrova.coordinator.query.statement;
 
-import com.fasterxml.jackson.databind.JsonNode;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import org.pangrova.common.api.annotation.Internal;
@@ -59,7 +58,7 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
     }
 
     /** Run one bounded stage operation after resolving its original request and authenticated owner. */
-    public JsonNode execute(Peer authenticated, PaimonStageMessages.Call call) throws IOException {
+    public PaimonStageMessages.Frame execute(Peer authenticated, PaimonStageMessages.Call call) throws IOException {
         var active = lifetime.readLock();
         active.lock();
         try {
@@ -70,7 +69,8 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
                 opened = reopen(key);
                 sessions.put(key, opened);
             }
-            return PaimonStageMessages.value(apply(opened.stage(), opened.work(), call));
+            return PaimonStageMessages.encode(apply(opened.stage(), opened.work(), call),
+                    PaimonStageExchange.MAX_REPLY_BYTES);
         } finally {
             active.unlock();
         }
@@ -112,7 +112,7 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
                 catalog.getCatalogIncarnationId(), catalog.getCatalogRevision())).openIssuedStage(request);
         var source = PaimonStageExchange.Source.of(stage.recorded());
         var weight = Math.addExact(MIN_SESSION_WEIGHT, bytes.length
-                + PaimonStageMessages.write(source, PaimonStageExchange.MAX_REPLY_BYTES).length);
+                + PaimonStageMessages.encode(source, PaimonStageExchange.MAX_REPLY_BYTES).size());
         return new Opened(work, stage, weight);
     }
 

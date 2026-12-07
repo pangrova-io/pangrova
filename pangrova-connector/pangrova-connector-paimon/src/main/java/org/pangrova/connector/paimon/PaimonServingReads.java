@@ -19,6 +19,7 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
@@ -41,6 +42,7 @@ import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.protocol.catalog.PaimonAppendSelection;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
@@ -71,7 +73,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         this.compactionProviders = compactionProviders;
     }
 
-    private record Handle(Selected observed, long version, ConnectorReadSelection schema)
+    private record Handle(Selected observed, long version, ConnectorReadSelection schema, boolean timeTravel)
             implements ConnectorTableHandle {
         @Override public String toString() { return "PaimonAcceptedSnapshot[version=" + version + "]"; }
         @Override public Handle withTimeTravelSnapshot(String token) {
@@ -79,7 +81,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
             if (target <= 0 || !Long.toString(target).equals(token)) {
                 throw new IllegalArgumentException("Invalid Paimon snapshot");
             }
-            return new Handle(observed, target, schema);
+            return new Handle(observed, target, schema, true);
         }
         @Override public TableCapabilities capabilities() { return CAPABILITIES; }
         @Override public Optional<TableIdentity> tableIdentity() { return schema.handle().tableIdentity(); }
@@ -124,14 +126,14 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         return Optional.empty();
     }
 
-    private Handle handle(Selected selected) {
+    private Handle handle(Selected selected, boolean timeTravel) {
         var schema = format.metadataSelection(selected.publication(), selected.seed());
-        return new Handle(selected, selected.publication().snapshot(), schema);
+        return new Handle(selected, selected.publication().snapshot(), schema, timeTravel);
     }
 
     @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName table) {
         return host.select(new SourceTableKey(tenant(session), table), OptionalLong.empty())
-                .map(this::handle).orElse(null);
+                .map(selected -> handle(selected, false)).orElse(null);
     }
 
     private Handle selected(ConnectorSession session, ConnectorTableHandle table) {
@@ -144,7 +146,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                     && !selection.publication().equals(requested.observed().publication()))) {
             throw new IllegalStateException("Paimon source changed since discovery");
         }
-        return handle(selection);
+        return handle(selection, requested.timeTravel());
     }
 
     @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
@@ -175,18 +177,40 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
         if (compaction.isEmpty()) return Optional.empty();
-        var observed = selected(session, table).observed();
-        var root = observed.publication().root();
-        var key = new SourceTableKey(tenant(session), new SchemaTableName(root.schema(), root.table()));
-        var current = host.select(key, OptionalLong.empty()).orElseThrow();
-        if (!current.equals(observed)) {
-            throw new IllegalStateException("Paimon maintenance requires the current original accepted publication");
-        }
+        var current = currentTarget(session, selected(session, table).observed());
+        var root = current.publication().root();
+        var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
         var target = new PaimonRetainedCompactionMaintenance.Target(key, session.getUser(), run, current);
         var drafts = java.nio.file.Path.of(config.getOrDefault("temp-dir", PaimonConnectorFactory.defaultTempDir()))
                 .toAbsolutePath().normalize();
         return Optional.of(new PaimonRetainedCompactionMaintenance(target, compaction.orElseThrow(), config, drafts,
                 compactionProviders));
+    }
+
+    /** Planning allocates names only. The host must still admit the writer and issue its exact journal. */
+    @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
+        var requested = (Handle) table;
+        if (requested.timeTravel()) {
+            throw new IllegalArgumentException("A Paimon historical selection cannot be an insert target");
+        }
+        var current = currentTarget(session, requested.observed());
+        var parent = current.publication();
+        return PaimonSdkCatalogFormat.planAppendHandle(new PaimonAppendSelection(parent.root(), parent.revision(),
+                parent.snapshot(), current.seed(), Optional.of(parent)));
+    }
+
+    private Selected currentTarget(ConnectorSession session, Selected observed) {
+        var root = observed.publication().root();
+        var authorizedTenant = tenant(session);
+        if (!authorizedTenant.equals(root.tenant()) || !catalog.equals(root.deployment().catalog())) {
+            throw new IllegalArgumentException("Paimon mutation target belongs to another tenant or catalog");
+        }
+        var key = new SourceTableKey(authorizedTenant, new SchemaTableName(root.schema(), root.table()));
+        var current = host.select(key, OptionalLong.empty()).orElseThrow();
+        if (!current.equals(observed) || !root.deployment().equals(current.declaration().deployment())) {
+            throw new IllegalStateException("Paimon mutation requires the current original accepted publication");
+        }
+        return current;
     }
 
     @Override public TableCapabilities getTableCapabilities(ConnectorSession session, ConnectorTableHandle table) {

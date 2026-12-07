@@ -222,16 +222,11 @@ public final class IcebergMaintenanceProcedures {
 
         IcebergOrphanFileRemover.SweepResult sweep;
         try {
-            sweep = IcebergOrphanFileRemover.sweep(table, prefixIO, olderThanMs, tableName, dryRun);
+            sweep = IcebergOrphanFileRemover.sweep(table, prefixIO, olderThanMs, tableName, dryRun, evictionListener);
         } catch (Exception e) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "remove_orphan_files failed for table: " + tableName
                             + " — " + e.getMessage(), e);
-        }
-
-        // F-CHAIN-CACHE-03: publish eviction hints for deleted orphan files
-        if (!sweep.deletedOrphanPaths().isEmpty()) {
-            evictionListener.onFilesRemoved(sweep.deletedOrphanPaths(), "remove_orphan_files");
         }
 
         long durationMs = System.currentTimeMillis() - startMs;

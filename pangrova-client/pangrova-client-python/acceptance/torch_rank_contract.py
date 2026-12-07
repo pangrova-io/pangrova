@@ -3,7 +3,6 @@
 Run through acceptance/run.sh --torch-rank-contract; its isolated wheel environment
 must install the explicitly approved exact PyTorch version. No fallback or skips.
 """
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -14,17 +13,15 @@ import torch
 
 TESTS = Path(__file__).resolve().parents[1] / "tests"
 sys.path.insert(0, str(TESTS))
-from test_trainer_rank_example import EXAMPLES, RankCursors, RankLayout, TrainerRankFixture
+from test_trainer_rank_example import EXAMPLES, RankAssignment, RankCursors, RankLayout, TrainerRankFixture
 
 
 class TrainerTorchRankContract(TrainerRankFixture):
     def test_torchrun_two_ranks_consume_once_and_completed_restart_opens_no_flight(self):
         folder = Path(self.folder.name)
-        ranges = folder / "ranges.json"
-        ranges.write_text(json.dumps([[req.start, req.stop] for req in self.requests]), encoding="utf-8")
         cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
                str(EXAMPLES / "pytorch_arrow.py"), "--dataset", "lake.training.samples", "--version", "7",
-               "--column", "id", "--workers", "2", "--ranges", str(ranges), "--checkpoint-dir", str(folder)]
+               "--column", "id", "--workers", "2", "--checkpoint-dir", str(folder)]
         # The local fixture must not use any real deployment credentials or
         # inherited client configuration. Load the installed SDK in each worker.
         env = {key: value for key, value in os.environ.items()
@@ -40,7 +37,9 @@ class TrainerTorchRankContract(TrainerRankFixture):
                             if event[:2] == ("POST", "/v1/training-datasets/open-range"))
             self.assertEqual([(req.start, req.stop) for req in self.requests], opened)
             for rank in range(2):
-                state = RankCursors(RankLayout(rank, 2, 2), self.requests, folder, resume=True)
+                layout = RankLayout(rank, 2, 2)
+                assigned = RankAssignment.whole_version(layout, self.requests[0].manifest, ("id",))
+                state = RankCursors(layout, assigned, folder, resume=True)
                 self.assertTrue(all(c.complete for c in state.cursors))
 
 

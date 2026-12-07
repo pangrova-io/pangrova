@@ -345,8 +345,14 @@ CALL prod_iceberg.warmup_table('analytics.events');
 |-----------|-----------|-------------|
 | `compact` | `table_name` | Rewrite data files for supported delete-file modes; full distributed qualification remains open |
 | `expire_snapshots` | `table_name [, retain_last] [, older_than_millis] [, dry_run]` | Expire snapshot metadata only; `retain_last` defaults to 10 |
-| `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Candidate enumeration and existing physical cleanup path; minimum cutoff age 24 hours. Physical deletion and complete outcome reporting remain unqualified. |
+| `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Enumerates old candidates; minimum cutoff age 24 hours. Stops on the first unconfirmed deletion rather than returning success. |
 | `rewrite_manifests` | `table_name` | Compact small manifests |
+
+Iceberg orphan removal is not an atomic transaction. If an individual delete
+throws, earlier acknowledged deletions are not rolled back. The error reports
+how many were acknowledged; the failing object may or may not have been
+deleted. Inspect the table and run a fresh dry run before another cleanup.
+Acknowledged path deletes are **not** proof of exact object-version reclamation.
 
 For a managed S3 Iceberg table with a receipt-backed JDBC publication, `COMPACT`
 and `OPTIMIZE` plan compaction using the original versions of the current
@@ -383,7 +389,7 @@ JDBC metadata CAS have separate qualification boundaries.
 |-----------|-----------|-------------|
 | `compact` | `table_name` | Compact table files |
 | `expire_snapshots` | `table_name [, retain_max] [, retain_min] [, dry_run]` | Local SDK expiry (may remove files); defaults come from the table policy (10 snapshots by default). Dry-run snapshot counts are estimates. Exact physical reclamation remains unqualified. |
-| `remove_orphan_files` | `table_name [, older_than_ms] [, dry_run]` | Local SDK cleanup path; minimum cutoff age 24 hours. Exact-version physical reclamation is not production-qualified. |
+| `remove_orphan_files` | `table_name [, older_than_ms] [, dry_run]` | Local SDK cleanup path; minimum cutoff age 24 hours. A non-dry run checks that every candidate path is absent through the same table FileIO. A still-present path or failed check means cleanup is unconfirmed. These path observations are not proof of exact-version physical reclamation. |
 
 Snapshot rollback, cherry-pick, branch and tag mutation through CALL have no
 maintenance-policy contract and are rejected. Use the dedicated authorized SQL

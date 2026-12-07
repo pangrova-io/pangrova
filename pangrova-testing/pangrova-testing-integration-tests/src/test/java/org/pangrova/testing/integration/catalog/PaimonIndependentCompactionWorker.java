@@ -185,11 +185,10 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                 try {
                     var call = PaimonStageMessages.read(exchange.getRequestBody(), PaimonStageExchange.MAX_COMMAND_BYTES,
                             PaimonStageMessages.Call.class);
-                    var reply = PaimonStageMessages.write(stages.execute(peer.get(), call),
-                            PaimonStageExchange.MAX_REPLY_BYTES);
+                    var reply = stages.execute(peer.get(), call);
                     exchange.getResponseHeaders().set("Content-Type", "application/json");
-                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, reply.length);
-                    exchange.getResponseBody().write(reply);
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, reply.size());
+                    reply.writeTo(exchange.getResponseBody());
                 } catch (RuntimeException | java.io.IOException failure) {
                     exchange.sendResponseHeaders(HttpURLConnection.HTTP_CONFLICT, -1);
                 }

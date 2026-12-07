@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.api.cache.CacheEvictionListener;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ReachableFileUtil;
@@ -27,11 +28,12 @@ final class IcebergOrphanFileRemover {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergOrphanFileRemover.class);
 
+    private static final int HINT_BATCH_SIZE = 128;
+
     private IcebergOrphanFileRemover() {}
 
     /** Aggregated outcome of an orphan-file sweep. */
-    record SweepResult(long scannedCount, long orphanCount, long deletedCount, long deletedBytes,
-                       List<String> deletedOrphanPaths) {}
+    record SweepResult(long scannedCount, long orphanCount, long deletedCount, long deletedBytes) {}
 
     /**
      * Scans the table location and deletes unreachable files older than the cutoff.
@@ -53,37 +55,79 @@ final class IcebergOrphanFileRemover {
      */
     static SweepResult sweep(Table table, SupportsPrefixOperations prefixIO,
                              long olderThanMs, String tableName, boolean dryRun) {
+        return sweep(table, prefixIO, olderThanMs, tableName, dryRun, CacheEvictionListener.NOOP);
+    }
+
+    static SweepResult sweep(Table table, SupportsPrefixOperations prefixIO, long olderThanMs, String tableName,
+            boolean dryRun, CacheEvictionListener listener) {
         Set<String> reachable = collectReachableFiles(table);
         long orphanCount = 0;
         long deletedCount = 0;
         long deletedBytes = 0;
         long scannedCount = 0;
-        List<String> deletedOrphanPaths = new ArrayList<>();
-        for (FileInfo fileInfo : prefixIO.listPrefix(table.location())) {
-            scannedCount++;
-            if (fileInfo.createdAtMillis() >= olderThanMs) {
-                continue;
-            }
-            String location = fileInfo.location();
-            if (reachable.contains(canonicalize(location))) {
-                continue;
-            }
-            orphanCount++;
-            if (dryRun) {
-                continue;
-            }
-            try {
-                prefixIO.deleteFile(location);
+        // A failed mutation has an uncertain provider outcome: never count it or replay it here.
+        // Keep completed cache hints even if a later delete or listing page fails.
+        try (var hints = new RemovedFileHints(listener)) {
+            for (FileInfo fileInfo : prefixIO.listPrefix(table.location())) {
+                scannedCount++;
+                if (fileInfo.createdAtMillis() >= olderThanMs) {
+                    continue;
+                }
+                String location = fileInfo.location();
+                if (reachable.contains(canonicalize(location))) {
+                    continue;
+                }
+                orphanCount++;
+                if (dryRun) {
+                    continue;
+                }
+                try {
+                    prefixIO.deleteFile(location);
+                } catch (RuntimeException failure) {
+                    throw new IllegalStateException("Iceberg orphan removal incomplete for " + tableName
+                            + " after " + deletedCount + " acknowledged deletes and " + scannedCount
+                            + " scanned entries; last delete outcome is unconfirmed", failure);
+                }
                 deletedCount++;
                 deletedBytes += fileInfo.size();
-                deletedOrphanPaths.add(location);
-            } catch (RuntimeException e) {
-                LOG.warn("event=remove_orphan_file_failed table={} path={} error={}",
-                        tableName, location, e.getMessage());
+                hints.add(location);
             }
         }
-        return new SweepResult(scannedCount, orphanCount, deletedCount, deletedBytes,
-                deletedOrphanPaths);
+        return new SweepResult(scannedCount, orphanCount, deletedCount, deletedBytes);
+    }
+
+    /** Cache hints are best effort, not physical delete receipts. */
+    private static final class RemovedFileHints implements AutoCloseable {
+        private final CacheEvictionListener listener;
+        private final List<String> pending = new ArrayList<>(HINT_BATCH_SIZE);
+
+        private RemovedFileHints(CacheEvictionListener listener) {
+            this.listener = listener;
+        }
+
+        private void add(String location) {
+            pending.add(location);
+            if (pending.size() == HINT_BATCH_SIZE) {
+                flush();
+            }
+        }
+
+        private void flush() {
+            if (!pending.isEmpty()) {
+                try {
+                    listener.onFilesRemoved(List.copyOf(pending), "remove_orphan_files");
+                } catch (RuntimeException unavailable) {
+                    LOG.warn("event=iceberg_orphan_cache_hints_failed count={}", pending.size(), unavailable);
+                } finally {
+                    pending.clear();
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            flush();
+        }
     }
 
     /**

@@ -13,8 +13,7 @@ import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.TaskRequest;
 
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
+import java.io.UncheckedIOException;
 import java.io.IOException;
 import java.net.HttpURLConnection;
 import java.net.URI;
@@ -112,9 +111,7 @@ public final class PaimonStageControlClient {
             try {
                 var call = new PaimonStageMessages.Call(ref, op, PaimonStageMessages.value(input));
                 var bytes = PaimonStageMessages.write(call, PaimonStageExchange.MAX_COMMAND_BYTES);
-                var response = post(bytes);
-                return PaimonStageMessages.read(new ByteArrayInputStream(response), PaimonStageExchange.MAX_REPLY_BYTES,
-                        type);
+                return post(bytes).read(type);
             } catch (IOException failure) {
                 throw new IllegalStateException("Invalid compaction stage control exchange: " + op, failure);
             }
@@ -122,21 +119,22 @@ public final class PaimonStageControlClient {
     }
 
     /** Join the bounded body before the deadline, including a peer that stops producing after headers. */
-    private byte[] post(byte[] bytes) {
+    private PaimonStageMessages.Frame post(byte[] bytes) throws IOException {
         var request = HttpRequest.newBuilder(endpoint).timeout(TIMEOUT).header("Content-Type", "application/json")
                 .header("Authorization", "Bearer " + peerCredential)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
-        var buffer = new ByteArrayOutputStream();
+        var buffer = new PaimonStageMessages.FrameBuffer(PaimonStageExchange.MAX_REPLY_BYTES);
         var pending = client.sendAsync(request, info -> {
             if (info.statusCode() != HttpURLConnection.HTTP_OK) return HttpResponse.BodySubscribers.discarding();
             if (info.headers().firstValueAsLong("Content-Length").orElse(-1) > PaimonStageExchange.MAX_REPLY_BYTES) {
                 throw new IllegalStateException("Stage reply exceeds control limit");
             }
             return HttpResponse.BodySubscribers.ofByteArrayConsumer(next -> next.ifPresent(chunk -> {
-                if (chunk.length > PaimonStageExchange.MAX_REPLY_BYTES - buffer.size()) {
-                    throw new IllegalStateException("Stage reply exceeds control limit");
+                try {
+                    buffer.write(chunk);
+                } catch (IOException limit) {
+                    throw new UncheckedIOException(limit);
                 }
-                buffer.writeBytes(chunk);
             }));
         });
         try {
@@ -144,7 +142,7 @@ public final class PaimonStageControlClient {
             if (reply.statusCode() != HttpURLConnection.HTTP_OK) {
                 throw new IllegalStateException("Coordinator did not accept the exact original stage operation");
             }
-            return buffer.toByteArray();
+            return buffer.finish();
         } catch (InterruptedException interrupted) {
             pending.cancel(true);
             Thread.currentThread().interrupt();

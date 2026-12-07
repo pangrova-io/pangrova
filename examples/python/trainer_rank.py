@@ -4,10 +4,10 @@ import hashlib
 import json
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from pangrova.dataset import DatasetRangeCheckpoint
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest, MaterializedDatasetManifest
 
 
 @dataclass(frozen=True)
@@ -24,12 +24,17 @@ class RankLayout:
     @classmethod
     def for_inputs(cls, count, env=None):
         env = os.environ if env is None else env
+        layout = cls.for_slots(1, env)
+        if count <= 0 or count % layout.world_size:
+            raise ValueError("One explicit global input per rank/loader slot is required")
+        return cls(layout.rank, layout.world_size, count // layout.world_size)
+
+    @classmethod
+    def for_slots(cls, slots, env=None):
+        env = os.environ if env is None else env
         if ("RANK" in env) != ("WORLD_SIZE" in env):
             raise ValueError("Supply both torchrun RANK and WORLD_SIZE, or neither")
-        world = int(env.get("WORLD_SIZE", 1))
-        if world <= 0 or count <= 0 or count % world:
-            raise ValueError("One explicit global input per rank/loader slot is required")
-        return cls(int(env.get("RANK", 0)), world, count // world)
+        return cls(int(env.get("RANK", 0)), int(env.get("WORLD_SIZE", 1)), slots)
 
     def global_slot(self, worker_id, worker_count):
         if worker_count != self.slots or not 0 <= worker_id < self.slots:
@@ -37,23 +42,52 @@ class RankLayout:
         return self.rank * self.slots + worker_id
 
 
-class RankCursors:
-    """Only the rank's consumer advances these, never DataLoader prefetch."""
+@dataclass(frozen=True)
+class RankAssignment:
+    """Only local inputs plus a reproducible identity; no per-cluster range table."""
+    layout: RankLayout
+    mode: str
+    digest: str
+    local: tuple
 
-    def __init__(self, layout, requests, checkpoint_dir=None, *, resume=False):
+    @classmethod
+    def whole_version(cls, layout, manifest, columns):
+        columns = tuple(columns)
+        if (not isinstance(manifest, MaterializedDatasetManifest) or not columns
+                or any(c not in manifest.columns for c in columns) or len(set(columns)) != len(columns)):
+            raise ValueError("An ordered materialized Dataset and its exact projection are required")
+        # Include the original manifest and projection even on a rank with zero rows.
+        identity = json.dumps([asdict(manifest), columns], sort_keys=True, separators=(",", ":")).encode()
+        whole = DatasetRangeRequest(manifest, 0, manifest.row_count, columns) if manifest.row_count else None
+        first = layout.global_slot(0, layout.slots)
+        total = layout.world_size * layout.slots
+        return cls(layout, "whole-ordinal-v1", hashlib.sha256(identity).hexdigest(), tuple(
+            whole.partition(first + slot, total) if whole is not None else None for slot in range(layout.slots)))
+
+    @classmethod
+    def explicit(cls, layout, requests):
         if len(requests) != layout.world_size * layout.slots:
             raise ValueError("Wrong number of global Dataset inputs")
         ordered = sorted(requests, key=lambda req: req.start)
         if any(left.stop > right.start for left, right in zip(ordered, ordered[1:])):
             raise ValueError("Global Dataset ranges must be disjoint")
-        self.layout = layout
-        # Global order matters even for input ranges not owned by this rank.
         bounds = json.dumps([(req.start, req.stop) for req in requests], separators=(",", ":")).encode()
-        self.identity = {"format": 1, "rank": layout.rank, "world_size": layout.world_size,
-                         "slots": layout.slots, "assignment_sha256": hashlib.sha256(bounds).hexdigest()}
         offset = layout.global_slot(0, layout.slots)
-        local = requests[offset:offset + layout.slots]
-        self.cursors = [DatasetRangeCheckpoint.begin(req) for req in local]
+        return cls(layout, "explicit-v1", hashlib.sha256(bounds).hexdigest(), tuple(requests[offset:offset + layout.slots]))
+
+
+class RankCursors:
+    """Only the rank's consumer advances these, never DataLoader prefetch."""
+
+    def __init__(self, layout, requests, checkpoint_dir=None, *, resume=False):
+        assigned = requests if isinstance(requests, RankAssignment) else RankAssignment.explicit(layout, requests)
+        if assigned.layout != layout or len(assigned.local) != layout.slots:
+            raise ValueError("Wrong rank assignment")
+        self.layout = layout
+        self.identity = {"format": 2, "rank": layout.rank, "world_size": layout.world_size,
+                         "slots": layout.slots, "assignment_mode": assigned.mode, "assignment_sha256": assigned.digest}
+        local = assigned.local
+        self.cursors = [DatasetRangeCheckpoint.begin(req) if req is not None else None for req in local]
         self.path = None if checkpoint_dir is None else Path(checkpoint_dir) / f"rank-{layout.rank}.json"
         if resume and self.path is None:
             raise ValueError("Cannot resume without an application checkpoint directory")
@@ -66,13 +100,16 @@ class RankCursors:
             if (not isinstance(payload, dict) or payload.get("identity") != self.identity
                     or not isinstance(payload.get("cursors"), list) or len(payload["cursors"]) != layout.slots):
                 raise ValueError("Checkpoint layout differs from the rank's fixed assignment")
-            restored = [DatasetRangeCheckpoint.from_dict(raw) for raw in payload["cursors"]]
+            restored = [DatasetRangeCheckpoint.from_dict(raw) if raw is not None else None for raw in payload["cursors"]]
             for checkpoint, request in zip(restored, local):
-                checkpoint.remaining_request(request)  # validates exact manifest, columns and logical bounds
+                if (checkpoint is None) != (request is None):
+                    raise ValueError("Checkpoint differs from the current active/idle slot assignment")
+                if checkpoint is not None:
+                    checkpoint.remaining_request(request)  # validates exact manifest, columns and logical bounds
             self.cursors = restored
 
     def _persist(self, cursors, *, initial=False):
-        payload = {"identity": self.identity, "cursors": [cursor.to_dict() for cursor in cursors]}
+        payload = {"identity": self.identity, "cursors": [cursor.to_dict() if cursor is not None else None for cursor in cursors]}
         # One active writer per rank on a POSIX filesystem. Publish only a complete file.
         fd, filename = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
         try:
@@ -95,6 +132,8 @@ class RankCursors:
     def consumed(self, local_slot, start, stop):
         if type(local_slot) is not int or not 0 <= local_slot < self.layout.slots:
             raise ValueError("Unknown consumer slot for this rank")
+        if self.cursors[local_slot] is None:
+            raise ValueError("Idle slots do not consume data")
         updated = self.cursors.copy()
         updated[local_slot] = updated[local_slot].advance(start, stop)
         if self.path is not None:

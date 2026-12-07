@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 from pangrova import Client
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
-from trainer_rank import RankCursors, RankLayout
+from trainer_rank import RankAssignment, RankCursors, RankLayout
 
 
 def _connect(max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024):
@@ -70,9 +70,13 @@ class DatasetOrdinalBatches(IterableDataset):
     """External, caller-assigned materialized ranges; not a training scheduler."""
 
     def __init__(self, manifest, ranges, columns, *, max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024,
-                 checkpoint_dir=None, resume=False):
-        requests = tuple(DatasetRangeRequest(manifest, start, stop, tuple(columns)) for start, stop in ranges)
-        self.layout = RankLayout.for_inputs(len(requests))
+                 checkpoint_dir=None, resume=False, slots=None):
+        if ranges is None:
+            self.layout = RankLayout.for_slots(slots)
+            requests = RankAssignment.whole_version(self.layout, manifest, columns)
+        else:
+            requests = tuple(DatasetRangeRequest(manifest, start, stop, tuple(columns)) for start, stop in ranges)
+            self.layout = RankLayout.for_inputs(len(requests))
         self.progress = RankCursors(self.layout, requests, checkpoint_dir, resume=resume)
         self.with_slot = checkpoint_dir is not None
         self.max_batch_rows = max_batch_rows
@@ -80,7 +84,8 @@ class DatasetOrdinalBatches(IterableDataset):
 
     def __iter__(self):
         slot = _worker_index(self.layout) - self.layout.rank * self.layout.slots
-        request = self.progress.cursors[slot].remaining_request()
+        checkpoint = self.progress.cursors[slot]
+        request = None if checkpoint is None else checkpoint.remaining_request()
         if request is None:
             return
         # Every immutable page reauthorizes through a new process-local Client.
@@ -98,7 +103,7 @@ def main():
     inputs.add_argument("--queries", type=Path, help="JSON array of caller-assigned, authorized disjoint SELECT statements")
     inputs.add_argument("--dataset", help="Exact materialized Dataset catalog.schema.name")
     parser.add_argument("--version", type=int)
-    parser.add_argument("--ranges", type=Path, help="JSON array of explicit half-open ordinal ranges, one per worker")
+    parser.add_argument("--ranges", type=Path, help="Optional explicit global range file; by default read the entire materialized version across ranks")
     parser.add_argument("--column", action="append", required=True)
     parser.add_argument("--workers", type=int, default=0)
     parser.add_argument("--checkpoint-dir", type=Path, help="Dedicated POSIX rank-state directory (Dataset only)")
@@ -119,14 +124,14 @@ def main():
             raise ValueError("Query list must contain nonempty SQL statements")
         dataset = NumericArrowBatches(queries, args.column)
     else:
-        if args.version is None or args.version <= 0 or args.ranges is None or len(args.dataset.split(".")) != 3:
-            raise ValueError("Provide --dataset catalog.schema.name, positive --version and --ranges")
-        ranges = json.loads(args.ranges.read_text(encoding="utf-8"))
-        if not isinstance(ranges, list) or RankLayout.for_inputs(len(ranges)).slots != count:
+        if args.version is None or args.version <= 0 or len(args.dataset.split(".")) != 3:
+            raise ValueError("Provide --dataset catalog.schema.name, positive --version")
+        ranges = json.loads(args.ranges.read_text(encoding="utf-8")) if args.ranges is not None else None
+        if args.ranges is not None and (not isinstance(ranges, list) or RankLayout.for_inputs(len(ranges)).slots != count):
             raise ValueError("One explicit Dataset range per global rank/loader slot is required")
         with _connect() as client:
             manifest = get_materialized_dataset_manifest(client, *args.dataset.split("."), args.version)
-        dataset = DatasetOrdinalBatches(manifest, ranges, args.column, checkpoint_dir=args.checkpoint_dir, resume=args.resume)
+        dataset = DatasetOrdinalBatches(manifest, ranges, args.column, checkpoint_dir=args.checkpoint_dir, resume=args.resume, slots=count)
 
     options = {"num_workers": args.workers, "batch_size": None}
     if args.workers:
