@@ -69,7 +69,7 @@ public final class DatasetPhysicalManifest {
                 }
                 previous = member.memberId();
             }
-            if (!pageDigest(planSha256, ordinal, previousMemberId, members).equals(pageSha256)) {
+            if (!Sha256Digests.equalSha256(pageDigest(planSha256, ordinal, previousMemberId, members), pageSha256)) {
                 throw new IllegalArgumentException("Manifest page commitment differs");
             }
         }
@@ -187,8 +187,8 @@ public final class DatasetPhysicalManifest {
                         || !source.snapshot().equals(split.getSourceSnapshot())
                         || !source.format().equalsIgnoreCase(split.getConnectorId())
                         || ExactSourceReadContract.publicationRoot(split).filter(source.location()::equals).isEmpty()
-                        || !version.definition().sourceCatalogSha256().equals(
-                                Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))) {
+                        || !Sha256Digests.matchesSha256(split.getCatalog().toByteArray(),
+                                version.definition().sourceCatalogSha256())) {
                     throw new IllegalStateException("Physical manifest member differs from its enrolled source");
                 }
                 if (!member.memberId().equals(memberId(version.snapshot().orElseThrow().manifestSha256(),

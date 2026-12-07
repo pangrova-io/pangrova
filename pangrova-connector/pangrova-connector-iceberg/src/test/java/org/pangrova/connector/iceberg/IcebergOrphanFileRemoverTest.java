@@ -155,6 +155,40 @@ class IcebergOrphanFileRemoverTest {
     }
 
     @Test
+    void dryRunMatchesALargeOfficialManifestAgainstAnUnsortedListing() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());
+                var hadoopIO = new HadoopFileIO(new Configuration())) {
+            Table table = catalog.createTable(TableIdentifier.of("db", "large_manifest"),
+                    new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+                    org.apache.iceberg.PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            String prefix = table.location() + "/data/synthetic/long-manifest-file-name-";
+            var builder = org.apache.iceberg.DataFiles.builder(table.spec()).withFormat(FileFormat.PARQUET)
+                    .withRecordCount(1).withFileSizeInBytes(8);
+            var writer = org.apache.iceberg.ManifestFiles.write(2, table.spec(),
+                    table.io().newOutputFile(table.location() + "/metadata/fixture.avro"), null);
+            try (writer) {
+                for (int i = 0; i < 40_000; i++) {
+                    writer.add(builder.withPath(prefix + i + ".parquet").build());
+                }
+            }
+            table.newFastAppend().appendManifest(writer.toManifestFile()).commit();
+            var io = new PrefixFileIO(hadoopIO) {
+                @Override public Iterable<FileInfo> listPrefix(String path) {
+                    return List.of(new FileInfo(prefix + "39999.parquet", 8, 1),
+                            new FileInfo(prefix + "missing.parquet", 8, 1),
+                            new FileInfo(prefix + "0.parquet", 8, 1));
+                }
+                @Override public void deleteFile(String location) {
+                    throw new AssertionError("Dry run must not mutate");
+                }
+            };
+            assertThat(IcebergOrphanFileRemover.sweep(table, io, 10, table.name(), true))
+                    .isEqualTo(new IcebergOrphanFileRemover.SweepResult(3, 1, 0, 0));
+        }
+    }
+
+    @Test
     void dryRunReportsWithoutDeleting() throws Exception {
         HadoopTestGuard.assumeHadoopCompatible();
         var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());
