@@ -22,7 +22,7 @@ public final class OriginalSdkWritePlan {
             Function<TaskRequest, OriginalSdkWriteAdmission> allocation) {
         this.owner = Objects.requireNonNull(owner);
         this.tenant = Objects.requireNonNull(tenant);
-        this.output = Objects.requireNonNull(output);
+        this.output = ByteString.copyFrom(Objects.requireNonNull(output).toByteArray());
         this.allocation = Objects.requireNonNull(allocation);
         if (tenant.isBlank() || output.isEmpty()) {
             throw new IllegalArgumentException("Expected tenant and exact SDK output");

@@ -45,6 +45,7 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
     private static final String DATASET = "spec_catalog.default.physical_dataset";
     private static final String API = "/v1/training-datasets/spec_catalog/default/physical_dataset/versions/1";
     private static final String MEMBER = API + "/qualification/physical-member";
+    private static final String MEMBERS = API + "/qualification/physical-members";
     private static final String PAGE = API + "/qualification/physical-page";
 
     @TempDir Path spool;
@@ -100,6 +101,14 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 assertThat(first.confirmedPosition()).isEqualTo(-1);
                 var durablePlan = first.planSha256();
                 assertSealed(db, durablePlan, manifest);
+                var allocated = discoverBothMembers(api, manifest, durablePlan);
+                assertThat(allocated.get(0)).isEqualTo(first);
+                // Independent assignment can read the second real SDK-published
+                // member without claiming that the first has been consumed.
+                var secondSample = new ArrayList<Long>();
+                var independentlyRead = readAndConfirm(processes, api, manifest, allocated.get(1), 2, secondSample);
+                assertThat(independentlyRead.exhausted()).isTrue();
+                assertThat(secondSample).hasSize(1);
                 var confirmed = new ArrayList<Long>();
                 // Two real SDK-published objects each contain one row. A full page does not imply EOF.
                 var checkpoint = readAndConfirm(processes, api, manifest, first, 1, confirmed);
@@ -111,6 +120,8 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 commitApplication(applicationJournal, checkpoint, confirmed);
 
                 processes.restartQueryCoordinator();
+                var reopenedApi = new IndependentDatasetSnapshotE2ETest.Api(processes);
+                assertThat(discoverBothMembers(reopenedApi, manifest, durablePlan)).isEqualTo(allocated);
                 processes.startSecondWorker();
                 // The original Worker is gracefully removed for the continuation; the second
                 // independently packaged Native Worker must serve the same sealed plan alone.
@@ -202,6 +213,28 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
         else request.put("checkpointToken", token);
         if (maxRows != null) request.put("maxRows", maxRows);
         return request;
+    }
+
+    private static List<DatasetPhysicalSplitPlan.Checkpoint> discoverBothMembers(
+            IndependentDatasetSnapshotE2ETest.Api api, String manifest, String plan) throws Exception {
+        var request = JsonMapperFactory.shared().createObjectNode().put("manifestSha256", manifest)
+                .putNull("after").put("limit", 1);
+        var first = api.json("POST", MEMBERS, request);
+        assertThat(first.path("manifestSha256").asText()).isEqualTo(manifest);
+        assertThat(first.path("planSha256").asText()).isEqualTo(plan);
+        assertThat(first.path("checkpointTokens").size()).isOne();
+        var initial = DatasetPhysicalSplitPlan.Checkpoint.fromToken(first.path("checkpointTokens").get(0).asText());
+        assertThat(initial.confirmedPosition()).isEqualTo(-1);
+        assertThat(first.path("nextMemberId").asText()).isEqualTo(initial.memberId());
+        request.putObject("after").put("planSha256", plan).put("lastMemberId", initial.memberId());
+        var second = api.json("POST", MEMBERS, request);
+        assertThat(second.path("checkpointTokens").size()).isOne();
+        assertThat(second.path("nextMemberId").isNull()).isTrue();
+        var remaining = DatasetPhysicalSplitPlan.Checkpoint.fromToken(second.path("checkpointTokens").get(0).asText());
+        assertThat(remaining.planSha256()).isEqualTo(plan);
+        assertThat(remaining.memberId()).isNotEqualTo(initial.memberId());
+        assertThat(remaining.confirmedPosition()).isEqualTo(-1);
+        return List.of(initial, remaining);
     }
 
     private static DatasetPhysicalSplitPlan.Checkpoint discover(IndependentDatasetSnapshotE2ETest.Api api,
