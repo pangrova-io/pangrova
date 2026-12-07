@@ -422,15 +422,42 @@ public final class JdbcTrainingDatasetLifecycleStore
     @Override
     public DatasetPhysicalManifest.Header sealMembers(Key key, Intent intent, String storageScopeSha256,
             DatasetPhysicalManifest.Members members, java.time.Clock clock) {
-        return transaction(connection -> {
+        // The original connector can itself borrow metadata connections. Never enter its
+        // source iterator while holding a pool connection or the publication lifecycle lock.
+        var selection = transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, clock.instant());
-            var result = JdbcDatasetPhysicalManifestSeal.seal(
-                    connection, version, storageScopeSha256, members, clock);
-            requireUnexpired(version, clock.instant());
-            authorize(connection, key, intent);
-            return result;
+            var existing = JdbcDatasetPhysicalManifests.find(connection, key)
+                    .map(header -> requirePhysicalHeader(version, header));
+            return new PhysicalManifestSelection(version, existing);
         });
+        if (selection.header().isPresent()) {
+            var header = selection.header().orElseThrow();
+            if (!header.storageScopeSha256().equals(storageScopeSha256)) {
+                throw new IllegalStateException("Physical Dataset manifest differs from its existing immutable seal");
+            }
+            return header;
+        }
+        var verifier = new DatasetPhysicalManifest.MemberVerifier(selection.version(), storageScopeSha256);
+        try (var spool = DatasetPhysicalMemberSpool.open()) {
+            spool.capture(members, verifier);
+            // The spool is not authority. A fresh transaction must still prove the same
+            // retained publication, lifecycle owner, intent and every exact object member.
+            return transaction(connection -> {
+                var version = requirePhysicalManifestOwner(connection, key, intent, clock.instant());
+                if (!version.definition().equals(selection.version().definition())
+                        || !version.snapshot().equals(selection.version().snapshot())) {
+                    throw new IllegalStateException("Physical Dataset publication changed during member enumeration");
+                }
+                var result = JdbcDatasetPhysicalManifestSeal.seal(
+                        connection, version, storageScopeSha256, spool::visit, clock);
+                requireUnexpired(version, clock.instant());
+                authorize(connection, key, intent);
+                return result;
+            });
+        }
     }
+
+    private record PhysicalManifestSelection(Version version, Optional<DatasetPhysicalManifest.Header> header) {}
 
     @Override
     public Optional<DatasetPhysicalManifest.Header> find(Key key, Intent intent, Instant now) {

@@ -103,6 +103,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ = 24;
   RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE = 25;
   RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION = 26;
+  RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION = 27;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -661,4 +662,53 @@ message PrepareSchemaEvolutionResult {
   uint64 new_version = 3;
   bool sdk_joined = 4;
   LanceMutationCandidate candidate = 5;
+}
+
+
+// Read-only reopen of the exact original SDK candidate after the host verifies both
+// frozen metadata outputs. A new current execution lease may observe, but never
+// regenerate, a prior joined preparation. No publication authority is returned.
+message ObserveSchemaMutationRequest {
+  PrepareSchemaEvolutionRequest preparation = 1;
+  Checksum joined_response_sha256 = 2;
+  LanceReadObjectReceipt candidate_manifest = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  uint64 candidate_version = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+}
+
+message LanceObservedSchemaField {
+  int32 field_id = 1;
+  int32 parent_field_id = 2;
+  string name = 3;
+  Checksum semantic_sha256 = 4;
+}
+
+message LanceObservedMutationMember {
+  string relative_path = 1;
+  int64 bytes = 2; // -1 only when the format does not declare the byte size.
+}
+
+message LanceObservedMutationManifest {
+  uint64 version = 1;
+  uint64 rows = 2;
+  Checksum schema_sha256 = 3;
+  LanceReadObjectReceipt manifest = 4;
+  Checksum field_codec_sha256 = 5;
+  repeated LanceObservedSchemaField fields = 6;
+  repeated LanceObservedMutationMember members = 7;
+}
+
+message ObserveSchemaMutationResult {
+  Checksum joined_response_sha256 = 1;
+  LanceObservedMutationManifest base = 2;
+  LanceObservedMutationManifest candidate = 3;
+  LanceReadObjectReceipt transaction = 4;
+  oneof change {
+    LanceRenameField rename_field = 5;
+    LanceDropField drop_field = 6;
+  }
+  bool sdk_joined = 7;
 }

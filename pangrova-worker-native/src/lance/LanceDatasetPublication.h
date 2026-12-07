@@ -20,6 +20,8 @@ class PrepareRowDeleteRequest;
 class PrepareRowDeleteResult;
 class PrepareSchemaEvolutionRequest;
 class PrepareSchemaEvolutionResult;
+class ObserveSchemaMutationRequest;
+class ObserveSchemaMutationResult;
 }
 
 namespace pangrova::lance {
@@ -43,6 +45,8 @@ class LanceDatasetPublication final {
       const protocol::v2::PrepareRowDeleteRequest& request, const std::string& storageBinding);
   static protocol::v2::PrepareSchemaEvolutionResult prepareSchemaEvolution(
       const protocol::v2::PrepareSchemaEvolutionRequest& request, const std::string& storageBinding);
+  static protocol::v2::ObserveSchemaMutationResult observeSchemaMutation(
+      const protocol::v2::ObserveSchemaMutationRequest& request, const std::string& storageBinding);
 };
 
 }  // namespace pangrova::lance

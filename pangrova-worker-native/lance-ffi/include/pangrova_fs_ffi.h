@@ -31,6 +31,19 @@ typedef enum PangrovaFsStatus {
   PANGROVA_FS_RESPONSE = -4
 } PangrovaFsStatus;
 
+typedef struct PangrovaFsS3Storage PangrovaFsS3Storage;
+typedef struct PangrovaFsBuffer {
+  uint8_t* data;
+  size_t len;
+  size_t capacity;
+} PangrovaFsBuffer;
+typedef struct PangrovaFsNativePayload {
+  uint8_t* data;
+  size_t len;
+  void* owner;
+  void (*release)(void* owner);
+} PangrovaFsNativePayload;
+
 uint32_t pangrova_fs_abi_version(void);
 int32_t pangrova_fs_runtime_init(void);
 void pangrova_fs_runtime_shutdown(void);
@@ -43,6 +56,19 @@ int32_t pangrova_fs_version_reader_read(const PangrovaFsVersionReader* reader,
 int32_t pangrova_fs_version_reader_stat(const PangrovaFsVersionReader* reader,
     uint64_t timeout_ms, PangrovaFsObjectStat* out);
 void pangrova_fs_version_reader_close(PangrovaFsVersionReader* reader);
+
+/* Canonical Worker-local binding; the resulting session is provider-owned.
+ * Artifact create transfers the actual allocation owner on entry and returns
+ * the provider's exact completion version, never a locally inferred value. */
+PangrovaFsS3Storage* pangrova_fs_s3_open(const uint8_t* canonical_binding, size_t binding_len);
+void pangrova_fs_s3_close(PangrovaFsS3Storage* storage);
+void pangrova_fs_buffer_free(PangrovaFsBuffer buffer);
+int32_t pangrova_fs_artifact_put_versioned(const PangrovaFsS3Storage* storage,
+    const char* uri, const uint8_t* sha256, PangrovaFsNativePayload payload,
+    PangrovaFsBuffer* out_version);
+int32_t pangrova_fs_artifact_read_version_range(const PangrovaFsS3Storage* storage,
+    const char* uri, const char* version, uint64_t object_size, uint64_t offset,
+    uint64_t length, PangrovaFsBuffer* out_buffer);
 
 #ifdef __cplusplus
 }

@@ -14,3 +14,7 @@ pub use exact_version_range::ExactVersionReader;
 mod runtime;
 pub mod ffi;
 pub use runtime::{runtime, shutdown};
+
+mod s3_session;
+pub use s3_session::{S3Session, location};
+pub mod payload;

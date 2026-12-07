@@ -267,6 +267,18 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
 
     /** Independent canonical descriptor generator; no list of descriptors is retained by the producer. */
     static void verifyStreamedPhysicalManifest(DataSource db, int memberCount, int payloadBytes) throws Exception {
+        var config = new com.zaxxer.hikari.HikariConfig();
+        config.setDataSource(db);
+        config.setMaximumPoolSize(1);
+        config.setMinimumIdle(0);
+        config.setConnectionTimeout(1000);
+        try (var pool = new com.zaxxer.hikari.HikariDataSource(config)) {
+            verifyStreamedPhysicalManifestWithPool(pool, memberCount, payloadBytes);
+        }
+    }
+
+    private static void verifyStreamedPhysicalManifestWithPool(com.zaxxer.hikari.HikariDataSource db,
+            int memberCount, int payloadBytes) throws Exception {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "streamed_manifest"), 89);
         String root = "s3://bucket/table";
         var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
@@ -343,6 +355,16 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         var sampled = new java.util.concurrent.atomic.AtomicLong(before);
         var emitted = new AtomicInteger();
         var header = store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
+            // A connector performs its own ordinary catalogue lookup during split enumeration.
+            // With one available connection, the old inside-transaction callback could not do so.
+            assertThat(db.getHikariPoolMXBean().getActiveConnections()).isZero();
+            try (var nested = db.getConnection(); var lookup = nested.createStatement();
+                    var rows = lookup.executeQuery("SELECT 1")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isOne();
+            } catch (java.sql.SQLException failure) {
+                throw new IllegalStateException("Cannot borrow the connector metadata connection", failure);
+            }
             for (int index = memberCount - 1; index >= 0; index--) {
                 visitor.accept(member.apply(index));
                 emitted.incrementAndGet();

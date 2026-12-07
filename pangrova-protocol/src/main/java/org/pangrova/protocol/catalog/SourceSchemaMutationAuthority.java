@@ -13,14 +13,28 @@ import java.util.Optional;
 
 /** Private metadata-only mutation extension of the existing exact source publication authority. */
 public interface SourceSchemaMutationAuthority {
-    /** One original issuance; a reopened request retains the same bytes and original Worker identity. */
+    /**
+     * One original issuance; a reopened request retains the same bytes and original Worker identity.
+     * Only the transaction that newly persists the issuance returns a transient first-dispatch permit.
+     * If that caller loses its original outcome, recovery can observe a joined result but never redispatch.
+     */
     record Issued(SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
-            PrepareSchemaEvolutionRequest request, Optional<PrepareSchemaEvolutionResult> joined) {
+            PrepareSchemaEvolutionRequest request, Optional<PrepareSchemaEvolutionResult> joined,
+            boolean firstDispatch) {
         public Issued {
             Objects.requireNonNull(reservation);
             Objects.requireNonNull(invocation);
             Objects.requireNonNull(request);
             joined = Objects.requireNonNull(joined);
+            if (firstDispatch && joined.isPresent()) {
+                throw new IllegalArgumentException("Joined preparation cannot be dispatched again");
+            }
+        }
+
+        /** A reopened or joined preparation never grants another physical submission. */
+        public Issued(SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
+                PrepareSchemaEvolutionRequest request, Optional<PrepareSchemaEvolutionResult> joined) {
+            this(reservation, invocation, request, joined, false);
         }
     }
 

@@ -83,7 +83,7 @@ impl SnapshotReadSession {
             }
             budget -= size as u64;
             let after = write_deletion_file(
-                &root, u64::from(id), self.manifest.version, &DeletionVector::Bitmap(bitmap), &local, size,
+                &root, u64::from(id), self.manifest.version, &DeletionVector::Bitmap(bitmap.clone()), &local, size,
             ).await?.ok_or_else(|| invalid("SDK did not return the inline deletion vector"))?;
             after.validate_location()?;
             if !after.is_inline()
@@ -91,6 +91,16 @@ impl SnapshotReadSession {
                 || after.inline.as_ref().map(|bytes| bytes.len()) != Some(size)
             {
                 return Err(invalid("SDK deletion receipt differs from the original selection"));
+            }
+            // Read the actual SDK inline carrier, not merely its reported
+            // length/cardinality. This is ordinary selected-row semantics.
+            let encoded = after.inline.as_ref()
+                .ok_or_else(|| invalid("SDK inline deletion carrier is missing"))?;
+            let mut cursor = std::io::Cursor::new(encoded.as_ref());
+            let decoded = RoaringBitmap::deserialize_from(&mut cursor)
+                .map_err(|_| invalid("SDK inline deletion bitmap could not be read"))?;
+            if cursor.position() != encoded.len() as u64 || decoded != bitmap {
+                return Err(invalid("SDK inline deletion carrier differs from selected stable rows"));
             }
             let mut changed = self.manifest.fragments[index].clone();
             changed.deletion_file = Some(after);

@@ -11,6 +11,10 @@ import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
+import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
+import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.source.SourceCleanupCodec;
@@ -496,6 +500,65 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         return authority.issueSchemaMutation(change, schemaEvolutionRequest(session, change, intent),
                 endpoint().toString(), authorizationScope);
+    }
+
+    /**
+     * Private exact metadata mutation host. Only the original committed issuance can dispatch
+     * the SDK once. Reopening a joined result stages the same frozen bytes and performs a new
+     * read-only independent observation; neither an unknown SDK outcome nor a transport receipt
+     * is treated as a publication. No public SQL capability is registered by this path.
+     */
+    SourceSnapshot executeSchemaMutation(ConnectorSession session, SourceSchemaEvolutionIntent change,
+            LanceMutationIntent intent, byte[] authorizationScope,
+            org.pangrova.filesystem.api.object.ObjectLocation location,
+            org.pangrova.filesystem.api.object.ObjectStoreAccessor storage) throws java.io.IOException {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var authority = schemaMutationAuthority.orElseThrow();
+            var original = issueSchemaMutation(session, change, intent, authorizationScope);
+            if (original.joined().isEmpty()) {
+                if (!original.firstDispatch()) {
+                    throw new IllegalStateException("Original SDK preparation outcome is unknown; no redispatch");
+                }
+                original = executeOriginalSchemaPreparation(authority, change, original);
+            }
+            var outputs = stageSchemaMutation(session, change, location, storage);
+            var fencer = dependencies.fencer().get();
+            var anchor = fencer.currentAnchor(change.executionId());
+            requireOwner(fencer, anchor, change.executionId());
+            var current = ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                    .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
+            long deadline = Math.min(deadline(), anchor.expiresAt().toEpochMilli());
+            var observation = NativeSchemaMutationObservationCodec.bind(original, outputs.manifest(),
+                    outputs.transaction(), current, dependencies.controlEpoch().getAsLong(), deadline);
+            var response = client.call(endpoint(),
+                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION, observation), deadline);
+            var result = response.getPayload().unpack(ObserveSchemaMutationResult.class);
+            var proof = NativeSchemaMutationObservationCodec.proof(change, original, observation, result,
+                    readReceiptAuthority.orElseThrow());
+            requireOwner(fencer, anchor, change.executionId());
+            return authority.adoptSchemaMutation(change, original, proof);
+        }
+    }
+
+    private SourceSchemaMutationAuthority.Issued executeOriginalSchemaPreparation(
+            SourceSchemaMutationAuthority authority, SourceSchemaEvolutionIntent change,
+            SourceSchemaMutationAuthority.Issued issued) throws com.google.protobuf.InvalidProtocolBufferException {
+        var original = issued.request();
+        var anchor = dependencies.fencer().get().currentAnchor(change.executionId());
+        requireOwner(dependencies.fencer().get(), anchor, change.executionId());
+        if (!issued.firstDispatch() || issued.joined().isPresent()
+                || anchor.fencingToken() != original.getExecutionOwner().getFencingToken()
+                || !anchor.ownerId().equals(original.getExecutionOwner().getOwnerId())
+                || !anchor.ownerIncarnation().equals(original.getExecutionOwner().getOwnerIncarnation())) {
+            throw new IllegalStateException("Original schema preparation owner is no longer current");
+        }
+        var response = client.call(URI.create(issued.invocation().workerEndpoint()),
+                command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION, original),
+                original.getDeadlineEpochMs());
+        var result = response.getPayload().unpack(PrepareSchemaEvolutionResult.class);
+        NativeDatasetMutationCodec.requireCandidate(original, result);
+        return authority.joinSchemaMutation(change, issued, result);
     }
 
     /** Stage only the original durably joined candidate returned by the actual Native Worker. */

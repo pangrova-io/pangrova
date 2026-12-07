@@ -715,4 +715,65 @@ proto::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolut
   return result;
 }
 
+proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutation(
+    const proto::ObserveSchemaMutationRequest& request, const std::string& storageBinding) {
+  validateKnownFields(request);
+  validateDeadline(request.deadline_epoch_ms());
+  require(request.has_preparation() && request.has_candidate_manifest() &&
+      request.has_candidate_transaction() && checksum(request.joined_response_sha256()),
+      "Mutation observation requires its original joined intent and exact candidate");
+  const auto& original = request.preparation();
+  // The prior command may be expired. Only the fresh observation deadline
+  // governs this independently admitted read-only operation.
+  validateCatalog(original.catalog());
+  validateSecurity(original.security());
+  require(original.has_source() && original.source().has_exact_receipts() &&
+      original.source().has_intent() && text(original.dataset_uri(), 8192) &&
+      original.version() > 0 && original.version() < std::numeric_limits<uint64_t>::max() &&
+      request.candidate_version() == original.version() + 1 &&
+      checksum(original.manifest_sha256()) &&
+      checksum(request.candidate_manifest().content_sha256()) &&
+      checksum(request.candidate_transaction().content_sha256()),
+      "Mutation observation requires the original exact retained snapshot");
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const int32_t rc = lance_ffi_observe_schema_mutation(storage.get(),
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Mutation observation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  proto::ObserveSchemaMutationResult result;
+  const bool parsed = response.len <= 8 * 1024 * 1024 &&
+      result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "Mutation observation returned an invalid bounded envelope");
+  validateKnownFields(result);
+  const auto& base = result.base();
+  const auto& candidate = result.candidate();
+  require(result.has_base() && result.has_candidate() && result.sdk_joined() &&
+      base.version() == original.version() && candidate.version() == request.candidate_version() &&
+      base.rows() == candidate.rows() &&
+      base.fields_size() > 0 && base.fields_size() <= 4096 &&
+      candidate.fields_size() > 0 && candidate.fields_size() <= 4096 &&
+      base.members_size() <= 256 && candidate.members_size() == base.members_size() &&
+      checksum(base.schema_sha256()) && checksum(candidate.schema_sha256()) &&
+      checksum(base.field_codec_sha256()) && checksum(candidate.field_codec_sha256()) &&
+      canonical(base.field_codec_sha256()) == canonical(candidate.field_codec_sha256()) &&
+      canonical(result.joined_response_sha256()) == canonical(request.joined_response_sha256()) &&
+      canonical(base.manifest()) == canonical(original.source().exact_receipts().manifest()) &&
+      canonical(candidate.manifest()) == canonical(request.candidate_manifest()) &&
+      canonical(result.transaction()) == canonical(request.candidate_transaction()) &&
+      ((original.has_rename_field() && result.has_rename_field() &&
+          canonical(result.rename_field()) == canonical(original.rename_field())) ||
+       (original.has_drop_field() && result.has_drop_field() &&
+          canonical(result.drop_field()) == canonical(original.drop_field()))),
+      "Mutation observation differs from original exact candidate evidence");
+  return result;
+}
+
 }  // namespace pangrova::lance

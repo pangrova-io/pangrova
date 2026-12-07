@@ -58,7 +58,7 @@ fn validate_intent(intent: &LanceMutationIntent) -> Result<Uuid, String> {
     Ok(uuid)
 }
 
-async fn open_receipt(
+pub(crate) async fn open_receipt(
     store: &Arc<dyn ObjectStore>,
     base: &Path,
     scope: &[u8],

@@ -3,11 +3,12 @@ use lance_io::object_store::ObjectStoreParams;
 use prost::Message;
 use std::collections::HashMap;
 #[cfg(pangrova_sdk_modern_storage)]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 #[cfg(pangrova_sdk_modern_storage)]
 use lance_io::object_store::{ObjectStoreRegistry, storage_options::StorageOptionsAccessor};
 #[cfg(pangrova_sdk_modern_storage)]
 use object_store::{aws::AmazonS3, client::HttpClient};
+use pangrova_native_filesystem::{S3Session, location};
 
 use crate::canonical::pangrova::protocol::v2::{
     CatalogExecutionBinding, ObjectStoreExecutionBinding as Binding,
@@ -69,7 +70,7 @@ pub(crate) struct StorageContext {
     #[cfg(pangrova_sdk_modern_storage)]
     registry: Arc<ObjectStoreRegistry>,
     #[cfg(pangrova_sdk_modern_storage)]
-    artifact_client: Arc<Mutex<Option<(AmazonS3, HttpClient)>>>,
+    artifact_session: Option<S3Session>,
     #[cfg(pangrova_sdk_modern_storage)]
     runtime: Arc<tokio::runtime::Runtime>,
 }
@@ -90,7 +91,7 @@ impl StorageContext {
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
             #[cfg(pangrova_sdk_modern_storage)]
-            artifact_client: Arc::new(Mutex::new(None)),
+            artifact_session: None,
             #[cfg(pangrova_sdk_modern_storage)]
             runtime: crate::modern_read_ffi::runtime().expect("local test runtime"),
         }
@@ -181,6 +182,12 @@ impl StorageContext {
         } else if binding.s3.is_some() || binding.oss.is_some() {
             return Err("Local warehouse must not carry S3 or OSS credentials".into());
         }
+        #[cfg(pangrova_sdk_modern_storage)]
+        let runtime = crate::modern_read_ffi::runtime()?;
+        #[cfg(pangrova_sdk_modern_storage)]
+        let artifact_session = if binding.warehouse_uri.starts_with("s3://") {
+            Some(S3Session::new(binding.warehouse_uri.clone(), options.clone(), runtime.clone())?)
+        } else { None };
         Ok(Self {
             catalog: binding.catalog.unwrap(),
             warehouse: binding.warehouse_uri,
@@ -189,9 +196,9 @@ impl StorageContext {
             #[cfg(pangrova_sdk_modern_storage)]
             registry: Arc::new(ObjectStoreRegistry::default()),
             #[cfg(pangrova_sdk_modern_storage)]
-            artifact_client: Arc::new(Mutex::new(None)),
+            artifact_session,
             #[cfg(pangrova_sdk_modern_storage)]
-            runtime: crate::modern_read_ffi::runtime()?,
+            runtime,
         })
     }
 
@@ -281,11 +288,8 @@ impl StorageContext {
         }
         #[cfg(pangrova_sdk_modern_storage)]
         {
-            let (store, client, path) = self.artifact_transport(uri)?;
-            let region = self.options.get("aws_region").ok_or("Missing exact object region")?;
-            let tls = self.options.get("aws_allow_http").map(String::as_str) == Some("false");
-            crate::exact_version_range::ExactVersionReader::in_session(
-                &store, &client, &path, region, version, size, tls).await
+            self.require_uri(uri, None)?;
+            self.artifact_session()?.open_exact_version_reader(uri, version, size).await
         }
     }
 
@@ -310,22 +314,12 @@ impl StorageContext {
     pub(crate) fn artifact_transport(&self, uri: &str)
             -> Result<(AmazonS3, HttpClient, object_store::path::Path), String> {
         self.require_uri(uri, Some(&self.tenant))?;
-        let location = url::Url::parse(uri).map_err(|_| "Invalid versioned S3 object URI")?;
-        if location.scheme() != "s3" { return Err("Storage generations require the bound S3 backend".into()); }
-        let (_, path) = object_store::ObjectStoreScheme::parse(&location)
-            .map_err(|_| "Invalid scoped S3 object path")?;
-        let mut active = self.artifact_client.lock().unwrap_or_else(|failure| failure.into_inner());
-        if active.is_none() {
-            // Building an explicitly configured SDK client is local. No
-            // provider or credential network wait under the owner mutex.
-            let (store, _) = self.s3_backend(uri, &self.tenant, true)?;
-            let endpoint = self.options.get("aws_endpoint").ok_or("Missing exact S3 endpoint")?;
-            let origin = url::Url::parse(endpoint).map_err(|_| "Invalid scoped S3 endpoint")?;
-            let client = HttpClient::new(crate::exact_s3_transport::client(&origin)?);
-            *active = Some((store, client));
-        }
-        let (store, client) = active.as_ref().ok_or("Scoped S3 client initialization failed")?;
-        Ok((store.clone(), client.clone(), path))
+        self.artifact_session()?.transport(uri)
+    }
+
+    #[cfg(pangrova_sdk_modern_storage)]
+    pub(crate) fn artifact_session(&self) -> Result<&S3Session, String> {
+        self.artifact_session.as_ref().ok_or_else(|| "Storage generations require the bound S3 backend".into())
     }
 
     fn s3_backend(&self, dataset_uri: &str, tenant: &str, artifact: bool)
@@ -410,64 +404,6 @@ fn normalized(uri: &str) -> Result<(), String> {
     location(uri).map(|_| ())
 }
 
-fn location(uri: &str) -> Result<(String, std::path::PathBuf), String> {
-    if uri.is_empty()
-        || uri.len() > 8192
-        || uri.contains(['\\', '?', '#'])
-        || !(uri.starts_with('/') || uri.starts_with("file:/") || uri.starts_with("s3://") || uri.starts_with("oss://"))
-    {
-        return Err("Storage location is not a supported normalized absolute URI".into());
-    }
-    let decoded = percent_encoding::percent_decode_str(uri)
-        .decode_utf8()
-        .map_err(|_| "Storage location has invalid UTF-8 encoding")?;
-    let lower = uri.to_ascii_lowercase();
-    if ["%2f", "%5c", "%00", "%25"]
-        .iter()
-        .any(|value| lower.contains(value))
-    {
-        return Err("Storage location contains encoded separators".into());
-    }
-    let path = decoded.as_ref();
-    if path
-        .split('/')
-        .any(|segment| segment == "." || segment == "..")
-    {
-        return Err("Storage location contains traversal segments".into());
-    }
-    if uri.starts_with('/') {
-        return Ok(("file".into(), std::path::PathBuf::from(path)));
-    }
-    let parsed = url::Url::parse(uri).map_err(|_| "Malformed storage URI")?;
-    if parsed.scheme() == "file" {
-        if parsed.host_str().is_some() {
-            return Err("File URI has a remote authority".into());
-        }
-        return Ok((
-            "file".into(),
-            parsed
-                .to_file_path()
-                .map_err(|_| "File URI is not absolute")?,
-        ));
-    }
-    let bucket = parsed.host_str().ok_or("Object storage URI requires a bucket")?;
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.port().is_some() {
-        return Err("Object storage URI has invalid authority".into());
-    }
-    let scheme = parsed.scheme();
-    if scheme != "s3" && scheme != "oss" {
-        return Err("Object storage URI has an unsupported scheme".into());
-    }
-    Ok((
-        format!("{scheme}://{bucket}"),
-        std::path::PathBuf::from(
-            percent_encoding::percent_decode_str(parsed.path())
-                .decode_utf8()
-                .map_err(|_| "Object storage path has invalid UTF-8")?
-                .as_ref(),
-        ),
-    ))
-}
 
 #[cfg(test)]
 mod tests {

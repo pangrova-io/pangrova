@@ -7,23 +7,24 @@ use crate::{modern_read_ffi::ffi, storage::StorageContext};
 
 const MAX_CONTROL_BYTES: u64 = 64 * 1024 * 1024;
 
-#[repr(C)]
-pub struct LanceCBuffer {
-    pub data: *mut u8,
-    pub len: usize,
-    pub capacity: usize,
+pub use pangrova_native_filesystem::ffi::PangrovaFsBuffer as LanceCBuffer;
+
+pub(crate) fn into_c_buffer(bytes: Vec<u8>) -> LanceCBuffer {
+    LanceCBuffer::from_vec(bytes)
 }
 
-impl LanceCBuffer {
-    pub(crate) fn empty() -> Self {
-        Self { data: ptr::null_mut(), len: 0, capacity: 0 }
-    }
-}
-
-pub(crate) fn into_c_buffer(mut bytes: Vec<u8>) -> LanceCBuffer {
-    let result = LanceCBuffer { data: bytes.as_mut_ptr(), len: bytes.len(), capacity: bytes.capacity() };
-    std::mem::forget(bytes);
-    result
+// Canonical metadata is decoded once here; the returned pointer contains
+// only the shared provider session, no Lance metadata/registry or SDK.
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_s3_open(bytes: *const u8, length: usize)
+        -> *mut pangrova_native_filesystem::ffi::PangrovaFsS3Storage {
+    ffi(ptr::null_mut(), || {
+        if bytes.is_null() || length == 0 || length > 64 * 1024 {
+            return Err("Worker-local storage binding violates its pointer/size contract".into());
+        }
+        let context = StorageContext::decode(unsafe { slice::from_raw_parts(bytes, length) })?;
+        Ok(Box::into_raw(Box::new(context.artifact_session()?.clone())))
+    })
 }
 
 pub struct LanceCStorage {
@@ -64,12 +65,7 @@ pub(crate) fn scoped_storage(
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_buffer_free(buffer: LanceCBuffer) {
-    ffi((), || {
-        if !buffer.data.is_null() {
-            drop(unsafe { Vec::from_raw_parts(buffer.data, buffer.len, buffer.capacity) });
-        }
-        Ok(())
-    })
+    unsafe { pangrova_native_filesystem::ffi::pangrova_fs_buffer_free(buffer); }
 }
 
 // The existing ordinary immutable Paimon auxiliary range remains distinct

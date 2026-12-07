@@ -50,21 +50,10 @@ typedef enum LanceWriteOperation {
 } LanceWriteOperation;
 
 /** Owned bytes returned by the FFI. Release exactly once with buffer_free. */
-typedef struct LanceCBuffer {
-  uint8_t* data;
-  size_t len;
-  size_t capacity;
-} LanceCBuffer;
+typedef PangrovaFsBuffer LanceCBuffer;
 
-/** Exact Native pool allocation. Ownership transfers to publish on entry when
- * owner/release are valid, including failed calls. release must never throw and
- * must safely free the actual allocation/pool holder on any HTTP worker thread. */
-typedef struct LanceCNativePayload {
-  uint8_t* data;
-  size_t len;
-  void* owner;
-  void (*release)(void* owner);
-} LanceCNativePayload;
+/** Exact Native pool allocation from the shared filesystem ABI. */
+typedef PangrovaFsNativePayload LanceCNativePayload;
 
 /** Canonical allocation/attempt are metadata only. Disk and object bytes come
  * from actual task grants; encoder TOTAL buffer hint is frozen in the binding. */
@@ -444,6 +433,11 @@ int32_t lance_ffi_prepare_row_delete(
  * The candidate is not published and no data file is rewritten here.
  */
 int32_t lance_ffi_prepare_schema_evolution(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/** Independently reopen the exact previously written candidate and sidecar.
+ * No publication or mutation candidate regeneration occurs in this call. */
+int32_t lance_ffi_observe_schema_mutation(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 
 /**

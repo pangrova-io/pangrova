@@ -144,6 +144,11 @@ jobs:
             exact_version_range::tests::shared_filesystem_c_abi_reads_actual_original_from_retained_runtime \
             -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-abi.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-abi.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            modern_artifact_storage_ffi::tests::shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt \
+            -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-artifact.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-artifact.log"
           "$work/modern-managed-abi-probe" "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT" \
             | tee "$work/ordinary-dataset-cpp.log"
           export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/physical-abi"
@@ -168,6 +173,7 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-abi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-artifact.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-fixture.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-cpp.log

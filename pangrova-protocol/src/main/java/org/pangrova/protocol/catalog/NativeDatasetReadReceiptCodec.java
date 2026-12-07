@@ -193,7 +193,7 @@ public final class NativeDatasetReadReceiptCodec {
                 .setContentSha256(checksum(receipt.sha256())).build();
     }
 
-    private static ExactReceipt decodeObject(String root, LanceReadObjectReceipt receipt) {
+    static ExactReceipt decodeObject(String root, LanceReadObjectReceipt receipt) {
         if (!receipt.getUnknownFields().asMap().isEmpty() || !receipt.hasRevision()) {
             throw new IllegalArgumentException("Read receipt lacks its original exact revision");
         }
@@ -207,7 +207,7 @@ public final class NativeDatasetReadReceiptCodec {
                 .setDigest(ByteString.copyFrom(HEX.parseHex(sha256))).build();
     }
 
-    private static String digest(Checksum checksum) {
+    static String digest(Checksum checksum) {
         if (!checksum.getUnknownFields().asMap().isEmpty()
                 || checksum.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || checksum.getDigest().size() != 32) {

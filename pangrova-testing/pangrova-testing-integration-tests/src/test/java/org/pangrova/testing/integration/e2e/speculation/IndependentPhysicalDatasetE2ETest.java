@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 
 import java.net.URI;
 import java.nio.file.Path;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -105,20 +107,19 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 assertThat(checkpoint.exhausted()).isFalse();
                 assertThat(confirmed).hasSize(1);
 
+                Path applicationJournal = spool.resolve("application-progress.json");
+                commitApplication(applicationJournal, checkpoint, confirmed);
+
                 processes.restartQueryCoordinator();
-                api = new IndependentDatasetSnapshotE2ETest.Api(processes);
-                assertSealed(db, durablePlan, manifest);
-                assertThat(discover(api, manifest, checkpoint.token())).isEqualTo(checkpoint);
-                checkpoint = readAndConfirm(processes, api, manifest, checkpoint, 1, confirmed);
-                assertThat(checkpoint.exhausted()).isTrue();
-                assertThat(confirmed).hasSize(1);
-                var second = discover(api, manifest, checkpoint.token());
-                assertThat(second.planSha256()).isEqualTo(durablePlan);
-                assertThat(second.memberId()).isNotEqualTo(first.memberId());
-                checkpoint = readAndConfirm(processes, api, manifest, second, 2, confirmed);
-                assertThat(checkpoint.exhausted()).isTrue();
-                assertThat(confirmed).containsExactlyInAnyOrder(7L, 9L);
-                var done = api.json("POST", MEMBER, request(manifest, checkpoint.token(), null));
+                processes.startSecondWorker();
+                // The original Worker is gracefully removed for the continuation; the second
+                // independently packaged Native Worker must serve the same sealed plan alone.
+                processes.stopAndRestartFirstWorker(() -> resumeOnSurvivingWorker(
+                        processes, db, durablePlan, manifest, first, applicationJournal));
+                var completed = loadApplication(applicationJournal);
+                assertThat(completed.checkpoint().exhausted()).isTrue();
+                assertThat(completed.values()).containsExactlyInAnyOrder(7L, 9L);
+                var done = api.json("POST", MEMBER, request(manifest, completed.checkpoint().token(), null));
                 assertThat(done.path("complete").asBoolean()).isTrue();
                 assertThat(done.path("planSha256").asText()).isEqualTo(durablePlan);
                 assertThat(done.path("checkpointToken").isNull()).isTrue();
@@ -129,6 +130,59 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    private static void resumeOnSurvivingWorker(IndependentLocalProcesses processes, DataSource db,
+            String durablePlan, String manifest, DatasetPhysicalSplitPlan.Checkpoint first, Path applicationJournal)
+            throws Exception {
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        assertSealed(db, durablePlan, manifest);
+        var restored = loadApplication(applicationJournal);
+        var checkpoint = restored.checkpoint();
+        assertThat(discover(api, manifest, checkpoint.token())).isEqualTo(checkpoint);
+
+        // Replay the first page independently on the surviving Worker: its row and physical position
+        // must reproduce the already committed application sample, without advancing the journal.
+        var replay = new ArrayList<Long>();
+        var replayed = readAndConfirm(processes, api, manifest, first, 1, replay);
+        assertThat(replayed).isEqualTo(checkpoint);
+        assertThat(replay).containsExactlyElementsOf(restored.values());
+        assertThat(loadApplication(applicationJournal)).isEqualTo(restored);
+
+        var confirmed = new ArrayList<>(restored.values());
+        checkpoint = readAndConfirm(processes, api, manifest, checkpoint, 1, confirmed);
+        assertThat(checkpoint.exhausted()).isTrue();
+        assertThat(confirmed).hasSize(1);
+        commitApplication(applicationJournal, checkpoint, confirmed);
+        var second = discover(api, manifest, loadApplication(applicationJournal).checkpoint().token());
+        assertThat(second.planSha256()).isEqualTo(durablePlan);
+        assertThat(second.memberId()).isNotEqualTo(first.memberId());
+        checkpoint = readAndConfirm(processes, api, manifest, second, 2, confirmed);
+        assertThat(checkpoint.exhausted()).isTrue();
+        commitApplication(applicationJournal, checkpoint, confirmed);
+    }
+
+    private record ApplicationProgress(DatasetPhysicalSplitPlan.Checkpoint checkpoint, List<Long> values) {}
+
+    /** A trial consumer atomically commits its samples and checkpoint together, not on dispatch. */
+    private static void commitApplication(Path journal, DatasetPhysicalSplitPlan.Checkpoint checkpoint,
+            List<Long> values) throws Exception {
+        var staging = Files.createTempFile(journal.getParent(), "application-progress-", ".json");
+        try {
+            Files.write(staging, JsonMapperFactory.shared().writeValueAsBytes(Map.of(
+                    "checkpoint", checkpoint.token(), "values", values)));
+            Files.move(staging, journal, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            Files.deleteIfExists(staging);
+        }
+    }
+
+    private static ApplicationProgress loadApplication(Path journal) throws Exception {
+        var saved = JsonMapperFactory.shared().readTree(Files.readAllBytes(journal));
+        var values = new ArrayList<Long>();
+        saved.path("values").forEach(value -> values.add(value.longValue()));
+        return new ApplicationProgress(
+                DatasetPhysicalSplitPlan.Checkpoint.fromToken(saved.path("checkpoint").asText()), List.copyOf(values));
     }
 
     private static void publish(IndependentLocalProcesses processes, long snapshot) throws Exception {

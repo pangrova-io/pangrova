@@ -115,3 +115,81 @@ pub unsafe extern "C" fn pangrova_fs_version_reader_close(reader: *mut PangrovaF
         if !reader.is_null() { drop(unsafe { Box::from_raw(reader) }); }
     });
 }
+
+// The common Native-owned bytes and scoped S3 session have no format types.
+#[repr(C)]
+pub struct PangrovaFsBuffer {
+    pub data: *mut u8,
+    pub len: usize,
+    pub capacity: usize,
+}
+impl PangrovaFsBuffer {
+    pub fn empty() -> Self {
+        Self { data: ptr::null_mut(), len: 0, capacity: 0 }
+    }
+    pub fn from_vec(mut bytes: Vec<u8>) -> Self {
+        let result = Self { data: bytes.as_mut_ptr(), len: bytes.len(), capacity: bytes.capacity() };
+        std::mem::forget(bytes);
+        result
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_buffer_free(buffer: PangrovaFsBuffer) {
+    guard((), || {
+        if !buffer.data.is_null() {
+            drop(unsafe { Vec::from_raw_parts(buffer.data, buffer.len, buffer.capacity) });
+        }
+    });
+}
+
+pub type PangrovaFsS3Storage = crate::S3Session;
+
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_s3_close(storage: *mut PangrovaFsS3Storage) {
+    guard((), || {
+        if !storage.is_null() { drop(unsafe { Box::from_raw(storage) }); }
+    });
+}
+
+unsafe fn text<'a>(value: *const std::ffi::c_char) -> Result<&'a str, String> {
+    if value.is_null() { return Err("Missing scoped artifact I/O parameter".into()); }
+    unsafe { std::ffi::CStr::from_ptr(value) }.to_str().map_err(|_| "Invalid artifact I/O UTF-8".into())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_artifact_put_versioned(
+    storage: *const PangrovaFsS3Storage, uri: *const std::ffi::c_char,
+    expected_sha256: *const u8, payload: crate::payload::NativePayload,
+    out_version: *mut PangrovaFsBuffer,
+) -> i32 {
+    guard(-1, || {
+        let Ok(owned) = (unsafe { crate::payload::OwnedPayload::take(payload) }) else { return -1; };
+        if out_version.is_null() || expected_sha256.is_null() { return -1; }
+        unsafe { ptr::write(out_version, PangrovaFsBuffer::empty()); }
+        let Some(storage) = (unsafe { storage.as_ref() }) else { return -1; };
+        let Ok(uri) = (unsafe { text(uri) }) else { return -1; };
+        match storage.put_versioned(uri, unsafe { slice::from_raw_parts(expected_sha256, 32) }, owned) {
+            Ok(version) => { unsafe { ptr::write(out_version, PangrovaFsBuffer::from_vec(version)); } 0 }
+            Err(_) => -1,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_artifact_read_version_range(
+    storage: *const PangrovaFsS3Storage, uri: *const std::ffi::c_char,
+    version: *const std::ffi::c_char, object_size: u64,
+    offset: u64, length: u64, out_buffer: *mut PangrovaFsBuffer,
+) -> i32 {
+    guard(-1, || {
+        if out_buffer.is_null() { return -1; }
+        unsafe { ptr::write(out_buffer, PangrovaFsBuffer::empty()); }
+        let Some(storage) = (unsafe { storage.as_ref() }) else { return -1; };
+        let (Ok(uri), Ok(version)) = (unsafe { text(uri) }, unsafe { text(version) }) else { return -1; };
+        match storage.read_version_range(uri, version, object_size, offset, length) {
+            Ok(bytes) => { unsafe { ptr::write(out_buffer, PangrovaFsBuffer::from_vec(bytes)); } 0 }
+            Err(_) => -1,
+        }
+    })
+}

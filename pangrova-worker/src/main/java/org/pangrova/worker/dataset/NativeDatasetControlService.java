@@ -12,6 +12,9 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
+import org.pangrova.protocol.v2.ObserveSchemaMutationRequest;
+import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -127,6 +130,16 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     WorkerStorageRevisionScope.requireSourceSnapshot(
                             request.getSource().getAcceptedSnapshot(), catalog.storageBinding());
                     return executeMutation(command, catalog, request.getSource(), intent.deadline());
+                }
+                if (command.getCommandType()
+                        == org.pangrova.protocol.v2.RuntimeCommandType
+                                .RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION) {
+                    var request = command.getPayload().unpack(ObserveSchemaMutationRequest.class);
+                    var source = request.getPreparation().getSource();
+                    catalog.requireDatasetLocation(request.getPreparation().getDatasetUri());
+                    WorkerStorageRevisionScope.requireSourceSnapshot(source.getAcceptedSnapshot(),
+                            catalog.storageBinding());
+                    return executeMutation(command, catalog, source, intent.deadline());
                 }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
@@ -271,6 +284,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     org.pangrova.protocol.v2.PrepareRowDeleteResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION ->
                     org.pangrova.protocol.v2.PrepareSchemaEvolutionResult.getDescriptor().getFullName();
+                case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION ->
+                    ObserveSchemaMutationResult.getDescriptor().getFullName();
                 default ->
                                 throw new IllegalArgumentException(
                                         "Not a dataset control operation");
@@ -286,6 +301,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 case RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION -> NativeDatasetMutationCodec.requireCandidate(
                         command.getPayload().unpack(org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest.class),
                         result.getPayload().unpack(org.pangrova.protocol.v2.PrepareSchemaEvolutionResult.class));
+                case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> NativeSchemaMutationObservationCodec.requireResult(
+                        command.getPayload().unpack(ObserveSchemaMutationRequest.class),
+                        result.getPayload().unpack(ObserveSchemaMutationResult.class));
                 default -> { }
             }
         } catch (InvalidProtocolBufferException malformed) {
@@ -319,6 +337,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> validatePlan(command);
             case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> validatePrepareRowDelete(command);
             case RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION -> validatePrepareSchemaEvolution(command);
+            case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> validateObserveSchemaMutation(command);
             default ->
                     throw new IllegalArgumentException(
                             "Command is not a dataset metadata operation");
@@ -494,6 +513,20 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 request.getCatalog(),
                 request.getSecurity(),
                 Optional.empty(),
+                request.getDeadlineEpochMs());
+    }
+
+    private Intent validateObserveSchemaMutation(RuntimeCommand command)
+            throws InvalidProtocolBufferException {
+        requirePayload(command, ObserveSchemaMutationRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(ObserveSchemaMutationRequest.class);
+        var preparation = request.getPreparation();
+        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+        tasks.verifyExecutionOwnerForControl(preparation.getExecutionId(), request.getExecutionOwner());
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(preparation.getCatalog());
+        NativeSchemaMutationObservationCodec.requireRequest(request);
+        return new Intent(preparation.getCatalog(), preparation.getSecurity(), Optional.empty(),
                 request.getDeadlineEpochMs());
     }
 

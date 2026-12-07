@@ -4,19 +4,16 @@
 
 use std::{ffi::c_char, ptr, slice};
 
-use object_store::{ObjectStore, PutMode, PutOptions};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
 use crate::{
-    exact_version_range::MAX_RANGE_BYTES,
     modern_read_ffi::ffi,
     modern_storage_ffi::{into_c_buffer, scoped_storage, LanceCBuffer, LanceCStorage},
     physical_payload::{NativePayload, OwnedPayload},
 };
 
-const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
-
-use crate::source_version_ffi::{text, valid_version};
+use crate::source_version_ffi::text;
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_artifact_put_versioned(
@@ -31,24 +28,10 @@ pub unsafe extern "C" fn lance_ffi_artifact_put_versioned(
         }
         unsafe { *out_version = LanceCBuffer { data: ptr::null_mut(), len: 0, capacity: 0 }; }
         let uri = unsafe { text(uri)? };
-        if !uri.starts_with("s3://") || owned.as_ref().len() > MAX_PUT_BYTES
-            || Sha256::digest(owned.as_ref()).as_slice() != unsafe { slice::from_raw_parts(expected_sha256, 32) }
-        {
-            return Err("Artifact create requires a bounded exact S3 payload".into());
-        }
         let scoped = scoped_storage(storage, uri, None)?;
-        let version = scoped.runtime().block_on(async {
-            let (store, path) = scoped.artifact_s3(uri)?;
-            // The scoped owner uses the same official conditional-create
-            // backend with retry budget zero. Payload bytes pin the original
-            // Native allocation rather than allocate another whole buffer.
-            let result = store.put_opts(&path, owned.into_bytes().into(),
-                PutOptions::from(PutMode::Create)).await
-                .map_err(|_| "Immutable artifact create was not acknowledged".to_owned())?;
-            result.version.filter(|value| valid_version(value))
-                .ok_or_else(|| "Immutable artifact create returned no authoritative version".to_owned())
-        })?;
-        unsafe { *out_version = into_c_buffer(version.into_bytes()); }
+        let version = scoped.artifact_session()?.put_versioned(uri,
+            unsafe { slice::from_raw_parts(expected_sha256, 32) }, owned)?;
+        unsafe { *out_version = into_c_buffer(version); }
         Ok(0)
     })
 }
@@ -65,19 +48,8 @@ pub unsafe extern "C" fn lance_ffi_artifact_read_version_range(
         unsafe { *out_buffer = LanceCBuffer { data: ptr::null_mut(), len: 0, capacity: 0 }; }
         let uri = unsafe { text(uri)? };
         let version = unsafe { text(version)? };
-        let count = usize::try_from(length).map_err(|_| "Artifact range overflow".to_owned())?;
-        if !uri.starts_with("s3://") || !valid_version(version) || count == 0
-            || count > MAX_RANGE_BYTES || offset > object_size || length > object_size - offset
-        {
-            return Err("Invalid exact versioned artifact range".into());
-        }
         let scoped = scoped_storage(storage, uri, None)?;
-        let bytes = scoped.runtime().block_on(async {
-            let reader = scoped.open_exact_version_reader(uri, version, object_size).await?;
-            let mut bytes = vec![0; count];
-            reader.read(offset, &mut bytes).await?;
-            Ok::<Vec<u8>, String>(bytes)
-        })?;
+        let bytes = scoped.artifact_session()?.read_version_range(uri, version, object_size, offset, length)?;
         unsafe { *out_buffer = into_c_buffer(bytes); }
         Ok(0)
     })

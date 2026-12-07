@@ -24,6 +24,12 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
+import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
+import org.pangrova.protocol.v2.LanceObservedMutationManifest;
+import org.pangrova.protocol.v2.LanceObservedMutationMember;
+import org.pangrova.protocol.v2.LanceObservedSchemaField;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -359,8 +365,10 @@ class JdbcSourceExactClosuresIntegrationTest {
                 org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
                         table, java.util.Set.of("label"), table));
         var issued = catalog.issueSchemaMutation(intent, request, "https://worker.fixture", permission);
-        assertThat(catalog.issueSchemaMutation(intent, request, "https://worker.fixture", permission)
-                .invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
+        assertThat(issued.firstDispatch()).isTrue();
+        var prior = catalog.issueSchemaMutation(intent, request, "https://worker.fixture", permission);
+        assertThat(prior.invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
+        assertThat(prior.firstDispatch()).isFalse();
         assertThat(catalog.reopenSchemaMutation(intent).orElseThrow().request()).isEqualTo(request);
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
 
@@ -418,24 +426,39 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertThat(provider.currentObjects()).hasSize(2);
         var transaction = outputs.get(0);
         var manifest = outputs.get(1);
-        String fieldCodec = Sha256Digests.sha256Hex("fixture-field-codec");
-        String semantics = Sha256Digests.sha256Hex("string");
-        var before = new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.ManifestEvidence(
-                2, 4, HexFormat.of().formatHex(base.table().schemaSha256()), chain.appendSeal().manifest(), fieldCodec,
-                List.of(new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.FieldEvidence(
-                        7, -1, "label", semantics)));
-        var after = new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.ManifestEvidence(
-                3, 4, HexFormat.of().formatHex(target.schemaSha256()), manifest, fieldCodec,
-                List.of(new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.FieldEvidence(
-                        7, -1, "category", semantics)));
-        var members = List.of(chain.firstData(), chain.addedData());
-        var proof = org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.verify(intent,
-                issued.reservation(), new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.BaseObservation(
-                        before, chain.appendSeal(), new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof
-                            .Closure(required(members).iterator(), members.iterator())),
-                new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.CandidateObservation(
-                        after, transaction, rename, new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof
-                            .Closure(required(members).iterator(), members.iterator())));
+        // Explicit Native wire fixture: the provider outputs above are actual SDK-authored exact versions;
+        // manifest interpretation is deliberately not claimed as an actual Native runtime observation.
+        var current = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                .setOwnerId(owner.get().ownerId()).setOwnerIncarnation(owner.get().ownerIncarnation())
+                .setFencingToken(owner.get().fencingToken()).build();
+        assertThat(recovered.firstDispatch()).isFalse();
+        var observation = NativeSchemaMutationObservationCodec.bind(recovered, manifest, transaction, current,
+                2, owner.get().expiresAt().toEpochMilli());
+        var fieldCodec = ProtocolChecksums.sha256("fixture-field-codec".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var semantics = ProtocolChecksums.sha256("string".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var before = LanceObservedMutationManifest.newBuilder().setVersion(2).setRows(4)
+                .setSchemaSha256(sourceWire.getAcceptedSnapshot().getPhysicalSchemaSha256())
+                .setManifest(sourceWire.getExactReceipts().getManifest()).setFieldCodecSha256(fieldCodec)
+                .addFields(LanceObservedSchemaField.newBuilder().setFieldId(7).setParentFieldId(-1)
+                        .setName("label").setSemanticSha256(semantics));
+        var after = LanceObservedMutationManifest.newBuilder().setVersion(3).setRows(4)
+                .setSchemaSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
+                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(target.schemaSha256())))
+                .setManifest(observation.getCandidateManifest()).setFieldCodecSha256(fieldCodec)
+                .addFields(LanceObservedSchemaField.newBuilder().setFieldId(7).setParentFieldId(-1)
+                        .setName("category").setSemanticSha256(semantics));
+        for (var member : sourceWire.getExactReceipts().getObjectsList()) {
+            var selected = LanceObservedMutationMember.newBuilder().setRelativePath(member.getRelativePath())
+                    .setBytes(member.getRevision().getSizeBytes());
+            before.addMembers(selected);
+            after.addMembers(selected);
+        }
+        var observed = ObserveSchemaMutationResult.newBuilder()
+                .setJoinedResponseSha256(observation.getJoinedResponseSha256()).setBase(before).setCandidate(after)
+                .setTransaction(observation.getCandidateTransaction()).setRenameField(request.getRenameField())
+                .setSdkJoined(true).build();
+        var proof = NativeSchemaMutationObservationCodec.proof(intent, recovered, observation, observed, catalog);
         var accepted = catalog.adoptSchemaMutation(intent, recovered, proof);
         assertThat(accepted.reference().membershipId()).isEqualTo(fingerprint);
         assertThat(catalog.load(KEY).orElseThrow().schemaSha256()).containsExactly(target.schemaSha256());

@@ -460,7 +460,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     workerEndpoint, ProtocolChecksums.sha256(request.toByteArray()).getDigest().toByteArray());
             JdbcSourceSchemaMutationPreparations.insert(connection, reservation, invocation, request,
                     authorizationScope);
-            return new Issued(reservation, invocation, request, Optional.empty());
+            return new Issued(reservation, invocation, request, Optional.empty(), true);
         });
     }
 
