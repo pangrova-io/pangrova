@@ -22,6 +22,16 @@ final class JdbcPaimonStagedObjects {
 
     static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
             String sha, UUID compactionEvent) throws SQLException {
+        return reserve(c, plan, uri, bytes, sha, compactionEvent, false);
+    }
+
+    static PaimonStagedObject reservePreparation(Connection c, PaimonStagedObject.Plan plan, String uri,
+            long bytes, String sha) throws SQLException {
+        return reserve(c, plan, uri, bytes, sha, null, true);
+    }
+
+    private static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri,
+            long bytes, String sha, UUID compactionEvent, boolean preparation) throws SQLException {
         var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha);
         try (var query = c.prepareStatement("SELECT 1 FROM paimon_catalog_members WHERE md5(uri)=md5(?) AND uri=?")) {
             query.setString(1, uri);
@@ -30,12 +40,18 @@ final class JdbcPaimonStagedObjects {
                 if (row.next()) throw new IllegalStateException("Paimon name was already retained");
             }
         }
-        try (var insert = c.prepareStatement("""
+        String command = preparation ? """
+                INSERT INTO paimon_reserved_append_objects
+                (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,
+                 provider,storage_scope,uri,object_key,bytes,sha256,compaction_issuance_event,compaction_preparation)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,true)
+                """ : """
                 INSERT INTO paimon_reserved_append_objects
                 (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,
                  provider,storage_scope,uri,object_key,bytes,sha256,compaction_issuance_event)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """)) {
+                """;
+        try (var insert = c.prepareStatement(command)) {
             int i = 1;
             insert.setObject(i++, slot.reservation());
             insert.setString(i++, plan.fingerprint());
@@ -207,13 +223,10 @@ final class JdbcPaimonStagedObjects {
                          AND s.object_version=m.object_version AND s.bytes=m.bytes AND s.sha256=m.sha256
                     )
                     AND NOT EXISTS (
-                      SELECT 1 FROM paimon_catalog_publications a JOIN paimon_catalog_members inherited
+                      SELECT 1 FROM paimon_accepted_publication_inventory a JOIN paimon_catalog_members inherited
                          ON inherited.fingerprint=a.fingerprint
-                         JOIN paimon_catalog_preparations prepared ON prepared.fingerprint=a.fingerprint
-                         JOIN write_commit_receipts w ON w.commit_fingerprint=a.fingerprint
-                       WHERE a.table_uuid=? AND a.branch=? AND a.reference_revision=? AND a.snapshot_id=?
-                         AND w.state='COMMITTED' AND w.published_version=a.snapshot_id
-                         AND w.manifest_sha256=prepared.request_digest AND md5(inherited.uri)=md5(m.uri)
+                       WHERE a.table_uuid=? AND a.branch=? AND a.selected_revision=? AND a.selected_snapshot=?
+                         AND md5(inherited.uri)=md5(m.uri)
                          AND inherited.uri=m.uri AND inherited.object_version=m.object_version
                          AND inherited.bytes=m.bytes AND inherited.sha256=m.sha256
                     )

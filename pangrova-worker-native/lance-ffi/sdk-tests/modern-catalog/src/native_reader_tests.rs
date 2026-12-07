@@ -1481,10 +1481,31 @@ fn exact_selected_sdk_scalar_count_consumes_real_index_receipts() {
             assert!(accepted.objects.insert((None, location), exact).is_none());
         }
         let exact = open(accepted).await.unwrap();
-        // Independent fixture input is key=0..511 once each; both queries
-        // cross the actual official index execution path, not a flat scan.
-        assert_eq!(exact.count_indexed_i64(digest, field_id, 123).await.unwrap(), 1);
-        assert_eq!(exact.count_indexed_i64(digest, field_id, 456).await.unwrap(), 1);
+        // Compare actual direct selected segment results with the independent
+        // official flat scanner row-address oracle, including duplicates.
+        for key in [42, 123, 456] {
+            let mut expected = fixture["index_match_rows"].as_array().unwrap().iter()
+                .filter(|row| row["key"].as_i64() == Some(key))
+                .map(|row| number(&row["_rowaddr"])).collect::<Vec<_>>();
+            expected.sort_unstable();
+            assert_eq!(exact.count_indexed_i64(digest, field_id, key).await.unwrap(),
+                expected.len() as u64);
+            let selected = exact.indexed_i64_addresses(digest, field_id, key).await.unwrap();
+            assert_eq!(selected.version, number(&fixture["version"]));
+            assert_eq!(selected.manifest_sha256, digest);
+            assert_eq!(selected.segment_uuid, segment.uuid);
+            let mut actual = Vec::new();
+            let mut offset = 0;
+            loop {
+                let page = selected.page(digest, offset, 1).unwrap();
+                assert_eq!(page.total_matches, expected.len());
+                assert!(page.addresses.len() <= 1);
+                actual.extend_from_slice(page.addresses);
+                let Some(next) = page.next_offset else { break };
+                offset = next;
+            }
+            assert_eq!(actual, expected);
+        }
         assert!(exact.stable_rows.get().is_none());
     });
 }

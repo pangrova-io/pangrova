@@ -759,7 +759,7 @@ final class QueryBootstrap {
         if (trainingDatasetReads == null) return null;
         return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(
                 trainingDatasetReads, moduleBootstrap.getTenantResolver(), new OtelExecutionTraceContextFactory(),
-                java.time.Clock.systemUTC());
+                java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled());
     }
 
     org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource() {

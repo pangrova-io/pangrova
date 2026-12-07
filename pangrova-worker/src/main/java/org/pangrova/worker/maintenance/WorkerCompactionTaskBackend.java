@@ -1,0 +1,310 @@
+package org.pangrova.worker.maintenance;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.concurrency.ExecutorDrain;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.task.WorkerTerminalTaskReports;
+import org.pangrova.protocol.v2.ErrorClass;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionError;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.TaskState;
+import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Bounded Worker owner of one actual connector compaction stage.
+ * Neither successful staging nor a transport acknowledgement certifies a physical drain.
+ * The exact stage resource lease remains owned until it actually closes; the ordinary Worker
+ * release path obtains a separate compact completion receipt and settles its resource accounting.
+ */
+@Internal
+public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBackend {
+    private static final Logger LOG = LoggerFactory.getLogger(WorkerCompactionTaskBackend.class);
+    private static final long CLOSE_TIMEOUT_MS = 30_000;
+    private static final int MAX_ERROR_LENGTH = 4096;
+
+    private final WorkerCompactionStage.QualifiedResources resources;
+    private final ThreadPoolExecutor executor;
+    private final int maxSessions;
+    private final ConcurrentHashMap<Long, Session> sessions = new ConcurrentHashMap<>();
+    private final AtomicLong nextHandle = new AtomicLong();
+    private boolean closed;
+
+    public WorkerCompactionTaskBackend(WorkerCompactionStage.QualifiedResources resources,
+            int maxConcurrent, int queueCapacity) {
+        this.resources = Objects.requireNonNull(resources, "qualified compaction resources");
+        if (maxConcurrent <= 0 || queueCapacity <= 0) {
+            throw new IllegalArgumentException("Compaction execution requires bounded positive concurrency and queue");
+        }
+        this.maxSessions = Math.addExact(maxConcurrent, queueCapacity);
+        executor = new ThreadPoolExecutor(maxConcurrent, maxConcurrent, 0, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(queueCapacity), runnable -> {
+                    Thread thread = new Thread(runnable, "worker-compaction-stage");
+                    thread.setDaemon(true);
+                    return thread;
+                }, new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    @Override public boolean supports(TaskKind taskKind) {
+        return taskKind == TaskKind.TASK_KIND_COMPACT_STAGE;
+    }
+
+    @Override public boolean supportsRequest(TaskRequest request) {
+        if (!supports(request.getTaskKind())) return false;
+        CanonicalTaskRequests.validateForAdmission(request);
+        return resources.supports(request, CompactionStageCodec.decodeTask(request));
+    }
+
+    @Override public synchronized long create(TaskRequest request) {
+        if (closed || sessions.size() >= maxSessions || !supportsRequest(request)) {
+            throw new IllegalStateException("No qualified bounded compaction stage owner is available");
+        }
+        long handle = nextHandle.incrementAndGet();
+        sessions.put(handle, new Session(request, CompactionStageCodec.decodeTask(request)));
+        return handle;
+    }
+
+    @Override public void start(long handle) { requireSession(handle).start(); }
+
+    @Override public boolean isFinished(long handle) { return requireSession(handle).isFinished(); }
+
+    @Override public boolean awaitFinished(long handle, int waitMillis) throws InterruptedException {
+        var session = requireSession(handle);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0, waitMillis));
+        while (!session.isFinished()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) return false;
+            session.terminal.await(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)), TimeUnit.NANOSECONDS);
+        }
+        return true;
+    }
+
+    @Override public byte[] getTaskStatus(long handle) {
+        return requireSession(handle).requireStatus().toByteArray();
+    }
+
+    @Override public void cancel(long handle) { requireSession(handle).cancel(); }
+
+    @Override public List<byte[]> getCommitFragments(long handle) {
+        requireSession(handle).requireStatus();
+        // The exact staged inventory is the compaction receipt, never a DML commit fragment.
+        return List.of();
+    }
+
+    @Override public Optional<byte[]> release(long handle) {
+        Session session = sessions.get(handle);
+        if (session == null) return Optional.empty();
+        byte[] receipt = session.drainReceipt();
+        sessions.remove(handle, session);
+        return Optional.of(receipt);
+    }
+
+    @Override public synchronized void close() {
+        closed = true;
+        sessions.values().forEach(Session::cancel);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLOSE_TIMEOUT_MS);
+        // Keep the actual executor available for retained resource-close retries. Seal it only
+        // once every session has really exited; failure leaves the owned backend retryable.
+        for (var session : sessions.values()) {
+            while (!session.isFinished()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) throw new IllegalStateException("Compaction stage leases have not drained");
+                try {
+                    session.terminal.await(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(100)),
+                            TimeUnit.NANOSECONDS);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("Interrupted awaiting compaction stage leases", interrupted);
+                }
+            }
+        }
+        ExecutorDrain.shutdownAndAwait(executor,
+                Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
+        sessions.clear();
+    }
+
+    private Session requireSession(long handle) {
+        var session = sessions.get(handle);
+        if (session == null) throw new IllegalStateException("Unknown compaction stage handle");
+        return session;
+    }
+
+    private final class Session {
+        private final TaskRequest request;
+        private final CompactionStageCodec.Work work;
+        private final CountDownLatch terminal = new CountDownLatch(1);
+        private volatile boolean cancelled;
+        private boolean started;
+        private boolean closingLease;
+        private Thread runner;
+        private WorkerCompactionStage.Lease retainedLease;
+        private TaskReport pending;
+        private volatile TaskReport status;
+
+        private Session(TaskRequest request, CompactionStageCodec.Work work) {
+            this.request = request;
+            this.work = work;
+        }
+
+        private synchronized void start() {
+            if (status != null) return;
+            if (started) throw new IllegalStateException("Compaction stage was already started");
+            try {
+                executor.execute(() -> ExecutorDrain.runOwned(executor, this::run));
+                started = true;
+            } catch (RuntimeException rejected) {
+                pending = failed(rejected);
+                publishIfJoined();
+                throw rejected;
+            }
+        }
+
+        private synchronized void cancel() {
+            if (status != null) return;
+            cancelled = true;
+            if (runner != null) {
+                runner.interrupt();
+            } else {
+                pending = cancelled();
+                // Cancellation never waits behind connector I/O or claims closure of a live lease.
+                publishIfJoined();
+            }
+        }
+
+        private void requireActive() {
+            if (cancelled || Thread.currentThread().isInterrupted()
+                    || request.getDeadlineEpochMs() <= System.currentTimeMillis()) {
+                throw new IllegalStateException("Compaction stage is cancelled or its original deadline expired");
+            }
+        }
+
+        private void run() {
+            synchronized (this) {
+                if (status != null) return;
+                runner = Thread.currentThread();
+            }
+            WorkerCompactionStage.Lease opened = null;
+            TaskReport candidate;
+            try {
+                requireActive();
+                opened = Objects.requireNonNull(resources.open(request, work), "compaction stage lease");
+                var receipt = WorkerCompactionStage.executeLeased(work, opened, this::requireActive);
+                candidate = CompactionStageCodec.stageReport(request, receipt);
+            } catch (RuntimeException | Error failure) {
+                candidate = failed(failure);
+                LOG.warn("event=compaction_stage_failed taskId={}", request.getAttempt().getTaskId(), failure);
+            }
+            synchronized (this) {
+                runner = null;
+                retainedLease = opened;
+                pending = cancelled ? cancelled() : candidate;
+            }
+            var closing = claimLeaseClose();
+            if (closing != null) closeLease(closing);
+        }
+
+        /** Only state transitions hold this monitor; actual lease close runs on the bounded executor. */
+        private synchronized boolean publishIfJoined() {
+            if (status != null) return true;
+            if (runner != null || pending == null || retainedLease != null || closingLease) return false;
+            status = cancelled ? cancelled() : pending;
+            pending = null;
+            terminal.countDown();
+            return true;
+        }
+
+        private synchronized WorkerCompactionStage.Lease claimLeaseClose() {
+            if (publishIfJoined() || runner != null || pending == null || closingLease) return null;
+            closingLease = true;
+            return retainedLease;
+        }
+
+        private void closeLease(WorkerCompactionStage.Lease lease) {
+            boolean joined = false;
+            try {
+                lease.close();
+                joined = true;
+            } catch (RuntimeException | Error failure) {
+                LOG.warn("event=compaction_stage_lease_close_pending taskId={}",
+                        request.getAttempt().getTaskId(), failure);
+            } finally {
+                synchronized (this) {
+                    if (joined) retainedLease = null;
+                    closingLease = false;
+                    publishIfJoined();
+                }
+            }
+        }
+
+        private boolean isFinished() {
+            if (status != null) return true;
+            var closing = claimLeaseClose();
+            if (closing != null) {
+                try {
+                    executor.execute(() -> ExecutorDrain.runOwned(executor, () -> closeLease(closing)));
+                } catch (RuntimeException rejected) {
+                    synchronized (this) { closingLease = false; }
+                    // Saturation never turns retained resources into an exit. A bounded later
+                    // poll or retirement may retry the exact lease without replacing it.
+                }
+            }
+            return status != null;
+        }
+
+        private TaskReport requireStatus() {
+            if (!isFinished()) throw new IllegalStateException("Compaction stage has not actually closed its lease");
+            return status;
+        }
+
+        private byte[] drainReceipt() {
+            var report = requireStatus();
+            if (report.hasCompactionStageReceipt()) {
+                // This reports Worker release only after the actual SDK/Native stage scope has exited.
+                return TaskReport.newBuilder().setAttempt(request.getAttempt())
+                        .setState(TaskState.TASK_STATE_FINISHED)
+                        .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                        .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED)
+                        .build().toByteArray();
+            }
+            return CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report).toByteArray();
+        }
+
+        private TaskReport cancelled() {
+            return failure(TaskState.TASK_STATE_CANCELLED, ErrorClass.ERROR_CLASS_CANCELLED,
+                    "TASK_CANCELLED", "Compaction stage was cancelled by the control plane");
+        }
+
+        private TaskReport failed(Throwable error) {
+            return failure(TaskState.TASK_STATE_FAILED, ErrorClass.ERROR_CLASS_INTERNAL,
+                    "COMPACTION_STAGE_FAILED", error.getMessage() == null
+                            ? error.getClass().getSimpleName() : error.getMessage());
+        }
+
+        private TaskReport failure(TaskState state, ErrorClass kind, String code, String detail) {
+            String message = detail.isBlank() ? code : detail;
+            if (message.length() > MAX_ERROR_LENGTH) message = message.substring(0, MAX_ERROR_LENGTH);
+            return WorkerTerminalTaskReports.unsuccessfulWithError(request, state, ExecutionError.newBuilder()
+                    .setErrorClass(kind).setCode(code).setMessage(message)
+                    .setFailedComponent("worker-compaction-stage").build(), null).toBuilder()
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER)
+                    .build();
+        }
+    }
+}

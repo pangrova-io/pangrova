@@ -444,8 +444,8 @@ final class PaimonSdkSessionTests {
             var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
             var originalStage = authority.admit(key, "alice", context);
             int before = objects.puts();
-            PaimonRetainedCompactionStageProbe.execute(authority, originalStage, location, objects::provider, drafts,
-                    page -> {
+            var publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
+                    location, objects::provider, drafts, page -> {
                         var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
                         var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
                                 .setCatalogName(root.deployment().catalog()).setConnectorProvider("paimon")
@@ -467,7 +467,7 @@ final class PaimonSdkSessionTests {
                                 "coordinator-incarnation", anchor.fencingToken(), seal.toByteArray(), null, null,
                                 new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
                         assertThat(new JdbcCompactionWorkerAuthority(db).enroll(event, request.toByteArray())).isTrue();
-                        return authority.openStage(originalStage, request);
+                        return new PaimonRetainedCompactionStageProbe.Issued(issued, request, event);
                     });
             assertThat(objects.puts()).isGreaterThan(before);
             try (var c = db.getConnection(); var q = c.prepareStatement("""
@@ -484,10 +484,54 @@ final class PaimonSdkSessionTests {
                     assertThat(rows.next()).isFalse();
                 }
             }
-            assertThat(new JdbcPaimonServingCatalog(db, root.deployment()).select(key, OptionalLong.empty()).orElseThrow())
+            var serving = new JdbcPaimonServingCatalog(db, root.deployment());
+            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(publishedCompact);
+            assertThat(publishedCompact.snapshot()).isEqualTo(latest.publication().snapshot() + 1);
+            assertThat(serving.select(key, OptionalLong.of(latest.publication().snapshot())).orElseThrow())
                     .isEqualTo(latest);
-            // Physical output exists; independent Worker drain and terminal publication still do not.
-            assertUnissuedCompletion(db, context.runId());
+            assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).published(originalStage))
+                    .contains(publishedCompact);
+            assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(table.tableId(), 1).get(0).state())
+                    .isEqualTo(MaintenanceRunState.SUCCEEDED);
+            // A later ordinary APPEND must inherit the exact compact owner, not
+            // assume every accepted parent had an ordinary write receipt.
+            var compactHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
+                    root.scope().tableRoot(), root.scope().namespaceId(), publishedCompact.revision(),
+                    publishedCompact.snapshot());
+            var appendIntent = PaimonCatalogAuthorityIntegrationTest.originalIntent(db, declaration, compactHead,
+                    root.schemaFingerprint(), schema.partitionKeys());
+            var appendPlan = new PaimonStagedObject.Plan(root, compactHead.revision(), compactHead.snapshotId(),
+                    appendIntent.fingerprint());
+            try (var http = new PaimonCatalogWireHarness(writer, appendIntent.owner())) {
+                PaimonCatalogAppendSession.append(appendPlan, schema,
+                        List.<InternalRow>of(GenericRow.of(999L, BinaryString.fromString("west"))).iterator(),
+                        writer.session(appendIntent.owner()), location, objects::provider, drafts, LIMITS,
+                        () -> http.transport(root.tableUuid()));
+            }
+            var appended = serving.select(key, OptionalLong.empty()).orElseThrow().publication();
+            assertThat(appended.snapshot()).isEqualTo(publishedCompact.snapshot() + 1);
+            assertThat(serving.select(key, OptionalLong.of(publishedCompact.snapshot())).orElseThrow().publication())
+                    .isEqualTo(publishedCompact);
+            assertThat(authority.published(originalStage)).contains(publishedCompact);
+            var retainedAuthority = new JdbcPaimonRetainedPublications(db);
+            try (var hold = PaimonDatasetReferenceTests.enroll(db, retainedAuthority, publishedCompact)) {
+                var accepted = retainedAuthority.acceptedRequest(publishedCompact, hold.owner());
+                assertThat(accepted.kind()).isEqualTo(PaimonAcceptedRequest.Kind.COMPACT);
+                var members = new ArrayList<CatalogObjectMembership.Receipt>();
+                while (members.size() < publishedCompact.memberCount()) {
+                    members.addAll(retainedAuthority.members(publishedCompact, hold.owner(), members.size(), 256));
+                }
+                objects.replaceCurrent(location);
+                var values = new ArrayList<Long>();
+                try (var read = PaimonRetainedFileScan.open(accepted, members.iterator(), location, objects::provider,
+                        expected -> assertThat(hold.restore()).isEqualTo(expected))) {
+                    assertThat(read.splits()).hasSize(1);
+                    for (var split : read.splits()) read.read(split, row -> values.add(row.getLong(0)));
+                }
+                var expectedRows = new ArrayList<Long>(List.of(101L, 202L));
+                for (int i = 2; i < minimum; i++) expectedRows.add(300L + i);
+                assertThat(values).containsExactlyInAnyOrderElementsOf(expectedRows);
+            }
         } finally {
             leaseStore.release(leaseKey, stageLease.holderId(), stageLease.epoch());
         }

@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTableFactory;
@@ -11,6 +12,9 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.io.IOException;
@@ -161,8 +165,109 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         return result;
     }
 
+    @Override
+    public synchronized PaimonRetainedPublication publish(CompactionPlan plan,
+            PaimonCompactionAuthority.Preparation preparation, java.nio.file.Path drafts,
+            long fileBytes, long spoolBytes, Runnable checkpoint) throws Exception {
+        var completed = preparation.completed();
+        if (!recorded.equals(completed.recorded())) {
+            throw new IllegalArgumentException("Paimon preparation differs from the original completed owner");
+        }
+        Runnable active = () -> {
+            checkpoint.run();
+            completed.requireActive();
+        };
+        requireActive(active);
+        if (!maintenance.plan(recorded.admission().run(), plan.table(), plan.budget(), active).equals(plan)) {
+            throw new IllegalArgumentException("Paimon preparation differs from its exact original plan");
+        }
+        var source = recorded.admission().publication();
+        var parent = input.loader().load().orElseThrow();
+        var prior = input.io().retainedInventory();
+        var stagedPlan = new PaimonStagedObject.Plan(source.root(), source.revision(), source.snapshot(),
+                recorded.admission().fingerprint());
+        var existing = preparation.restore();
+        if (existing.isPresent()) {
+            var proposal = existing.orElseThrow();
+            PaimonPreparedCompactionCommit.requireProposal(stagedPlan, input.loader().snapshotUuid(), proposal);
+            return PaimonPreparedCompactionCommit.requirePublished(stagedPlan, proposal, preparation.publish(proposal));
+        }
+        var originalTable = FileStoreTableFactory.create(input.io(), new Path(source.root().scope().tableRoot()),
+                schema, PaimonCatalogAppendSession.environment(input.loader(), null));
+        var original = switch (recorded.admission().source().kind()) {
+            case COMPACT -> PaimonManifestClosure.inspectCompactionSelection(originalTable, parent, input.io(),
+                    PaimonManifestClosure.Budget.maximum(), active);
+            case APPEND -> input.loader().compactionHistory()
+                    ? PaimonManifestClosure.inspectAppendCompactedBase(originalTable, parent, input.io(),
+                            PaimonManifestClosure.Budget.maximum(), active)
+                    : PaimonManifestClosure.inspectAppendSelection(originalTable, parent, input.io(),
+                            PaimonManifestClosure.Budget.maximum(), active);
+        };
+        preparation.begin();
+        try (var io = openStage(stagedPlan, prior, preparation, drafts, fileBytes, spoolBytes)) {
+            var stagedTable = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()), schema,
+                    PaimonCatalogAppendSession.environment(input.loader(), null));
+            var messages = new ArrayList<PaimonCompactionStageMessage.Encoded>();
+            long messageBytes = 0;
+            var cursor = CompactionPlanPage.Cursor.start(plan);
+            while (true) {
+                active.run();
+                var page = maintenance.nextPage(cursor, active);
+                var settled = completed.page(page);
+                if (!page.equals(settled.page())) throw new IOException("Paimon completed page differs from SDK plan");
+                for (int i = 0; i < settled.attempts().size(); i++) {
+                    var attempt = settled.attempts().get(i);
+                    var receipt = settled.receipts().get(i);
+                    for (var member : completed.outputs(attempt, receipt)) {
+                        active.run();
+                        io.admitVerified(member.reservation(), member.receipt());
+                    }
+                }
+                for (var message : maintenance.verifyStagedPage(stagedTable, page, settled.attempts(),
+                        settled.receipts(), active)) {
+                    messageBytes = Math.addExact(messageBytes, message.wire().length);
+                    if (messages.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
+                            || messageBytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES) {
+                        throw new IOException("Paimon completed SDK effects exceed the retained preparation budget");
+                    }
+                    messages.add(message);
+                }
+                if (page.next().isEmpty()) break;
+                cursor = page.next().orElseThrow();
+            }
+            var callback = new PaimonPreparedCompactionCommit(stagedPlan, input.loader().snapshotUuid(), parent,
+                    original, messages, preparation, snapshot -> openCandidate(io, source.root().scope()), active);
+            try (callback; var commit = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()),
+                    schema, PaimonCatalogAppendSession.environmentWithCommit(input.loader(), () -> callback))
+                    .copyWithoutTimeTravel(java.util.Map.of(org.apache.paimon.CoreOptions.COMMIT_MAX_RETRIES.key(), "0"))
+                    .newCommit(stagedPlan.fingerprint())) {
+                commit.withOperation(Snapshot.Operation.WRITE);
+                var restored = new ArrayList<org.apache.paimon.table.sink.CommitMessage>(messages.size());
+                for (var message : messages) restored.add(PaimonCommitMessageCodec.decode(message.wire()));
+                commit.commit(restored);
+                return callback.result();
+            }
+        }
+    }
+
+    private PaimonSharedObjectFileIO openCandidate(PaimonSharedObjectFileIO staging, CatalogObjectMembership.Scope scope)
+            throws IOException {
+        var inventory = staging.freezeStagedMembers();
+        var owner = Objects.requireNonNull(stores.get());
+        try {
+            return PaimonSharedObjectFileIO.retained(scope.tableRoot(), location, owner, inventory);
+        } catch (RuntimeException | Error failure) {
+            try {
+                owner.close();
+            } catch (RuntimeException | Error close) {
+                failure.addSuppressed(close);
+            }
+            throw failure;
+        }
+    }
+
     private PaimonSharedObjectFileIO openStage(PaimonStagedObject.Plan plan, PaimonRetainedObjects prior,
-            PaimonCompactionAuthority.StageReservations reservations, java.nio.file.Path drafts,
+            PaimonObjectReservationAuthority reservations, java.nio.file.Path drafts,
             long fileBytes, long spoolBytes) throws IOException {
         var owner = Objects.requireNonNull(stores.get());
         try {

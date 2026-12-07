@@ -8,6 +8,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -44,6 +45,10 @@ public interface PaimonRetainedCompactionSession extends AutoCloseable {
     StageResult stage(CompactionPlanPage page, CompactionStage.Attempt attempt,
             PaimonCompactionAuthority.StageReservations reservations, Path drafts,
             Path spill, long fileBytes, long spoolBytes, Runnable checkpoint) throws IOException;
+
+    /** Reassemble actual completed SDK stage effects and publish only through the original fenced owner. */
+    PaimonRetainedPublication publish(CompactionPlan plan, PaimonCompactionAuthority.Preparation preparation,
+            Path drafts, long fileBytes, long spoolBytes, Runnable checkpoint) throws Exception;
 
     /** Exact output evidence after the SDK closes; not a Worker drain or a publication receipt. */
     record StageResult(CompactionStage.Receipt receipt, List<CatalogObjectMembership.ExactReceipt> outputs) {

@@ -187,9 +187,14 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     List<PaimonCompactionStageMessage.Encoded> verifyStagedPage(CompactionPlanPage page,
             List<CompactionStage.Attempt> issued, List<CompactionStage.Receipt> receipts,
             Runnable requireAuthority) throws IOException {
+        return verifyStagedPage(readTable(), page, issued, receipts, requireAuthority);
+    }
+
+    List<PaimonCompactionStageMessage.Encoded> verifyStagedPage(FileStoreTable table, CompactionPlanPage page,
+            List<CompactionStage.Attempt> issued, List<CompactionStage.Receipt> receipts,
+            Runnable requireAuthority) throws IOException {
         requireAuthority.run();
         var plan = page.cursor().plan();
-        var table = readTable();
         requireIdentity(plan, table);
         var parent = requireSnapshotMatching(plan, table);
         if (!page.equals(planPage(page.cursor(), table, parent, requireAuthority))) {

@@ -132,6 +132,11 @@ public record CoordinatorBootstrapConfig(
         return featureFlags.embedding();
     }
 
+    /** Deployment-only qualification switch; ordinary Dataset capabilities remain unchanged. */
+    public boolean physicalDatasetQualificationEnabled() {
+        return Boolean.getBoolean("pangrova.dataset.physical-qualification.enabled");
+    }
+
     /**
      * Returns true if DDL leader routing is enabled. When enabled, DDL statements
      * on non-leader coordinators are rejected with HTTP 307 redirect to the leader.

@@ -90,9 +90,10 @@ final class PaimonCompactionDelta {
     }
 
     private static void requireSuccessor(Snapshot originalSnapshot, Snapshot candidateSnapshot) {
-        // The first admitted retained parent remains APPEND-only; the original
-        // SDK base UUID and run identity must also be checked by the caller.
-        if (originalSnapshot.commitKind() != Snapshot.CommitKind.APPEND
+        // The original SDK base UUID and run identity remain independently
+        // checked by the caller. A retained COMPACT may itself be rewritten.
+        if ((originalSnapshot.commitKind() != Snapshot.CommitKind.APPEND
+                && originalSnapshot.commitKind() != Snapshot.CommitKind.COMPACT)
                 || candidateSnapshot.commitKind() != Snapshot.CommitKind.COMPACT
                 || originalSnapshot.id() == Long.MAX_VALUE || candidateSnapshot.id() != originalSnapshot.id() + 1
                 || candidateSnapshot.schemaId() != originalSnapshot.schemaId()) {

@@ -390,6 +390,73 @@ class PaimonCompactionManifestClosureTest {
     }
 
     @Test
+    void sdkRewritesASecondPartitionFromAnExistingCompactedParent() throws Exception {
+        var io = new LocalFileIO();
+        var warehouse = new Path(directory.resolve("consecutive-compact").toString());
+        var id = Identifier.create("db", "events");
+        var budget = new PaimonManifestClosure.Budget(16_000_000, 100, 2_000, 2_000, 200_000);
+        try (var catalog = new FileSystemCatalog(io, warehouse)) {
+            catalog.createDatabase("db", true);
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("region", DataTypes.STRING()).partitionKeys("region")
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("manifest.merge-min-count", "1000")
+                    .option("file-index.bloom-filter.columns", "id")
+                    .option("file-index.in-manifest-threshold", "0 b").build(), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            for (long value : List.of(10L, 20L)) {
+                for (String region : List.of("east", "west")) {
+                    append(table, GenericRow.of(value, BinaryString.fromString(region)));
+                }
+            }
+            for (String region : List.of("east", "west")) {
+                table.snapshotManager().invalidateCache();
+                var parent = table.snapshotManager().latestSnapshot();
+                boolean first = region.equals("east");
+                assertThat(parent.commitKind()).isEqualTo(first ? Snapshot.CommitKind.APPEND : Snapshot.CommitKind.COMPACT);
+                var original = first
+                        ? PaimonManifestClosure.inspectAppendSelection(table, parent, io, budget)
+                        : PaimonManifestClosure.inspectCompactionSelection(table, parent, io, budget, () -> {});
+                var group = original.dataFiles().values().stream()
+                        .filter(file -> file.partition().getString(0).toString().equals(region)).toList();
+                var files = table.newSnapshotReader().withSnapshot(parent).read().dataSplits().stream()
+                        .filter(split -> split.partition().getString(0).toString().equals(region))
+                        .flatMap(split -> split.dataFiles().stream()).toList();
+                assertThat(group).hasSize(2);
+                String owner = table.coreOptions().createCommitUser();
+                PaimonCompactionStageMessage.Encoded encoded;
+                try (var stage = new PaimonAppendCompactionStage(table, parent, group, group.get(0).partition(),
+                        files, owner, directory.resolve("consecutive-spill-" + region),
+                        new PaimonCompactionGroupBudget(16, 8L * 1024 * 1024, 8, 8L * 1024 * 1024))) {
+                    encoded = stage.execute(() -> {}).message();
+                }
+                try (var commit = table.newCommit(owner)) {
+                    commit.commit(List.of(PaimonCommitMessageCodec.decode(encoded.wire())));
+                }
+                table.snapshotManager().invalidateCache();
+                var current = table.snapshotManager().latestSnapshot();
+                assertThat(current.id()).isEqualTo(parent.id() + 1);
+                var selected = PaimonManifestClosure.inspectCompactionSelection(table, current, io, budget, () -> {});
+                var restored = PaimonCompactionStageMessage.decode(table, parent, group, encoded.wire());
+                var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, List.of(restored), () -> {});
+                assertThat(delta.removed()).hasSize(2).allMatch(f -> f.partition().getString(0).toString().equals(region));
+                assertThat(delta.produced()).hasSize(1);
+                assertThat(delta.rows()).isEqualTo(2);
+                assertThat(selected.dataFiles()).hasSize(first ? 3 : 2);
+            }
+            var reader = table.newReadBuilder();
+            var rows = new ArrayList<String>();
+            try (var input = reader.newRead().createReader(reader.newScan().plan()).toCloseableIterator()) {
+                while (input.hasNext()) {
+                    var row = input.next();
+                    rows.add(row.getString(1) + ":" + row.getLong(0));
+                }
+            }
+            assertThat(rows).containsExactlyInAnyOrder("east:10", "east:20", "west:10", "west:20");
+        }
+    }
+
+    @Test
     void reopenedSnapshotReconcilesBothRecoveredSdkGroupsRegardlessOfArrivalOrder() throws Exception {
         var io = new LocalFileIO();
         var warehouse = new Path(directory.resolve("restart").toString());

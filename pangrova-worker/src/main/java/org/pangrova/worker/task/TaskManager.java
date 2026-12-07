@@ -394,6 +394,12 @@ public class TaskManager implements AutoCloseable {
                 && composite.supportsWorkerTask(org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST);
     }
 
+    /** Only an installed backend with positive request-level compaction qualification may admit this task. */
+    public boolean compactionStageSupported(org.pangrova.protocol.v2.TaskRequest request) {
+        return taskExecutor instanceof org.pangrova.worker.execution.CompositeTaskExecutor composite
+                && composite.supportsWorkerTask(request);
+    }
+
     /** Rejects task admission when its exact query or job owner does not match. */
     public void verifyExecutionOwnerForAdmission(SubmitTaskRequest request) {
         var attempt = request.taskRequest().getAttempt();

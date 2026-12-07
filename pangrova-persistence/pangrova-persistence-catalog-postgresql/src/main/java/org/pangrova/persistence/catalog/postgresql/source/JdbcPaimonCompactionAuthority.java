@@ -8,6 +8,8 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -19,6 +21,8 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.Optional;
+import java.util.UUID;
 
 /** Original Paimon maintenance admission on the same locked catalog head and lease authorities. */
 @Internal
@@ -116,8 +120,47 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
         T run(Connection connection) throws SQLException;
     }
 
-    <T> T stageTransaction(Recorded recorded, TaskRequest request, CompactionStageCodec.Work work,
-            StageOperation<T> operation) {
+    @Override
+    public CompletedStages completedStages(Recorded recorded) {
+        currentTransaction(recorded, c -> {
+            JdbcPaimonCompletedStages.requireCompleted(c, recorded);
+            return null;
+        });
+        return new JdbcPaimonCompletedStages(this, recorded);
+    }
+
+    @Override
+    public Preparation prepare(Recorded recorded, PaimonCatalogFormat format) {
+        return new JdbcPaimonCompactionPreparation(this, completedStages(recorded), Objects.requireNonNull(format));
+    }
+
+    @Override
+    public Optional<PaimonRetainedPublication> published(Recorded recorded) {
+        var owner = recorded.admission();
+        return selection.read(owner.key().tenant(), (c, declaration) -> {
+            if (!declaration.equals(owner.declaration())
+                    || !JdbcPaimonCompactionAdmissions.reopen(c, owner).equals(recorded)) {
+                throw new IllegalStateException("Paimon terminal recovery differs from its original admission");
+            }
+            try (var select = c.prepareStatement("""
+                    SELECT reference_revision,snapshot_id FROM paimon_catalog_publications
+                    WHERE fingerprint=? AND parent_revision=? AND parent_snapshot=?
+                    """)) {
+                select.setString(1, owner.fingerprint());
+                select.setObject(2, owner.publication().revision());
+                select.setLong(3, owner.publication().snapshot());
+                try (var rows = select.executeQuery()) {
+                    if (!rows.next()) return Optional.empty();
+                    var result = JdbcPaimonAcceptedRequests.requirePublication(c, owner.publication().root(),
+                            rows.getObject(1, UUID.class), rows.getLong(2));
+                    return Optional.of(result);
+                }
+            }
+        });
+    }
+
+    /** Same live original maintenance owner; completed evidence no longer requires a live Worker lease. */
+    <T> T currentTransaction(Recorded recorded, StageOperation<T> operation) {
         var owner = recorded.admission();
         return selection.read(owner.key().tenant(), (c, declaration) -> {
             var current = selection.select(c, owner.key(), OptionalLong.empty(), declaration).orElseThrow();
@@ -125,8 +168,16 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
             if (!current.publication().equals(owner.publication()) || !current.seed().equals(owner.seed())
                     || !current.declaration().equals(owner.declaration())
                     || !JdbcPaimonCompactionAdmissions.reopen(c, owner).equals(recorded)) {
-                throw new IllegalStateException("Paimon physical stage differs from its original live source");
+                throw new IllegalStateException("Paimon compaction differs from its original live source");
             }
+            return operation.run(c);
+        });
+    }
+
+    <T> T stageTransaction(Recorded recorded, TaskRequest request, CompactionStageCodec.Work work,
+            StageOperation<T> operation) {
+        var owner = recorded.admission();
+        return currentTransaction(recorded, c -> {
             var event = work.attempt().attemptId();
             try (var check = c.prepareStatement("SELECT require_live_paimon_compaction_stage(?,?)")) {
                 check.setObject(1, event);

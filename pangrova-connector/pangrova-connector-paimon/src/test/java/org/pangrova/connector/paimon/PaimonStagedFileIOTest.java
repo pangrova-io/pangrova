@@ -244,13 +244,48 @@ class PaimonStagedFileIOTest {
                             scratch.resolve("compact-spill"), 16_000_000, 128_000_000, () -> {}))
                             .hasMessageContaining("already started");
                     assertThat(fixture.store.reservedPuts).isEqualTo(actualPuts);
+                    // This fixture supplies the independently qualified preparation authority,
+                    // while the actual SDK builds and commits the exact new manifests.
+                    var prepared = new OriginalPreparation(authority, recorded, page, attempt, stageOwner);
+                    var acceptedCompact = planning.publish(plan, prepared, scratch, 16_000_000, 128_000_000, () -> {});
+                    assertThat(acceptedCompact.snapshot()).isEqualTo(published.snapshot() + 1);
+                    assertThat(acceptedCompact.fingerprint()).isEqualTo(recorded.admission().fingerprint());
+                    assertThat(prepared.members).isNotNull();
+                    assertThat(prepared.members.stream().filter(r -> r.uri().endsWith(".parquet"))).hasSize(1);
+                    assertThat(prepared.members.stream().filter(r -> r.uri().endsWith(
+                            DataFilePathFactory.INDEX_PATH_SUFFIX))).hasSize(1);
+                    new PaimonSdkCatalogFormat().verifyCompactionProposal(recorded, prepared.proposal);
+                    var compactRequest = new PaimonAcceptedRequest(acceptedCompact, prepared.proposal,
+                            PaimonAcceptedRequest.Kind.COMPACT);
+                    // The real SDK reads the selected COMPACT generation from exact immutable
+                    // receipts, even when every mutable provider key has an unrelated version.
+                    for (var entry : fixture.store.current.entrySet()) {
+                        fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(),
+                                new byte[(int) entry.getValue().size()]);
+                    }
+                    var values = new java.util.ArrayList<Long>();
+                    try (var selected = PaimonCatalogAppendSession.openAccepted(compactRequest,
+                            prepared.members.iterator(), location,
+                            () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store))) {
+                        var remote = FileStoreTableFactory.create(selected.io(), new Path(root.scope().tableRoot()),
+                                schema.schema(), PaimonCatalogAppendSession.environment(selected.loader(), null));
+                        var read = remote.newReadBuilder();
+                        try (var rows = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
+                            while (rows.hasNext()) values.add(rows.next().getLong(0));
+                        }
+                    }
+                    assertThat(values).containsExactlyInAnyOrder(1L, 2L);
+                    int afterPublication = fixture.store.reservedPuts;
+                    assertThat(planning.publish(plan, prepared, scratch, 16_000_000, 128_000_000, () -> {}))
+                            .isEqualTo(acceptedCompact);
+                    assertThat(fixture.store.reservedPuts).isEqualTo(afterPublication);
                     authority.active = false;
                     assertThatThrownBy(() -> planning.nextPage(cursor, () -> {}))
                             .hasMessageContaining("Original maintenance lease");
                 }
                 assertThat(fixture.store.heads).isZero();
                 assertThat(fixture.store.lists).isZero();
-                assertThat(fixture.store.reservedPuts).isEqualTo(putsBefore + 2);
+                assertThat(fixture.store.reservedPuts).isGreaterThan(putsBefore + 2);
                 assertThat(authority.membersOpened).isPositive();
             }
         }
@@ -263,6 +298,7 @@ class PaimonStagedFileIOTest {
         private final CompactionStage.Attempt attempt;
         private final PaimonSharedObjectFileIOTest.StageJournal slots = new PaimonSharedObjectFileIOTest.StageJournal();
         private final java.util.Map<String, CatalogObjectMembership.ExactReceipt> verified = new java.util.HashMap<>();
+        private final java.util.Map<java.util.UUID, PaimonCompactionAuthority.CompletedObject> originalSlots = new java.util.HashMap<>();
         private boolean started;
         private CompactionStage.Receipt sealed;
 
@@ -312,7 +348,9 @@ class PaimonStagedFileIOTest {
                 String digest) {
             requireActive();
             var receipt = slots.confirm(slot, revision, digest);
-            verified.put(slot.uri(), new CatalogObjectMembership.ExactReceipt(slot.uri(), revision, digest));
+            var exact = new CatalogObjectMembership.ExactReceipt(slot.uri(), revision, digest);
+            verified.put(slot.uri(), exact);
+            originalSlots.put(slot.reservation(), new PaimonCompactionAuthority.CompletedObject(slot, exact));
             return receipt;
         }
 
@@ -324,6 +362,89 @@ class PaimonStagedFileIOTest {
             assertThat(receipt.identity()).isEqualTo(attempt.identity());
             assertThat(outputs).containsExactlyInAnyOrderElementsOf(verified.values());
             sealed = receipt;
+        }
+    }
+
+    /** Connector fixture only: independent host completion/acceptance is not a real Worker drain or JDBC publication. */
+    private static final class OriginalPreparation implements PaimonCompactionAuthority.Preparation {
+        private final OriginalCompactionOwner owner;
+        private final PaimonCompactionAuthority.Recorded recorded;
+        private final CompactionPlanPage page;
+        private final CompactionStage.Attempt attempt;
+        private final OriginalStageReservations staged;
+        private final PaimonSharedObjectFileIOTest.StageJournal metadata = new PaimonSharedObjectFileIOTest.StageJournal();
+        private PaimonCatalogProposal proposal;
+        private List<CatalogObjectMembership.Receipt> members;
+        private PaimonRetainedPublication accepted;
+        private boolean started;
+
+        OriginalPreparation(OriginalCompactionOwner owner, PaimonCompactionAuthority.Recorded recorded,
+                CompactionPlanPage page, CompactionStage.Attempt attempt, OriginalStageReservations staged) {
+            this.owner = owner;
+            this.recorded = recorded;
+            this.page = page;
+            this.attempt = attempt;
+            this.staged = staged;
+        }
+
+        @Override public PaimonCompactionAuthority.CompletedStages completed() {
+            return new PaimonCompactionAuthority.CompletedStages() {
+                @Override public PaimonCompactionAuthority.Recorded recorded() { return recorded; }
+                @Override public void requireActive() {
+                    var admission = recorded.admission();
+                    owner.reopenRecorded(admission.key(), admission.principal(), admission.run());
+                }
+                @Override public PaimonCompactionAuthority.CompletedPage page(CompactionPlanPage expected) {
+                    assertThat(expected).isEqualTo(page);
+                    return new PaimonCompactionAuthority.CompletedPage(page, List.of(attempt), List.of(staged.sealed));
+                }
+                @Override public List<PaimonCompactionAuthority.CompletedObject> outputs(CompactionStage.Attempt a,
+                        CompactionStage.Receipt receipt) {
+                    assertThat(a).isEqualTo(attempt);
+                    assertThat(receipt).isEqualTo(staged.sealed);
+                    return List.copyOf(staged.originalSlots.values());
+                }
+            };
+        }
+
+        @Override public Optional<PaimonCatalogProposal> restore() { return Optional.ofNullable(proposal); }
+        @Override public void begin() { assertThat(started).isFalse(); started = true; }
+        @Override public void retain(PaimonCatalogProposal value, List<CatalogObjectMembership.Receipt> rows) {
+            assertThat(started).isTrue();
+            assertThat(proposal).isNull();
+            proposal = value;
+            members = List.copyOf(rows);
+        }
+        @Override public PaimonRetainedPublication publish(PaimonCatalogProposal value) {
+            assertThat(value).isEqualTo(proposal);
+            if (accepted == null) {
+                var source = recorded.admission().publication();
+                accepted = new PaimonRetainedPublication(source.root(), UUID.randomUUID(), source.snapshot() + 1,
+                        proposal.fingerprint(), proposal.requestDigest(), proposal.membershipDigest(), members.size());
+            }
+            return accepted;
+        }
+        @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String digest) {
+            assertThat(started).isTrue();
+            assertThat(uri).contains("/manifest/");
+            return metadata.reserve(plan, uri, bytes, digest);
+        }
+        @Override public void start(PaimonStagedObject slot) { metadata.start(slot); }
+        @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision) {
+            metadata.acknowledge(slot, revision);
+        }
+        @Override public ExactObjectRevision observed(PaimonStagedObject slot) {
+            if (staged.originalSlots.containsKey(slot.reservation())) {
+                return staged.originalSlots.get(slot.reservation()).receipt().revision();
+            }
+            return metadata.observed(slot);
+        }
+        @Override public CatalogObjectMembership.Receipt confirm(PaimonStagedObject slot, ExactObjectRevision revision,
+                String digest) {
+            if (staged.originalSlots.containsKey(slot.reservation())) {
+                return slot.verified(revision, digest);
+            }
+            return metadata.confirm(slot, revision, digest);
         }
     }
 

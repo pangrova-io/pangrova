@@ -3,36 +3,95 @@
 //! owns every physical read. No connector capability or C ABI is added.
 use super::*;
 
-use lance::{dataset::builder::DatasetBuilder, session::Session};
+use datafusion_common::ScalarValue;
+use lance::{dataset::builder::DatasetBuilder, index::DatasetIndexInternalExt, session::Session, Dataset};
+use lance_index::{metrics::NoOpMetricsCollector, scalar::{SargableQuery, SearchResult}};
 use lance_file::reader::FileReaderOptions;
 
-const MAX_COUNT_ROWS: u64 = 4096;
-const MAX_COUNT_FRAGMENTS: usize = 64;
+const MAX_QUERY_ROWS: u64 = 4096;
+const MAX_QUERY_FRAGMENTS: usize = 64;
 const SDK_IO_BYTES: u64 = 4 * 1024 * 1024;
 
+// Private row-address set is bound to exactly the selected immutable
+// generation. The bounded result may be paged without rediscovering or
+// reopening another index.
+pub(crate) struct IndexedRowAddresses {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) segment_uuid: uuid::Uuid,
+    addresses: Vec<u64>,
+}
+
+pub(crate) struct IndexedRowAddressPage<'a> {
+    pub(crate) total_matches: usize,
+    pub(crate) addresses: &'a [u64],
+    pub(crate) next_offset: Option<usize>,
+}
+
+impl IndexedRowAddresses {
+    pub(crate) fn page(
+        &self,
+        manifest_sha256: [u8; 32],
+        offset: usize,
+        page_size: usize,
+    ) -> Result<IndexedRowAddressPage<'_>> {
+        if manifest_sha256 != self.manifest_sha256 || offset > self.addresses.len()
+            || page_size == 0 || page_size > MAX_INDEX_PAGE_SEGMENTS
+        {
+            return Err(invalid("Invalid accepted index row address page"));
+        }
+        let end = offset.saturating_add(page_size).min(self.addresses.len());
+        Ok(IndexedRowAddressPage {
+            total_matches: self.addresses.len(),
+            addresses: &self.addresses[offset..end],
+            next_offset: (end < self.addresses.len()).then_some(end),
+        })
+    }
+}
+
+struct AcceptedScalarQuery {
+    dataset: Dataset,
+    owner: Arc<ExactReadOnlyStore>,
+    index_paths: Vec<Path>,
+    field_name: String,
+    segment_name: String,
+    segment_uuid: uuid::Uuid,
+    fragments: Vec<(u32, u64)>,
+    rows: u64,
+}
+
+impl AcceptedScalarQuery {
+    fn require_index_consumption(&self) -> Result<()> {
+        for path in &self.index_paths {
+            if self.owner.read_selected_bytes(path)? {
+                return Ok(());
+            }
+        }
+        Err(invalid("Selected scalar query did not consume its exact index bytes"))
+    }
+}
+
 impl SnapshotReadSession {
-    /// A deliberately narrow exact indexed count. A full immutable snapshot
-    /// with one scalar segment and complete fragment coverage is required.
-    /// Unsupported layouts, partial coverage and remapping are separate
-    /// query contracts. There is no silently unindexed fallback.
-    pub(crate) async fn count_indexed_i64(
+    /// Shared positive authority for exact integer scalar operations. The
+    /// selected immutable single segment must cover the entire ordinary
+    /// snapshot, and all its actual declared receipts must be admitted.
+    async fn open_indexed_i64(
         &self,
         manifest_sha256: [u8; 32],
         field_id: i32,
-        value: i64,
-    ) -> Result<u64> {
+    ) -> Result<AcceptedScalarQuery> {
         if !self.manifest.base_paths.is_empty()
             || self.manifest.branch.is_some()
             || self.manifest.has_managed_blobs()
             || self.manifest.uses_stable_row_ids()
             || self.manifest.fragments.is_empty()
-            || self.manifest.fragments.len() > MAX_COUNT_FRAGMENTS
+            || self.manifest.fragments.len() > MAX_QUERY_FRAGMENTS
         {
-            return Err(invalid("Selected scalar count requires its bounded ordinary snapshot"));
+            return Err(invalid("Selected scalar query requires its bounded ordinary snapshot"));
         }
         let declaration = self.index_inventory_page(manifest_sha256, 0, 1).await?;
         if declaration.total_segments != 1 {
-            return Err(invalid("Selected scalar count requires one complete index segment"));
+            return Err(invalid("Selected scalar query requires one complete index segment"));
         }
         let segment = &declaration.segments[0];
         if segment.fields.as_slice() != [field_id]
@@ -50,26 +109,26 @@ impl SnapshotReadSession {
             || field.name.is_empty()
             || !field.name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         {
-            return Err(invalid("Selected scalar count requires a supported integer field"));
+            return Err(invalid("Selected scalar query requires a supported integer field"));
         }
 
-        let mut fragment_ids = Vec::with_capacity(self.manifest.fragments.len());
+        let mut fragments = Vec::with_capacity(self.manifest.fragments.len());
         let mut rows = 0u64;
         let mut objects = HashMap::new();
         objects.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
         for fragment in self.manifest.fragments.iter() {
             if fragment.deletion_file.is_some() || !fragment.overlays.is_empty() {
-                return Err(invalid("Selected scalar count does not admit mutation/remap state"));
+                return Err(invalid("Selected scalar query does not admit mutation/remap state"));
             }
             let physical_rows = fragment.physical_rows
                 .ok_or_else(|| invalid("Selected scalar scope lacks exact physical rows"))? as u64;
             rows = rows.checked_add(physical_rows)
                 .ok_or_else(|| invalid("Selected scalar scope row count exceeds its bound"))?;
-            if rows > self.row_budget.min(MAX_COUNT_ROWS) {
+            if rows > self.row_budget.min(MAX_QUERY_ROWS) {
                 return Err(invalid("Selected scalar scope exceeds its decoded row budget"));
             }
-            fragment_ids.push(u32::try_from(fragment.id)
-                .map_err(|_| invalid("Selected scalar scope fragment id is out of range"))?);
+            fragments.push((u32::try_from(fragment.id)
+                .map_err(|_| invalid("Selected scalar scope fragment id is out of range"))?, physical_rows));
             for file in fragment.files.iter() {
                 let receipt = self.objects.file(&self.manifest, file)?;
                 objects.insert(receipt.location().clone(), receipt);
@@ -77,8 +136,8 @@ impl SnapshotReadSession {
         }
         let coverage = segment.fragment_bitmap.as_ref()
             .ok_or_else(|| invalid("Selected scalar segment has unknown coverage"))?;
-        if coverage.len() != fragment_ids.len() as u64
-            || fragment_ids.iter().any(|id| !coverage.contains(*id))
+        if coverage.len() != fragments.len() as u64
+            || fragments.iter().any(|(id, _)| !coverage.contains(*id))
         {
             return Err(invalid("Selected scalar segment does not cover the whole snapshot"));
         }
@@ -86,7 +145,7 @@ impl SnapshotReadSession {
         let index_page = self.index_file_page(manifest_sha256, 0, 0, MAX_INDEX_FILE_PAGE).await?
             .ok_or_else(|| invalid("Selected scalar index file declarations are unavailable"))?;
         if index_page.next_offset.is_some() || index_page.files.is_empty() {
-            return Err(invalid("Selected scalar count exceeds its bounded index file inventory"));
+            return Err(invalid("Selected scalar query exceeds its bounded index file inventory"));
         }
         let index_paths = index_page.files.iter()
             .map(|receipt| receipt.location().clone()).collect::<Vec<_>>();
@@ -94,7 +153,7 @@ impl SnapshotReadSession {
             objects.insert(receipt.location().clone(), receipt.clone());
         }
         if objects.len() > MAX_PARTITION_REQUIREMENTS {
-            return Err(invalid("Selected scalar count exceeds its exact receipt budget"));
+            return Err(invalid("Selected scalar query exceeds its exact receipt budget"));
         }
         self.manifest_object.verify().await?;
         let base = self.objects.root(None)?.clone();
@@ -134,21 +193,108 @@ impl SnapshotReadSession {
         if dataset.version_id() != self.manifest.version
             || dataset.manifest().tag != self.manifest.tag
         {
-            return Err(invalid("SDK scalar count differs from the accepted snapshot"));
+            return Err(invalid("SDK scalar query differs from the accepted snapshot"));
         }
+        Ok(AcceptedScalarQuery {
+            dataset,
+            owner,
+            index_paths,
+            field_name: field.name.clone(),
+            segment_name: segment.name.clone(),
+            segment_uuid: segment.uuid,
+            fragments,
+            rows,
+        })
+    }
+
+    /// Official exact named/UUID-scoped integer scalar count.
+    pub(crate) async fn count_indexed_i64(
+        &self,
+        manifest_sha256: [u8; 32],
+        field_id: i32,
+        value: i64,
+    ) -> Result<u64> {
+        let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        let fragment_ids = scope.fragments.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         // The only predicate inputs are the accepted simple field name and
         // a typed i64 value; the native call never accepts arbitrary SQL.
-        let filter = format!("\"{}\" = {value}", field.name);
-        let count = dataset.count_indexed_rows(
-            &segment.name, &filter, Some(&[segment.uuid]), Some(&fragment_ids),
+        let filter = format!("\"{}\" = {value}", scope.field_name);
+        let count = scope.dataset.count_indexed_rows(
+            &scope.segment_name, &filter, Some(&[scope.segment_uuid]), Some(&fragment_ids),
         ).await?;
-        let mut consumed = false;
-        for path in &index_paths {
-            consumed |= owner.read_selected_bytes(path)?;
-        }
-        if !consumed || count > rows {
-            return Err(invalid("Selected scalar count did not complete its indexed read contract"));
+        scope.require_index_consumption()?;
+        if count > scope.rows {
+            return Err(invalid("Selected scalar count exceeds its accepted row scope"));
         }
         Ok(count)
+    }
+
+    /// Direct official scalar segment search. No scanner can choose an
+    /// alternate index or silently fall back to an ordinary scan.
+    /// The pinned SDK's lower-level query interface is confined to this
+    /// private module; no SDK result type or API crosses the Native boundary.
+    pub(crate) async fn indexed_i64_addresses(
+        &self,
+        manifest_sha256: [u8; 32],
+        field_id: i32,
+        value: i64,
+    ) -> Result<IndexedRowAddresses> {
+        let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        let index = scope.dataset.open_scalar_index(
+            &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
+        ).await?;
+        let query = SargableQuery::Equals(ScalarValue::Int64(Some(value)));
+        let SearchResult::Exact(selection) = index.search(&query, &NoOpMetricsCollector).await?
+        else {
+            return Err(invalid("Selected scalar query did not return an exact result"));
+        };
+        scope.require_index_consumption()?;
+        let matches = selection.len()
+            .filter(|count| *count <= scope.rows)
+            .ok_or_else(|| invalid("Selected scalar result lacks a bounded exact cardinality"))?;
+        // Non-stable row IDs and physical addresses share the same domain.
+        // Enumerate the already bounded accepted fragments, not a potentially
+        // unbounded/full-fragment bitmap supplied by the index.
+        let mut addresses = Vec::with_capacity(matches as usize);
+        for &(fragment, rows) in &scope.fragments {
+            for offset in 0..rows {
+                let address = (u64::from(fragment) << 32) | offset;
+                if selection.selected(address) {
+                    addresses.push(address);
+                }
+            }
+        }
+        if addresses.len() as u64 != matches {
+            return Err(invalid("Selected scalar result differs from accepted physical rows"));
+        }
+
+        // Re-read the selected key values using the same exact SDK scope
+        // before returning row addresses. The index is not an independent
+        // data authority, even when its declared result is exact.
+        if !addresses.is_empty() {
+            let projection = select_schema(&self.manifest, &[scope.field_name.as_str()])?;
+            let read_rows = MAX_INDEX_PAGE_SEGMENTS.min(self.decoded_budget / std::mem::size_of::<i64>());
+            if read_rows == 0 {
+                return Err(invalid("Selected scalar projection lacks a decoded byte budget"));
+            }
+            for chunk in addresses.chunks(read_rows) {
+                let batch = scope.dataset.take_rows(chunk, projection.clone()).await?;
+                let values = batch.column_by_name(&scope.field_name)
+                    .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+                    .ok_or_else(|| invalid("Selected scalar result lacks its integer projection"))?;
+                if batch.num_rows() != chunk.len()
+                    || batch.get_array_memory_size() > self.decoded_budget
+                    || (0..values.len()).any(|row| values.is_null(row) || values.value(row) != value)
+                {
+                    return Err(invalid("Selected scalar values differ from the exact index result"));
+                }
+            }
+        }
+        Ok(IndexedRowAddresses {
+            version: self.manifest.version,
+            manifest_sha256,
+            segment_uuid: scope.segment_uuid,
+            addresses,
+        })
     }
 }

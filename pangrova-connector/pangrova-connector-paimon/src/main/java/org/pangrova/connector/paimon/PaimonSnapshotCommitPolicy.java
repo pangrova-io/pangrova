@@ -220,7 +220,12 @@ public final class PaimonSnapshotCommitPolicy {
     /** Only the format can construct the canonical request after checking the durable write seal and exact closure. */
     public static PaimonCatalogProposal proposal(Head parent, Claim seal, Membership closure,
             CommitTableRequest request) {
-        requireApplicable(parent, seal, closure, request);
+        return proposal(parent, seal, closure, request, PaimonAcceptedRequest.Kind.APPEND);
+    }
+
+    static PaimonCatalogProposal proposal(Head parent, Claim seal, Membership closure,
+            CommitTableRequest request, PaimonAcceptedRequest.Kind kind) {
+        requireApplicable(parent, seal, closure, request, kind);
         var out = new BoundedRequest();
         try {
             JsonSerdeUtil.OBJECT_MAPPER_INSTANCE.writer().with(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS)
@@ -376,8 +381,13 @@ public final class PaimonSnapshotCommitPolicy {
     }
 
     static void requireSdkBase(Head planned, String expectedBase, String suppliedBase, Snapshot snapshot) {
+        requireSdkBase(planned, expectedBase, suppliedBase, snapshot, PaimonAcceptedRequest.Kind.APPEND);
+    }
+
+    static void requireSdkBase(Head planned, String expectedBase, String suppliedBase, Snapshot snapshot,
+            PaimonAcceptedRequest.Kind kind) {
         requireParentUuid(planned, expectedBase);
-        String created = requireSdkIdentity(snapshot);
+        String created = requireAcceptedSdkIdentity(snapshot, kind);
         if (!Objects.equals(expectedBase, suppliedBase) || created.equals(expectedBase)) {
             throw new IllegalArgumentException("Paimon SDK base UUID differs from the original accepted parent");
         }
@@ -446,8 +456,13 @@ public final class PaimonSnapshotCommitPolicy {
      */
     static void requireApplicable(Head current, Claim authoritativeClaim, Membership actualMembers,
             CommitTableRequest request) {
+        requireApplicable(current, authoritativeClaim, actualMembers, request, PaimonAcceptedRequest.Kind.APPEND);
+    }
+
+    private static void requireApplicable(Head current, Claim authoritativeClaim, Membership actualMembers,
+            CommitTableRequest request, PaimonAcceptedRequest.Kind kind) {
         Snapshot snapshot = Objects.requireNonNull(request.getSnapshot());
-        var expected = properties(current, actualMembers);
+        var expected = properties(current, actualMembers, kind == PaimonAcceptedRequest.Kind.COMPACT);
         if (!current.tableId().toString().equals(request.getTableId())
                 || !authoritativeClaim.journalFingerprint().equals(snapshot.commitUser()) || snapshot.version() != 3
                 || !authoritativeClaim.requestSha256().equals(requestDigest(request))
@@ -456,7 +471,7 @@ public final class PaimonSnapshotCommitPolicy {
                 || !snapshot.properties().entrySet().containsAll(expected.entrySet())) {
             throw new IllegalStateException("Stale or unverified catalog snapshot publication");
         }
-        String created = requireSdkIdentity(snapshot);
+        String created = requireAcceptedSdkIdentity(snapshot, kind);
         requireParentUuid(current, request.getBaseSnapshotUuid());
         if (created.equals(request.getBaseSnapshotUuid())) {
             throw new IllegalArgumentException("Paimon SDK snapshot UUID must differ from its original parent");

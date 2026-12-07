@@ -24,7 +24,7 @@ lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
 native-owner-fixtures = ["snapshot-reader"]
 native-read-abi = ["snapshot-reader", "dep:reqwest", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]
-managed-dataset-abi = ["native-read-abi", "dep:lance"]
+managed-dataset-abi = ["native-read-abi", "dep:lance", "dep:lance-index", "dep:datafusion-common"]
 official-candidate = ["managed-dataset-abi", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
 # Qualification-only modules: fixtures, ordinary staging/change and the
 # schema-identity corpus. The production archive never compiles them.
@@ -40,6 +40,8 @@ futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 lance = { version = "=15.0.0", default-features = false, optional = true }
+lance-index = { version = "=15.0.0", default-features = false, optional = true }
+datafusion-common = { version = "=55.2.0", default-features = false, optional = true }
 lance-table = { version = "=15.0.0", optional = true }
 lance-io = { version = "=15.0.0", default-features = false, optional = true }
 lance-core = { version = "=15.0.0", optional = true }

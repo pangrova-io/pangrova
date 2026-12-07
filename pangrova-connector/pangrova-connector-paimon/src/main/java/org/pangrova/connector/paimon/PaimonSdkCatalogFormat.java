@@ -25,6 +25,7 @@ import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogCommit;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
@@ -51,6 +52,18 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
             256L * 1024 * 1024, PaimonWriteStage.MAX_SPOOL_BYTES, 64L * 1024 * 1024,
             4096, PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS,
             PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS, PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES);
+
+    @Override
+    public void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
+        var admitted = recorded.admission();
+        var source = admitted.publication();
+        var plan = new PaimonStagedObject.Plan(source.root(), source.revision(), source.snapshot(),
+                admitted.fingerprint());
+        var head = PaimonCatalogAppendSession.head(source.root(), source.revision(), source.snapshot());
+        var parent = PaimonOriginalAppendParent.from(head, source.root(), source.root().schemaFingerprint(),
+                java.util.Optional.of(admitted.source()));
+        PaimonPreparedCompactionCommit.requireProposal(plan, parent.snapshotUuid(), proposal);
+    }
 
     @Override public PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot) {
         if (definition.typedColumns().isEmpty() || !definition.columns().equals(

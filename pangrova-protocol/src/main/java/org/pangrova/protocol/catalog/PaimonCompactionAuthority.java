@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -15,6 +16,7 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -73,6 +75,59 @@ public interface PaimonCompactionAuthority {
 
         /** Retain only the exact independently verified output of this original attempt, not a drain proof. */
         void sealOutputs(CompactionStage.Receipt receipt, List<CatalogObjectMembership.ExactReceipt> outputs);
+    }
+
+    /** Reopen completed physical evidence only after the original full page chain has durably drained. */
+    default CompletedStages completedStages(Recorded recorded) {
+        throw new UnsupportedOperationException("Paimon completed physical stage authority is unavailable");
+    }
+
+    /** Read-only bounded original output recovery; does not create reservations or publish a snapshot. */
+    interface CompletedStages {
+        Recorded recorded();
+        void requireActive();
+        CompletedPage page(CompactionPlanPage expected);
+        List<CompletedObject> outputs(CompactionStage.Attempt attempt, CompactionStage.Receipt receipt);
+    }
+
+    record CompletedPage(CompactionPlanPage page, List<CompactionStage.Attempt> attempts,
+            List<CompactionStage.Receipt> receipts) {
+        public CompletedPage {
+            attempts = page.verifyIssued(attempts);
+            receipts = page.verifyStaged(attempts, receipts);
+        }
+    }
+
+    /** The original physical reservation, not a replacement or current-key observation. */
+    record CompletedObject(PaimonStagedObject reservation, CatalogObjectMembership.ExactReceipt receipt) {
+        public CompletedObject {
+            Objects.requireNonNull(reservation);
+            Objects.requireNonNull(receipt);
+            if (!reservation.uri().equals(receipt.uri())
+                    || !reservation.verified(receipt.revision(), receipt.sha256())
+                            .equals(receipt.toMembershipReceipt(reservation.plan().root().scope()))) {
+                throw new IllegalArgumentException("Paimon completed physical object differs from its reservation");
+            }
+        }
+    }
+
+    /** Original coordinator preparation authority, opened only after all independent Worker drains. */
+    default Preparation prepare(Recorded recorded, PaimonCatalogFormat format) {
+        throw new UnsupportedOperationException("Paimon compaction preparation authority is unavailable");
+    }
+
+    /** Exact terminal result recovery, never another SDK output attempt. */
+    default Optional<PaimonRetainedPublication> published(Recorded recorded) {
+        throw new UnsupportedOperationException("Paimon compaction publication recovery is unavailable");
+    }
+
+    interface Preparation extends PaimonObjectReservationAuthority {
+        CompletedStages completed();
+        Optional<PaimonCatalogProposal> restore();
+        void begin();
+        void retain(PaimonCatalogProposal proposal, List<CatalogObjectMembership.Receipt> members);
+        /** Pointer and original terminal maintenance result must commit in the same transaction. */
+        PaimonRetainedPublication publish(PaimonCatalogProposal proposal);
     }
 
     /** Compare only the observed accepted publication; never a mutable filesystem latest snapshot. */

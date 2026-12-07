@@ -38,6 +38,11 @@ public interface PaimonCatalogFormat {
 
     PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot);
 
+    /** The installed format validates the exact typed original SDK compact request before catalog publication. */
+    default void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
+        throw new UnsupportedOperationException("Paimon compact proposal is not supported by this format");
+    }
+
     /** Pure route proof; no provider is opened for metadata admission or transactional checks. */
     CatalogObjectMembership.Scope scope(Map<String, String> catalog, String tableRoot);
 

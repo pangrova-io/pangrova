@@ -245,9 +245,9 @@ public final class TrainingDatasetReadService {
     }
 
     /** Exact immutable page identity. This is an execution receipt, not an application checkpoint. */
-    record PhysicalPageScope(String catalog, String schema, String name, long version,
+    public record PhysicalPageScope(String catalog, String schema, String name, long version,
             String schemaSha256, List<String> columns, String checkpointToken, int maxRows) {
-        PhysicalPageScope {
+        public PhysicalPageScope {
             columns = List.copyOf(columns);
             if (version <= 0 || !Sha256Digests.isSha256Hex(schemaSha256)
                     || DatasetPhysicalSplitPlan.Checkpoint.fromToken(checkpointToken).exhausted()
@@ -280,13 +280,13 @@ public final class TrainingDatasetReadService {
     }
 
     /** Private physical page serving; the application must confirm consumed positions separately. */
-    record OpenedPhysicalPage(OpenedSnapshot read, PhysicalPageScope scope) { }
+    public record OpenedPhysicalPage(OpenedSnapshot read, PhysicalPageScope scope) { }
 
     /**
      * Internal qualification path through the real Native task and Flight owners. It does not
      * authorize public resumable serving or construct an application-confirmed checkpoint.
      */
-    CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
+    public CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller) {
         Objects.requireNonNull(from);
         if (from.exhausted() || maxRows <= 0 || maxRows > PhysicalLocatorPagePlan.MAX_PAGE_ROWS) {
@@ -303,13 +303,62 @@ public final class TrainingDatasetReadService {
                         .receipt(opened, request));
     }
 
+    /** Private metadata-only discovery. A token never admits a subsequent Worker task by itself. */
+    public record PhysicalMember(String manifestSha256, String planSha256, String checkpointToken, boolean complete) {
+        public PhysicalMember {
+            if (!Sha256Digests.isSha256Hex(manifestSha256) || !Sha256Digests.isSha256Hex(planSha256)
+                    || complete != (checkpointToken == null)) {
+                throw new IllegalArgumentException("Invalid physical Dataset member discovery");
+            }
+            if (!complete) {
+                var cursor = DatasetPhysicalSplitPlan.Checkpoint.fromToken(checkpointToken);
+                if (cursor.exhausted() || !cursor.planSha256().equals(planSha256)) {
+                    throw new IllegalArgumentException("Physical Dataset member differs from its exact plan");
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens or restores the durable manifest inside normal authenticated query ownership. Empty/end
+     * inventories return explicit metadata completion: no Native Worker or data read is synthesized.
+     */
+    public CompletionStage<PhysicalMember> discoverPhysicalMember(Key key, String manifestSha256,
+            java.util.Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint, QuerySession caller) {
+        requireSnapshotIdentity(key, manifestSha256, caller);
+        Objects.requireNonNull(checkpoint);
+        String queryId = UUID.randomUUID().toString();
+        var discovered = new AtomicReference<PhysicalMember>();
+        return submitRead.submit(queryId, "DATASET PHYSICAL MEMBER", caller.withQueryId(queryId), (state, session) -> {
+            try (var operation = enterReadOperation.apply(session.queryId())) {
+                if (!state.hasJournalOwnership() || state.journalGrant() == null
+                        || !state.journalGrant().executionId().equals(session.queryId())) {
+                    throw new IllegalStateException("Physical Dataset discovery requires an admitted query owner");
+                }
+                if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
+                var plan = statements.preparePhysicalManifest(key, manifestSha256, session);
+                var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
+                discovered.set(new PhysicalMember(manifestSha256, plan.sha256(),
+                        next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty()));
+                state.markNoResult();
+                state.toFinisher().run();
+                return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+            }
+        }).thenApply(result -> {
+            if (!queryId.equals(result.queryId()) || result.state() != QueryState.FINISHED
+                    || result.resultDisposition() != ResultDisposition.NONE) {
+                throw new IllegalStateException("Physical Dataset metadata query did not finish");
+            }
+            return Objects.requireNonNull(discovered.get(), "Missing physical Dataset member discovery");
+        }).whenComplete((result, failure) -> {
+            if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(queryId));
+        });
+    }
+
     private <T> CompletionStage<T> openRetainedSnapshot(Key key, String manifestSha256,
             QuerySession caller, String label, RetainedReadDispatch dispatch,
             BiFunction<OpenedSnapshot, ReadRequest, T> receipt) {
-        if (!key.id().tenantId().equals(caller.tenantId()) || manifestSha256 == null
-                || !manifestSha256.matches("[0-9a-f]{64}")) {
-            throw new IllegalArgumentException("Invalid Dataset snapshot read identity");
-        }
+        requireSnapshotIdentity(key, manifestSha256, caller);
         String readId = UUID.randomUUID().toString();
         return submitRead.submit(readId, label, caller.withQueryId(readId),
                 (state, session) -> dispatchRetainedSnapshot(key, manifestSha256, state, session, dispatch))
@@ -335,6 +384,12 @@ public final class TrainingDatasetReadService {
                 }).whenComplete((result, failure) -> {
                     if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(readId));
                 });
+    }
+
+    private static void requireSnapshotIdentity(Key key, String manifestSha256, QuerySession caller) {
+        if (!key.id().tenantId().equals(caller.tenantId()) || !Sha256Digests.isSha256Hex(manifestSha256)) {
+            throw new IllegalArgumentException("Invalid Dataset snapshot read identity");
+        }
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchRetainedSnapshot(Key key, String manifestSha256,

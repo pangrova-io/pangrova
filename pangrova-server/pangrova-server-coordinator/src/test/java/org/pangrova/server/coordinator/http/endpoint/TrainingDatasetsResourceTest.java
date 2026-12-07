@@ -55,6 +55,25 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void privatePhysicalRoutesUseCanonicalImmutablePageIdentity() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var manifest = "a".repeat(64);
+        var token = new org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan.Checkpoint(
+                "b".repeat(64), "c".repeat(64), 9).token();
+        var initial = mapper.createObjectNode().put("manifestSha256", manifest).putNull("checkpointToken");
+        assertThat(TrainingDatasetsResource.parsePhysical(initial, false).checkpoint()).isEmpty();
+        var page = mapper.createObjectNode().put("manifestSha256", manifest).put("checkpointToken", token)
+                .put("maxRows", 128);
+        var request = TrainingDatasetsResource.parsePhysical(page, true);
+        assertThat(request.checkpoint().orElseThrow().token()).isEqualTo(token);
+        assertThat(request.maxRows()).isEqualTo(128);
+        var complete = new TrainingDatasetReadService.PhysicalMember(manifest, "b".repeat(64), null, true);
+        var response = mapper.readTree(mapper.writeValueAsBytes(complete));
+        assertThat(response.get("complete").asBoolean()).isTrue();
+        assertThat(response.get("checkpointToken").isNull()).isTrue();
+    }
+
+    @Test
     void versionMetadataOwnsImmutableColumnAndSplitSnapshots() {
         var columns = new java.util.ArrayList<>(java.util.List.of("id"));
         var counts = new java.util.HashMap<>(java.util.Map.of("all", 3L));

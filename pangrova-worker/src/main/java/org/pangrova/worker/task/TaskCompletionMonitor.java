@@ -308,8 +308,7 @@ public final class TaskCompletionMonitor {
     }
 
     static boolean isWorkerExecuted(org.pangrova.protocol.v2.TaskRequest request) {
-        return request.getTaskKind()
-                == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST;
+        return request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST || isCompactionStage(request);
     }
 
     void onTaskCompleted(

@@ -361,8 +361,7 @@ public final class TaskInfo {
 
     /** True when this task is executed by a Worker-JVM backend rather than Native. */
     public boolean isWorkerExecuted() {
-        return request != null && request.taskRequest().getTaskKind()
-                == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST;
+        return request != null && TaskCompletionMonitor.isWorkerExecuted(request.taskRequest());
     }
 
     // --- Write commit metadata (delegated) ---

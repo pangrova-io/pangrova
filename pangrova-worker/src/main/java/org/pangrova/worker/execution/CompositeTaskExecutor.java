@@ -67,9 +67,16 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
         return backendsByKind.containsKey(kind);
     }
 
+    /** Whether the exact request has an installed and qualified JVM owner. */
+    public boolean supportsWorkerTask(TaskRequest request) {
+        var owner = backendsByKind.get(request.getTaskKind());
+        return owner != null && owner.supportsRequest(request);
+    }
+
     @Override
     public long createTask(TaskRequest request) {
         return supportsWorkerTask(request.getTaskKind())
+                        || request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE
                 ? createWorkerTask(request) : nativeExecutor.createTask(request);
     }
 
@@ -77,13 +84,14 @@ public final class CompositeTaskExecutor implements TaskExecutor, AutoCloseable 
     public long createAdmittedTask(ValidatedTaskSubmission admission) {
         var request = admission.submission().taskRequest();
         return supportsWorkerTask(request.getTaskKind())
+                        || request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE
                 ? createWorkerTask(request) : nativeExecutor.createAdmittedTask(admission);
     }
 
     private long createWorkerTask(TaskRequest request) {
         var owner = backendsByKind.get(request.getTaskKind());
-        if (owner == null) {
-            throw new IllegalStateException("No Worker backend owns task kind " + request.getTaskKind());
+        if (owner == null || !owner.supportsRequest(request)) {
+            throw new IllegalStateException("No qualified Worker backend owns this task request");
         }
         long backendHandle = owner.create(request);
         if (backendHandle <= 0) {

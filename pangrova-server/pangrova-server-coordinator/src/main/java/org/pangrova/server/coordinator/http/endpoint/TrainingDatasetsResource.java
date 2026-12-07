@@ -21,6 +21,8 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.query.api.session.QuerySession;
@@ -45,10 +47,17 @@ public final class TrainingDatasetsResource {
     private final TenantResolver tenants;
     private final ExecutionTraceContextFactory traces;
     private final Clock clock;
+    private final boolean physicalQualificationEnabled;
 
     /** Binds the read service to authenticated tenant resolution and request tracing. */
     public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock) {
+        this(reads, tenants, traces, clock, false);
+    }
+
+    public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+            ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled) {
+        this.physicalQualificationEnabled = physicalQualificationEnabled;
         this.reads = java.util.Objects.requireNonNull(reads);
         this.tenants = java.util.Objects.requireNonNull(tenants);
         this.traces = java.util.Objects.requireNonNull(traces);
@@ -144,6 +153,75 @@ public final class TrainingDatasetsResource {
                         ? failure.getCause() : failure);
             }
         });
+    }
+
+    /** Private deployment qualification, never advertised by ordinary Dataset capability metadata. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-member")
+    public void discoverPhysicalMember(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requirePhysicalQualification();
+        var scope = parsePhysical(request, false);
+        var session = session(context);
+        reads.discoverPhysicalMember(key(session, catalog, schema, name, version), scope.manifestSha256(),
+                scope.checkpoint(), session).whenComplete((result, failure) -> {
+                    if (failure == null) response.resume(noStore(Response.ok(result)).build());
+                    else response.resume(failure instanceof CompletionException && failure.getCause() != null
+                            ? failure.getCause() : failure);
+                });
+    }
+
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-page")
+    public void openPhysicalPage(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requirePhysicalQualification();
+        var scope = parsePhysical(request, true);
+        var session = session(context);
+        reads.openPhysicalPage(key(session, catalog, schema, name, version), scope.manifestSha256(),
+                scope.checkpoint().orElseThrow(), scope.maxRows(), session).whenComplete((result, failure) -> {
+                    if (failure == null) {
+                        if (!response.resume(noStore(Response.ok(result)).build())) {
+                            reads.close(session.tenantId(), result.read().readId(), session.userIdentity().principal());
+                        }
+                    } else {
+                        response.resume(failure instanceof CompletionException && failure.getCause() != null
+                                ? failure.getCause() : failure);
+                    }
+                });
+    }
+
+    private void requirePhysicalQualification() {
+        if (!physicalQualificationEnabled) {
+            throw new jakarta.ws.rs.NotFoundException("Physical Dataset qualification is unavailable");
+        }
+    }
+
+    record PhysicalRequest(String manifestSha256, Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint,
+            int maxRows) { }
+
+    static PhysicalRequest parsePhysical(JsonNode request, boolean page) {
+        if (request == null || !request.isObject() || request.size() != (page ? 3 : 2)
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())
+                || !request.has("checkpointToken")) {
+            throw new IllegalArgumentException("Physical Dataset qualification requires the exact manifest and checkpoint");
+        }
+        JsonNode token = request.path("checkpointToken");
+        if ((!token.isNull() && !token.isTextual()) || (page && token.isNull())) {
+            throw new IllegalArgumentException("Invalid physical Dataset checkpoint");
+        }
+        var checkpoint = token.isNull() ? Optional.<DatasetPhysicalSplitPlan.Checkpoint>empty()
+                : Optional.of(DatasetPhysicalSplitPlan.Checkpoint.fromToken(token.asText()));
+        if (page && (!request.path("maxRows").isIntegralNumber() || !request.path("maxRows").canConvertToInt()
+                || request.path("maxRows").intValue() <= 0
+                || checkpoint.orElseThrow().exhausted())) {
+            throw new IllegalArgumentException("Invalid physical Dataset page");
+        }
+        return new PhysicalRequest(request.path("manifestSha256").asText(), checkpoint,
+                page ? request.path("maxRows").intValue() : 0);
     }
 
     private void requireReadableVersion(TrainingDatasetReadService.Range range, QuerySession session) {

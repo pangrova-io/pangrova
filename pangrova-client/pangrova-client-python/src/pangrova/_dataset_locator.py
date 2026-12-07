@@ -12,7 +12,7 @@ from re import fullmatch
 from typing import TYPE_CHECKING
 
 from .dataset import DatasetReadError, SnapshotDatasetManifest, _check_expiry, _epoch_ms
-from .dataset_client import _component, _open_dataset_query_stream
+from .dataset_client import _component, _open_dataset_query_stream, _version_path
 from .errors import ProtocolError
 from .models import integer, object_value, text
 
@@ -184,3 +184,66 @@ def consume_locator_page(
     # proof. The application owns its independent checkpoint transaction.
     commit(page.batches, page.candidate)
     return page.candidate
+
+
+def _qualification_path(manifest: SnapshotDatasetManifest) -> str:
+    return _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version) + "/qualification"
+
+
+def discover_physical_member(
+    client: Client, manifest: SnapshotDatasetManifest, checkpoint: LocatorCheckpoint | None = None,
+) -> LocatorCheckpoint | None:
+    """Private metadata-only discovery; the endpoint is disabled by default.
+
+    The server can return an empty/end inventory without opening a Native stream.
+    Existing application progress is reauthorized against the exact sealed plan.
+    """
+    _check_expiry(manifest.retention_until)
+    _, response = client._request_json("POST", _qualification_path(manifest) + "/physical-member", body={
+        "manifestSha256": manifest.manifest_sha256,
+        "checkpointToken": None if checkpoint is None else checkpoint.to_token(),
+    })
+    wire = object_value(response, "physical Dataset member")
+    plan = wire.get("planSha256")
+    complete = wire.get("complete")
+    token = wire.get("checkpointToken")
+    if (wire.get("manifestSha256") != manifest.manifest_sha256 or type(plan) is not str
+            or fullmatch(r"[0-9a-f]{64}", plan) is None or type(complete) is not bool
+            or (complete != (token is None))
+            or (checkpoint is not None and checkpoint.plan_sha256 != plan)):
+        raise ProtocolError("Physical Dataset member differs from its exact manifest or plan")
+    if complete:
+        if checkpoint is not None and not checkpoint.exhausted:
+            raise ProtocolError("Physical Dataset member completion differs from the confirmed checkpoint")
+        return None
+    try:
+        result = LocatorCheckpoint.from_token(token)
+    except ValueError as exc:
+        raise ProtocolError("Invalid discovered physical Dataset member") from exc
+    if result.plan_sha256 != plan or result.exhausted:
+        raise ProtocolError("Physical Dataset discovery returned a different plan or exhausted member")
+    if checkpoint is None or checkpoint.exhausted:
+        if result.confirmed_position != -1 or (checkpoint is not None and result.member_id == checkpoint.member_id):
+            raise ProtocolError("Physical Dataset discovery did not return a fresh member")
+    elif result != checkpoint:
+        raise ProtocolError("Physical Dataset discovery changed unexhausted application progress")
+    return result
+
+
+def read_and_confirm_physical_page(
+    client: Client, manifest: SnapshotDatasetManifest, checkpoint: LocatorCheckpoint,
+    expected_schema: Schema, max_rows: int, max_bytes: int,
+    commit: Callable[[tuple[RecordBatch, ...], LocatorCheckpoint], None],
+) -> LocatorCheckpoint:
+    """Private route to the actual Native page owner; no retry or implicit checkpoint advancement."""
+    _check_expiry(manifest.retention_until)
+    if checkpoint.exhausted:
+        raise DatasetReadError("Physical Dataset checkpoint member is exhausted")
+    if type(max_rows) is not int or not 0 < max_rows <= MAX_PAGE_ROWS:
+        raise ValueError("Locator page row bound exceeds the qualified maximum")
+    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_PAGE_BYTES:
+        raise ValueError("Locator page byte bound exceeds the qualified maximum")
+    _, receipt = client._request_json("POST", _qualification_path(manifest) + "/physical-page", body={
+        "manifestSha256": manifest.manifest_sha256, "checkpointToken": checkpoint.to_token(), "maxRows": max_rows,
+    })
+    return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes, commit)

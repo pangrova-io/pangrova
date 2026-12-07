@@ -95,6 +95,88 @@ class WorkerCompactionStageTest {
         assertThat(Files.readString(input)).isEqualTo(Files.readString(output));
     }
 
+    @Test
+    void workerBackendExecutesActualStageAndRetainsFailedLeaseCloseUntilRealDrain() throws Exception {
+        var input = Files.writeString(root.resolve("backend-source"), "one\ntwo\n");
+        var output = root.resolve("backend-staged");
+        var work = work(input);
+        var request = request(work);
+        var allowClose = new AtomicBoolean();
+        var closeAttempted = new java.util.concurrent.CountDownLatch(1);
+        var closed = new AtomicBoolean();
+        var resources = new WorkerCompactionStage.QualifiedResources() {
+            @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work planned) {
+                return request.equals(selected) && work.equals(planned);
+            }
+            @Override public WorkerCompactionStage.Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
+                assertThat(selected).isEqualTo(request);
+                return new WorkerCompactionStage.Lease() {
+                    @Override public void requireActive() { assertThat(closed.get()).isFalse(); }
+                    @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable checkpoint) {
+                        checkpoint.run();
+                        try {
+                            Files.copy(input, output);
+                            byte[] bytes = Files.readAllBytes(output);
+                            checkpoint.run();
+                            return new CompactionStage.Receipt(attempt.identity(), Sha256Digests.sha256Hex(bytes),
+                                    output.toString(), 1, bytes.length);
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    }
+                    @Override public void close() {
+                        closeAttempted.countDown();
+                        if (!allowClose.get()) throw new IllegalStateException("Fixture close not yet joined");
+                        closed.set(true);
+                    }
+                };
+            }
+        };
+        try (var backend = new WorkerCompactionTaskBackend(resources, 1, 1)) {
+            assertThat(backend.supportsRequest(request)).isTrue();
+            long handle = backend.create(request);
+            backend.start(handle);
+            assertThat(closeAttempted.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            assertThat(backend.isFinished(handle)).isFalse();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> backend.release(handle))
+                    .hasMessageContaining("not actually closed");
+            allowClose.set(true);
+            assertThat(backend.awaitFinished(handle, 5000)).isTrue();
+            assertThat(closed.get()).isTrue();
+            var stage = org.pangrova.protocol.v2.TaskReport.parseFrom(backend.getTaskStatus(handle));
+            var receipt = CompactionStageCodec.requireStageReport(request, stage);
+            assertThat(receipt.outputBytes()).isEqualTo(Files.size(input));
+            assertThat(stage.getExecutionDrainState()).isEqualTo(
+                    org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
+            assertThat(Files.readString(output)).isEqualTo(Files.readString(input));
+            var drain = org.pangrova.protocol.task.CanonicalExecutionDrainReports.decode(
+                    backend.release(handle).orElseThrow(), request.getAttempt());
+            assertThat(drain.hasCompactionStageReceipt()).isFalse();
+            assertThat(drain.getExecutionDrainState()).isEqualTo(
+                    org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+            assertThat(backend.release(handle)).isEmpty();
+        } finally {
+            allowClose.set(true);
+        }
+    }
+
+    @Test
+    void unqualifiedRequestCannotOpenAnyStageResources() throws Exception {
+        var request = request(work(Files.writeString(root.resolve("unsupported-source"), "x")));
+        try (var backend = new WorkerCompactionTaskBackend(new WorkerCompactionStage.QualifiedResources() {
+            @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work planned) {
+                return false;
+            }
+            @Override public WorkerCompactionStage.Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
+                throw new AssertionError("Unqualified request cannot open stage resources");
+            }
+        }, 1, 1)) {
+            assertThat(backend.supportsRequest(request)).isFalse();
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> backend.create(request))
+                    .hasMessageContaining("No qualified");
+        }
+    }
+
     private static CompactionStageCodec.Work work(Path source) throws IOException {
         var hash = Sha256Digests.sha256Hex("bounded fixture".getBytes(StandardCharsets.UTF_8));
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, "1");

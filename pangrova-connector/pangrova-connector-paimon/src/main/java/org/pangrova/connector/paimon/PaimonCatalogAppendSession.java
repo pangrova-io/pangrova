@@ -290,6 +290,10 @@ public final class PaimonCatalogAppendSession {
     }
 
     static CatalogEnvironment environment(SnapshotLoader parent, PaimonPreparedAppendCommit callback) {
+        return environmentWithCommit(parent, callback == null ? null : callback::borrow);
+    }
+
+    static CatalogEnvironment environmentWithCommit(SnapshotLoader parent, Supplier<SnapshotCommit> callback) {
         return new ScopedEnvironment(parent, callback);
     }
 
@@ -297,9 +301,9 @@ public final class PaimonCatalogAppendSession {
     private static final class ScopedEnvironment extends CatalogEnvironment {
         private static final long serialVersionUID = 1L;
         private final transient SnapshotLoader parent;
-        private final transient PaimonPreparedAppendCommit commit;
+        private final transient Supplier<SnapshotCommit> commit;
 
-        private ScopedEnvironment(SnapshotLoader parent, PaimonPreparedAppendCommit commit) {
+        private ScopedEnvironment(SnapshotLoader parent, Supplier<SnapshotCommit> commit) {
             super(null, null, null, null, null, null, false, false);
             this.parent = parent;
             this.commit = commit;
@@ -309,7 +313,7 @@ public final class PaimonCatalogAppendSession {
 
         @Override public SnapshotCommit snapshotCommit(SnapshotManager ignored) {
             if (commit == null) throw new IllegalStateException("Retained Paimon reader has no commit authority");
-            return commit.borrow();
+            return commit.get();
         }
 
         @Serial private void writeObject(ObjectOutputStream ignored) throws IOException {

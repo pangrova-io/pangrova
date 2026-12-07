@@ -8,7 +8,10 @@ import unittest
 import pyarrow as pa
 import pyarrow.flight as flight
 
-from pangrova._dataset_locator import LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page
+from pangrova._dataset_locator import (
+    LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page,
+    discover_physical_member, read_and_confirm_physical_page,
+)
 from pangrova.dataset import SnapshotDatasetManifest
 from test_dataset_client import FixtureRest
 from pathlib import Path
@@ -108,20 +111,30 @@ class LocatorPageTest(unittest.TestCase):
                           "version": manifest.version, "schemaSha256": manifest.schema_sha256,
                           "columns": list(manifest.columns), "checkpointToken": INITIAL.to_token(),
                           "maxRows": 3}}
+            rest.qualification_members = [
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointToken": INITIAL.to_token(), "complete": False},
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointToken": None, "complete": True},
+            ]
+            rest.qualification_pages = [receipt]
             with rest.client() as client, TemporaryDirectory() as directory:
+                initial = discover_physical_member(client, manifest)
+                self.assertEqual(initial, INITIAL)
                 persisted = Path(directory) / "checkpoint"
                 persisted.write_text(INITIAL.to_token())
                 delivered = []
                 def commit(batches, candidate):
-                    self.assertTrue(any(method == "GET" and path.startswith("/v1/query/fixture-snapshot/state")
-                                        for method, path in rest.events))
+                    self.assertTrue(any(event[0] == "GET" and event[1].startswith("/v1/query/fixture-snapshot/state")
+                                        for event in rest.events))
                     self.assertIn(("DELETE", "/v1/training-datasets/reads/fixture-snapshot"), rest.events)
                     delivered.extend(value for batch in batches for value in batch.column(0).to_pylist())
                     persisted.write_text(candidate.to_token())
-                confirmed = consume_locator_page(client, receipt, manifest, INITIAL, SCHEMA, 3, 4096, commit)
+                confirmed = read_and_confirm_physical_page(client, manifest, initial, SCHEMA, 3, 4096, commit)
                 self.assertEqual(delivered, ["row-2", "row-5"])
                 self.assertEqual(confirmed.confirmed_position, 5)
                 self.assertTrue(confirmed.exhausted)
+                self.assertIsNone(discover_physical_member(client, manifest, confirmed))
                 self.assertEqual(LocatorCheckpoint.from_token(persisted.read_text()), confirmed)
                 self.assertEqual(INITIAL.confirmed_position, -1)
 

@@ -34,7 +34,6 @@ import static org.assertj.core.api.Assertions.assertThat;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
@@ -58,9 +57,8 @@ class CompactionTerminalPublicationTest {
                 "receipt", 1, 3));
         var drain = TaskReport.newBuilder().setAttempt(request.getAttempt())
                 .setState(TaskState.TASK_STATE_FINISHED)
-                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
-                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
-                .setNativeTaskStats(NativeTaskStats.newBuilder().setElapsedTimeMs(3)).build();
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_EXECUTED)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
         // Deliberate protocol fixture at the Java terminal boundary; no Native execution is asserted.
         var info = new TaskInfo("worker-local", SubmitTaskRequest.from(request), Instant.now());
         info.setTerminalTaskEvidence(TaskCompletionMonitor.validateTerminalEvidence(request, stage.toByteArray()));

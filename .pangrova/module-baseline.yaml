@@ -5658,6 +5658,7 @@ artifacts:
       - org.pangrova.worker.http
       - org.pangrova.worker.http.endpoint
       - org.pangrova.worker.jni
+      - org.pangrova.worker.maintenance
       - org.pangrova.worker.memory
       - org.pangrova.worker.resource
       - org.pangrova.worker.resource.memory

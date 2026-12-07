@@ -108,7 +108,8 @@ final class PaimonCompactionStageMessage {
     }
 
     private static void requirePlainParent(FileStoreTable table, Snapshot parent) throws IOException {
-        if (parent.version() != 3 || parent.commitKind() != Snapshot.CommitKind.APPEND
+        if (parent.version() != 3 || (parent.commitKind() != Snapshot.CommitKind.APPEND
+                && parent.commitKind() != Snapshot.CommitKind.COMPACT)
                 || parent.schemaId() != table.schema().id() || !table.primaryKeys().isEmpty()
                 || !PaimonManifestClosure.ordinaryStorage(table.coreOptions())
                 || !PaimonManifestClosure.ordinarySchema(table.rowType())
