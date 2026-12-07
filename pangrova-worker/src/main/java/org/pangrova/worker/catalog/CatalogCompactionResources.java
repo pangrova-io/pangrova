@@ -2,7 +2,7 @@ package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.maintenance.CompactionCatalogFormat;
@@ -23,13 +23,13 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
     private final WorkerCatalogRegistry catalogs;
     private final ConnectorPluginInventory plugins;
     private final Class<S> service;
-    private final BiFunction<SourceCatalogDeployment, String, A> authorities;
+    private final BiFunction<SourceCatalogDeclaration, String, A> authorities;
     private final Path drafts;
     private final long fileLimit;
     private final long spoolLimit;
 
     CatalogCompactionResources(WorkerCatalogRegistry catalogs, ConnectorPluginInventory plugins,
-            Class<S> service, BiFunction<SourceCatalogDeployment, String, A> authorities,
+            Class<S> service, BiFunction<SourceCatalogDeclaration, String, A> authorities,
             Path drafts, long fileLimit, long spoolLimit) {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.plugins = Objects.requireNonNull(plugins);
@@ -66,7 +66,7 @@ public final class CatalogCompactionResources<A, S extends CompactionCatalogForm
             });
             try {
                 var selected = declaration.declaration();
-                var access = Objects.requireNonNull(authorities.apply(selected.declaration().deployment(), tenant));
+                var access = Objects.requireNonNull(authorities.apply(selected.declaration(), tenant));
                 var physical = serviceOwner.call(format -> {
                     var resources = format.workerCompactionResources(selected.declaration(), tenant,
                             selected.resolved(), access, drafts, fileLimit, spoolLimit);

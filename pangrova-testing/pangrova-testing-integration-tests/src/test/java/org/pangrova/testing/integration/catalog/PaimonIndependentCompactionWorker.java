@@ -33,7 +33,10 @@ import org.pangrova.worker.task.TaskManagerContext;
 import org.pangrova.worker.task.TransportRefs;
 import org.pangrova.worker.task.memory.MemoryRefs;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
-import org.postgresql.ds.PGSimpleDataSource;
+import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
+import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
+import org.pangrova.protocol.catalog.PaimonStageExchange;
+import org.pangrova.protocol.catalog.PaimonStageMessages;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -121,6 +124,9 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                 exchange.getResponseBody().write(bytes);
             }
         });
+        var peer = new java.util.concurrent.atomic.AtomicReference<PaimonWorkerStageOperations.Peer>();
+        String stageCredential = UUID.randomUUID().toString();
+        mountStageAuthority(collector, db, peer, stageCredential);
         collector.start();
         Process process = null;
         try {
@@ -138,13 +144,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                     + "\n");
             var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "@" + args).redirectErrorStream(true).redirectOutput(directory.resolve("worker.log").toFile());
-            // Only isolated test database credentials, never serving deployment credentials.
-            var fixture = db.unwrap(PGSimpleDataSource.class);
-            builder.environment().put("PANGROVA_TEST_PG_URL", fixture.getURL());
-            builder.environment().put("PANGROVA_TEST_PG_USER", fixture.getUser());
-            if (fixture.getPassword() != null) {
-                builder.environment().put("PANGROVA_TEST_PG_PASSWORD", fixture.getPassword());
-            }
+            builder.environment().put("PANGROVA_TEST_STAGE_CREDENTIAL", stageCredential);
             builder.environment().put("PANGROVA_TEST_HTTP_SECRET", secret);
             process = builder.start();
             Process started = process;
@@ -156,6 +156,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                     .isNotEqualTo(ProcessHandle.current().pid());
             var identity = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(lines.get(1))
                     .setIncarnationId(lines.get(2)).build();
+            peer.set(new PaimonWorkerStageOperations.Peer(WORKER_ID, identity));
             var endpoint = new PaimonRetainedCompactionStageProbe.Endpoint(WORKER_ID, "127.0.0.1",
                     Integer.parseInt(lines.get(0)), identity);
             return new PaimonIndependentCompactionWorker(directory, collector, process, secret, reports, endpoint);
@@ -167,6 +168,33 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             collector.stop(0);
             throw failure;
         }
+    }
+
+    private static void mountStageAuthority(HttpServer collector, DataSource db,
+            java.util.concurrent.atomic.AtomicReference<PaimonWorkerStageOperations.Peer> peer, String stageCredential) {
+        var stages = new PaimonWorkerStageOperations(new JdbcCompactionWorkerAuthority(db),
+                revision -> new JdbcPaimonCompactionAuthority(db, revision)::openIssuedStage);
+        collector.createContext(PaimonStageExchange.PATH, exchange -> {
+            try (exchange) {
+                if (!"POST".equals(exchange.getRequestMethod()) || peer.get() == null
+                        || !("Bearer " + stageCredential).equals(exchange.getRequestHeaders().getFirst("Authorization"))
+                        || !PaimonStageExchange.PATH.equals(exchange.getRequestURI().toASCIIString())) {
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1);
+                    return;
+                }
+                try {
+                    var call = PaimonStageMessages.read(exchange.getRequestBody(), PaimonStageExchange.MAX_COMMAND_BYTES,
+                            PaimonStageMessages.Call.class);
+                    var reply = PaimonStageMessages.write(stages.execute(peer.get(), call),
+                            PaimonStageExchange.MAX_REPLY_BYTES);
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, reply.length);
+                    exchange.getResponseBody().write(reply);
+                } catch (RuntimeException | java.io.IOException failure) {
+                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_CONFLICT, -1);
+                }
+            }
+        });
     }
 
     PaimonRetainedCompactionStageProbe.Endpoint endpoint() {
@@ -239,18 +267,16 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
     public static final class WorkerProcess {
         private WorkerProcess() {}
 
-        /** Opens the fixture-owned database and object SDK resources from the persisted declaration. */
+        /** Opens only the issued-task HTTP control plane and provider SDK. The Worker receives no JDBC credentials. */
         public static void main(String[] args) throws Exception {
             Path directory = Path.of(args[0]);
-            var db = new PGSimpleDataSource();
-            db.setURL(System.getenv("PANGROVA_TEST_PG_URL"));
-            db.setUser(System.getenv("PANGROVA_TEST_PG_USER"));
-            db.setPassword(System.getenv("PANGROVA_TEST_PG_PASSWORD"));
             String secret = System.getenv("PANGROVA_TEST_HTTP_SECRET");
             var catalogs = org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
                     "http://127.0.0.1:" + args[1], secret, WorkerProcess.class.getClassLoader());
+            var stages = org.pangrova.worker.catalog.PaimonStageControlClient.forLoopbackTest(
+                    URI.create("http://127.0.0.1:" + args[1]), System.getenv("PANGROVA_TEST_STAGE_CREDENTIAL"));
             var resolved = catalogs.compactionResources(org.pangrova.protocol.catalog.PaimonCatalogFormat.class,
-                    (deployment, tenant) -> new JdbcPaimonCompactionAuthority(db, deployment)::openIssuedStage,
+                    (declaration, tenant) -> stages.access(declaration),
                     Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT);
             var node = new RootMemoryPool("paimon", NODE_BYTES).createNodePool(WORKER_ID, NODE_BYTES);
             var resources = new ResourceManager(new MemoryArbitrator(NODE_BYTES, 0, new TenantResourceTracker()),

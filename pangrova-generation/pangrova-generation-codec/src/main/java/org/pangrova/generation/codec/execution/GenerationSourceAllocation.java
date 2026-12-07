@@ -64,6 +64,7 @@ public final class GenerationSourceAllocation {
         return List.copyOf(result);
     }
 
+    /** Resolves the immutable source snapshots recorded for this generation job. */
     public static GenerationSourceAllocation of(GenerationJob job) {
         if (job.artifactType().equals(org.pangrova.generation.api.constants.GenerationOutputTypeIds.TABULAR_EXPORT)
                 && job.executionKind() == org.pangrova.generation.api.enums.GenerationExecutionKind.EXPORT) {

@@ -194,7 +194,7 @@ same-revision acceptance run is separately required; see
 Pangrova does not run the trainer. Install PyTorch separately in your own
 application environment along with the SDK's Arrow extra. The runnable
 `examples/python/pytorch_arrow.py` example receives a JSON array of
-application-assigned disjoint SELECT statements (one per DataLoader worker).
+application-assigned disjoint SELECT statements (one per global rank/loader slot).
 For example, with a single process and an existing numeric table:
 
 ```json
@@ -233,11 +233,36 @@ python examples/python/pytorch_arrow.py --dataset lake.analytics.samples \
   --column id --column feature --workers 2
 ```
 
-Each spawned worker owns one declared `DatasetRangeRequest` and fresh
-process-local authenticated Clients for its bounded pages. The example emits
-the exact ordinal interval with each tensor batch, retains BIGINT as int64,
-and does not infer the application's sharding or acknowledge durable progress.
-The application owns its assignment, consumed offsets and checkpoints.
+With `torchrun`, every rank receives the **same** global JSON file, ordered
+by global `RANK` (not node-local rank), then by local DataLoader worker ID.
+The array must contain `WORLD_SIZE * max(1, workers)` inputs. For example,
+for two ranks with two workers each on a one-million-row Dataset, use
+`[[0,250000],[250000,500000],[500000,750000],[750000,1000000]]`. Rank 0
+gets the first two ranges, rank 1 the last two. The reader does not invent
+a balanced plan, pad an epoch, or synchronize model steps. For synchronous
+training the application must also plan compatible step counts.
+
+```bash
+torchrun --standalone --nproc-per-node=2 examples/python/pytorch_arrow.py \
+  --dataset lake.analytics.samples --version 1 --ranges /approved/four-ranges.json \
+  --column id --column feature --workers 2 --checkpoint-dir /state/samples-epoch-1
+```
+
+Each worker opens its own authenticated clients and emits bounded tensors,
+preserving BIGINT IDs as int64. Only the rank's **consuming process** records
+progress, after the example has printed its batch. Reading, tensor conversion,
+queueing and prefetch do not acknowledge consumption. To restart, rerun the
+same command with `--resume` against the same per-rank files. Complete
+ranges open no Flight stream; unacknowledged data is replayed. New runs
+refuse to overwrite existing state. Use a dedicated persistent POSIX directory
+per job/epoch with hard-link and atomic-replace support, one active writer
+per global rank, and storage visible to its replacement. Elastic world size
+or loader-slot reassignment is unsupported. The example does **not** make a
+training update and a JSON file one transaction. For training, persist the
+confirmed per-slot cursors with the corresponding model/optimizer and rank
+checkpoint under the trainer's own coordinated protocol. Plain SQL inputs
+do not provide this restart guarantee.
+
 Choose batch limits compatible with the deployment. Interleaved DataLoader
 output is not global delivery order. The independent high-volume real Arrow
 and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)

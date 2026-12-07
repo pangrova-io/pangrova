@@ -1,0 +1,102 @@
+"""Application-owned rank layout and restart state for the PyTorch example."""
+
+import hashlib
+import json
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+from pangrova.dataset import DatasetRangeCheckpoint
+
+
+@dataclass(frozen=True)
+class RankLayout:
+    rank: int
+    world_size: int
+    slots: int  # process-local input iterators; num_workers=0 uses one
+
+    def __post_init__(self):
+        if (type(self.rank) is not int or type(self.world_size) is not int or type(self.slots) is not int
+                or not 0 <= self.rank < self.world_size or self.slots < 1):
+            raise ValueError("Invalid global rank, world size or number of local loader slots")
+
+    @classmethod
+    def for_inputs(cls, count, env=None):
+        env = os.environ if env is None else env
+        if ("RANK" in env) != ("WORLD_SIZE" in env):
+            raise ValueError("Supply both torchrun RANK and WORLD_SIZE, or neither")
+        world = int(env.get("WORLD_SIZE", 1))
+        if world <= 0 or count <= 0 or count % world:
+            raise ValueError("One explicit global input per rank/loader slot is required")
+        return cls(int(env.get("RANK", 0)), world, count // world)
+
+    def global_slot(self, worker_id, worker_count):
+        if worker_count != self.slots or not 0 <= worker_id < self.slots:
+            raise ValueError("Actual DataLoader workers differ from the fixed input assignment")
+        return self.rank * self.slots + worker_id
+
+
+class RankCursors:
+    """Only the rank's consumer advances these, never DataLoader prefetch."""
+
+    def __init__(self, layout, requests, checkpoint_dir=None, *, resume=False):
+        if len(requests) != layout.world_size * layout.slots:
+            raise ValueError("Wrong number of global Dataset inputs")
+        ordered = sorted(requests, key=lambda req: req.start)
+        if any(left.stop > right.start for left, right in zip(ordered, ordered[1:])):
+            raise ValueError("Global Dataset ranges must be disjoint")
+        self.layout = layout
+        # Global order matters even for input ranges not owned by this rank.
+        bounds = json.dumps([(req.start, req.stop) for req in requests], separators=(",", ":")).encode()
+        self.identity = {"format": 1, "rank": layout.rank, "world_size": layout.world_size,
+                         "slots": layout.slots, "assignment_sha256": hashlib.sha256(bounds).hexdigest()}
+        offset = layout.global_slot(0, layout.slots)
+        local = requests[offset:offset + layout.slots]
+        self.cursors = [DatasetRangeCheckpoint.begin(req) for req in local]
+        self.path = None if checkpoint_dir is None else Path(checkpoint_dir) / f"rank-{layout.rank}.json"
+        if resume and self.path is None:
+            raise ValueError("Cannot resume without an application checkpoint directory")
+        if self.path is not None:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            if not resume:
+                self._persist(self.cursors, initial=True)
+                return
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            if (not isinstance(payload, dict) or payload.get("identity") != self.identity
+                    or not isinstance(payload.get("cursors"), list) or len(payload["cursors"]) != layout.slots):
+                raise ValueError("Checkpoint layout differs from the rank's fixed assignment")
+            restored = [DatasetRangeCheckpoint.from_dict(raw) for raw in payload["cursors"]]
+            for checkpoint, request in zip(restored, local):
+                checkpoint.remaining_request(request)  # validates exact manifest, columns and logical bounds
+            self.cursors = restored
+
+    def _persist(self, cursors, *, initial=False):
+        payload = {"identity": self.identity, "cursors": [cursor.to_dict() for cursor in cursors]}
+        # One active writer per rank on a POSIX filesystem. Publish only a complete file.
+        fd, filename = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(payload, out, separators=(",", ":"))
+                out.flush()
+                os.fsync(out.fileno())
+            if initial:
+                os.link(filename, self.path)  # a fresh start must not overwrite a previous run
+            else:
+                os.replace(filename, self.path)
+            directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            Path(filename).unlink(missing_ok=True)
+
+    def consumed(self, local_slot, start, stop):
+        if type(local_slot) is not int or not 0 <= local_slot < self.layout.slots:
+            raise ValueError("Unknown consumer slot for this rank")
+        updated = self.cursors.copy()
+        updated[local_slot] = updated[local_slot].advance(start, stop)
+        if self.path is not None:
+            self._persist(updated)
+        self.cursors = updated

@@ -231,7 +231,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     @Internal
     public <A, S extends org.pangrova.protocol.maintenance.CompactionCatalogFormat<A>>
             CatalogCompactionResources<A, S> compactionResources(Class<S> service,
-                    java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeployment,
+                    java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration,
                             String, A> authorities, Path drafts, long fileLimit, long spoolLimit) {
         return new CatalogCompactionResources<>(catalogs, plugins, service, authorities, drafts, fileLimit, spoolLimit);
     }
