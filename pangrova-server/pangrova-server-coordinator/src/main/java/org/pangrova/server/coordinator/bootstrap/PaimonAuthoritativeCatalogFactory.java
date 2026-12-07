@@ -401,6 +401,17 @@ public final class PaimonAuthoritativeCatalogFactory {
             return new Planned(selection, wire);
         }
 
+        /**
+         * First dispatch of an ordinary, already authorized connector allocation. The current catalog may confirm
+         * its original parent or reject it, never substitute a new head, file prefix or output payload.
+         * An issued retry must reopen its original journal instead.
+         */
+        public Planned bindAppend(String tenant, UUID table, org.pangrova.protocol.v2.WriteOutputBinding original) {
+            var input = jdbc.planAppendInput(tenant, table);
+            format.requireOriginalOutput(input.declaration(), input.selection(), original);
+            return new Planned(input.selection(), original.toByteArray());
+        }
+
         /** The live planner may pass this query-bound allocation to its ordinary write cohort. */
         public org.pangrova.execution.authority.OriginalSdkWritePlan dispatchPlan(ExecutionAnchor owner,
                 Planned planned) {

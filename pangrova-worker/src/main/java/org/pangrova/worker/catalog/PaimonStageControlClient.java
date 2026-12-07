@@ -36,23 +36,19 @@ public final class PaimonStageControlClient {
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(TIMEOUT)
             .followRedirects(HttpClient.Redirect.NEVER).build();
 
+    /** Opens the independently authenticated stage channel on a qualified Coordinator HTTPS origin. */
     public PaimonStageControlClient(URI coordinator, String peerCredential) {
-        this(coordinator, peerCredential, false);
-    }
-    public static PaimonStageControlClient forLoopbackTest(URI coordinator, String peerCredential) {
-        return new PaimonStageControlClient(coordinator, peerCredential, true);
-    }
-    private PaimonStageControlClient(URI coordinator, String credential, boolean loopback) {
-        var scheme = coordinator.getScheme();
-        if (coordinator.getRawUserInfo() != null || coordinator.getRawQuery() != null
-                || coordinator.getRawFragment() != null || coordinator.getHost() == null
-                || !("https".equals(scheme) || (loopback && "http".equals(scheme)
-                        && List.of("127.0.0.1", "[::1]", "::1").contains(coordinator.getHost())))) {
+        if (!"https".equals(coordinator.getScheme()) || coordinator.getHost() == null
+                || coordinator.getRawUserInfo() != null || coordinator.getRawQuery() != null
+                || coordinator.getRawFragment() != null
+                || (!coordinator.getRawPath().isEmpty() && !"/".equals(coordinator.getRawPath()))) {
             throw new IllegalArgumentException("Stage control requires an authenticated Coordinator HTTPS origin");
         }
-        if (credential == null || credential.isBlank()) throw new IllegalArgumentException("Missing peer credential");
+        if (peerCredential == null || peerCredential.isBlank()) {
+            throw new IllegalArgumentException("Missing peer credential");
+        }
         this.endpoint = coordinator.resolve(PaimonStageExchange.PATH);
-        this.peerCredential = credential;
+        this.peerCredential = peerCredential;
     }
 
     /** The unresolved exact catalog has already passed the role's tenant/deployment/installed-capability checks. */

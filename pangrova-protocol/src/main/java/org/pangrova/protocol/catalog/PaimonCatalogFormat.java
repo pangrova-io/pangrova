@@ -66,6 +66,10 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
     /** Build the existing canonical journaled output handle from an authoritative SDK seed and selected head. */
     byte[] planOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection);
 
+    /** Check ordinary connector output against authoritative metadata, preserving its original allocation. */
+    void requireOriginalOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection,
+            org.pangrova.protocol.v2.WriteOutputBinding original);
+
     /** The original output must describe the SDK row declaration that the authoritative seed actually contains. */
     void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed);
 

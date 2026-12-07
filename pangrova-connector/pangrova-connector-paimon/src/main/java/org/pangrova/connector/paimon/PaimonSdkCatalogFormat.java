@@ -146,12 +146,20 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     }
 
     /** Same immutable allocation for a catalog-owned journal and an ordinary connector plan. */
-    static PaimonOutputTableHandle planAppendHandle(PaimonAppendSelection selection) {
+    PaimonOutputTableHandle planAppendHandle(SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
+        return appendHandle(declaration, selection, java.util.UUID.randomUUID());
+    }
+
+    private PaimonOutputTableHandle appendHandle(SourceCatalogDeclaration declaration, PaimonAppendSelection selection,
+            java.util.UUID allocation) {
         var root = selection.root();
+        if (!declaration.deployment().equals(root.deployment())
+                || !root.scope().equals(scope(declaration.properties(), root.scope().tableRoot()))) {
+            throw new IllegalArgumentException("Paimon output belongs to another deployment or storage scope");
+        }
         var schema = TableSchema.fromJson(selection.seed().json());
         requireInitial(schema);
         var options = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()));
-        var allocation = java.util.UUID.randomUUID();
         String suffix = "pg-" + allocation + "-";
         return new PaimonOutputTableHandle(root.schema(), root.table(),
                 root.scope().tableRoot(), root.tableUuid().toString(), root.schemaFingerprint(),
@@ -166,10 +174,21 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     }
 
     @Override public byte[] planOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection) {
-        if (!declaration.deployment().equals(selection.root().deployment())) {
-            throw new IllegalArgumentException("Paimon output belongs to another deployment");
+        return outputBinding(declaration, planAppendHandle(declaration, selection)).toByteArray();
+    }
+
+    @Override public void requireOriginalOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection,
+            org.pangrova.protocol.v2.WriteOutputBinding original) {
+        if (!original.hasConnector()) throw new IllegalArgumentException("Expected an original SDK append binding");
+        var incoming = PaimonWriteLifecycle.boundHandle(original);
+        var expected = appendHandle(declaration, selection, incoming.stagedFileNames().allocationId());
+        if (!outputBinding(declaration, expected).equals(original)) {
+            throw new IllegalStateException("Original Paimon output differs from its catalog or selected parent");
         }
-        var handle = planAppendHandle(selection);
+    }
+
+    private static org.pangrova.protocol.v2.WriteOutputBinding outputBinding(
+            SourceCatalogDeclaration declaration, PaimonOutputTableHandle handle) {
         var codec = new org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec();
         byte[] payload = codec.serialize(handle);
         var deployment = declaration.deployment();
@@ -185,7 +204,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                                 .setPayload(com.google.protobuf.ByteString.copyFrom(payload))
                                 .setPayloadChecksum(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(payload))
                                 .addAllWriteColumnNames(codec.writeColumnNames(handle))))
-                .build().toByteArray();
+                .build();
     }
 
     @Override public void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed) {

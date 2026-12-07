@@ -309,6 +309,93 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void upstreamGenerationPublishedDuringLeaseTriggersAnotherScheduledRefresh() throws Exception {
+        verifyDependencyPublicationDuringLease(MigratedPostgres.create());
+    }
+
+    static void verifyDependencyPublicationDuringLease(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var peer = new JdbcMaterializationRepository(dataSource);
+        var tenant = new TenantId(uniqueTenant());
+        var upstream = new MaterializationId(tenant, QualifiedName.parse("analytics.upstream"));
+        var downstream = new MaterializationId(tenant, QualifiedName.parse("analytics.downstream"));
+        var principal = new Principal("user:alice");
+        var source = new SourceRef("iceberg", "lake", "raw", "orders");
+        var now = Instant.now().minusSeconds(30).truncatedTo(ChronoUnit.MICROS);
+        var upstreamHeader = MaterializationObject.creating(upstream, MaterializationKind.DYNAMIC_TABLE,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var upstreamDefinition = definition(upstream, source, principal, now);
+        var manual = Schedule.manual(upstream);
+        var createUpstream = CommandId.random();
+        repository.createObject(upstreamHeader, upstreamDefinition, manual, createUpstream,
+                definitionIntent(upstreamHeader, upstreamDefinition, manual),
+                event(MaterializationEventType.OBJECT_CREATED, upstream, principal, principal, now));
+        var firstUpstream = reserveRetentionAttempt(dataSource, repository, upstreamHeader, upstreamDefinition,
+                scheduledVector(source, now, 1), createUpstream, TriggerKind.CREATION, now);
+        var currentUpstream = publishRetentionAttempt(dataSource, repository, firstUpstream, now.plusSeconds(1));
+
+        var firstPhysical = generationSource(firstUpstream);
+        var firstVector = scheduledVector(firstPhysical, now, 1);
+        var downstreamHeader = MaterializationObject.creating(downstream, MaterializationKind.MATERIALIZED_VIEW,
+                IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+        var downstreamDefinition = new DefinitionRevision(downstream, 1, "SELECT order_id FROM " + upstream.name(),
+                new DefinitionFingerprint("SELECT order_id FROM " + upstream.name(), "d".repeat(64)),
+                new OutputSchema(List.of(new ColumnDefinition("order_id", "BIGINT", false, 0))),
+                Set.of(firstPhysical), Set.of(new Dependency(upstream, downstream, 1,
+                        org.pangrova.materialization.api.enums.DependencyKind.DIRECT)),
+                new PolicySnapshot(Map.of(firstPhysical, "c".repeat(64))),
+                SecurityMode.DEFINER, principal, Map.of(), now);
+        var lag = new TargetLag(Duration.ofMinutes(5));
+        var due = Schedule.scheduled(downstream, lag, now.plusSeconds(2));
+        var createDownstream = CommandId.random();
+        repository.createObject(downstreamHeader, downstreamDefinition, due, createDownstream,
+                definitionIntent(downstreamHeader, downstreamDefinition, due),
+                event(MaterializationEventType.OBJECT_CREATED, downstream, principal, principal, now));
+        var initial = reserveRetentionAttempt(dataSource, repository, downstreamHeader, downstreamDefinition,
+                firstVector, createDownstream, TriggerKind.CREATION, now);
+        var currentDownstream = publishRetentionAttempt(dataSource, repository, initial, now.plusSeconds(2));
+
+        var firstClaim = repository.claimDueSchedule("scheduler-first", Duration.ofMinutes(1)).orElseThrow();
+        assertThat(firstClaim.object()).isEqualTo(downstream);
+        var oldRead = reserveRetentionAttempt(dataSource, repository, currentDownstream, downstreamDefinition,
+                firstVector, firstClaim.commandId(), TriggerKind.SCHEDULED, now.plusSeconds(3),
+                Optional.of(firstClaim));
+
+        var secondUpstream = reserveRetentionAttempt(dataSource, peer, currentUpstream, upstreamDefinition,
+                scheduledVector(source, now, 2), CommandId.random(), TriggerKind.MANUAL, now.plusSeconds(4));
+        publishRetentionAttempt(dataSource, peer, secondUpstream, now.plusSeconds(5));
+        assertThat(peer.findSchedule(downstream)).contains(firstClaim.schedule());
+
+        var stalePublication = now.plusSeconds(6);
+        var staleHead = publishRetentionAttempt(dataSource, repository, oldRead, stalePublication);
+        assertThat(repository.settleScheduleClaim(firstClaim, new ScheduleSettlement.Success())).isTrue();
+        var pending = peer.findSchedule(downstream).orElseThrow();
+        assertThat(pending.version()).isEqualTo(firstClaim.schedule().version() + 1);
+        assertThat(pending.lease()).isEmpty();
+        assertThat(pending.lastSuccessAt()).contains(stalePublication);
+        assertThat(pending.nextDueAt().orElseThrow()).isBefore(stalePublication.plus(lag.value()));
+
+        var followup = peer.claimDueSchedule("scheduler-followup", Duration.ofMinutes(1)).orElseThrow();
+        assertThat(followup.object()).isEqualTo(downstream);
+        assertThat(followup.commandId()).isNotEqualTo(firstClaim.commandId());
+        var newRead = reserveRetentionAttempt(dataSource, peer, staleHead, downstreamDefinition,
+                scheduledVector(generationSource(secondUpstream), now, 2),
+                followup.commandId(), TriggerKind.SCHEDULED, now.plusSeconds(7), Optional.of(followup));
+        var latestPublication = now.plusSeconds(8);
+        publishRetentionAttempt(dataSource, peer, newRead, latestPublication);
+        assertThat(peer.settleScheduleClaim(followup, new ScheduleSettlement.Success())).isTrue();
+        var settled = repository.findSchedule(downstream).orElseThrow();
+        assertThat(settled.lastSuccessAt()).contains(latestPublication);
+        assertThat(settled.nextDueAt()).contains(latestPublication.plus(lag.value()));
+        assertThat(repository.claimDueSchedule("scheduler-idle", Duration.ofMinutes(1))).isEmpty();
+    }
+
+    private static SourceRef generationSource(RetentionAttempt attempt) {
+        var table = attempt.generation().physicalTable();
+        return new SourceRef("iceberg", table.catalog(), table.schema(), table.table());
+    }
+
     private static SourceVector scheduledVector(SourceRef source, Instant now, int number) {
         return new SourceVector(Map.of(source,
                 new SourceSnapshotRef("iceberg", "snap-" + number, "b".repeat(64), "c".repeat(64), now, true)), number);

@@ -18,7 +18,6 @@ import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.types.enums.PangrovaType;
@@ -73,13 +72,18 @@ class PaimonServingAppendPlanningTest {
 
     private static PaimonServingCatalog.Selected selected() {
         String location = "s3://fixture-bucket/warehouse/events";
-        var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", UUID.randomUUID().toString(),
-                1), "paimon", Map.of("warehouse", "s3://fixture-bucket/warehouse"), Set.of("tenant"));
-        var seed = new PaimonSdkCatalogFormat().initialSchema(new ConnectorTableMetadata(TABLE, List.of("id"),
+        var properties = Map.of("warehouse", "s3://fixture-bucket/warehouse", "metastore", "pangrova",
+                "native.storage.s3.endpoint", "https://fixture.invalid", "native.storage.s3.region", "us-west-1",
+                "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
+                "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture");
+        var deployment = new SourceCatalogDeployment("lake", UUID.randomUUID().toString(), 1);
+        var declaration = new SourceCatalogDeclaration(deployment, "paimon", properties, Set.of("tenant"));
+        var format = new PaimonSdkCatalogFormat();
+        var seed = format.initialSchema(new ConnectorTableMetadata(TABLE, List.of("id"),
                 List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)),
                 Map.of("bucket", "2", "bucket-key", "id")), location);
         var root = new PaimonRetainedPublication.Root(declaration.deployment(), "tenant", UUID.randomUUID(), "main",
-                TABLE.schema(), TABLE.table(), new CatalogObjectMembership.Scope(HASH, location), 0,
+                TABLE.schema(), TABLE.table(), format.scope(properties, location), 0,
                 seed.fingerprint());
         return new PaimonServingCatalog.Selected(
                 new PaimonRetainedPublication(root, UUID.randomUUID(), 4, HASH, HASH, HASH, 1), seed, declaration);

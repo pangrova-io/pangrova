@@ -421,8 +421,10 @@ public class PaimonIssuedWorkerIntegrationTest {
     private static void verifyFixedStorage(DataSource db, Path scratch, Map<String, String> properties,
             java.util.function.IntSupplier providerRequests, boolean dispatch)
             throws Exception {
+        var serving = new java.util.HashMap<>(properties);
+        serving.put("metastore", "pangrova");
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                properties, "", Set.of("tenant"));
+                serving, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
         var catalog = discover(db).open(deployment);
@@ -436,7 +438,7 @@ public class PaimonIssuedWorkerIntegrationTest {
                 Math.toIntExact(Duration.ofDays(1).toHours()), 1024));
                 var endpoint = new OriginalCatalogEndpoint(db)) {
             fixedGenerations(db, created.root().tableUuid(), catalog, journal, endpoint, retained, drafts,
-                    providerRequests, dispatch);
+                    providerRequests, dispatch, descriptor);
         }
         try (var remaining = Files.list(drafts)) {
             assertThat(remaining).isEmpty();
@@ -446,12 +448,15 @@ public class PaimonIssuedWorkerIntegrationTest {
     /** Actual SQL registration, durable original issuance, real Arrow page sessions, exact SDK publication/reads. */
     private static void fixedGenerations(DataSource db, UUID table, Catalog catalog, JdbcQueryStateJournal journal,
             OriginalCatalogEndpoint endpoint, JdbcPaimonRetainedPublications retained, Path drafts,
-            java.util.function.IntSupplier providerRequests, boolean dispatch) throws Exception {
+            java.util.function.IntSupplier providerRequests, boolean dispatch, CatalogDescriptor descriptor)
+            throws Exception {
         var owners = new ArrayList<ExecutionAnchor>();
         var versions = new ArrayList<PaimonRetainedPublication>();
         var pins = new ArrayList<SnapshotPinOwner>();
         for (int round = 0; round < 2; round++) {
-            var plan = catalog.planAppend("tenant", table);
+            // The first empty head has no serving table. Once published, ordinary connector planning
+            // must supply the very same handle through journaling, issuance, SDK writes and retained reopen.
+            var plan = round == 0 ? catalog.planAppend("tenant", table) : servingAppend(db, descriptor, catalog, table);
             var owner = owner(db);
             // Bootstrap uses one physical task. The successor combines two elected tasks writing
             // overlapping buckets. A bucket identifies data layout, not the unique winner of an APPEND.
@@ -495,6 +500,45 @@ public class PaimonIssuedWorkerIntegrationTest {
             }
             assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
             catalog.revoke(versions.get(i), pins.get(i));
+        }
+    }
+
+    private static Planned servingAppend(DataSource db, CatalogDescriptor descriptor, Catalog catalog, UUID table) {
+        var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision());
+        var models = new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
+        var controls = new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
+                new org.pangrova.metadata.security.MetadataTableControlPolicyProjections());
+        var host = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db, deployment,
+                ignored -> { throw new AssertionError("Planning cannot dispatch"); },
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                models, controls);
+        var factory = new org.pangrova.connector.paimon.PaimonConnectorFactory();
+        var connector = factory.create(descriptor.name(), descriptor.properties(),
+                new org.pangrova.connector.api.plugin.ConnectorContext() {
+                    @Override public Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog>
+                            managedSourceCatalog() { return Optional.of(host); }
+                    @Override public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane>
+                            nativeDatasetControlPlane() { return Optional.empty(); }
+                });
+        try {
+            var session = new org.pangrova.worker.connector.session.TaskConnectorSession("tenant", "alice", Set.of(),
+                    org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setTaskId("plan-original")
+                            .setQueryOrJobId(UUID.randomUUID().toString()).build(), descriptor.name(), Map.of());
+            var metadata = connector.getMetadata(session);
+            var name = new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "docs");
+            var target = metadata.getTableHandle(session, name);
+            assertThat(target).isNotNull();
+            assertThat(metadata.getTableCapabilities(session, target).supportsWrite()).isFalse();
+            var handle = metadata.beginInsert(session, target);
+            var wire = org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory.create(
+                    new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor, connector), handle);
+            var plan = catalog.bindAppend("tenant", table, wire);
+            assertThat(plan.outputWire()).containsExactly(wire.toByteArray());
+            assertThat(plan.snapshot()).isEqualTo(handle.writeBaseSnapshotId().orElseThrow());
+            return plan;
+        } finally {
+            connector.shutdown();
         }
     }
 

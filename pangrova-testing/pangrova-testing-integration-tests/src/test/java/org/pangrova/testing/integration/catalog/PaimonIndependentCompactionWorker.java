@@ -16,7 +16,6 @@ import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.testing.testkit.TestExchangeTransport;
-import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.worker.execution.CompositeTaskExecutor;
 import org.pangrova.worker.execution.NativeTaskExecutor;
 import org.pangrova.worker.http.WorkerHttpServer;
@@ -41,7 +40,6 @@ import org.pangrova.protocol.catalog.PaimonStageMessages;
 import javax.sql.DataSource;
 import java.io.IOException;
 import java.net.HttpURLConnection;
-import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -92,7 +90,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
         Files.createDirectory(directory);
         String secret = UUID.randomUUID().toString();
         var reports = new CopyOnWriteArrayList<TaskStatusReport>();
-        var collector = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
+        var collector = PaimonCompactionControlTls.create(directory, trust, provider);
         collector.createContext("/v1/task/status-report", exchange -> {
             try (exchange) {
                 var report = TaskStatusWire.decode(exchange.getRequestBody().readAllBytes());
@@ -132,11 +130,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
         try {
             String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
             var args = directory.resolve("worker.args");
-            var trustStore = trust;
-            if (provider == StorageType.OSS) {
-                trustStore = directory.resolve("oss-worker-trust.jks");
-                TestHttpsEndpoint.writeTrustStore(trustStore, trust, "test-fixture".toCharArray());
-            }
+            var trustStore = PaimonCompactionControlTls.workerTrust(directory);
             String tls = "-Djavax.net.ssl.trustStore=" + quote(trustStore.toString()) + "\n"
                     + "-Djavax.net.ssl.trustStoreType=JKS\n-Djavax.net.ssl.trustStorePassword=test-fixture\n";
             Files.writeString(args, tls + "-Xmx1g\n-cp\n" + quote(cp) + "\n" + WorkerProcess.class.getName() + "\n"
@@ -271,9 +265,9 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             Path directory = Path.of(args[0]);
             String secret = System.getenv("PANGROVA_TEST_HTTP_SECRET");
             var catalogs = org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
-                    "http://127.0.0.1:" + args[1], secret, WorkerProcess.class.getClassLoader());
-            var stages = org.pangrova.worker.catalog.PaimonStageControlClient.forLoopbackTest(
-                    URI.create("http://127.0.0.1:" + args[1]), System.getenv("PANGROVA_TEST_STAGE_CREDENTIAL"));
+                    "https://localhost:" + args[1], secret, WorkerProcess.class.getClassLoader());
+            var stages = new org.pangrova.worker.catalog.PaimonStageControlClient(
+                    URI.create("https://localhost:" + args[1]), System.getenv("PANGROVA_TEST_STAGE_CREDENTIAL"));
             var resolved = catalogs.compactionResources(org.pangrova.protocol.catalog.PaimonCatalogFormat.class,
                     (declaration, tenant) -> stages.access(declaration),
                     Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT);
@@ -283,7 +277,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));
             var backend = new WorkerCompactionTaskBackend(resolved, 1, 1);
             var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), List.of(backend));
-            var reporter = new RemoteTaskStatusReporter("http://127.0.0.1:" + args[1],
+            var reporter = new RemoteTaskStatusReporter("https://localhost:" + args[1],
                     new NoOpTracingProvider(), new NoOpMetricsProvider(), secret);
             var manager = new TaskManager(new TaskManagerContext(reporter, executor,
                     new MemoryRefs(resources, node, null),

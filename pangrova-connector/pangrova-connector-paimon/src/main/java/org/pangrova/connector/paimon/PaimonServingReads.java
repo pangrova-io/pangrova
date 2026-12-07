@@ -195,8 +195,8 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         }
         var current = currentTarget(session, requested.observed());
         var parent = current.publication();
-        return PaimonSdkCatalogFormat.planAppendHandle(new PaimonAppendSelection(parent.root(), parent.revision(),
-                parent.snapshot(), current.seed(), Optional.of(parent)));
+        return format.planAppendHandle(current.declaration(), new PaimonAppendSelection(parent.root(),
+                parent.revision(), parent.snapshot(), current.seed(), Optional.of(parent)));
     }
 
     private Selected currentTarget(ConnectorSession session, Selected observed) {
