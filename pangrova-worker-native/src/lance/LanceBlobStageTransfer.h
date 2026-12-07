@@ -3,6 +3,7 @@
 
 #include <array>
 #include <memory>
+#include <vector>
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "lance_c_ffi.h"
 
@@ -63,6 +64,7 @@ class LanceBlobStageTransfer final {
 
  private:
   LanceCBlobStageInfo info_{};
+  std::vector<SealedBlobMember> members_;
   std::array<uint8_t, 32> intent_{};
   std::array<uint8_t, 16> transaction_{};
   uint64_t timestampNanos_ = 0;

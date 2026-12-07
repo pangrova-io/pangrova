@@ -1,7 +1,9 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
-// Ordinary original-name and acknowledged-version readback on a recording SPI.
-// The local owner is not a real SDK stage, cloud version or persistent journal.
+// Official SDK Arrow CREATE, original-name transfer and exact-version recovery.
+// The local provider and owner are recording SPIs, not cloud or catalog evidence.
 #include "lance/LanceBlobStageTransfer.h"
+#include "lance/LanceBlobStageAdmission.h"
+#include "engine/velox/memory/VeloxMemoryGovernor.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
@@ -44,7 +46,8 @@ class LocalVersion final : public ScopedArtifactStorage {
   void readOriginalVersionRange(const ArtifactObjectRevision& rev, uint64_t offset, uint64_t count,
       char* dst) override {
     require(rev.uri() == uri_ && rev.version() == "local-version-1", "must reopen original version");
-    require(offset == nextOffset && count <= 4096 && count <= content.size() - offset, "bounded contiguous read");
+    require(offset == nextOffset && offset <= content.size() && count <= 4096 &&
+        count <= content.size() - offset, "bounded contiguous read");
     std::copy_n(content.data() + offset, count, dst);
     nextOffset += count;
     ++reads;
@@ -110,9 +113,9 @@ T checked(arrow::Result<T> value) {
   return std::move(value).ValueOrDie();
 }
 
-// Real Arrow C stream -> linked official Lance SDK -> sealed member inventory.
-// No caller-supplied paths/digests or simulated provider version is involved.
-void sdkInventory() {
+// Do not infer original paths from file roles. Transfer exactly the inventory
+// the SDK emitted, then dispose of the private stage before replaying its ACKs.
+void sdkInventoryAndTransfer() {
   using namespace pangrova::protocol::v2;
   const auto ids = checked(arrow::MakeArrayFromScalar(arrow::Int64Scalar(47), 1));
   auto media = arrow::LargeBinaryScalar(arrow::Buffer::FromString(std::string(2 * 1024 * 1024, 'a')));
@@ -147,7 +150,34 @@ void sdkInventory() {
       && report.publication_intent_sha256() == std::string(32, 0x41)
       && report.transaction_uuid() == std::string(16, 0x52) && report.timestamp_nanos() == options.timestamp_nanos,
       "frozen CREATE identity, schema and rows");
-  require(static_cast<uint32_t>(report.members_size()) == stage.inventory().member_count, "every original member");
+  require(report.inventory_sha256().size() == 32 &&
+      static_cast<uint32_t>(report.members_size()) == stage.inventory().member_count, "every original member");
+  // Use real SDK member shapes and make only the *last* member too large.
+  // A transport cannot issue the earlier members of that closure.
+  std::vector<SealedBlobMember> oversized;
+  for (uint32_t i = 0; i < stage.inventory().member_count; ++i) oversized.push_back(stage.member(i));
+  auto& last = oversized.back().content.size;
+  const auto prefix = report.total_bytes() - last;
+  last = 64ULL * 1024 * 1024 + 1;
+  bool rejected = false;
+  try {
+    pangrova::lance::detail::requireTransferableInventory(oversized, prefix + last);
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  require(rejected, "untransferable final member must reject the entire inventory");
+  struct Original {
+    Original(ArtifactObjectProvider provider, BlobMemberIntent target)
+        : storage(provider), owner(std::move(target)) {}
+    LocalVersion storage;
+    LocalOwner owner;
+  };
+  std::vector<std::unique_ptr<Original>> originals;
+  originals.reserve(2 * report.members_size());
+  std::array<char, 4096> scratch{};
+  auto budget = std::make_shared<TaskObjectReadBudget>(4 * report.total_bytes());
+  pangrova::velox::VeloxMemoryGovernor governor(128LL << 20, nullptr);
+  auto pool = governor.veloxMemoryManager()->addLeafPool("lance-sdk-original-transfer");
   std::array<bool, 5> seen{};
   uint64_t total = 0;
   for (int i = 0; i < report.members_size(); ++i) {
@@ -158,9 +188,33 @@ void sdkInventory() {
         && static_cast<uint32_t>(reported.role()) == original.role, "exact SDK member identity");
     seen.at(original.role) = true;
     total += original.content.size;
+    for (const auto p : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
+      const auto root = std::string(artifactObjectProviderScheme(p)) + "local-bucket/warehouse/sdk";
+      BlobMemberIntent target{{}, {}, static_cast<uint32_t>(i), static_cast<uint32_t>(reported.role()),
+          reported.relative_path(), root, root + "/" + reported.relative_path(),
+          {reported.sha256(), reported.size_bytes()}};
+      std::copy_n(report.publication_intent_sha256().begin(), target.intent.size(), target.intent.begin());
+      std::copy_n(report.inventory_sha256().begin(), target.inventory.size(), target.inventory.begin());
+      // LocalVersion is a non-copyable provider; create and retain the
+      // original instance so readback after retirement cannot see stage bytes.
+      auto entry = std::make_unique<Original>(p, std::move(target));
+      stage.transfer(entry->owner, entry->storage, *pool, *budget, scratch);
+      require(entry->owner.starts == 1 && entry->owner.confirms == 1 && entry->storage.writes == 1 &&
+          entry->storage.nextOffset == reported.size_bytes(), "one exact SDK member transfer and ACK");
+      originals.push_back(std::move(entry));
+    }
   }
   require(seen[1] && seen[2] && seen[3] && seen[4] && total == report.total_bytes(), "complete original closure");
   stage.retire();
+  for (const auto& entry : originals) {
+    entry->storage.nextOffset = 0;
+    LanceBlobStageTransfer::verifyRecorded(entry->owner, entry->storage, *budget, scratch);
+    require(entry->owner.starts == 1 && entry->owner.confirms == 2 && entry->storage.writes == 1 &&
+        entry->storage.nextOffset == entry->owner.intent().content.size, "recovery does not reissue original PUT");
+  }
+  const auto counts = budget->snapshot();
+  require(counts.returned_bytes == 4 * total && counts.requested_bytes == counts.returned_bytes,
+      "both providers charge only exact transfer and recovery bytes");
 }
 }  // namespace
 
@@ -172,8 +226,8 @@ int main() {
       run(p, "data/ordinary.lance", 3);
       run(p, "_blobs/ordinary", 4);
     }
-    sdkInventory();
-    std::cout << "official Lance SDK Arrow CREATE inventory and 8 local provider/path cases passed; 1 write and 2 exact-version readbacks each\n";
+    sdkInventoryAndTransfer();
+    std::cout << "official Lance SDK Arrow CREATE, sealed member transfer and recovery on both local providers passed\n";
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

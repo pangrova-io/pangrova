@@ -1,5 +1,6 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobStageTransfer.h"
+#include "lance/LanceBlobStageAdmission.h"
 
 #include "pangrova/protocol/v2/runtime.pb.h"
 
@@ -10,29 +11,14 @@
 namespace pangrova::lance {
 namespace {
 constexpr size_t kWindow = 64 * 1024;
-// Bound used by both currently available versioned native transports. An
-// oversized SDK member must not consume an irreversible START.
-constexpr uint64_t kMaxSinglePut = 64ULL * 1024 * 1024;
-
 void checkInputs(const BlobMemberIntent& target, const resource::ScopedArtifactStorage& storage,
     std::span<char> scratch) {
-  const auto& path = target.relativePath;
+  detail::requireMemberPath(target.relativePath);
   if (scratch.empty() || scratch.size() > kWindow || target.content.sha256.size() != 32 ||
-      !target.content.size || path.empty() || path.starts_with('/') || path.ends_with('/') ||
-      path.find_first_of("\\%?#") != std::string::npos ||
-      std::any_of(path.begin(), path.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }) ||
-      target.datasetUri.empty() || target.datasetUri.back() == '/' ||
-      target.originalUri != target.datasetUri + "/" + path ||
+      !target.content.size || target.datasetUri.empty() || target.datasetUri.back() == '/' ||
+      target.originalUri != target.datasetUri + "/" + target.relativePath ||
       resource::artifactObjectProviderForUri(target.originalUri) != storage.provider()) {
     throw std::invalid_argument("Invalid original Blob member destination or verification window");
-  }
-  size_t start = 0;
-  while (start < path.size()) {
-    auto end = path.find('/', start);
-    auto segment = std::string_view(path).substr(start, end == std::string::npos ? end : end - start);
-    if (segment.empty() || segment == "." || segment == "..") throw std::invalid_argument("Invalid SDK member path");
-    if (end == std::string::npos) break;
-    start = end + 1;
   }
 }
 
@@ -114,13 +100,30 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
   timestampNanos_ = options.timestamp_nanos;
   stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
   if (!stage_) throw sdkFailure("Preparing original managed Blob stage");
+  // Admit the entire sealed closure before its first member can consume START.
+  // Neither issuing a partial inventory nor discovering an oversized later
+  // member after an earlier provider PUT is safe. Only metadata is retained.
+  if (!detail::validMemberCount(info_.member_count)) {
+    throw std::runtime_error("Invalid original managed Blob stage member count");
+  }
+  members_.reserve(info_.member_count);
+  for (uint32_t ordinal = 0; ordinal < info_.member_count; ++ordinal) {
+    LanceCBlobStageMember value{};
+    if (lance_ffi_blob_stage_member(stage_.get(), ordinal, &value) != 0) {
+      throw sdkFailure("Getting sealed managed Blob member");
+    }
+    if (!value.path || !value.path_len || value.path_len > detail::kMaxMemberPathBytes) {
+      throw std::runtime_error("Sealed managed Blob member exceeds original transfer contract");
+    }
+    std::string path(reinterpret_cast<const char*>(value.path), value.path_len);
+    members_.push_back({value.role, std::move(path),
+        {std::string(reinterpret_cast<const char*>(value.sha256), sizeof(value.sha256)), value.size}});
+  }
+  detail::requireTransferableInventory(members_, info_.total_bytes);
 }
 
 std::string LanceBlobStageTransfer::describeSealedInventory() const {
-  // SDK spill ledger is bounded at 256 objects, plus manifest and transaction.
-  if (!stage_ || info_.member_count < 3 || info_.member_count > 258) {
-    throw std::runtime_error("Invalid original managed Blob stage member count");
-  }
+  if (!stage_) throw std::logic_error("Original managed Blob stage is retired");
   using Inventory = protocol::v2::LanceBlobStageInventory;
   Inventory result;
   result.set_publication_intent_sha256(intent_.data(), intent_.size());
@@ -133,11 +136,7 @@ std::string LanceBlobStageTransfer::describeSealedInventory() const {
   result.set_version(info_.version);
   result.set_rows(info_.row_count);
   result.set_total_bytes(info_.total_bytes);
-  for (uint32_t ordinal = 0; ordinal < info_.member_count; ++ordinal) {
-    const auto fact = member(ordinal);
-    if (fact.relativePath.size() > 1024 || fact.role < 1 || fact.role > 4) {
-      throw std::runtime_error("Unrepresentable original managed Blob member");
-    }
+  for (const auto& fact : members_) {
     auto* value = result.add_members();
     value->set_role(static_cast<Inventory::Member::Role>(fact.role));
     value->set_relative_path(fact.relativePath);
@@ -148,13 +147,8 @@ std::string LanceBlobStageTransfer::describeSealedInventory() const {
 }
 
 SealedBlobMember LanceBlobStageTransfer::member(uint32_t ordinal) const {
-  LanceCBlobStageMember value{};
-  if (!stage_ || lance_ffi_blob_stage_member(stage_.get(), ordinal, &value) != 0) {
-    throw sdkFailure("Getting sealed managed Blob member");
-  }
-  if (!value.path || !value.path_len || value.path_len > 4096) throw std::runtime_error("Invalid SDK member path");
-  return {value.role, std::string(reinterpret_cast<const char*>(value.path), value.path_len),
-      {std::string(reinterpret_cast<const char*>(value.sha256), sizeof(value.sha256)), value.size}};
+  if (!stage_) throw std::logic_error("Original managed Blob stage is retired");
+  return members_.at(ordinal);
 }
 
 void LanceBlobStageTransfer::transfer(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
@@ -166,7 +160,7 @@ void LanceBlobStageTransfer::transfer(OriginalBlobMember& original, resource::Sc
   if (intent.intent != intent_ ||
       !std::equal(intent.inventory.begin(), intent.inventory.end(), info_.inventory_sha256) ||
       value.role != intent.role || value.relativePath != intent.relativePath ||
-      value.content != intent.content || value.content.size > kMaxSinglePut) {
+      value.content != intent.content) {
     throw std::invalid_argument("Original reservation does not describe this sealed SDK member");
   }
   MemberInput buffer(stage_.get(), intent.ordinal, value.content.size, original);
