@@ -121,11 +121,11 @@ public final class TabularOutputCohortContract {
         var dependencies = GenerationDependencySet.of(actualDependencies);
         var inputs = dependencies.tabularInputs().orElseThrow(
                 () -> invalid("Ordered tabular output schema lacks its canonical dependency commitment"));
-        if (!schemaSha256.equals(inputs.outputSchemaSha256())
+        if (!Sha256Digests.equalSha256(schemaSha256, inputs.outputSchemaSha256())
                 || !target.getSourceSnapshot().equals(inputs.snapshots().get(target.getSourceId()))
                 || !dependencies.dependencies().equals(actualDependencies)
                 || target.getDependencySetChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
-                || !dependencies.sha256().equals(HexFormat.of().formatHex(
+                || !Sha256Digests.equalSha256(dependencies.sha256(), HexFormat.of().formatHex(
                         target.getDependencySetChecksum().getDigest().toByteArray()))) {
             throw invalid("Ordered tabular output schema lacks its canonical dependency commitment");
         }

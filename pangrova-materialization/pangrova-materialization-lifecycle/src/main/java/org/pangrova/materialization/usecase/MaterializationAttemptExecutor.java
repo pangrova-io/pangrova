@@ -27,6 +27,7 @@ import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.domain.RefreshPlan;
 import org.pangrova.materialization.api.domain.SourcePin;
@@ -118,6 +119,7 @@ final class MaterializationAttemptExecutor {
         List<PinnedSource> held = new ArrayList<>();
         Optional<MaterializationRetainedReadHolds> retained = Optional.empty();
         ReaderId baseReader = kind.isIncremental() ? ReaderId.refreshAttempt(attemptId) : null;
+        ExecutionRequest request;
         try {
             if (retention == SourceRetentionMode.ORIGINAL_FULL_TARGET) {
                 // V203 owns the role reservation only after the exact attempt is BUILDING.
@@ -131,30 +133,22 @@ final class MaterializationAttemptExecutor {
             } else {
                 acquireOrdinary(attempt, resolution, held, baseReader, now);
             }
-        } catch (RuntimeException failure) {
-            failBeforeExecution(attempt, generation, failure);
-            releaseOrdinaryPins(retention, held, attemptId, baseReader, failure);
-            throw failure;
-        }
-
-        RefreshPlan plan;
-        try {
-            plan = resolvePlan(definition, resolution, sourceVector, candidate, held,
+            var plan = resolvePlan(definition, resolution, sourceVector, candidate, held,
                     planned.partitionAlignment());
+            if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
+                attempt = markBuilding(attempt);
+            }
+            request = new ExecutionRequest(attempt, definition, capability, sessionProperties,
+                    Optional.of(plan), held, retained);
         } catch (RuntimeException failure) {
             failBeforeExecution(attempt, generation, failure);
             releaseOrdinaryPins(retention, held, attemptId, baseReader, failure);
             throw failure;
-        }
-
-        if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
-            attempt = markBuilding(attempt);
         }
 
         ExecutionResult result;
         try {
-            result = ports.execution().execute(new ExecutionRequest(
-                    attempt, definition, capability, sessionProperties, Optional.of(plan), held, retained));
+            result = ports.execution().execute(request);
         } catch (RuntimeException failure) {
             quarantine(attempt, generation, failure);
             // A logical failure or lease expiry cannot establish that issued readers exited.
@@ -423,8 +417,17 @@ final class MaterializationAttemptExecutor {
             RefreshAttempt attempt, Generation generation, RuntimeException failure) {
         try {
             Instant failedAt = ports.clock().now();
-            RefreshAttempt failed = attempt.fail(failure.getClass().getSimpleName(), failedAt);
-            ports.repository().settleAttempt(attempt, failed, generation.collect(),
+            // markAttemptBuilding may commit before its caller observes an exception. Settle
+            // against the recorded state under CAS, never regress a concurrently settled attempt.
+            RefreshAttempt recorded = ports.repository().findAttempt(attempt.id())
+                    .orElseThrow(() -> MaterializationException.repositoryFailure(
+                            "reserved attempt disappeared: " + attempt.id().value(), null));
+            if (recorded.state() != AttemptState.PREPARING && recorded.state() != AttemptState.BUILDING) {
+                throw MaterializationException.concurrentPublication(
+                        "attempt is no longer preparing for dispatch: " + attempt.id().value());
+            }
+            RefreshAttempt failed = recorded.fail(failure.getClass().getSimpleName(), failedAt);
+            ports.repository().settleAttempt(recorded, failed, generation.collect(),
                     MaterializationEvents.of(MaterializationEventType.ATTEMPT_FAILED,
                             attempt.object(), attempt.requesting(), attempt.definer(),
                             Optional.empty(), Optional.of(attempt.id()),

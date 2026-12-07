@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.domain.CommandId;
@@ -82,6 +83,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private final List<GcLedgerEntry> gcLedger = new ArrayList<>();
     private final List<MaterializationEvent> events = new ArrayList<>();
     private final java.util.Set<String> liveAnchors = new java.util.HashSet<>();
+    private Consumer<Runnable> buildingWrite = Runnable::run;
     private int reconciliationScans;
     private boolean failNextScheduleUpdate;
 
@@ -339,6 +341,11 @@ public final class InMemoryMaterializationRepository implements MaterializationR
                 || state == AttemptState.QUARANTINED;
     }
 
+    /** Controls the simulated write and acknowledgement of the BUILDING transition. */
+    public void onBuildingWrite(Consumer<Runnable> write) {
+        buildingWrite = write;
+    }
+
     @Override
     public void markAttemptBuilding(AttemptId attempt, Instant now) {
         RefreshAttempt current = attempts.get(attempt);
@@ -351,7 +358,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
             throw MaterializationException.concurrentPublication(
                     "attempt " + attempt.value() + " is no longer preparing");
         }
-        attempts.put(attempt, current.markBuilding(now));
+        buildingWrite.accept(() -> attempts.put(attempt, current.markBuilding(now)));
     }
 
     @Override

@@ -174,10 +174,62 @@ class MaterializationServicePinningTest {
     }
 
     @Test
+    void failedBuildingWriteSettlesPreparingAttemptAndReleasesPins() {
+        var error = new IllegalStateException("building write failed");
+        repository.onBuildingWrite(write -> {
+            throw error;
+        });
+
+        assertPreparationFailure(error);
+    }
+
+    @Test
+    void lostBuildingAcknowledgementSettlesRecordedBuildingAttemptAndReleasesPins() {
+        var error = new IllegalStateException("building acknowledgement lost");
+        repository.onBuildingWrite(write -> {
+            write.run();
+            throw error;
+        });
+
+        assertPreparationFailure(error);
+    }
+
+    private void assertPreparationFailure(RuntimeException error) {
+        var source = MaterializationTestFixtures.source("orders");
+        assertThatThrownBy(() -> service(MaterializationTestFixtures.vector(source)).create(command())).isSameAs(error);
+        assertThat(error.getSuppressed()).isEmpty();
+        assertFailedWithoutDispatch();
+    }
+
+    @Test
+    void rejectedExecutionRequestIsNotAnAmbiguousDispatch() {
+        authorizer.wrongCandidate = true;
+        var source = MaterializationTestFixtures.source("orders");
+        assertThatThrownBy(() -> service(MaterializationTestFixtures.vector(source)).create(command()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("different candidate table");
+        assertFailedWithoutDispatch();
+    }
+
+    private void assertFailedWithoutDispatch() {
+        var capability = authorizer.singleCapability();
+        assertThat(execution.requests).isEmpty();
+        assertThat(repository.findAttempt(capability.attempt()).orElseThrow().state())
+                .isEqualTo(org.pangrova.materialization.api.enums.AttemptState.FAILED);
+        assertThat(repository.findGeneration(capability.generation()).orElseThrow().state())
+                .isEqualTo(GenerationState.COLLECTED);
+        assertThat(pins.pinned()).hasSize(1);
+        assertThat(pins.released()).isEqualTo(pins.pinned());
+        assertThat(repository.sourcePins(capability.attempt())).singleElement()
+                .satisfies(pin -> assertThat(pin.state()).isEqualTo(PinState.RELEASED));
+    }
+
+    @Test
     void ambiguousExecutionDoesNotReleaseOriginalSourceHolds() {
         execution.failure = new IllegalStateException("execution outcome unknown");
-        assertThatThrownBy(() -> service(MaterializationTestFixtures.vector(MaterializationTestFixtures.source("orders")))
-                .create(command())).isSameAs(execution.failure);
+        var source = MaterializationTestFixtures.source("orders");
+        assertThatThrownBy(() -> service(MaterializationTestFixtures.vector(source)).create(command()))
+                .isSameAs(execution.failure);
         var capability = authorizer.singleCapability();
         assertThat(repository.findAttempt(capability.attempt()).orElseThrow().state())
                 .isEqualTo(org.pangrova.materialization.api.enums.AttemptState.QUARANTINED);
@@ -254,6 +306,7 @@ class MaterializationServicePinningTest {
 
     private static final class RecordingAuthorizer implements MaterializationAuthorizer {
 
+        private boolean wrongCandidate;
         private final List<MaterializationWriteCapability> capabilities = new ArrayList<>();
 
         private MaterializationWriteCapability singleCapability() {
@@ -280,7 +333,8 @@ class MaterializationServicePinningTest {
                 GenerationId generation) {
             MaterializationWriteCapability capability = new MaterializationWriteCapability(
                     attempt.object(), attempt.incarnation(), attempt.definitionRevision(),
-                    attempt.id(), attempt.candidateTable(), generation,
+                    attempt.id(), wrongCandidate ? MaterializationTestFixtures.candidate(7)
+                            : attempt.candidateTable(), generation,
                     attempt.sourceVector().canonicalHash(), attempt.definer(), 0,
                     MaterializationTestFixtures.NOW,
                     MaterializationTestFixtures.NOW.plus(Duration.ofMinutes(30)));
