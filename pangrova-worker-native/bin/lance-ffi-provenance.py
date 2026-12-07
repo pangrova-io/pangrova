@@ -37,12 +37,19 @@ def inputs(root):
 
 
 def official_abi_surface(header, archive):
-    source = re.sub(r"/\*.*?\*/|//[^\n]*", "", header.read_text(), flags=re.S)
-    declared = set(re.findall(r"\b(lance_ffi_[a-z0-9_]+)\s*\(", source))
-    if not declared:
-        raise ValueError("Canonical Lance header exposes no C ABI")
+    headers = {
+        "lance_ffi_": header,
+        "pangrova_fs_": header.with_name("pangrova_fs_ffi.h"),
+    }
+    declared = set()
+    for prefix, source_header in headers.items():
+        source = re.sub(r"/\*.*?\*/|//[^\n]*", "", source_header.read_text(), flags=re.S)
+        symbols = set(re.findall(r"\b(" + prefix + r"[a-z0-9_]+)\s*\(", source))
+        if not symbols:
+            raise ValueError(f"Canonical header exposes no C ABI: {source_header}")
+        declared.update(symbols)
     defined = set()
-    pattern = re.compile(r"^\s*[0-9a-fA-F]+\s+[A-Za-z]\s+_?(lance_ffi_[a-z0-9_]+)$")
+    pattern = re.compile(r"^\s*[0-9a-fA-F]+\s+[A-Za-z]\s+_?((?:lance_ffi_|pangrova_fs_)[a-z0-9_]+)$")
     # Prefer llvm-nm: the platform nm can reject individual LLVM members while
     # still printing the global symbol table this invariant needs.
     inspector = "llvm-nm" if shutil.which("llvm-nm") else "nm"
@@ -71,11 +78,15 @@ def seal(root, archive, header, target, captured):
     if before != inputs(root):
         raise ValueError("Lance inputs changed during compilation; rebuild before linking")
     expected_header = root / "pangrova-worker-native/lance-ffi/include/lance_c_ffi.h"
+    filesystem_header = header.with_name("pangrova_fs_ffi.h")
+    if digest(filesystem_header) != digest(expected_header.with_name(filesystem_header.name)):
+        raise ValueError("Native filesystem installed header differs from its source")
     if digest(header) != digest(expected_header):
         raise ValueError("Lance installed header differs from its source")
     official_abi_surface(header, archive)
     receipt = {"version": 1, "target": target, "inputs": before,
-               "archive_sha256": digest(archive), "header_sha256": digest(header)}
+               "archive_sha256": digest(archive), "header_sha256": digest(header),
+               "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
     path = Path(str(archive) + ".provenance.json")
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
@@ -86,7 +97,8 @@ def verify(root, archive, header, target):
     path = Path(str(archive) + ".provenance.json")
     receipt = json.loads(path.read_text())
     expected = {"version": 1, "target": target, "inputs": inputs(root),
-                "archive_sha256": digest(archive), "header_sha256": digest(header)}
+                "archive_sha256": digest(archive), "header_sha256": digest(header),
+               "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
     if receipt != expected:
         raise ValueError("Lance archive/header/source provenance differs; rebuild with build-lance-ffi.sh")
     official_abi_surface(header, archive)

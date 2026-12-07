@@ -163,6 +163,51 @@ final class PaimonRetainedCompactionStageProbe {
         }
     }
 
+    record NoRewrite(PaimonCompactionAuthority.Recorded recorded, CompactionPlanPage page) {}
+
+    static NoRewrite executeNoRewrite(DataSource db, PaimonCompactionAuthority authority,
+            PaimonCompactionAuthority.Admission admitted, Supplier<ObjectStoreAccessorProvider> stores,
+            Path drafts) throws Exception {
+        var root = admitted.publication().root();
+        var config = new HashMap<>(admitted.declaration().properties());
+        config.put("temp-dir", drafts.toString());
+        var openings = new java.util.concurrent.atomic.AtomicInteger();
+        var connector = coordinator(db, admitted, config, () -> {
+            openings.incrementAndGet();
+            return stores.get();
+        });
+        try {
+            var session = new org.pangrova.worker.connector.session.TaskConnectorSession(root.tenant(),
+                    admitted.principal(), Set.of(), org.pangrova.protocol.v2.TaskAttemptId.newBuilder()
+                            .setTaskId("compact-no-rewrite").setQueryOrJobId(admitted.run().runId().toString()).build(),
+                    root.deployment().catalog(), Map.of());
+            var metadata = connector.getMetadata(session);
+            var table = metadata.getTableHandle(session, admitted.key().table());
+            var planner = metadata.compactionMaintenance(session, table, admitted.run()).orElseThrow();
+            var plan = planner.plan(admitted.run(), metadata.getTableIdentity(session, table).orElseThrow(),
+                    new CompactionPlan.Budget(1, 65_536, 16, 16_000_000,
+                            16_000_000_000L, 8, 16_000_000), () -> {});
+            var page = planner.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+            assertThat(page.groups()).isEmpty();
+            assertThat(page.next()).isEmpty();
+            var original = authority.reopenRecorded(admitted.key(), admitted.principal(), admitted.run());
+            assertThat(authority.noRewriteCompleted(original, page)).isFalse();
+            var pages = new JdbcCompactionPageAuthority(db);
+            var issued = pages.issue(page).issued();
+            assertThat(issued.attempts()).isEmpty();
+            assertThat(pages.settleAfterDrains(issued, List.of()).settled()).contains(List.of());
+            planner.completeNoRewrite(plan, page, () -> {});
+            assertThat(authority.noRewriteCompleted(original, page)).isTrue();
+            assertThat(authority.published(original)).isEmpty();
+            int beforeReplay = openings.get();
+            planner.completeNoRewrite(plan, page, () -> {});
+            assertThat(openings).hasValue(beforeReplay);
+            return new NoRewrite(original, page);
+        } finally {
+            connector.shutdown();
+        }
+    }
+
     private static Connector coordinator(DataSource db, PaimonCompactionAuthority.Admission admitted,
             Map<String, String> config, Supplier<ObjectStoreAccessorProvider> stores) {
         var models = new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(

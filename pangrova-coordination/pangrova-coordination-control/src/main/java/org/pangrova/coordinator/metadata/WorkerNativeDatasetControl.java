@@ -498,6 +498,26 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 endpoint().toString(), authorizationScope);
     }
 
+    /** Stage only the original durably joined candidate returned by the actual Native Worker. */
+    SchemaMutationOutputWriter.Outputs stageSchemaMutation(ConnectorSession session,
+            SourceSchemaEvolutionIntent change,
+            org.pangrova.filesystem.api.object.ObjectLocation location,
+            org.pangrova.filesystem.api.object.ObjectStoreAccessor storage) throws java.io.IOException {
+        var query = session.getQueryAuthority().orElseThrow();
+        Runnable current = () -> {
+            if (query.isClosed() || !query.queryId().equals(change.executionId())) {
+                throw new IllegalStateException("Mutation output requires its current query owner");
+            }
+        };
+        current.run();
+        var authority = schemaMutationAuthority.orElseThrow();
+        var original = authority.reopenSchemaMutation(change).orElseThrow();
+        if (!security(session).equals(original.request().getSecurity())) {
+            throw new IllegalArgumentException("Mutation output session differs from original admission");
+        }
+        return new SchemaMutationOutputWriter(authority, change, original, storage, location, current).stage();
+    }
+
     private record MutationPreparation(LanceMutationSource source, SecurityContext security, String executionId,
             ExecutionOwnerIdentity owner, long epoch, long deadline) {}
 

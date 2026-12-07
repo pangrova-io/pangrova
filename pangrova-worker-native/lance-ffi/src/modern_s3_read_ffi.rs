@@ -1,49 +1,12 @@
-//! Actual format-neutral S3 exact object ABI for the single modern SDK
-//! process. The canonical C++ filesystem SPI remains the task admission
-//! owner. This adapter reuses the original native scope codec and the
-//! existing synchronous stat/read/close contract, without a new signer.
-use std::{ptr, slice, sync::Arc, time::Duration};
-use tokio::runtime::Runtime;
-
-
+//! Existing format ABI delegates exact filesystem operations to the shared
+//! Native transport. Canonical source admission remains with the caller.
+use std::{ptr, slice};
 use crate::{
-    exact_version_range::{ExactStatFailure, ExactVersionReader, MAX_RANGE_BYTES},
+    exact_version_range::{ExactStatFailure, MAX_RANGE_BYTES},
     joined_owner::native_owner::LanceCObjectStat,
     modern_read_ffi::{ffi, set_error},
 };
-
-
-pub struct LanceCVersionReader {
-    reader: ExactVersionReader,
-    runtime: Arc<Runtime>,
-}
-impl LanceCVersionReader {
-    pub(crate) fn from_exact(reader: ExactVersionReader, runtime: Arc<Runtime>) -> Self {
-        Self { reader, runtime }
-    }
-}
-
-
-// The common runtime owns the sole existing C error symbol.
-#[cfg(test)]
-
-fn credential(value: String) -> Result<String, String> {
-    if value.trim().is_empty() || value.chars().any(char::is_control) {
-        return Err("Missing explicit admitted S3 credential".into());
-    }
-    Ok(value)
-}
-
-
-
-
-
-
-
-
-
-
-
+pub use pangrova_native_filesystem::ffi::PangrovaFsVersionReader as LanceCVersionReader;
 
 /// Borrow the caller's exact destination only while the joined local read
 /// is active. The existing C++ task deadline and budget surround this call.
@@ -62,17 +25,9 @@ pub unsafe extern "C" fn lance_ffi_version_reader_read_with_timeout(
             return Ok(-2);
         }
         let destination = unsafe { slice::from_raw_parts_mut(destination, count) };
-        let timeout = Duration::from_millis(timeout_ms.min(30_000));
-        match reader.runtime.block_on(async {
-            tokio::time::timeout(timeout, reader.reader.read(offset, destination)).await
-        }) {
-            Ok(Ok(())) => Ok(0),
-            Ok(Err(error)) => Err(error),
-            Err(_) => {
-                set_error("Scoped exact read deadline expired".into());
-                Ok(-2)
-            }
-        }
+        let status = reader.read(offset, destination, timeout_ms)?;
+        if status == -2 { set_error("Scoped exact read deadline expired".into()); }
+        Ok(status)
     })
 }
 
@@ -98,18 +53,8 @@ pub unsafe extern "C" fn lance_ffi_version_reader_stat(
             set_error("Scoped exact metadata deadline expired".into());
             return Ok(-2);
         }
-        match reader.runtime.block_on(reader.reader.stat(Duration::from_millis(timeout_ms))) {
-            Ok(observed) => {
-                let mut result = LanceCObjectStat::default();
-                result.size = observed.size;
-                result.last_modified_seconds = observed.last_modified_seconds;
-                let version = observed.version.as_bytes();
-                result.version[..version.len()].copy_from_slice(version);
-                result.version_len = version.len() as u32;
-                if let Some(etag) = observed.etag {
-                    result.etag[..etag.len()].copy_from_slice(etag.as_bytes());
-                    result.etag_len = etag.len() as u32;
-                }
+        match reader.stat(timeout_ms) {
+            Ok(result) => {
                 unsafe { ptr::write(out, result); }
                 Ok(0)
             }
@@ -129,11 +74,5 @@ pub unsafe extern "C" fn lance_ffi_version_reader_stat(
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_version_reader_close(reader: *mut LanceCVersionReader) {
-    ffi((), || {
-        if !reader.is_null() {
-            drop(unsafe { Box::from_raw(reader) });
-        }
-        Ok(())
-    })
+    unsafe { pangrova_native_filesystem::ffi::pangrova_fs_version_reader_close(reader); }
 }
-

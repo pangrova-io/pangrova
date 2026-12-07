@@ -29,6 +29,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
@@ -501,8 +502,16 @@ class CoordinatorTableMaintenanceTest {
         @Override
         public Optional<TableVersionToken> observeVersion(ConnectorSession session,
                 ConnectorTableHandle handle) {
-            return Optional.of(TableVersionToken.of(
-                    "ICEBERG", uuids.get(((Handle) handle).key), "v1"));
+            String key = ((Handle) handle).key;
+            return Optional.of(TableVersionToken.of(formats.get(key), uuids.get(key), "v1"));
+        }
+
+        @Override
+        public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+                ConnectorSession session, ConnectorTableHandle handle) {
+            return Optional.of("PAIMON".equalsIgnoreCase(formats.get(((Handle) handle).key))
+                    ? SnapshotExpirationArgumentPolicy.countRange()
+                    : SnapshotExpirationArgumentPolicy.countAndCutoff());
         }
 
         @Override
@@ -538,13 +547,13 @@ class CoordinatorTableMaintenanceTest {
         }
 
         @Override
-        public boolean tryRenew(String leaseKey, String holderId, long epoch, Duration duration) {
+        public boolean tryRenew(String leaseKey, String holderId, long fence, Duration duration) {
             LeaseEntry entry = active.get(leaseKey);
-            return renewAllowed && entry != null && entry.holderId().equals(holderId) && entry.epoch() == epoch;
+            return renewAllowed && entry != null && entry.holderId().equals(holderId) && entry.epoch() == fence;
         }
 
         @Override
-        public boolean release(String leaseKey, String holderId, long epoch) {
+        public boolean release(String leaseKey, String holderId, long fence) {
             LeaseEntry entry = active.remove(leaseKey);
             released = entry != null;
             return released;

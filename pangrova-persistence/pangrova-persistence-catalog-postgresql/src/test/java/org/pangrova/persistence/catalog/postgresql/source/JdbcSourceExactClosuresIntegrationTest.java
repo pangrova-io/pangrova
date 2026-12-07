@@ -23,6 +23,18 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.SourceMutationOutput;
+import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
+import org.pangrova.filesystem.s3.object.ObjectStoreS3ClientPolicy;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
+import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
@@ -247,8 +259,19 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertSchemaMutationV259(MigratedPostgres.create());
     }
 
-    /** Database lifecycle fixture; byte and provider receipts stand in for the separately qualified SDK. */
+    /** Actual PostgreSQL and AWS SDK HTTPS fixture; Native manifest bytes only are contract fixtures. */
     static void assertSchemaMutationV259(javax.sql.DataSource source) throws Exception {
+        var directory = java.nio.file.Files.createTempDirectory("mutation-outputs");
+        try (var provider = new S3VersionedMultipartFixture(directory, "bucket", "")) {
+            assertSchemaMutationV263(source, provider);
+        }
+    }
+
+    private static void assertSchemaMutationV263(javax.sql.DataSource source, S3VersionedMultipartFixture provider)
+            throws Exception {
+        var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
+                provider.endpoint(), "us-east-1", Map.of(), Map.of("path-style-access", "true"));
+        String exactScope = location.revisionScopeSha256();
         Chain chain;
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
@@ -256,10 +279,10 @@ class JdbcSourceExactClosuresIntegrationTest {
                 statement.execute("""
                         INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
                         VALUES('scope','CONNECTOR','lance','ACTIVE',
-                        '{"warehouse":"s3://bucket/warehouse","native.storage.s3.endpoint":"https://localhost:9000",
+                        '{"warehouse":"s3://bucket/warehouse","native.storage.s3.endpoint":"%s",
                           "native.storage.s3.region":"us-east-1","native.storage.s3.path-style-access":"true",
                           "native.storage.s3.tls-enabled":"true"}','instance',1)
-                        """);
+                        """.formatted(provider.endpoint()));
                 statement.execute("INSERT INTO managed_source_schemas VALUES ('scope','instance','tenant','db')");
                 statement.execute("""
                         INSERT INTO managed_source_heads VALUES('scope','instance','tenant','db','records',
@@ -272,8 +295,8 @@ class JdbcSourceExactClosuresIntegrationTest {
                         """);
                 statement.execute("INSERT INTO tenant_user_memberships VALUES ('schema-user','tenant','MEMBER')");
             }
-            assertThat(JdbcSourceNamespace.exactRevisionScope(connection, DEPLOYMENT, ROOT)).isEqualTo(SCOPE);
-            chain = createAppend(connection);
+            assertThat(JdbcSourceNamespace.exactRevisionScope(connection, DEPLOYMENT, ROOT)).isEqualTo(exactScope);
+            chain = createAppend(connection, exactScope);
             connection.commit();
         }
         var ownerStore = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(source);
@@ -343,7 +366,7 @@ class JdbcSourceExactClosuresIntegrationTest {
 
         var manifestBytes = com.google.protobuf.ByteString.copyFromUtf8("fixture candidate manifest");
         var transactionBytes = com.google.protobuf.ByteString.copyFromUtf8("fixture sdk transaction");
-        String transactionPath = "_transactions/" + transactionUuid + ".txn";
+        String transactionPath = "_transactions/2-" + transactionUuid + ".txn";
         var candidate = org.pangrova.protocol.v2.LanceMutationCandidate.newBuilder()
                 .setSourceManifestSha256(request.getManifestSha256()).setCandidateManifestBytes(manifestBytes)
                 .setCandidateManifestSha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
@@ -357,15 +380,44 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertThat(catalog.reopenSchemaMutation(intent).orElseThrow().joined()).contains(result);
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
 
-        var manifest = new ExactReceipt(ROOT + "/" + issued.reservation().manifestRelativePath(),
-                new ExactObjectRevision(StorageType.S3, SCOPE,
-                        "warehouse/table.lance/" + issued.reservation().manifestRelativePath(),
-                        "fixture-next-manifest", manifestBytes.size()),
-                HexFormat.of().formatHex(candidate.getCandidateManifestSha256().getDigest().toByteArray()));
-        var transaction = new ExactReceipt(ROOT + "/" + transactionPath,
-                new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table.lance/" + transactionPath,
-                        "fixture-next-transaction", transactionBytes.size()),
-                HexFormat.of().formatHex(candidate.getTransactionSha256().getDigest().toByteArray()));
+        var outputs = new ArrayList<ExactReceipt>();
+        try (var client = mutationProviderClient(provider, location)) {
+            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+            for (var kind : List.of(SourceMutationOutput.Kind.TRANSACTION, SourceMutationOutput.Kind.MANIFEST)) {
+                var output = SourceMutationOutput.expected(joined, kind);
+                var bytes = kind == SourceMutationOutput.Kind.MANIFEST ? manifestBytes : transactionBytes;
+                var transfer = outputTransfer(catalog, intent, joined, output, storage, location, bytes);
+                var direct = provider.historicalObject(output.target().objectKey(), transfer.revision().versionId())
+                        .orElseThrow();
+                assertThat(direct.sha256()).isEqualTo(output.sha256());
+                long putCount = provider.requests().stream().filter(r -> "PUT".equals(r.method())).count();
+                var recovered = ReservedObjectTransfer.recoverAcknowledged(storage, location, output.relativePath(),
+                        new MutationReservation(catalog, intent, joined, output));
+                assertThat(recovered).isEqualTo(transfer);
+                assertThat(provider.requests().stream().filter(r -> "PUT".equals(r.method())).count())
+                        .isEqualTo(putCount);
+                outputs.add(output.verified(transfer.revision(), transfer.sha256()));
+            }
+        }
+        var originalOwner = owner.get();
+        assertThat(ownerStore.yield(originalOwner)).isTrue();
+        owner.set(ownerStore.tryAcquire(execution, "coordinator", "recovered", duration).orElseThrow());
+        var recovered = catalog.reopenSchemaMutation(intent).orElseThrow();
+        assertThat(recovered.request()).isEqualTo(request);
+        assertThat(recovered.joined()).contains(result);
+        try (var client = mutationProviderClient(provider, location)) {
+            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+            for (var kind : SourceMutationOutput.Kind.values()) {
+                var output = SourceMutationOutput.expected(recovered, kind);
+                var exact = ReservedObjectTransfer.recoverAcknowledged(storage, location, output.relativePath(),
+                        new MutationReservation(catalog, intent, recovered, output));
+                assertThat(outputs).contains(output.verified(exact.revision(), exact.sha256()));
+            }
+        }
+        assertThat(provider.requests().stream().filter(r -> "PUT".equals(r.method())).count()).isEqualTo(2);
+        assertThat(provider.currentObjects()).hasSize(2);
+        var transaction = outputs.get(0);
+        var manifest = outputs.get(1);
         String fieldCodec = Sha256Digests.sha256Hex("fixture-field-codec");
         String semantics = Sha256Digests.sha256Hex("string");
         var before = new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.ManifestEvidence(
@@ -384,24 +436,71 @@ class JdbcSourceExactClosuresIntegrationTest {
                 new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.CandidateObservation(
                         after, transaction, rename, new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof
                             .Closure(required(members).iterator(), members.iterator())));
-        var accepted = catalog.adoptSchemaMutation(intent, joined, proof);
+        var accepted = catalog.adoptSchemaMutation(intent, recovered, proof);
         assertThat(accepted.reference().membershipId()).isEqualTo(fingerprint);
         assertThat(catalog.load(KEY).orElseThrow().schemaSha256()).containsExactly(target.schemaSha256());
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(3);
         assertThat(catalog.acceptedExactClosure(accepted.reference()).orElseThrow().dataMembershipSha256())
                 .isEqualTo(chain.appendSeal().dataMembershipSha256());
         assertThat(catalog.acceptedExactClosure(base.reference()).orElseThrow()).isEqualTo(chain.appendSeal());
-        var originalOwner = owner.get();
-        assertThat(ownerStore.yield(originalOwner)).isTrue();
-        owner.set(ownerStore.tryAcquire(execution, "coordinator", "recovered", duration).orElseThrow());
-        var recovered = catalog.reopenSchemaMutation(intent).orElseThrow();
-        assertThat(recovered.request()).isEqualTo(request);
-        assertThat(recovered.joined()).contains(result);
         assertThat(catalog.adoptSchemaMutation(intent, recovered, proof).reference().membershipId())
                 .isEqualTo(fingerprint);
         assertThat(guardChecks.get()).isGreaterThan(3);
         try (var connection = source.getConnection()) {
             assertThat(count(connection, "managed_source_schema_mutation_preparations")).isOne();
+            assertThat(count(connection, "managed_source_mutation_outputs")).isEqualTo(2);
+        }
+    }
+
+    private static software.amazon.awssdk.services.s3.S3Client mutationProviderClient(
+            S3VersionedMultipartFixture provider, ObjectLocation location) {
+        var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
+        var sdk = S3SdkClients.syncBuilder("us-east-1", java.net.URI.create(provider.endpoint()), true, credentials);
+        ObjectStoreS3ClientPolicy.configure(sdk);
+        sdk.httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(provider::trustManagers));
+        return S3SdkClients.openSync(sdk, location.profile());
+    }
+
+    private static ReservedObjectTransfer.Verified outputTransfer(JdbcManagedSourceCatalog catalog,
+            SourceSchemaEvolutionIntent intent, SourceSchemaMutationAuthority.Issued issued,
+            SourceMutationOutput output, S3ObjectStoreAccessor storage, ObjectLocation location,
+            com.google.protobuf.ByteString bytes) throws Exception {
+        assertThat(ReservedObjectTransfer.preflight(storage, location, output.relativePath(),
+                output.target().sizeBytes(), output.sha256()).target()).isEqualTo(output.target());
+        assertThat(catalog.reserveSchemaOutput(intent, issued, output).state().name()).isEqualTo("RESERVED");
+        try (var input = bytes.newInput()) {
+            var verified = ReservedObjectTransfer.submit(storage, location, output.relativePath(),
+                    new MutationReservation(catalog, intent, issued, output), input, "application/octet-stream");
+            assertThat(catalog.inspectSchemaOutput(intent, issued, output).orElseThrow().state().name())
+                    .isEqualTo("VERIFIED");
+            return verified;
+        }
+    }
+
+    private record MutationReservation(JdbcManagedSourceCatalog catalog, SourceSchemaEvolutionIntent change,
+            SourceSchemaMutationAuthority.Issued issued, SourceMutationOutput output)
+            implements ReservedObjectTransfer.OriginalReservation {
+        @Override public ReservedObjectTransfer.Intent intent() {
+            return new ReservedObjectTransfer.Intent(output.target(), output.sha256());
+        }
+
+        @Override public void requireCurrent() {}
+
+        @Override public void start() {
+            catalog.startSchemaOutput(change, issued, output);
+        }
+
+        @Override public void acknowledge(ExactObjectRevision original) {
+            catalog.acknowledgeSchemaOutput(change, issued, output, original);
+        }
+
+        @Override public ExactObjectRevision acknowledged() {
+            return catalog.acknowledgedSchemaOutput(change, issued, output);
+        }
+
+        @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision original, String digest) {
+            var receipt = catalog.confirmSchemaOutput(change, issued, output, original, digest);
+            return new ReservedObjectTransfer.Verified(receipt.revision(), receipt.sha256());
         }
     }
 
@@ -422,8 +521,12 @@ class JdbcSourceExactClosuresIntegrationTest {
             AcceptedSourceClosure appendSeal) { }
 
     private static Chain createAppend(Connection connection) throws Exception {
-        var firstData = receipt("data/a-initial.lance", "fixture-data-initial", 13);
-        var addedData = receipt("data/b-appended.lance", "fixture-data-appended", 17);
+        return createAppend(connection, SCOPE);
+    }
+
+    private static Chain createAppend(Connection connection, String scope) throws Exception {
+        var firstData = receipt("data/a-initial.lance", "fixture-data-initial", 13, scope);
+        var addedData = receipt("data/b-appended.lance", "fixture-data-appended", 17, scope);
         var initial = physicalCandidate(0, Optional.empty(), "1", false, firstData, 0, 2);
         sealFixture(connection, initial, List.of(firstData));
         var firstSeal = verifyAccepted(connection, initial.header().candidate(), List.of(firstData));
@@ -506,14 +609,15 @@ class JdbcSourceExactClosuresIntegrationTest {
 
     private static Candidate physicalCandidate(long version, Optional<AcceptedSourceSnapshot> base, String pattern,
             boolean inherit, ExactReceipt ownData, long baseRows, long rows) {
-        var draft = candidate(version, base, pattern);
+        var scope = ownData.revision().scopeSha256();
+        var draft = candidate(version, base, pattern, scope);
         var original = draft.reservation();
         var previous = original.base();
         var state = new SourceTableState(previous.key(), previous.tableId(), previous.datasetUri(),
                 previous.generation(), previous.revision(), previous.version(), baseRows,
                 previous.schemaSha256(), previous.payload());
         var reservation = new SourcePublicationReservation(state, original.executionId(), original.fingerprint(),
-                original.manifestRelativePath(), base, SCOPE);
+                original.manifestRelativePath(), base, scope);
         var objects = List.of(draft.objects().get(0), new SourceObjectPage.ObjectReference(
                 ownData.uri().substring(ROOT.length() + 1), ownData.revision().sizeBytes(), SourceObjectPurpose.SOURCE));
         String inheritance = inherit ? base.orElseThrow().membershipId() : "";
@@ -542,7 +646,9 @@ class JdbcSourceExactClosuresIntegrationTest {
     }
 
     private static String membership(List<ExactReceipt> data) {
-        return CatalogObjectMembership.verifyExact(EXACT, required(data).iterator(), data.iterator()).digest(EXACT);
+        var scope = data.isEmpty() ? EXACT
+                : new CatalogObjectMembership.Scope(data.get(0).revision().scopeSha256(), ROOT);
+        return CatalogObjectMembership.verifyExact(scope, required(data).iterator(), data.iterator()).digest(scope);
     }
 
     private static List<Required> required(List<ExactReceipt> data) {
@@ -553,14 +659,19 @@ class JdbcSourceExactClosuresIntegrationTest {
             List<SourceObjectPage.ObjectReference> objects) { }
 
     private static Candidate candidate(long version, Optional<AcceptedSourceSnapshot> parent, String pattern) {
+        return candidate(version, parent, pattern, SCOPE);
+    }
+
+    private static Candidate candidate(long version, Optional<AcceptedSourceSnapshot> parent, String pattern,
+            String scope) {
         String fingerprint = pattern.repeat(64);
         var base = new SourceTableState(KEY, "table-id", ROOT, 1, version + 1, version,
                 version == 0 ? 0 : 2, SHA, new byte[]{1});
         var reservation = new SourcePublicationReservation(base, "execution-" + pattern, fingerprint,
-                "_pangrova/prepared/" + fingerprint + ".manifest", parent, SCOPE);
+                "_pangrova/prepared/" + fingerprint + ".manifest", parent, scope);
         var candidate = new AcceptedSourceSnapshot(DEPLOYMENT, "tenant", "table-id", 1, ROOT, version + 1,
                 reservation.manifestRelativePath(), digestBytes(reservation.manifestRelativePath()), SHA,
-                7, "V2", fingerprint, 1, SCOPE);
+                7, "V2", fingerprint, 1, scope);
         var manifest = new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(), 7,
                 SourceObjectPurpose.SOURCE);
         var objects = version == 0 ? List.of(manifest,
@@ -589,12 +700,17 @@ class JdbcSourceExactClosuresIntegrationTest {
     }
 
     private static ExactReceipt manifest(Candidate candidate) {
-        return receipt(candidate.reservation().manifestRelativePath(), "fixture-manifest-version", 7);
+        return receipt(candidate.reservation().manifestRelativePath(), "fixture-manifest-version", 7,
+                candidate.reservation().exactRevisionScopeSha256());
     }
 
     private static ExactReceipt receipt(String path, String version, long bytes) {
+        return receipt(path, version, bytes, SCOPE);
+    }
+
+    private static ExactReceipt receipt(String path, String version, long bytes, String scope) {
         return new ExactReceipt(ROOT + "/" + path,
-                new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table.lance/" + path, version, bytes),
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/table.lance/" + path, version, bytes),
                 Sha256Digests.sha256Hex(path));
     }
 
@@ -625,7 +741,7 @@ class JdbcSourceExactClosuresIntegrationTest {
             insert.setString(5, reservation.manifestRelativePath());
             insert.setLong(6, reservation.base().version() + 1);
             insert.setString(7, inheritance.isEmpty() ? null : inheritance);
-            insert.setString(8, SCOPE);
+            insert.setString(8, reservation.exactRevisionScopeSha256());
             insert.executeUpdate();
         }
     }

@@ -50,6 +50,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private CdcRegistrationHandler cdcRegistrationHandler;
     private MaintenanceScheduler maintenanceScheduler;
     private org.pangrova.table.api.maintenance.MaintenanceTableSource maintenanceTableSource;
+    private org.pangrova.coordinator.query.statement.ControlledTableMaintenance controlledMaintenance;
+
+    void installWorkerCompaction(org.pangrova.coordinator.query.statement.WorkerCompactionRunHost host) {
+        java.util.Objects.requireNonNull(controlledMaintenance, "governed scheduled maintenance")
+                .installWorkerCompaction(host);
+    }
 
     // Governance
     private GovernanceContext governanceModule;
@@ -527,6 +533,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         // The durable page authority alone is not a qualified Worker dispatch route.
         // Keep the established guarded connector maintenance path until Worker admission,
         // report delivery and resumable run ownership are installed together.
+        this.controlledMaintenance = executor;
         this.maintenanceTableSource =
                 new org.pangrova.coordinator.maintenance.ControlledTableSource(
                         catalogs.tableControl(), policies);

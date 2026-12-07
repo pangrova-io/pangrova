@@ -43,7 +43,7 @@ class WorkerCompactionRunAdmissionTest {
         var security = SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("actor").build();
         var budget = new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096);
         var admission = WorkerCompactionRunAdmission.capture(budget, NOW.plusSeconds(40), catalog, physical,
-                "db", "table", anchor);
+                "db", "table", anchor, security);
         var storage = new InMemoryTableControlMaintenanceStore();
         var originalHistory = new TableControlMaintenanceService(storage, Clock.fixed(NOW, ZoneOffset.UTC));
         var original = originalHistory.admitRun(runId, table, MaintenanceOperation.COMPACT, "MANUAL", "version1",

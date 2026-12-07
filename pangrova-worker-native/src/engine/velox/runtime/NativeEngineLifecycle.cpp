@@ -12,6 +12,7 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 
 #include "lance_c_ffi.h"
+#include "pangrova_fs_ffi.h"
 
 #include "jni/RuntimeInitializer.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
@@ -518,11 +519,11 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
   if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
     throw std::runtime_error("Lance C FFI ABI version mismatch");
   }
-  if (lance_ffi_runtime_init() != 0) {
-    const char* error = lance_ffi_last_error();
-    throw std::runtime_error(
-        std::string("Lance FFI runtime initialization failed") +
-        (error == nullptr ? "" : std::string(": ") + error));
+  if (pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION) {
+    throw std::runtime_error("Native filesystem C FFI ABI version mismatch");
+  }
+  if (pangrova_fs_runtime_init() != 0) {
+    throw std::runtime_error("Native filesystem runtime initialization failed");
   }
 
   if (config.pressure_threshold_low > 0 &&
@@ -609,10 +610,10 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   }
   if (udf_registry_) retirement.registries.push_back(std::move(udf_registry_));
 
-  // Handles and executors no longer use Lance. Drop the process-wide Tokio
+  // Handles and executors no longer use the shared Native filesystem. Drop the process-wide Tokio
   // reference before static destruction; any independently open FFI handle
   // retains its own Arc until that handle is closed.
-  lance_ffi_runtime_shutdown();
+  pangrova_fs_runtime_shutdown();
 
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   async_data_cache_ = nullptr;

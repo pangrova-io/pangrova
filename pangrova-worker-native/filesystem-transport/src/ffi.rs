@@ -1,0 +1,117 @@
+//! C ABI for already-admitted exact filesystem handles. The host owns scope,
+//! receipts, retirement and the original deadline. No credentials or format
+//! identities enter these joined operations.
+use std::{panic::{catch_unwind, AssertUnwindSafe}, ptr, slice, sync::Arc, time::Duration};
+use tokio::runtime::Runtime;
+use crate::{ExactVersionReader, ExactStatFailure, MAX_RANGE_BYTES};
+
+#[repr(C)]
+pub struct PangrovaFsObjectStat {
+    pub size: u64,
+    pub last_modified_seconds: i64,
+    pub version_len: u32,
+    pub etag_len: u32,
+    pub version: [u8; 1024],
+    pub etag: [u8; 4096],
+}
+impl Default for PangrovaFsObjectStat {
+    fn default() -> Self {
+        Self { size: 0, last_modified_seconds: 0, version_len: 0, etag_len: 0,
+            version: [0; 1024], etag: [0; 4096] }
+    }
+}
+pub struct PangrovaFsVersionReader {
+    reader: ExactVersionReader,
+    runtime: Arc<Runtime>,
+}
+
+impl PangrovaFsVersionReader {
+    pub fn from_exact(reader: ExactVersionReader, runtime: Arc<Runtime>) -> Self {
+        Self { reader, runtime }
+    }
+
+    // Preserve the original read error taxonomy for the product's existing ABI
+    // callers. A deadline is a distinct successful status transition, never
+    // a transport success or completed output.
+    pub fn read(&self, offset: u64, destination: &mut [u8], timeout_ms: u64) -> Result<i32, String> {
+        if destination.is_empty() || destination.len() > MAX_RANGE_BYTES {
+            return Err("Invalid scoped exact source read buffer".into());
+        }
+        if timeout_ms == 0 { return Ok(-2); }
+        match self.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(timeout_ms.min(30_000)),
+                self.reader.read(offset, destination)).await
+        }) {
+            Ok(Ok(())) => Ok(0),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Ok(-2),
+        }
+    }
+
+    pub fn stat(&self, timeout_ms: u64) -> Result<PangrovaFsObjectStat, ExactStatFailure> {
+        let observed = self.runtime.block_on(self.reader.stat(Duration::from_millis(timeout_ms)))?;
+        let mut result = PangrovaFsObjectStat::default();
+        let version = observed.version.as_bytes();
+        if version.is_empty() || version.len() > result.version.len() {
+            return Err(ExactStatFailure::Response);
+        }
+        result.size = observed.size;
+        result.last_modified_seconds = observed.last_modified_seconds;
+        result.version[..version.len()].copy_from_slice(version);
+        result.version_len = version.len() as u32;
+        if let Some(etag) = observed.etag {
+            if etag.len() > result.etag.len() { return Err(ExactStatFailure::Response); }
+            result.etag[..etag.len()].copy_from_slice(etag.as_bytes());
+            result.etag_len = etag.len() as u32;
+        }
+        Ok(result)
+    }
+}
+fn guard<T>(fallback: T, operation: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(operation)).unwrap_or(fallback)
+}
+#[no_mangle]
+pub extern "C" fn pangrova_fs_abi_version() -> u32 { 1 }
+#[no_mangle]
+pub extern "C" fn pangrova_fs_runtime_init() -> i32 {
+    guard(-1, || crate::runtime().map_or(-1, |_| 0))
+}
+#[no_mangle]
+pub extern "C" fn pangrova_fs_runtime_shutdown() {
+    guard((), crate::shutdown);
+}
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_version_reader_read(
+    reader: *const PangrovaFsVersionReader, offset: u64, destination: *mut u8,
+    count: usize, timeout_ms: u64,
+) -> i32 {
+    guard(-1, || {
+        let Some(reader) = (unsafe { reader.as_ref() }) else { return -1; };
+        if destination.is_null() || count == 0 || count > MAX_RANGE_BYTES { return -1; }
+        reader.read(offset, unsafe { slice::from_raw_parts_mut(destination, count) }, timeout_ms)
+            .unwrap_or(-1)
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_version_reader_stat(
+    reader: *const PangrovaFsVersionReader, timeout_ms: u64, out: *mut PangrovaFsObjectStat,
+) -> i32 {
+    guard(-1, || {
+        if out.is_null() { return -1; }
+        unsafe { ptr::write(out, PangrovaFsObjectStat::default()); }
+        let Some(reader) = (unsafe { reader.as_ref() }) else { return -1; };
+        match reader.stat(timeout_ms) {
+            Ok(stat) => { unsafe { ptr::write(out, stat); } 0 }
+            Err(ExactStatFailure::Transport) => -1,
+            Err(ExactStatFailure::Deadline) => -2,
+            Err(ExactStatFailure::Authorization) => -3,
+            Err(ExactStatFailure::Response) => -4,
+        }
+    })
+}
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_version_reader_close(reader: *mut PangrovaFsVersionReader) {
+    guard((), || {
+        if !reader.is_null() { drop(unsafe { Box::from_raw(reader) }); }
+    });
+}

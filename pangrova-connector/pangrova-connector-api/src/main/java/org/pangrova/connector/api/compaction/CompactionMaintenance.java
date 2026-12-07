@@ -34,6 +34,16 @@ public interface CompactionMaintenance {
     CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive);
 
     /**
+     * Records an independently proven no-rewrite terminal outcome from the exact first and
+     * terminal empty page. The host invokes this only after durable page issuance and settlement.
+     * Implementations must confirm the original source and immutable no-work receipt, without
+     * publishing a replacement snapshot or treating an unavailable connector as no work.
+     */
+    default void completeNoRewrite(CompactionPlan plan, CompactionPlanPage emptyPage, Runnable requireAuthority) {
+        throw new UnsupportedOperationException("Durable no-rewrite completion is unavailable for this connector");
+    }
+
+    /**
      * Atomically publishes all staged output files, replacing the original input files in the table
      * metadata. This is the final step after all pages have been staged and settled. The implementation
      * must validate that the input and output files match the staged receipts and perform a single

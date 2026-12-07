@@ -116,6 +116,16 @@ public interface PaimonCompactionAuthority {
         throw new UnsupportedOperationException("Paimon compaction preparation authority is unavailable");
     }
 
+    /** Records an independently rechecked SDK empty plan against its exact durable settled page. */
+    default void completeNoRewrite(Recorded recorded, CompactionPlanPage empty) {
+        throw new UnsupportedOperationException("Paimon no-rewrite terminal authority is unavailable");
+    }
+
+    /** Exact terminal replay of the original no-rewrite decision, with no physical publication. */
+    default boolean noRewriteCompleted(Recorded recorded, CompactionPlanPage empty) {
+        return false;
+    }
+
     /** Exact terminal result recovery, never another SDK output attempt. */
     default Optional<PaimonRetainedPublication> published(Recorded recorded) {
         throw new UnsupportedOperationException("Paimon compaction publication recovery is unavailable");

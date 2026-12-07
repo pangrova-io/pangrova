@@ -91,6 +91,12 @@ final class QueryExecutionBootstrap {
     private final org.pangrova.security.audit.AuditEventEmitter auditEmitter;
 
     private RemoteTaskDispatcher remoteTaskDispatcher;
+    private org.pangrova.coordinator.query.statement.ControlledTableMaintenance governedMaintenance;
+
+    void installWorkerCompaction(org.pangrova.coordinator.query.statement.WorkerCompactionRunHost host) {
+        Objects.requireNonNull(governedMaintenance, "governed SQL maintenance")
+                .installWorkerCompaction(host);
+    }
     private org.pangrova.coordinator.file.importing.StageImportWriteAdmission stageImportWrites;
 
     void setStageImportWrites(org.pangrova.coordinator.file.importing.StageImportWriteAdmission admission) {
@@ -289,6 +295,7 @@ final class QueryExecutionBootstrap {
                         catalog, maintenancePolicyService,
                         moduleBootstrap != null ? moduleBootstrap.getDistributedLease() : null,
                         config.coordinatorId(), new OtelExecutionTraceContextFactory());
+        this.governedMaintenance = controlledMaintenance;
         if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
             controlledMaintenance.setReclusterDispatcher(
                     new org.pangrova.coordinator.clustering.WorkerReclusterDispatcher(

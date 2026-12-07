@@ -83,7 +83,7 @@ public final class WorkerCompactionCoordinator {
             throw new IllegalStateException("An original Worker compaction already requires continuation");
         }
         var admission = WorkerCompactionRunAdmission.capture(budget, deadline, context.catalog(), physical,
-                context.schema(), context.table(), anchor);
+                context.schema(), context.table(), anchor, context.security());
         return context.history().admitRun(context.runId(), table, operation, mode, version,
                 context.security().getPrincipal(), admission.details(context.security().getTenantId(), current));
     }

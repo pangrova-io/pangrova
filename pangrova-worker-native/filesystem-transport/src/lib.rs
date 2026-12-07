@@ -10,3 +10,7 @@ mod exact_version_range;
 pub use exact_range_policy::{ExactStatFailure, ExactVersionStat, MAX_RANGE_BYTES};
 pub use exact_s3_transport::{client as s3_http_client, require_s3_scope};
 pub use exact_version_range::ExactVersionReader;
+
+mod runtime;
+pub mod ffi;
+pub use runtime::{runtime, shutdown};

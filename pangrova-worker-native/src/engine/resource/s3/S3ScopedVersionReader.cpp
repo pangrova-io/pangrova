@@ -6,10 +6,11 @@
 #include <utility>
 
 #include "lance/LanceStorageContext.h"
+#include "pangrova_fs_ffi.h"
 
 namespace pangrova::resource {
 namespace {
-using SourceReaderHandle = std::unique_ptr<LanceCVersionReader, decltype(&lance_ffi_version_reader_close)>;
+using SourceReaderHandle = std::unique_ptr<PangrovaFsVersionReader, decltype(&pangrova_fs_version_reader_close)>;
 
 class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
  public:
@@ -24,10 +25,10 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
       throw ScopedRangeReadError(RangeStatus::INVALID_RANGE);
     }
     if (context.beforeCall) context.beforeCall();
-    const auto status = lance_ffi_version_reader_read_with_timeout(reader_.get(), offset,
+    const auto status = pangrova_fs_version_reader_read(reader_.get(), offset,
         reinterpret_cast<uint8_t*>(destination), static_cast<size_t>(count), remainingMillis(context));
-    if (status == LANCE_C_READ_DEADLINE) throw ScopedRangeReadError(RangeStatus::DEADLINE);
-    if (status != LANCE_C_READ_OK) throw ScopedRangeReadError(RangeStatus::TRANSPORT);
+    if (status == PANGROVA_FS_DEADLINE) throw ScopedRangeReadError(RangeStatus::DEADLINE);
+    if (status != PANGROVA_FS_OK) throw ScopedRangeReadError(RangeStatus::TRANSPORT);
   }
 
   ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
@@ -37,17 +38,17 @@ class S3ScopedObjectVersionReader final : public ScopedObjectVersionReader {
     if (context.stopped()) throw ScopedRangeReadError(RangeStatus::REVOKED);
     if (ScopedRangeReadContext::Clock::now() >= context.deadline) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     context.beforeCall();
-    LanceCObjectStat observed{};
-    const auto status = lance_ffi_version_reader_stat(reader_.get(), remainingMillis(context), &observed);
+    PangrovaFsObjectStat observed{};
+    const auto status = pangrova_fs_version_reader_stat(reader_.get(), remainingMillis(context), &observed);
     switch (status) {
-      case LANCE_C_STAT_OK: break;
-      case LANCE_C_STAT_DEADLINE: throw ScopedRangeReadError(RangeStatus::DEADLINE);
-      case LANCE_C_STAT_AUTHORIZATION: throw ScopedRangeReadError(RangeStatus::AUTHORIZATION);
-      case LANCE_C_STAT_RESPONSE: throw ScopedRangeReadError(RangeStatus::RESPONSE);
+      case PANGROVA_FS_OK: break;
+      case PANGROVA_FS_DEADLINE: throw ScopedRangeReadError(RangeStatus::DEADLINE);
+      case PANGROVA_FS_AUTHORIZATION: throw ScopedRangeReadError(RangeStatus::AUTHORIZATION);
+      case PANGROVA_FS_RESPONSE: throw ScopedRangeReadError(RangeStatus::RESPONSE);
       default: throw ScopedRangeReadError(RangeStatus::TRANSPORT);
     }
-    if (observed.version_len == 0 || observed.version_len > PANGROVA_LANCE_STAT_MAX_VERSION_BYTES ||
-        observed.etag_len > PANGROVA_LANCE_STAT_MAX_ETAG_BYTES) {
+    if (observed.version_len == 0 || observed.version_len > PANGROVA_FS_STAT_MAX_VERSION_BYTES ||
+        observed.etag_len > PANGROVA_FS_STAT_MAX_ETAG_BYTES) {
       throw ScopedRangeReadError(RangeStatus::RESPONSE);
     }
     std::optional<std::string> etag;
@@ -83,7 +84,8 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
   // The original Rust scoped S3 reader owns its storage state; only the S3
   // branch constructs this existing FFI storage authority.
   const auto binding = storage.SerializeAsString();
-  if (binding.empty() || lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
+  if (binding.empty() || pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION ||
+      lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
     throw std::runtime_error("Scoped source backend requires exact Native ABI and storage authority");
   }
   lance::LanceStorageContext authority(binding);
@@ -97,7 +99,7 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
       : openPublished(authority.get(), source.uri.c_str(),
           source.provider_version.c_str(), source.size, scope, catalog, source.catalog.size(), tenant.c_str(),
           source.table_root.c_str());
-  SourceReaderHandle reader(handle, lance_ffi_version_reader_close);
+  SourceReaderHandle reader(handle, pangrova_fs_version_reader_close);
   if (!reader) {
     throw std::runtime_error("Exact source revision differs from the scoped Native authority");
   }

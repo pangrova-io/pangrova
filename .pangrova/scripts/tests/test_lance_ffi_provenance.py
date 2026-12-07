@@ -17,6 +17,9 @@ HEADER = ("int32_t lance_ffi_abi_version(void);\n"
           "int32_t lance_ffi_last_error(void);\n")
 
 
+FILESYSTEM_HEADER = "uint32_t pangrova_fs_abi_version(void);\n"
+
+
 def nm_stub(directory, symbols):
     path = Path(directory) / "nm"
     path.write_text("#!/bin/sh\n" + "".join(
@@ -40,6 +43,8 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.write(self.transport / "src/lib.rs", "format-neutral transport")
         self.header = self.crate / "include/lance_c_ffi.h"
         self.write(self.header, HEADER)
+        self.filesystem_header = self.header.with_name("pangrova_fs_ffi.h")
+        self.write(self.filesystem_header, FILESYSTEM_HEADER)
         self.write(self.native / "bin/build-lance-ffi.sh", "build the official SDK")
         self.write(self.native / "bin/lance-ffi-provenance.py", "verify official inputs")
         self.protocol = self.root / "pangrova-protocol/src/main/proto/common.proto"
@@ -60,7 +65,7 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         path.write_text(value)
 
     def use_symbols(self, symbols):
-        nm_stub(self.tools, symbols)
+        nm_stub(self.tools, [*symbols, "pangrova_fs_abi_version"])
         os.environ["PATH"] = f"{self.tools}{os.pathsep}{self.original_path}"
 
     def seal(self):
@@ -86,6 +91,14 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
                          PROVENANCE.digest(self.transport / "Cargo.toml"))
         self.assertEqual(captured[f"{transport}/src/lib.rs"],
                          PROVENANCE.digest(self.transport / "src/lib.rs"))
+
+    def test_shared_filesystem_header_is_sealed_with_the_archive(self):
+        self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])
+        self.seal()
+        self.verify()
+        self.filesystem_header.write_text(FILESYSTEM_HEADER + "int32_t pangrova_fs_more(void);\n")
+        with self.assertRaisesRegex(ValueError, "provenance differs"):
+            self.verify()
 
     def test_incomplete_abi_surface_is_rejected(self):
         self.use_symbols(["lance_ffi_abi_version"])
@@ -131,6 +144,7 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         installed_header = Path(self.directory.name) / "installed/include/lance_c_ffi.h"
         installed_header.parent.mkdir(parents=True)
         shutil.copy2(self.header, installed_header)
+        shutil.copy2(self.filesystem_header, installed_header.with_name(self.filesystem_header.name))
         PROVENANCE.verify(relocated, self.archive, installed_header, "test-target")
         with self.assertRaises(ValueError):
             PROVENANCE.verify(relocated, self.archive, installed_header, "other-target")

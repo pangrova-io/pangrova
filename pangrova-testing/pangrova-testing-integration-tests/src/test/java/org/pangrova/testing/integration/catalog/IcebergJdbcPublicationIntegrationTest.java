@@ -499,10 +499,10 @@ public class IcebergJdbcPublicationIntegrationTest {
                 .hasMessageContaining("differs from the committed snapshot");
     }
 
-    record SqlSnapshots(long first, long second, String firstKey, String secondKey) {}
+    public record SqlSnapshots(long first, long second, String firstKey, String secondKey) {}
 
     /** Publish two real Worker winner Parquet files to the catalog already owned by the SQL Coordinator. */
-    static SqlSnapshots publishForSql(DataSource db, SourceCatalogDeclaration catalog,
+    public static SqlSnapshots publishForSql(DataSource db, SourceCatalogDeclaration catalog,
             String tenant, String principal, Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
         String root = catalog.properties().get("warehouse") + "/db/docs";
         var a = draft(root, spool, 7L);

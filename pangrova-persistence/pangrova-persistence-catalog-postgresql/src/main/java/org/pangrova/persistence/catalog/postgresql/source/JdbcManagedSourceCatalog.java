@@ -49,6 +49,9 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
+import org.pangrova.protocol.catalog.SourceMutationOutput;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority.Issued;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
@@ -485,6 +488,56 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public Optional<SourceMutationOutput.Recorded> inspectSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issued issued, SourceMutationOutput output) {
+        return schemaOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.read(c, output));
+    }
+
+    @Override public SourceMutationOutput.Recorded reserveSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issued issued, SourceMutationOutput output) {
+        return schemaOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.reserve(c, output));
+    }
+
+    @Override public void startSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
+            SourceMutationOutput output) {
+        schemaOutputTransaction(intent, issued, output, c -> {
+            requireCurrentSchemaMutationBase(c, intent);
+            JdbcSourceMutationOutputs.start(c, output);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
+            SourceMutationOutput output, ExactObjectRevision revision) {
+        schemaOutputTransaction(intent, issued, output, c -> {
+            JdbcSourceMutationOutputs.acknowledge(c, output, revision);
+            return null;
+        });
+    }
+
+    @Override public ExactObjectRevision acknowledgedSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issued issued, SourceMutationOutput output) {
+        return schemaOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.acknowledged(c, output));
+    }
+
+    @Override public CatalogObjectMembership.ExactReceipt confirmSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issued issued, SourceMutationOutput output, ExactObjectRevision revision, String observedSha256) {
+        return schemaOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.confirm(c, output, revision, observedSha256));
+    }
+
+    private <T> T schemaOutputTransaction(SourceSchemaEvolutionIntent intent, Issued issued,
+            SourceMutationOutput output, SqlOperation<T> operation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var original = requireOriginalMutation(connection, intent, expected, issued);
+            if (!SourceMutationOutput.expected(original, output.kind()).equals(output)) {
+                throw new IllegalArgumentException("Mutation output differs from the durable original candidate");
+            }
+            return operation.execute(connection);
+        });
+    }
+
     @Override public SourceSnapshot adoptSchemaMutation(SourceSchemaEvolutionIntent intent, Issued issued,
             LanceSchemaEvolutionCandidateProof proof) {
         ExecutionAnchor expected = currentOwner.apply(intent.executionId());
@@ -500,6 +553,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     new IllegalStateException("Mutation requires its actual joined producer response"));
             var candidate = NativeDatasetMutationCodec.requireCandidate(original.request(), result);
             requireMutationObjectBytes(candidate, result, proof);
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    SourceMutationOutput.expected(original, SourceMutationOutput.Kind.MANIFEST),
+                    proof.targetManifest());
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    SourceMutationOutput.expected(original, SourceMutationOutput.Kind.TRANSACTION),
+                    proof.targetTransaction());
             var next = intent.target();
             var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
                     next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),

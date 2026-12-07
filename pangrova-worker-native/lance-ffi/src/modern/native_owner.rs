@@ -9,28 +9,7 @@ pub(crate) type StatCall = unsafe extern "C" fn(*mut c_void, *mut LanceCObjectSt
 pub(crate) type ReadCall = unsafe extern "C" fn(*mut c_void, u64, *mut u8, usize) -> i32;
 pub(crate) type OwnerCall = unsafe extern "C" fn(*mut c_void);
 
-#[repr(C)]
-pub(crate) struct LanceCObjectStat {
-    pub(crate) size: u64,
-    pub(crate) last_modified_seconds: i64,
-    pub(crate) version_len: u32,
-    pub(crate) etag_len: u32,
-    pub(crate) version: [u8; 1024],
-    pub(crate) etag: [u8; 4096],
-}
-
-impl Default for LanceCObjectStat {
-    fn default() -> Self {
-        Self {
-            size: 0,
-            last_modified_seconds: 0,
-            version_len: 0,
-            etag_len: 0,
-            version: [0; 1024],
-            etag: [0; 4096],
-        }
-    }
-}
+pub(crate) use pangrova_native_filesystem::ffi::PangrovaFsObjectStat as LanceCObjectStat;
 
 /// Exact layout of LanceCJoinedReadOwner in lance_c_ffi.h. The host receives
 /// no SDK path or provider selection. The only operation that releases the

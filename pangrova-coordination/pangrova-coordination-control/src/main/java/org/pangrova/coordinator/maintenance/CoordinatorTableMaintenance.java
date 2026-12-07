@@ -178,9 +178,9 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
             }
             // Let failed or ambiguous issued attempts remain failures. An authority
             // exception may happen after the connector call; it is not skip proof.
-            executor.executeAutomatic(operation, ref);
+            var result = executor.executeAutomatic(operation, ref);
             if (operation == MaintenanceOperation.COMPACT) {
-                outcome = ScheduledMaintenanceOutcome.COMPACTION_COMPLETED;
+                if (!performedNoWork(result)) outcome = ScheduledMaintenanceOutcome.COMPACTION_COMPLETED;
             } else if (outcome == ScheduledMaintenanceOutcome.SKIPPED) {
                 outcome = ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED;
             }
@@ -268,6 +268,9 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
 
     private boolean due(TableControlRecord record, MaintenanceOperation operation,
             Duration interval) {
+        if (operation.isCompaction() && policies.findPendingWorkerCompaction(record.tableId()).isPresent()) {
+            return true;
+        }
         return lastAttempt(record.tableId(), operation)
                 .map(finishedAt -> !clock.instant().isBefore(finishedAt.plus(interval)))
                 .orElse(true);

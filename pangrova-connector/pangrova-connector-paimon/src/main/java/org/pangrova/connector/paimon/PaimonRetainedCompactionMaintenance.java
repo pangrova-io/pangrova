@@ -113,6 +113,32 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
     }
 
     @Override
+    public synchronized void completeNoRewrite(CompactionPlan plan, CompactionPlanPage empty, Runnable checkpoint) {
+        requirePlan(plan);
+        if (!empty.cursor().equals(CompactionPlanPage.Cursor.start(plan)) || !empty.groups().isEmpty()
+                || empty.next().isPresent()) {
+            throw new IllegalArgumentException("Paimon no-rewrite requires its exact first empty terminal page");
+        }
+        checkpoint.run();
+        if (authority.noRewriteCompleted(recorded, empty)) return;
+        var current = original();
+        try (var session = open(current, plan.budget(), checkpoint)) {
+            // A durable empty page alone is not proof. Reconstruct the official
+            // SDK plan from the same original snapshot before terminal settlement.
+            if (!session.nextPage(empty.cursor(), checkpoint).equals(empty)) {
+                throw new IllegalStateException("Paimon SDK plan contains physical compaction work");
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot verify the original Paimon no-rewrite plan", failure);
+        }
+        checkpoint.run();
+        authority.completeNoRewrite(current, empty);
+        if (!authority.noRewriteCompleted(current, empty)) {
+            throw new IllegalStateException("Paimon no-rewrite terminal receipt is unavailable");
+        }
+    }
+
+    @Override
     public synchronized Publication publish(CompactionPlan plan, SettlementSource settlements, Runnable checkpoint) {
         requirePlan(plan);
         var owner = recorded;

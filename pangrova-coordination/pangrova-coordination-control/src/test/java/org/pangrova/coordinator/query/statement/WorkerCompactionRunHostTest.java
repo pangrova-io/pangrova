@@ -1,0 +1,170 @@
+package org.pangrova.coordinator.query.statement;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.query.task.TaskStatusReceiver;
+import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
+import org.pangrova.coordinator.testinfra.QueryControlPlaneFixture;
+import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
+import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
+import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
+import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
+import org.pangrova.persistence.table.memory.maintenance.InMemoryTableControlMaintenanceStore;
+import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.table.api.enums.MaintenanceOperation;
+import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.enums.OwnershipMode;
+import org.pangrova.table.api.enums.TableControlProvenance;
+import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.table.maintenance.TableControlMaintenanceService;
+
+import java.lang.reflect.Proxy;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class WorkerCompactionRunHostTest {
+    @Test
+    void noRewriteReopensOriginalOwnedRunThenRetiresBothAuthorities() {
+        var leases = new InMemoryDistributedLease();
+        var anchors = new InMemoryExecutionAnchorStore();
+        var history = new TableControlMaintenanceService(new InMemoryTableControlMaintenanceStore());
+        var pages = new EmptyPageAuthority();
+        var calls = new AtomicInteger();
+        var scheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
+        try (var control = new QueryControlPlaneFixture();
+                var coordination = new HighAvailabilityCoordinationService(leases,
+                        new HighAvailabilityCoordinationService.CoordinationConfig(5000, 1000), anchors);
+                var journal = new InMemoryQueryStateJournal()) {
+            coordination.start("coordinator");
+            var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
+                    control.queries(), control.tracker(), control.workers(), new InMemoryWriteCommitJournal()));
+            var coordinator = new WorkerCompactionCoordinator(unused(TaskDispatcher.class), journal,
+                    unused(RecoveredTaskDrainJournal.class), unused(CompactionWorkerTaskAuthority.class),
+                    pages, control.tracker(), receiver, unused(WorkerSelector.class),
+                    (worker, security, work) -> { throw new AssertionError("No group needs a Worker"); },
+                    coordination::getCurrentEpoch, Clock.systemUTC());
+            var budget = new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096);
+            var limits = new WorkerCompactionRunHost.Limits(budget, Duration.ofSeconds(30), 2, 2,
+                    Duration.ofMillis(100), Duration.ofMillis(1));
+            var authorities = new WorkerCompactionRunHost.Authorities(coordination, leases, history, "coordinator");
+            try (var host = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
+                    Clock.systemUTC(), scheduler, Duration.ofSeconds(5), 1)) {
+                var target = target(history, calls);
+                assertThatThrownBy(() -> host.execute(target))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("metadata unavailable");
+                var first = history.findPendingWorkerCompaction(target.table().tableId()).orElseThrow();
+                var fence = anchors.current(first.runId().toString()).orElseThrow();
+                assertThat(first.state()).isEqualTo(MaintenanceRunState.RUNNING);
+                assertThat(leases.currentHolder("table-maintenance:" + target.table().tableId())).isPresent();
+
+                var result = host.execute(target).orElseThrow();
+                assertThat(result.run().runId()).isEqualTo(first.runId());
+                assertThat(result.run().state()).isEqualTo(MaintenanceRunState.SKIPPED);
+                assertThat(result.run().versionAfter()).isEqualTo("source-1");
+                assertThat(calls).hasValue(2);
+                assertThat(pages.issues).isEqualTo(1);
+                assertThat(history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
+                assertThat(anchors.current(fence.executionId())).isEmpty();
+                assertThat(leases.currentHolder("table-maintenance:" + target.table().tableId())).isEmpty();
+            }
+        } finally {
+            scheduler.shutdownNow();
+        }
+    }
+
+    private static WorkerCompactionRunHost.Target target(TableControlMaintenanceService history, AtomicInteger calls) {
+        var now = Instant.now();
+        var table = TableControlRecord.builder().tableId(UUID.randomUUID()).name("cat", "db", "table")
+                .format("fixture").ownershipMode(OwnershipMode.MANAGED).state(TableControlState.ACTIVE)
+                .provenance(TableControlProvenance.CREATED).metadataRevision(1).createdAt(now).updatedAt(now).build();
+        var physical = new TableIdentity("fixture", "physical-table", "location", "schema");
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("cat").setConnectorProvider("fixture")
+                .setCatalogIncarnationId("deployment").setCatalogRevision(1).build();
+        var security = SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("actor").build();
+        return new WorkerCompactionRunHost.Target(table, MaintenanceOperation.COMPACT, "MANUAL", "source-1",
+                physical, catalog, security, run -> Optional.of(new CompactionMaintenance() {
+                    @Override
+                    public CompactionPlan plan(ConnectorMaintenanceRun original, TableIdentity identity,
+                            CompactionPlan.Budget budget, Runnable requireAuthority) {
+                        requireAuthority.run();
+                        return new CompactionPlan(original, identity, new TableVersionToken("fixture", "source-1"),
+                                "a".repeat(64), budget);
+                    }
+
+                    @Override
+                    public CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable requireAuthority) {
+                        requireAuthority.run();
+                        return new CompactionPlanPage(cursor, List.of(), Optional.empty());
+                    }
+
+                    @Override
+                    public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+                        throw new AssertionError("No local stage is permitted");
+                    }
+
+                    @Override
+                    public void completeNoRewrite(CompactionPlan plan, CompactionPlanPage emptyPage,
+                            Runnable requireAuthority) {
+                        requireAuthority.run();
+                        assertThat(emptyPage.groups()).isEmpty();
+                        if (calls.incrementAndGet() == 1) throw new IllegalStateException("metadata unavailable");
+                        var admission = history.requireRun(run.runId());
+                        history.finishRun(admission, MaintenanceRunState.SKIPPED, admission.versionBefore(),
+                                Map.of("no_rewrite", "true"));
+                    }
+                }), () -> {});
+    }
+
+    private static <T> T unused(Class<T> type) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type},
+                (proxy, method, args) -> { throw new AssertionError("No rewrite called " + method); }));
+    }
+
+    private static final class EmptyPageAuthority implements CompactionPageAuthority {
+        private State state;
+        private int issues;
+
+        @Override
+        public Optional<State> load(CompactionPlanPage.Cursor cursor) {
+            return Optional.ofNullable(state).filter(value -> value.issued().page().cursor().equals(cursor));
+        }
+
+        @Override
+        public State issue(CompactionPlanPage page) {
+            issues++;
+            state = new State(new Issued(page, List.of()), Optional.empty());
+            return state;
+        }
+
+        @Override
+        public State settleAfterDrains(Issued issued, List<CompactionStage.Receipt> receipts) {
+            assertThat(issued).isEqualTo(state.issued());
+            assertThat(receipts).isEmpty();
+            state = new State(issued, Optional.of(receipts));
+            return state;
+        }
+    }
+}

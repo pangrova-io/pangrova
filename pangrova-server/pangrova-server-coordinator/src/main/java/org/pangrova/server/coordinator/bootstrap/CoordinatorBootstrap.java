@@ -96,6 +96,21 @@ public final class CoordinatorBootstrap {
         return lifecycle.isRunning() ? paimonCatalogFactory : java.util.Optional.empty();
     }
 
+    /**
+     * Installs a qualified storage deployment's actual Worker compaction route. Calling
+     * start alone does not enable a format whose distributed resources are not installed.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedWorkerCompaction(
+            org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Policy deployment,
+            org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
+            int maxActiveRuns, java.time.Duration leaseTtl) {
+        if (!lifecycle.isRunning() || query == null) {
+            throw new IllegalStateException("Coordinator query and maintenance owners are not running");
+        }
+        query.installWorkerCompaction(deployment, grants, maxActiveRuns, leaseTtl);
+    }
+
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config) {
         this(config, null);
     }

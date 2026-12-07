@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
@@ -32,6 +33,26 @@ public interface SourceSchemaMutationAuthority {
 
     /** Retain original actual joined SDK bytes under the original issuance. */
     Issued joinSchemaMutation(SourceSchemaEvolutionIntent intent, Issued issued, PrepareSchemaEvolutionResult result);
+
+    Optional<SourceMutationOutput.Recorded> inspectSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
+            SourceMutationOutput output);
+
+    /** Recover or reserve one of the two exact frozen outputs; no arbitrary target selection. */
+    SourceMutationOutput.Recorded reserveSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
+            SourceMutationOutput output);
+
+    /** One durable START, before the physical PUT. */
+    void startSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued, SourceMutationOutput output);
+
+    /** Preserve the original provider acknowledgement, never infer a current version. */
+    void acknowledgeSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued, SourceMutationOutput output,
+            ExactObjectRevision revision);
+
+    ExactObjectRevision acknowledgedSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
+            SourceMutationOutput output);
+
+    CatalogObjectMembership.ExactReceipt confirmSchemaOutput(SourceSchemaEvolutionIntent intent, Issued issued,
+            SourceMutationOutput output, ExactObjectRevision revision, String observedSha256);
 
     /**
      * Atomically adopt a qualified independently observed candidate under the existing exact source head.

@@ -6,7 +6,7 @@ use std::{
     ffi::{c_char, CString},
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use arrow_schema::ffi::FFI_ArrowSchema;
@@ -20,23 +20,9 @@ thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
 }
 
-// Same one-runtime-per-active-Native-lifecycle contract as the existing
-// product. Open handles retain their actual runtime, so dropping the global
-// reference never detaches or invalidates an active operation. This module
-// belongs only to the single official modern SDK graph.
-static RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
-
+// The provider/data-plane runtime is shared with all format adapters.
 pub(crate) fn runtime() -> Result<Arc<Runtime>> {
-    let mut active = RUNTIME.lock().unwrap_or_else(|failure| failure.into_inner());
-    if let Some(runtime) = active.as_ref() {
-        return Ok(runtime.clone());
-    }
-    let created = Arc::new(tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .thread_name("lance-ffi-rt")
-        .enable_all().build().map_err(|error| error.to_string())?);
-    *active = Some(created.clone());
-    Ok(created)
+    pangrova_native_filesystem::runtime()
 }
 
 #[no_mangle]
@@ -47,9 +33,7 @@ pub extern "C" fn lance_ffi_runtime_init() -> i32 {
 #[no_mangle]
 pub extern "C" fn lance_ffi_runtime_shutdown() {
     ffi((), || {
-        let active = RUNTIME.lock().unwrap_or_else(|failure| failure.into_inner()).take();
-        // Runtime drop can join; never hold the global mutex while waiting.
-        drop(active);
+        pangrova_native_filesystem::shutdown();
         Ok(())
     })
 }

@@ -1,0 +1,444 @@
+package org.pangrova.coordinator.query.statement;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.coordination.api.lease.LeaseEntry;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.coordination.api.lease.DistributedLease;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.table.api.enums.MaintenanceOperation;
+import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.ownership.TableControlRecord;
+import org.pangrova.table.maintenance.TableControlMaintenanceService;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Function;
+
+/**
+ * Process-owned, bounded lifetime for actual distributed maintenance. SQL and automated
+ * maintenance borrow the same host; the format retains its original publication authority.
+ * No resource is manufactured from a successful RPC or from an expired lease.
+ */
+@Internal
+public final class WorkerCompactionRunHost implements AutoCloseable {
+    private final WorkerCompactionCoordinator coordinator;
+    private final HighAvailabilityCoordinationService coordination;
+    private final DistributedLease leases;
+    private final TableControlMaintenanceService history;
+    private final String coordinatorId;
+    private final Policy policy;
+    private final Clock clock;
+    private final java.util.concurrent.ScheduledExecutorService scheduler;
+    private final Duration leaseTtl;
+    private final int maxActiveRuns;
+    private final Map<UUID, Session> active = new HashMap<>();
+    private volatile boolean closed;
+
+    /** Host is installed only by an explicitly qualified serving deployment. */
+    public WorkerCompactionRunHost(WorkerCompactionCoordinator coordinator, Authorities authorities,
+            Policy policy, Clock clock, java.util.concurrent.ScheduledExecutorService scheduler,
+            Duration leaseTtl, int maxActiveRuns) {
+        this.coordinator = Objects.requireNonNull(coordinator);
+        this.coordination = Objects.requireNonNull(authorities.coordination());
+        this.leases = Objects.requireNonNull(authorities.leases());
+        this.history = Objects.requireNonNull(authorities.history());
+        this.coordinatorId = Objects.requireNonNull(authorities.coordinatorId());
+        this.policy = Objects.requireNonNull(policy);
+        this.clock = Objects.requireNonNull(clock);
+        this.scheduler = Objects.requireNonNull(scheduler);
+        this.leaseTtl = Objects.requireNonNull(leaseTtl);
+        if (leaseTtl.isNegative() || leaseTtl.isZero() || maxActiveRuns <= 0) {
+            throw new IllegalArgumentException("Distributed compaction requires bounded host ownership");
+        }
+        this.maxActiveRuns = maxActiveRuns;
+    }
+
+    /** Existing deployment-owned persistence and process authority; no second coordination backend. */
+    public record Authorities(HighAvailabilityCoordinationService coordination, DistributedLease leases,
+            TableControlMaintenanceService history, String coordinatorId) {}
+
+    /** Exact target and connector binding supplied by the existing governed maintenance path. */
+    public record Target(TableControlRecord table, MaintenanceOperation operation, String mode, String version,
+            TableIdentity physical, CatalogExecutionBinding catalog, SecurityContext security,
+            Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector, Runnable requireAuthority) {
+        public Target {
+            Objects.requireNonNull(table);
+            Objects.requireNonNull(operation);
+            Objects.requireNonNull(mode);
+            Objects.requireNonNull(version);
+            Objects.requireNonNull(physical);
+            Objects.requireNonNull(catalog);
+            Objects.requireNonNull(security);
+            Objects.requireNonNull(connector);
+            Objects.requireNonNull(requireAuthority);
+            if (!operation.isCompaction() || version.isBlank()) {
+                throw new IllegalArgumentException("Worker maintenance requires an exact source version");
+            }
+        }
+    }
+
+    /**
+     * Deployment owner must qualify the exact catalog, source capability, available Worker
+     * resources and physical limits. Empty does not advertise distributed support.
+     */
+    @FunctionalInterface
+    public interface Policy {
+        Optional<Limits> qualify(Target target);
+    }
+
+    /** Positive bounded scheduling and physical admission limits for one deployment. */
+    public record Limits(CompactionPlan.Budget budget, Duration runTimeout, int pagesPerVisit,
+            int workerActionsPerVisit, Duration visitTimeout, Duration pollInterval) {
+        public Limits {
+            Objects.requireNonNull(budget);
+            if (budget.maxOutputBytesPerGroup() == Long.MAX_VALUE
+                    || budget.maxWorkingSetBytesPerGroup() == Long.MAX_VALUE
+                    || budget.maxInputBytesPerGroup() == Long.MAX_VALUE
+                    || pagesPerVisit <= 0 || workerActionsPerVisit <= 0
+                    || runTimeout.isZero() || runTimeout.isNegative()
+                    || visitTimeout.isZero() || visitTimeout.isNegative()
+                    || pollInterval.isZero() || pollInterval.isNegative()
+                    || pollInterval.toMillis() < 1) {
+                throw new IllegalArgumentException("Distributed compaction limits must be finite and positive");
+            }
+        }
+    }
+
+    /** Durable terminal receipt plus exact publication metrics when acknowledged. */
+    public record Outcome(TableMaintenanceRun run, Optional<CompactionMaintenance.Publication> publication) {
+        public Outcome {
+            if (run.state() != MaintenanceRunState.SUCCEEDED && run.state() != MaintenanceRunState.SKIPPED) {
+                throw new IllegalArgumentException("Worker compaction has no successful terminal outcome");
+            }
+            publication = Objects.requireNonNull(publication);
+        }
+    }
+
+    /**
+     * A qualified target uses the actual Worker route; absence before admission preserves the
+     * existing governed connector path. An admitted run can never switch to that path.
+     */
+    public Optional<Outcome> execute(Target target) {
+        target.requireAuthority().run();
+        var pending = history.findPendingWorkerCompaction(target.table().tableId());
+        if (pending.filter(run -> run.operation() != target.operation()
+                || !run.mode().equals(target.mode()) || !run.actor().equals(target.security().getPrincipal()))
+                .isPresent()) {
+            throw new IllegalStateException("Original Worker compaction belongs to another maintenance request");
+        }
+        var limits = policy.qualify(target);
+        Session session;
+        synchronized (this) {
+            if (closed) throw new IllegalStateException("Distributed compaction host is closed");
+            session = active.get(target.table().tableId());
+            if (session == null) {
+                if (limits.isEmpty()) {
+                    if (pending.isPresent()) {
+                        throw new IllegalStateException("Original compaction requires its qualified deployment");
+                    }
+                    return Optional.empty();
+                }
+                if (active.size() >= maxActiveRuns) {
+                    throw new IllegalStateException("Distributed compaction host capacity is exhausted");
+                }
+                session = new Session(target, limits.orElseThrow(), pending);
+                active.put(target.table().tableId(), session);
+            }
+        }
+        if (!session.lock.tryLock()) {
+            throw new IllegalStateException("Original Worker compaction already has a live local visitor");
+        }
+        try {
+            session.requireTarget(target);
+            if (limits.isEmpty()) {
+                throw new IllegalStateException("Original compaction deployment no longer qualifies");
+            }
+            var result = session.execute(target);
+            remove(session);
+            return Optional.of(result);
+        } catch (RuntimeException failure) {
+            // A durable admission may exist even after a lost acknowledgement. Keep the exact
+            // original local owner, never create a replacement or mark a different terminal.
+            if (session.handedToRecovery || (session.admission != null && session.guard == null)) {
+                remove(session);
+            } else if (!session.mayHaveAdmission) {
+                try {
+                    session.abandonUnadmitted();
+                    remove(session);
+                } catch (RuntimeException cleanup) {
+                    if (cleanup != failure) failure.addSuppressed(cleanup);
+                }
+            }
+            throw failure;
+        } finally {
+            session.lock.unlock();
+        }
+    }
+
+    private synchronized void remove(Session session) {
+        active.remove(session.tableId, session);
+    }
+
+    private final class Session {
+        private final UUID tableId;
+        private final UUID runId;
+        private final Target original;
+        private final Limits limits;
+        private final ReentrantLock lock = new ReentrantLock();
+        private final Instant deadline;
+        private LeaseEntry lease;
+        private MaintenanceLeaseGuard guard;
+        private ExecutionAnchor anchor;
+        private TableMaintenanceRun admission;
+        private WorkerCompactionRunExecution execution;
+        private Outcome outcome;
+        private Target currentTarget;
+        private boolean mayHaveAdmission;
+        private boolean handedToRecovery;
+
+        Session(Target target, Limits limits, Optional<TableMaintenanceRun> pending) {
+            this.original = target;
+            this.limits = limits;
+            this.tableId = target.table().tableId();
+            this.runId = pending.map(TableMaintenanceRun::runId).orElseGet(UUID::randomUUID);
+            this.deadline = pending.map(WorkerCompactionRunAdmission::reopen)
+                    .map(WorkerCompactionRunAdmission::deadline)
+                    .orElseGet(() -> Instant.ofEpochMilli(clock.instant().plus(limits.runTimeout()).toEpochMilli()));
+            this.admission = pending.orElse(null);
+            this.mayHaveAdmission = pending.isPresent();
+        }
+
+        void requireTarget(Target target) {
+            if (!tableId.equals(target.table().tableId()) || !original.operation().equals(target.operation())
+                    || !original.mode().equals(target.mode()) || !original.physical().equals(target.physical())
+                    || !original.catalog().equals(target.catalog()) || !original.security().equals(target.security())) {
+                throw new IllegalStateException("Original Worker compaction must retain its admitted target and actor");
+            }
+            target.requireAuthority().run();
+        }
+
+        Outcome execute(Target target) {
+            currentTarget = target;
+            if (outcome != null) {
+                finishRetirement();
+                return outcome;
+            }
+            // An acknowledgement can be lost just before the admitted deadline. Confirm
+            // an already settled sequence first; this performs no new format operation.
+            if (admission != null && execution != null && execution.readyToPublish()) {
+                var terminal = history.confirmedTerminal(admission);
+                if (terminal.isPresent()) {
+                    outcome = confirmedOutcome(terminal.orElseThrow());
+                    finishRetirement();
+                    return outcome;
+                }
+            }
+            if (!deadline.isAfter(clock.instant())) {
+                // A timed-out stage is unresolved, not physically drained.
+                yieldOwnership();
+                throw new IllegalStateException("Original Worker compaction expired and requires recovery");
+            }
+            installOwnership(target);
+            var context = recorded(target);
+            if (admission == null) {
+                mayHaveAdmission = true;
+                var observed = history.findPendingWorkerCompaction(tableId);
+                if (observed.isPresent()) {
+                    admission = observed.orElseThrow();
+                    if (!runId.equals(admission.runId())) {
+                        throw new IllegalStateException("A different original maintenance run is pending");
+                    }
+                } else {
+                    admission = coordinator.admitRecordedRun(context, target.table(), target.operation(), target.mode(),
+                            original.version(), target.physical(), limits.budget(), deadline);
+                }
+            }
+            var terminal = history.confirmedTerminal(admission);
+            if (terminal.isPresent()) {
+                // A generic terminal row alone is not independent release evidence. Local
+                // publication retry must still own the exact previously settled sequence.
+                if (execution == null || !execution.readyToPublish()) {
+                    throw new IllegalStateException("Terminal compaction requires its original settled sequence");
+                }
+                outcome = confirmedOutcome(terminal.orElseThrow());
+            } else {
+                outcome = drive(target, context);
+            }
+            finishRetirement();
+            return outcome;
+        }
+
+        private void finishRetirement() {
+            try {
+                retire();
+            } catch (RuntimeException failure) {
+                throw new org.pangrova.coordinator.exception.MaintenancePostSettlementException(
+                        outcome.run(), "Worker execution retirement", failure);
+            }
+        }
+
+        private void installOwnership(Target target) {
+            if (guard != null) {
+                guard.requireHeld();
+                return;
+            }
+            String key = "table-maintenance:" + tableId;
+            if (admission != null) {
+                // Recover only the same actual local grant. Never reacquire an expired lease
+                // or allocate a successor token while old physical work may remain owned.
+                lease = leases.currentHolder(key).orElseThrow(() ->
+                        new IllegalStateException("Original compaction requires successor recovery"));
+                anchor = coordination.requireExecutionAnchor(runId.toString());
+                WorkerCompactionRunAdmission.reopen(admission).requireOriginal(
+                        admission, lease, target.catalog(), anchor, target.security());
+            } else {
+                lease = leases.tryAcquire(key, coordinatorId + ":" + runId, leaseTtl).orElseThrow(() ->
+                        new IllegalStateException("Table maintenance is already in progress"));
+                anchor = coordination.acquireQueryOwnership(runId.toString(), coordinatorId,
+                        target.security().getTenantId()).orElseThrow(() ->
+                                new IllegalStateException("Could not reserve original compaction execution"))
+                        .anchor();
+            }
+            guard = new MaintenanceLeaseGuard(leases, lease, leaseTtl);
+            guard.requireHeld();
+        }
+
+        private WorkerCompactionCoordinator.RecordedRun recorded(Target target) {
+            return new WorkerCompactionCoordinator.RecordedRun(runId, history, leases, lease, coordination,
+                    target.catalog(), target.table().schema(), target.table().table(), target.security(),
+                    () -> {
+                        guard.requireHeld();
+                        currentTarget.requireAuthority().run();
+                    });
+        }
+
+        private Outcome drive(Target target, WorkerCompactionCoordinator.RecordedRun context) {
+            try {
+                if (execution == null) {
+                    var source = WorkerCompactionRunAdmission.reopen(admission).requireOriginal(
+                            admission, lease, target.catalog(), anchor, target.security());
+                    var connector = target.connector().apply(source).orElseThrow(() ->
+                            new IllegalStateException("Original compaction connector is unavailable"));
+                    execution = coordinator.openRecordedExecution(context, connector, target.physical(),
+                            limits.workerActionsPerVisit());
+                }
+                while (!execution.readyToPublish()) {
+                    if (closed || !deadline.isAfter(clock.instant())) {
+                        throw new IllegalStateException("Original Worker compaction reached its admitted deadline");
+                    }
+                    execution.visit(limits.pagesPerVisit(), limits.visitTimeout(), target.requireAuthority());
+                    if (!execution.readyToPublish()) pause();
+                }
+                if (closed || !deadline.isAfter(clock.instant())) {
+                    throw new IllegalStateException("Compaction host closed or run expired before publication");
+                }
+                var publication = execution.publish(target.requireAuthority());
+                var confirmed = history.confirmedTerminal(admission).orElseThrow(() ->
+                        new IllegalStateException("Format did not confirm its exact maintenance terminal receipt"));
+                confirmedOutcome(confirmed);
+                return new Outcome(confirmed, Optional.of(publication));
+            } catch (RuntimeException failure) {
+                // A format can commit atomically but lose the publication acknowledgement.
+                // No exception proposes FAILED or a second operation after this boundary.
+                try {
+                    var confirmed = history.confirmedTerminal(admission);
+                    if (confirmed.isPresent()) return confirmedOutcome(confirmed.orElseThrow());
+                    if (closed || !deadline.isAfter(clock.instant())) yieldOwnership();
+                } catch (RuntimeException reconciliationFailure) {
+                    if (reconciliationFailure != failure) failure.addSuppressed(reconciliationFailure);
+                }
+                throw failure;
+            }
+        }
+
+        private Outcome confirmedOutcome(TableMaintenanceRun terminal) {
+            if (execution == null || !execution.readyToPublish()
+                    || execution.noRewrite() != (terminal.state() == MaintenanceRunState.SKIPPED)) {
+                throw new IllegalStateException("Format terminal disposition differs from original settled work");
+            }
+            return new Outcome(terminal, Optional.empty());
+        }
+
+        private void pause() {
+            try {
+                var wake = scheduler.schedule(() -> {}, limits.pollInterval().toMillis(),
+                        java.util.concurrent.TimeUnit.MILLISECONDS);
+                try {
+                    long remaining = Math.max(1, Duration.between(clock.instant(), deadline).toMillis());
+                    wake.get(remaining, java.util.concurrent.TimeUnit.MILLISECONDS);
+                } finally {
+                    wake.cancel(false);
+                }
+            } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException unavailable) {
+                throw new IllegalStateException("Compaction scheduler visit wait is unresolved", unavailable);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("Original compaction visitor interrupted; admission remains owned",
+                        interrupted);
+            }
+        }
+
+        private void retire() {
+            if (!coordination.releaseLocallyDrainedQuery(anchor, Optional.empty())
+                    && !coordination.isQueryRetired(runId.toString())) {
+                throw new IllegalStateException("Compaction terminal exists but execution retirement is unconfirmed");
+            }
+            if (guard != null) guard.close();
+            if (!leases.release(lease.leaseKey(), lease.holderId(), lease.epoch())) {
+                var current = leases.currentHolder(lease.leaseKey());
+                if (current.filter(entry -> entry.holderId().equals(lease.holderId())
+                        && entry.epoch() == lease.epoch()).isPresent()) {
+                    throw new IllegalStateException("Original maintenance lease retirement is unconfirmed");
+                }
+            }
+        }
+
+        private void abandonUnadmitted() {
+            if (anchor != null) coordination.releaseQueryOwnership(runId.toString(), coordinatorId);
+            if (guard != null) guard.close();
+            if (lease != null) leases.release(lease.leaseKey(), lease.holderId(), lease.epoch());
+        }
+
+        private void yieldOwnership() {
+            // Stop renewing and let ordinary recovery retain physical drain facts. No
+            // release or new maintenance admission is allowed solely because the visitor stopped.
+            if (guard != null) guard.close();
+            if (anchor != null) coordination.yieldExecution(anchor);
+            handedToRecovery = true;
+        }
+    }
+
+    @Override
+    public void close() {
+        java.util.List<Session> snapshot;
+        synchronized (this) {
+            closed = true;
+            snapshot = java.util.List.copyOf(active.values());
+        }
+        for (Session session : snapshot) {
+            // Shutdown cannot invent resource exit. Yield exact ownership for the recovery path.
+            // Active bounded visits observe closed before another visit or publication.
+            if (session.lock.tryLock()) {
+                try {
+                    session.yieldOwnership();
+                } finally {
+                    session.lock.unlock();
+                }
+            }
+        }
+    }
+}

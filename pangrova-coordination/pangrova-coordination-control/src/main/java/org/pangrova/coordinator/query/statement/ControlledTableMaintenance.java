@@ -98,6 +98,15 @@ public final class ControlledTableMaintenance {
     private volatile WorkerReclusterDispatcher reclusterDispatcher;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
     private volatile CompactionPageAuthority compactionAuthority;
+    private volatile WorkerCompactionRunHost workerCompaction;
+
+    /** Installs the same qualified Worker host used by scheduled maintenance. */
+    public synchronized void installWorkerCompaction(WorkerCompactionRunHost host) {
+        if (workerCompaction != null || compactionAuthority != null) {
+            throw new IllegalStateException("A compaction execution owner is already installed");
+        }
+        workerCompaction = java.util.Objects.requireNonNull(host);
+    }
 
     public ControlledTableMaintenance(CatalogRegistry catalogs,
             TableControlMaintenanceService policyService, DistributedLease lease,
@@ -135,6 +144,7 @@ public final class ControlledTableMaintenance {
      */
     void setCompactionPageAuthority(
             CompactionPageAuthority authority) {
+        if (workerCompaction != null) throw new IllegalStateException("Worker compaction already installed");
         this.compactionAuthority = java.util.Objects.requireNonNull(authority, "compaction authority");
     }
 
@@ -372,6 +382,12 @@ public final class ControlledTableMaintenance {
         Map<String, String> connectorArguments = connectorArguments(
                 ref, metadata, session, handle, operation, policy, arguments);
         String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
+        var host = workerCompaction;
+        if (operation.isCompaction() && host != null) {
+            var distributed = executeWorkerCompaction(host, operation, mode, context, ref, record,
+                    policy, metadata, session, handle, control);
+            if (distributed.isPresent()) return distributed.orElseThrow();
+        }
 
         String leaseKey = "table-maintenance:" + record.tableId();
         if (lease == null) {
@@ -485,6 +501,29 @@ public final class ControlledTableMaintenance {
         } finally {
             releaseMaintenanceLease(held, primaryFailure, durable);
         }
+    }
+
+    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompactionRunHost host,
+            MaintenanceOperation operation, String mode, QuerySession context, QualifiedTableName ref,
+            TableControlRecord record, TableMaintenancePolicy policy, ConnectorMetadata metadata,
+            ConnectorSession session, ConnectorTableHandle handle, TableControlService control) {
+        var target = WorkerCompactionStatement.bind(catalogs, control,
+                new WorkerCompactionStatement.Source(ref, record, metadata, session, handle), operation, mode);
+        if (target.isEmpty()) {
+            requireNoPendingWorkerCompaction(record);
+            return Optional.empty();
+        }
+        requireStableVersion(record, policy, metadata, session, ref, target.orElseThrow().version());
+        return host.execute(target.orElseThrow()).map(outcome -> {
+            var run = outcome.run();
+            auditTerminal(context, ref, run, null);
+            try {
+                refreshControlVersion(control, record, run.versionAfter());
+            } catch (RuntimeException failure) {
+                throw new MaintenancePostSettlementException(run, "table version observation", failure);
+            }
+            return WorkerCompactionStatement.rows(outcome);
+        });
     }
 
     private void requireNoPendingWorkerCompaction(TableControlRecord record) {

@@ -101,6 +101,41 @@ fn released_modern_sdk_reads_actual_original_stat_and_large_bounded_range() {
     });
 }
 
+#[test]
+fn shared_filesystem_c_abi_reads_actual_original_from_retained_runtime() {
+    use pangrova_native_filesystem::ffi::*;
+    historical_fixture(|endpoint| {
+        let store = AmazonS3Builder::new()
+            .with_bucket_name("bucket").with_region("us-east-1")
+            .with_endpoint(endpoint).with_allow_http(true)
+            .with_virtual_hosted_style_request(false)
+            .with_access_key_id("fixture-access").with_secret_access_key("fixture-secret")
+            .with_token("fixture-session")
+            .with_retry(RetryConfig { max_retries: 0, ..Default::default() })
+            .build().unwrap();
+        assert_eq!(pangrova_fs_abi_version(), 1);
+        assert_eq!(pangrova_fs_runtime_init(), 0);
+        let runtime = pangrova_native_filesystem::runtime().unwrap();
+        let reader = runtime.block_on(ExactVersionReader::s3(
+            &store, &Path::parse("warehouse/file.lance").unwrap(), "us-east-1", VERSION, SIZE)).unwrap();
+        let reader = Box::into_raw(Box::new(PangrovaFsVersionReader::from_exact(reader, runtime)));
+        // The exact reader retains its actual runtime until the joined close.
+        pangrova_fs_runtime_shutdown();
+        let mut stat = PangrovaFsObjectStat::default();
+        let mut output = [0u8; 4];
+        unsafe {
+            assert_eq!(pangrova_fs_version_reader_stat(reader, 3000, &mut stat), 0);
+            assert_eq!(pangrova_fs_version_reader_read(reader, OFFSET, output.as_mut_ptr(), output.len(), 3000), 0);
+            pangrova_fs_version_reader_close(reader);
+        }
+        assert_eq!(stat.size, SIZE);
+        assert_eq!(stat.last_modified_seconds, 1445412480);
+        assert_eq!(&stat.version[..stat.version_len as usize], VERSION.as_bytes());
+        assert_eq!(&stat.etag[..stat.etag_len as usize], b"\"original-etag\"");
+        assert_eq!(output, *b"old!");
+    });
+}
+
 /// Both original members must reuse the same live HTTP/1.1 connection from
 /// one admitted official SDK session. No latest GET or fixture-side retries.
 pub(crate) fn pooled_historical_fixture(exercise: impl FnOnce(&str)) {

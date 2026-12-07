@@ -85,6 +85,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean securityClosed;
     private boolean tlsClosed;
     private MetadataStatementCounter statementCounter;
+    private boolean physicalDatasetQualification;
 
     IndependentLocalProcesses() throws Exception {
         this(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT);
@@ -255,6 +256,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void allowCatalog(String catalog, String... additionalSchemas) {
         security.allowCatalog(catalog, additionalSchemas);
+    }
+
+    void enablePhysicalDatasetQualification() {
+        if (coordinator != null) throw new IllegalStateException("Configure qualification before starting Coordinator");
+        physicalDatasetQualification = true;
     }
 
     void configureStageStorage(IndependentStageStorage storage) {
@@ -758,6 +764,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         List<String> command = new ArrayList<>();
         command.add(javaExecutable.toString());
         command.addAll(Arrays.asList(jvmArgs));
+        if ("coordinator".equals(name) && physicalDatasetQualification) {
+            command.add("-Dpangrova.dataset.physical-qualification.enabled=true");
+        }
         if (stageStorage != null) {
             command.addAll(stageStorage.jvmOptions());
             if ("coordinator".equals(name)) {

@@ -330,10 +330,11 @@ final class PaimonSdkSessionTests {
         var key = new SourceTableKey(root.tenant(), new SchemaTableName(root.schema(), root.table()));
         var leaseStore = new JdbcDistributedLease(db);
         String leaseKey = "table-maintenance:" + table.tableId();
+        var noRewrite = verifyNoRewrite(db, root, retained, key, table, leaseStore, leaseKey, objects, drafts);
         var lease = leaseStore.tryAcquire(leaseKey, "compaction-admission", Duration.ofMinutes(5)).orElseThrow();
         try {
             var run = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", version, "alice",
-                    now, ConnectorMaintenanceRun.admission(root.tenant(), lease.holderId(), lease.epoch()));
+                    Instant.now(), ConnectorMaintenanceRun.admission(root.tenant(), lease.holderId(), lease.epoch()));
             var runs = new JdbcTableControlMaintenanceStore(db);
             runs.createRun(run);
             var context = new ConnectorMaintenanceRun(table.tableId(), run.runId(), lease.holderId(),
@@ -518,6 +519,10 @@ final class PaimonSdkSessionTests {
             assertThat(serving.select(key, OptionalLong.of(publishedCompact.snapshot())).orElseThrow().publication())
                     .isEqualTo(publishedCompact);
             assertThat(authority.published(originalStage)).contains(publishedCompact);
+            // The exact no-rewrite receipt remains observable after its original lease and
+            // source head no longer exist as the current generation.
+            assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment())
+                    .noRewriteCompleted(noRewrite.recorded(), noRewrite.page())).isTrue();
             var retainedAuthority = new JdbcPaimonRetainedPublications(db);
             try (var hold = PaimonDatasetReferenceTests.enrollServing(db, retainedAuthority, publishedCompact)) {
                 var accepted = retainedAuthority.acceptedRequest(publishedCompact, hold.owner());
@@ -539,6 +544,38 @@ final class PaimonSdkSessionTests {
             }
         } finally {
             leaseStore.release(leaseKey, stageLease.holderId(), stageLease.epoch());
+        }
+    }
+
+    private static PaimonRetainedCompactionStageProbe.NoRewrite verifyNoRewrite(
+            DataSource db, PaimonRetainedPublication.Root root,
+            PaimonRetainedPublication retained, SourceTableKey key, TableControlRecord table,
+            JdbcDistributedLease leases, String leaseKey, PaimonSdkStorageProbe objects, Path drafts) throws Exception {
+        var lease = leases.tryAcquire(leaseKey, "no-rewrite-owner", Duration.ofMinutes(5)).orElseThrow();
+        try {
+            String before = PaimonCompactionAuthority.version(retained).token();
+            var run = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", before,
+                    "alice", Instant.now(), ConnectorMaintenanceRun.admission(root.tenant(), lease.holderId(),
+                            lease.epoch()));
+            var runs = new JdbcTableControlMaintenanceStore(db);
+            runs.createRun(run);
+            var context = new ConnectorMaintenanceRun(table.tableId(), run.runId(), lease.holderId(),
+                    lease.epoch(), before);
+            var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
+            int puts = objects.puts();
+            var decided = PaimonRetainedCompactionStageProbe.executeNoRewrite(db, authority,
+                    authority.inspect(key, "alice", context), objects::provider, drafts);
+            var terminal = runs.listRuns(table.tableId(), 1).get(0);
+            assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SKIPPED);
+            assertThat(terminal.versionAfter()).isEqualTo(before);
+            assertThat(terminal.details()).containsEntry("reason", "NO_ELIGIBLE_COMPACTION");
+            assertThat(terminal.details()).containsKey("paimon_no_rewrite");
+            assertThat(objects.puts()).isEqualTo(puts);
+            assertThat(new JdbcPaimonServingCatalog(db, root.deployment()).select(key, OptionalLong.empty())
+                    .orElseThrow().publication()).isEqualTo(retained);
+            return decided;
+        } finally {
+            leases.release(leaseKey, lease.holderId(), lease.epoch());
         }
     }
 

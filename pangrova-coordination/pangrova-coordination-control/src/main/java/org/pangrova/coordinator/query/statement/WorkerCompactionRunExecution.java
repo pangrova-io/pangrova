@@ -29,7 +29,9 @@ public final class WorkerCompactionRunExecution {
     private Optional<CompactionWorkStatistics> statistics = Optional.of(CompactionWorkStatistics.empty());
     private CompactionMaintenance.SettlementSource sealed;
     private CompactionMaintenance.Publication publication;
+    private CompactionPlanPage noRewritePage;
 
+    /** Opens a bounded continuation over the original plan. */
     public WorkerCompactionRunExecution(CompactionPlan plan, WorkerCompactionRunScheduler scheduler,
             CompactionMaintenance connector, CompactionPageAuthority pages) {
         this(plan, scheduler, connector, pages, () -> {});
@@ -64,7 +66,11 @@ public final class WorkerCompactionRunExecution {
 
     private void acceptSettlement(CompactionPageAuthority.State state) {
         settlements.append(state);
-        next = state.issued().page().next();
+        var page = state.issued().page();
+        if (page.cursor().ordinal() == 0 && page.groups().isEmpty() && page.next().isEmpty()) {
+            noRewritePage = page;
+        }
+        next = page.next();
         try {
             statistics = statistics.map(total -> total.plus(state.workStatistics().orElseThrow()));
         } catch (ArithmeticException overflow) {
@@ -86,10 +92,24 @@ public final class WorkerCompactionRunExecution {
         requireAuthority.run();
         if (publication != null) return publication;
         if (sealed == null) sealed = settlements.seal(pages, requireAuthority);
-        publication = Objects.requireNonNull(connector.publish(scheduler.plan(), sealed, requireAuthority),
-                "actual compaction publication");
+        if (noRewritePage != null) {
+            // Seal and replay even the no-work sequence. An in-memory empty list is not durable proof.
+            sealed.visit(state -> {
+                if (!state.page().equals(noRewritePage) || !state.receipts().isEmpty()) {
+                    throw new IllegalStateException("Original no-rewrite settlement changed");
+                }
+            });
+            connector.completeNoRewrite(scheduler.plan(), noRewritePage, requireAuthority);
+            publication = new CompactionMaintenance.Publication(0, 0, false);
+        } else {
+            publication = Objects.requireNonNull(connector.publish(scheduler.plan(), sealed, requireAuthority),
+                    "actual compaction publication");
+        }
         return publication;
     }
+
+    /** True only when the original first and terminal page proved there was no physical rewrite. */
+    public synchronized boolean noRewrite() { return readyToPublish() && noRewritePage != null; }
 
     private Runnable owned(Runnable requireAuthority) {
         return () -> {

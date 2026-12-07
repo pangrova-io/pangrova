@@ -1,6 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -158,6 +159,29 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
                     return Optional.of(result);
                 }
             }
+        });
+    }
+
+    @Override
+    public void completeNoRewrite(Recorded recorded, CompactionPlanPage empty) {
+        JdbcPaimonNoRewrite.requireEmpty(recorded, empty);
+        if (noRewriteCompleted(recorded, empty)) return;
+        currentTransaction(recorded, c -> {
+            JdbcPaimonNoRewrite.complete(c, recorded, empty);
+            return null;
+        });
+    }
+
+    @Override
+    public boolean noRewriteCompleted(Recorded recorded, CompactionPlanPage empty) {
+        JdbcPaimonNoRewrite.requireEmpty(recorded, empty);
+        var owner = recorded.admission();
+        return selection.read(owner.key().tenant(), (c, declaration) -> {
+            if (!declaration.equals(owner.declaration())
+                    || !JdbcPaimonCompactionAdmissions.reopen(c, owner).equals(recorded)) {
+                throw new IllegalStateException("Paimon no-rewrite replay differs from its original admission");
+            }
+            return JdbcPaimonNoRewrite.completed(c, recorded, empty);
         });
     }
 

@@ -50,6 +50,7 @@ import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.server.coordinator.bootstrap.query.audit.QueryAuditServices;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.persistence.coordination.api.membership.WorkerRegistry;
+import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.protocol.transport.TransportServerLifecycle;
@@ -127,6 +128,41 @@ final class QueryBootstrap {
     private SqlSessionStore sqlSessions;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
     private QueryExecutionBootstrap queryExecutionBootstrap;
+    private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
+
+    /**
+     * Installs the actual JDBC-backed Worker route only after the deployment has positively
+     * qualified format resources and Worker grants. SQL and the existing scheduled maintenance
+     * use one host and one report receiver; no separate local execution path is registered.
+     */
+    synchronized void installWorkerCompaction(
+            org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Policy deployment,
+            org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
+            int maxActiveRuns, java.time.Duration leaseTtl) {
+        if (workerCompactionHost != null || metadataDataSource == null || coordinationService == null
+                || moduleBootstrap == null || moduleBootstrap.getDistributedLease() == null
+                || taskStatusReceiver == null || queryExecutionBootstrap == null
+                || !(stateJournal instanceof RecoveredTaskDrainJournal drains)) {
+            throw new IllegalStateException("Qualified distributed compaction composition is unavailable");
+        }
+        var coordinator = new org.pangrova.coordinator.query.statement.WorkerCompactionCoordinator(
+                queryDispatcher.taskDispatcher(), stateJournal, drains,
+                new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                        metadataDataSource),
+                new org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority(
+                        metadataDataSource),
+                taskTracker, taskStatusReceiver, queryDispatcher.workerSelector(), grants,
+                coordinationService::getCurrentEpoch, java.time.Clock.systemUTC());
+        var authorities = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Authorities(
+                coordinationService, moduleBootstrap.getDistributedLease(),
+                metadataBootstrap.catalogRegistry().tableMaintenance(), config.coordinatorId());
+        var host = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost(
+                coordinator, authorities, deployment, java.time.Clock.systemUTC(), schedulerExecutor(),
+                leaseTtl, maxActiveRuns);
+        queryExecutionBootstrap.installWorkerCompaction(host);
+        moduleBootstrap.installWorkerCompaction(host);
+        workerCompactionHost = host;
+    }
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
     private StageImportRuntime stageImports;
@@ -383,6 +419,7 @@ final class QueryBootstrap {
 
     private void drainSubmissions() {
         sealAdmission();
+        if (workerCompactionHost != null) workerCompactionHost.close();
         if (stageImportPoll != null) stageImportPoll.cancel(false);
         if (stageImports != null) stageImports.close();
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);

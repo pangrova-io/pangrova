@@ -24,7 +24,8 @@ import java.util.Objects;
  */
 @Internal
 public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant deadline,
-        String catalogSha256, String tableSha256, String ownerId, String ownerIncarnation, long executionFence) {
+        String catalogSha256, String tableSha256, String securitySha256,
+        String ownerId, String ownerIncarnation, long executionFence) {
 
     static final String MODE = "compaction_execution";
     static final String WORKER = "WORKER";
@@ -35,6 +36,7 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
         Objects.requireNonNull(deadline, "admitted deadline");
         Sha256Digests.requireSha256(catalogSha256, "admitted catalog");
         Sha256Digests.requireSha256(tableSha256, "admitted table");
+        Sha256Digests.requireSha256(securitySha256, "admitted policy context");
         if (ownerId == null || ownerId.isBlank() || ownerIncarnation == null || ownerIncarnation.isBlank()
                 || executionFence <= 0 || budget.maxInputBytesPerGroup() == Long.MAX_VALUE
                 || budget.maxWorkingSetBytesPerGroup() == Long.MAX_VALUE
@@ -45,9 +47,11 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
 
     /** Captures the original finite budgets, catalog identity and backend-issued execution fence. */
     public static WorkerCompactionRunAdmission capture(CompactionPlan.Budget budget, Instant deadline,
-            CatalogExecutionBinding catalog, TableIdentity table, String schema, String name, ExecutionAnchor anchor) {
+            CatalogExecutionBinding catalog, TableIdentity table, String schema, String name,
+            ExecutionAnchor anchor, SecurityContext security) {
         return new WorkerCompactionRunAdmission(budget, Instant.ofEpochMilli(deadline.toEpochMilli()),
-                Sha256Digests.sha256Hex(catalog.toByteArray()), tableDigest(table, schema, name), anchor.ownerId(),
+                sha256(catalog.toByteArray()), tableDigest(table, schema, name),
+                sha256(security.toByteArray()), anchor.ownerId(),
                 anchor.ownerIncarnation(), anchor.fencingToken());
     }
 
@@ -59,6 +63,7 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
         result.put(PREFIX + "deadline_ms", Long.toString(deadline.toEpochMilli()));
         result.put(PREFIX + "catalog_sha256", catalogSha256);
         result.put(PREFIX + "table_sha256", tableSha256);
+        result.put(PREFIX + "security_sha256", securitySha256);
         result.put(PREFIX + "owner_id", ownerId);
         result.put(PREFIX + "owner_incarnation", ownerIncarnation);
         result.put(PREFIX + "execution_fence", Long.toString(executionFence));
@@ -82,7 +87,8 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
                 integer(d, "groups"), integer(d, "references"), integer(d, "input_files"),
                 number(d, "input_bytes"), number(d, "working_bytes"), integer(d, "output_files"),
                 number(d, "output_bytes")), Instant.ofEpochMilli(number(d, "deadline_ms")),
-                required(d, "catalog_sha256"), required(d, "table_sha256"), required(d, "owner_id"),
+                required(d, "catalog_sha256"), required(d, "table_sha256"), required(d, "security_sha256"),
+                required(d, "owner_id"),
                 required(d, "owner_incarnation"), number(d, "execution_fence"));
     }
 
@@ -94,7 +100,8 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
                 || !("table-maintenance:" + run.tableId()).equals(lease.leaseKey())
                 || !run.actor().equals(security.getPrincipal())
                 || !details(security.getTenantId(), lease).equals(run.details())
-                || !catalogSha256.equals(Sha256Digests.sha256Hex(catalog.toByteArray()))
+                || !catalogSha256.equals(sha256(catalog.toByteArray()))
+                || !securitySha256.equals(sha256(security.toByteArray()))
                 || !ownerId.equals(anchor.ownerId()) || !ownerIncarnation.equals(anchor.ownerIncarnation())
                 || executionFence != anchor.fencingToken()) {
             throw new IllegalStateException("Original Worker compaction ownership or admission differs");
@@ -118,6 +125,8 @@ public record WorkerCompactionRunAdmission(CompactionPlan.Budget budget, Instant
         }
         return java.util.HexFormat.of().formatHex(digest.digest());
     }
+
+    private static String sha256(byte[] bytes) { return Sha256Digests.sha256Hex(bytes); }
 
     private static int integer(Map<String, String> details, String key) {
         return Math.toIntExact(number(details, key));

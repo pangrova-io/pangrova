@@ -13,6 +13,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "pangrova_fs_ffi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,7 +35,7 @@ typedef struct LanceCReader LanceCReader;
 /** Opaque handle to a Lance dataset writer. */
 typedef struct LanceCWriter LanceCWriter;
 typedef struct LanceCStorage LanceCStorage;
-typedef struct LanceCVersionReader LanceCVersionReader;
+typedef PangrovaFsVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
@@ -214,16 +215,9 @@ int32_t lance_ffi_version_reader_read_with_timeout(const LanceCVersionReader* re
 // Actual positive version-bound HEAD, never inferred from an issued size.
 // Synchronous, no payload bytes or retained output allocation. On success
 // version_len > 0; etag_len == 0 means the provider supplied no ETag.
-#define PANGROVA_LANCE_STAT_MAX_VERSION_BYTES 1024u
-#define PANGROVA_LANCE_STAT_MAX_ETAG_BYTES 4096u
-typedef struct LanceCObjectStat {
-  uint64_t size;
-  int64_t last_modified_seconds;
-  uint32_t version_len;
-  uint32_t etag_len;
-  uint8_t version[PANGROVA_LANCE_STAT_MAX_VERSION_BYTES];
-  uint8_t etag[PANGROVA_LANCE_STAT_MAX_ETAG_BYTES];
-} LanceCObjectStat;
+#define PANGROVA_LANCE_STAT_MAX_VERSION_BYTES PANGROVA_FS_STAT_MAX_VERSION_BYTES
+#define PANGROVA_LANCE_STAT_MAX_ETAG_BYTES PANGROVA_FS_STAT_MAX_ETAG_BYTES
+typedef PangrovaFsObjectStat LanceCObjectStat;
 
 /** Private joined-read owner for the future single modern SDK Native cohort.
  * The existing ABI17 product reader does not accept this table. Each accepted
