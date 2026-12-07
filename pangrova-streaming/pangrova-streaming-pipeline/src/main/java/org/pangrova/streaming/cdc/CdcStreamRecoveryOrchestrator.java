@@ -157,9 +157,10 @@ public final class CdcStreamRecoveryOrchestrator {
             }
         }
 
+        // Only this coordinator may reconcile its own in-flight transactions. A stream
+        // owned by another live coordinator stays that coordinator's responsibility.
         if (lifecycle == StreamLifecycleState.RUNNING
-                && !stream.coordinatorId().equals(localCoordinatorId)
-                && knownCoordinators.contains(stream.coordinatorId())) {
+                && stream.coordinatorId().equals(localCoordinatorId)) {
             return RecoveryAction.RECOVER_IN_FLIGHT;
         }
 
@@ -174,7 +175,7 @@ public final class CdcStreamRecoveryOrchestrator {
                 .errorMessage(null)
                 .updatedAt(Instant.now())
                 .build();
-        stateStore.saveState(reassigned);
+        stateStore.saveStateIfEpoch(reassigned, stream.epoch());
         LOG.info("event=cdc_stream_orphan_reassigned stream={} oldCoordinator={} newEpoch={}",
                 stream.streamName(), stream.coordinatorId(), reassigned.epoch());
     }
@@ -187,7 +188,7 @@ public final class CdcStreamRecoveryOrchestrator {
                 .epoch(stream.epoch() + 1)
                 .updatedAt(Instant.now())
                 .build();
-        stateStore.saveState(recovered);
+        stateStore.saveStateIfEpoch(recovered, stream.epoch());
         LOG.info("event=cdc_stream_failed_recovered stream={} previousError={} newEpoch={}",
                 stream.streamName(), stream.errorMessage(), recovered.epoch());
     }

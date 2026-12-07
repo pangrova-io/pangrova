@@ -201,6 +201,7 @@ class CdcStreamRecoveryOrchestratorTest {
         StreamState running = StreamState.builder()
                 .streamName("stream-running")
                 .tenantId(TENANT)
+                .checkpointId("checkpoint-1")
                 .lifecycleState(StreamLifecycleState.RUNNING)
                 .targetTable("catalog.schema.orders")
                 .sourceProvider("kafka")
@@ -217,6 +218,105 @@ class CdcStreamRecoveryOrchestratorTest {
         CdcStreamRecoveryReport report = orchestrator.recoverOnce(TENANT);
 
         assertEquals(1, report.inFlightTransactionsRecovered());
+    }
+
+    @Test
+    void doesNotReconcileStreamsOwnedByAnotherLiveCoordinator() {
+        Instant now = Instant.now();
+        SourceId source = new SourceId("checkpoint-1");
+        commitCoordinator.addInFlight(source, new PrepareToken(UUID.randomUUID(), source,
+                new CdcBatchCheckpoint(List.of(
+                        new org.pangrova.streaming.api.commit.OffsetRange("topic", 0, 0, 100))),
+                now.plus(Duration.ofMinutes(5))));
+        stateStore.putState(StreamState.builder()
+                .streamName("stream-other-live")
+                .tenantId(TENANT)
+                .checkpointId("checkpoint-1")
+                .lifecycleState(StreamLifecycleState.RUNNING)
+                .targetTable("catalog.schema.orders")
+                .sourceProvider("kafka")
+                .sourceProperties(Map.of("topic", "orders"))
+                .sourceFormat("debezium-json")
+                .creatorIdentity("admin")
+                .coordinatorId(LIVE_COORDINATOR)
+                .epoch(5)
+                .createdAt(now)
+                .updatedAt(now)
+                .build());
+
+        CdcStreamRecoveryReport report = orchestrator.recoverOnce(TENANT);
+
+        assertEquals(0, report.totalActions());
+        assertEquals(0, report.inFlightTransactionsRecovered());
+        assertEquals(5, stateStore.loadState("stream-other-live").orElseThrow().epoch());
+    }
+
+    @Test
+    void retriesLocalInFlightRecoveryWithoutBumpingItsEpoch() {
+        Instant now = Instant.now();
+        SourceId source = new SourceId("checkpoint-1");
+        commitCoordinator.addInFlight(source, new PrepareToken(UUID.randomUUID(), source,
+                new CdcBatchCheckpoint(List.of(
+                        new org.pangrova.streaming.api.commit.OffsetRange("topic", 0, 0, 100))),
+                now.plus(Duration.ofMinutes(5))));
+        commitCoordinator.failNextRecovery = true;
+        stateStore.putState(StreamState.builder()
+                .streamName("stream-retry")
+                .tenantId(TENANT)
+                .checkpointId("checkpoint-1")
+                .lifecycleState(StreamLifecycleState.RUNNING)
+                .targetTable("catalog.schema.orders")
+                .sourceProvider("kafka")
+                .sourceProperties(Map.of("topic", "orders"))
+                .sourceFormat("debezium-json")
+                .creatorIdentity("admin")
+                .coordinatorId(LOCAL_COORDINATOR)
+                .epoch(2)
+                .createdAt(now)
+                .updatedAt(now)
+                .build());
+
+        CdcStreamRecoveryReport failed = orchestrator.recoverOnce(TENANT);
+        assertEquals(1, failed.streamsFailed());
+        assertEquals(2, stateStore.loadState("stream-retry").orElseThrow().epoch());
+
+        CdcStreamRecoveryReport retried = orchestrator.recoverOnce(TENANT);
+        assertTrue(retried.isClean());
+        assertEquals(1, retried.inFlightTransactionsRecovered());
+        assertEquals(2, stateStore.loadState("stream-retry").orElseThrow().epoch());
+    }
+
+    @Test
+    void secondReclaimerDoesNotBumpTheEpochAgain() {
+        Instant now = Instant.now();
+        StreamState orphaned = StreamState.builder()
+                .streamName("stream-race")
+                .tenantId(TENANT)
+                .lifecycleState(StreamLifecycleState.RUNNING)
+                .targetTable("catalog.schema.orders")
+                .sourceProvider("kafka")
+                .sourceProperties(Map.of("topic", "orders"))
+                .sourceFormat("debezium-json")
+                .creatorIdentity("admin")
+                .coordinatorId(DEAD_COORDINATOR)
+                .epoch(3)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+        stateStore.putState(orphaned);
+        var second = new CdcStreamRecoveryOrchestrator(stateStore, coordinatorLookup,
+                LIVE_COORDINATOR, Set.of(LOCAL_COORDINATOR, LIVE_COORDINATOR), FAILED_GRACE);
+
+        assertEquals(1, orchestrator.recoverOnce(TENANT).orphanedReassigned());
+        var afterFirst = stateStore.loadState("stream-race").orElseThrow();
+        assertEquals(LOCAL_COORDINATOR, afterFirst.coordinatorId());
+        assertEquals(4, afterFirst.epoch());
+
+        CdcStreamRecoveryReport secondReport = second.recoverOnce(TENANT);
+        assertEquals(0, secondReport.orphanedReassigned());
+        var afterSecond = stateStore.loadState("stream-race").orElseThrow();
+        assertEquals(LOCAL_COORDINATOR, afterSecond.coordinatorId());
+        assertEquals(4, afterSecond.epoch());
     }
 
     @Test
@@ -292,8 +392,7 @@ class CdcStreamRecoveryOrchestratorTest {
 
         @Override
         public void saveState(StreamState state) {
-            if (failOnSave) throw new IllegalStateException("simulated save failure");
-            states.put(state.streamName(), state);
+            saveStateIfEpoch(state, state.epoch());
         }
 
         @Override
@@ -316,6 +415,11 @@ class CdcStreamRecoveryOrchestratorTest {
         @Override
         public void saveStateIfEpoch(StreamState state, long expectedEpoch) {
             if (failOnSave) throw new IllegalStateException("simulated save failure");
+            StreamState current = states.get(state.streamName());
+            if (current == null || current.epoch() != expectedEpoch) {
+                throw new org.pangrova.common.exception.StaleEpochException(
+                        state.streamName(), current == null ? -1 : current.epoch());
+            }
             states.put(state.streamName(), state);
         }
     }
@@ -332,6 +436,7 @@ class CdcStreamRecoveryOrchestratorTest {
 
     private static final class FakeCommitCoordinator implements CdcCommitCoordinator {
         private final Map<SourceId, List<PrepareToken>> inFlight = new HashMap<>();
+        private boolean failNextRecovery;
 
         void addInFlight(SourceId source, PrepareToken token) {
             inFlight.computeIfAbsent(source, k -> new ArrayList<>()).add(token);
@@ -359,6 +464,10 @@ class CdcStreamRecoveryOrchestratorTest {
 
         @Override
         public List<PrepareToken> recover(SourceId source) {
+            if (failNextRecovery) {
+                failNextRecovery = false;
+                throw new IllegalStateException("simulated transient recovery failure");
+            }
             return inFlight.getOrDefault(source, List.of());
         }
 

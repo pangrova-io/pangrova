@@ -371,23 +371,28 @@ See [Worker CDC publication and recovery](distributed-writes.md#worker-cdc-publi
 ### 2.6 Distributed Stream Recovery
 
 The `CdcStreamRecoveryOrchestrator` (`pangrova-streaming-pipeline`) detects and
-recovers CDC streams after coordinator or Worker failures. It runs as a periodic
-pass on the leader coordinator and handles three failure classes:
+recovers CDC streams after coordinator or Worker failures. It is a caller-driven
+component: `recoverOnce(tenant)` performs one bounded pass, and the component is
+not yet installed in a production scheduler, so automatic leader-periodic
+recovery is not currently advertised. One pass handles three failure classes:
 
 1. **Orphaned streams**: streams assigned to a coordinator that is no longer in
    the active membership set. The orchestrator reassigns them to the current
-   coordinator with an epoch bump, using `StreamState.saveState` for optimistic
-   concurrency. The epoch increment fences any stale pipeline instances from the
-   dead coordinator.
+   coordinator with an epoch bump, using `StreamStateStore.saveStateIfEpoch` so
+   the original epoch is the compare-and-set expectation. The epoch increment
+   fences any stale pipeline instances from the dead coordinator.
 
 2. **Failed streams**: streams in FAILED state whose failure may be transient
    (source timeout, temporary catalog unavailability). After a configurable grace
    period, the orchestrator transitions them back to RUNNING with an epoch bump
-   and clears the error message.
+   and clears the error message, using the same epoch compare-and-set.
 
-3. **In-flight transactions**: for each reassigned or recovered stream, the
-   orchestrator delegates to the `CdcCommitCoordinator.recover` protocol to
-   resolve any PREPARED or ROLLING_BACK transactions left by the crashed process.
+3. **In-flight transactions**: only the coordinator that currently owns a RUNNING
+   stream reconciles that stream's PREPARED or ROLLING_BACK transactions through
+   the `CdcCommitCoordinator.recover` protocol. A stream owned by another live
+   coordinator remains its responsibility, and a locally owned stream whose
+   transaction recovery fails is retried on a later pass without another epoch
+   bump.
 
 Recovery is idempotent and does not modify source offsets or replay data. Offset
 recovery is handled by the existing `CdcPipelineLoop.restoreCheckpoint` and the

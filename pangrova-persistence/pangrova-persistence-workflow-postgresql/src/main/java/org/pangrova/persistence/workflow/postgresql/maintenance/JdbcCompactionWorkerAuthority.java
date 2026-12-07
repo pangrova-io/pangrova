@@ -277,7 +277,7 @@ public final class JdbcCompactionWorkerAuthority implements CompactionWorkerTask
                 SELECT p.page_content,g.attempt_id FROM table_control_maintenance_run r
                 JOIN compaction_pages p ON p.run_id=r.run_id
                 JOIN compaction_group_attempts g ON g.run_id=p.run_id AND g.page_ordinal=p.page_ordinal
-                WHERE r.run_id=? AND r.table_id=? AND r.state='RUNNING' AND r.operation='COMPACT'
+                WHERE r.run_id=? AND r.table_id=? AND r.state='RUNNING' AND r.operation IN ('COMPACT','OPTIMIZE')
                     AND r.version_before=? AND p.page_ordinal=? AND p.settled_at IS NULL
                     AND g.group_ordinal=? AND g.settled_at IS NULL
                 FOR UPDATE OF r

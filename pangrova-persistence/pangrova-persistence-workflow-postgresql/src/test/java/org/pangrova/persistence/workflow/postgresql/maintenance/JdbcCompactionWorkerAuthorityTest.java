@@ -2,7 +2,8 @@ package org.pangrova.persistence.workflow.postgresql.maintenance;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -71,12 +72,14 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         dataSource = MigratedPostgres.create();
     }
 
-    @Test
-    void originalTaskJournalAndSeparateJoinedDrainSurviveAuthorityReopen() throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = MaintenanceOperation.class, names = {"COMPACT", "OPTIMIZE"})
+    void originalTaskJournalAndSeparateJoinedDrainSurviveAuthorityReopen(MaintenanceOperation operation)
+            throws Exception {
         var source = new TableVersionToken("fixture", "1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
         new JdbcTableControlMaintenanceStore(dataSource).createRun(new TableMaintenanceRun(run.runId(), run.tableId(),
-                MaintenanceOperation.COMPACT, "MANUAL", MaintenanceRunState.RUNNING, source.token(), "", Map.of(),
+                operation, "MANUAL", MaintenanceRunState.RUNNING, source.token(), "", Map.of(),
                 "leader", Instant.now(), null));
         var plan = new CompactionPlan(run, new TableIdentity("fixture", "physical-id", "/tmp/fixture", "schema"),
                 source, "a".repeat(64), new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096));

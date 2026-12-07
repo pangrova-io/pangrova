@@ -155,7 +155,7 @@ public final class PaimonWorkerCompactionResources implements CompactionWorkerRe
                         PaimonManifestClosure.Budget.maximum(), active);
                 var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
                 var page = session.nextPage(cursor, active);
-                local = Files.createTempDirectory(drafts, "compact-" + attempt.attemptId() + "-");
+                local = Files.createTempDirectory(drafts, "compact-");
                 var spill = Files.createDirectory(local.resolve("spill"));
                 return session.stage(page, attempt, reservation, local, spill,
                         Math.min(fileLimit, attempt.plan().budget().maxOutputBytesPerGroup()), spoolLimit,
