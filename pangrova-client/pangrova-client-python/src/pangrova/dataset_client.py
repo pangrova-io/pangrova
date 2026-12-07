@@ -282,6 +282,24 @@ def next_dataset_page(client: Client, request: DatasetRangeRequest) -> DatasetPa
     return DatasetPage(replace(request, stop=page_stop), full_bytes, object_count)
 
 
+def iter_dataset_pages(client_factory: Callable[[], Client],
+                       request: DatasetRangeRequest) -> Iterator[DatasetPage]:
+    """Lazily plan bounded, contiguous pages of an immutable materialized range.
+
+    Own only one authenticated metadata call at a time and release its Client
+    before yielding the descriptor. No Flight query is opened. The descriptors
+    describe storage work only; they do not acknowledge consumption, authorize
+    reads, or guarantee the number of rows in a future Arrow batch. Open the
+    planned ranges through open_dataset_range under current authorization.
+    """
+    position = request.start
+    while position < request.stop:
+        with client_factory() as client:
+            page = next_dataset_page(client, replace(request, start=position))
+        yield page
+        position = page.request.stop
+
+
 def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeRequest, expires: datetime):
     """Verify the transport page itself, including direct SDK callers.
 

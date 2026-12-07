@@ -95,7 +95,7 @@ public interface PaimonCompactionAuthority {
         void beginStage();
 
         /** Retain only the exact independently verified output of this original attempt, not a drain proof. */
-        void sealOutputs(CompactionStage.Receipt receipt, List<CatalogObjectMembership.ExactReceipt> outputs);
+        void sealOutputs(CompactionStage.Receipt receipt, PaimonStageOutputCommitment outputs);
     }
 
     /** Reopen completed physical evidence only after the original full page chain has durably drained. */

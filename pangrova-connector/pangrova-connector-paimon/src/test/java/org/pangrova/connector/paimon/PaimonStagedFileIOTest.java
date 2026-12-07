@@ -39,6 +39,7 @@ import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
+import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 
 import java.time.Instant;
@@ -439,12 +440,13 @@ class PaimonStagedFileIOTest {
         }
 
         @Override public void sealOutputs(CompactionStage.Receipt receipt,
-                List<CatalogObjectMembership.ExactReceipt> outputs) {
+                PaimonStageOutputCommitment outputs) {
             requireActive();
             assertThat(started).isTrue();
             assertThat(sealed).isNull();
             assertThat(receipt.identity()).isEqualTo(attempt.identity());
-            assertThat(outputs).containsExactlyInAnyOrderElementsOf(verified.values());
+            assertThat(outputs).isEqualTo(PaimonStageOutputCommitment.selected(
+                    recorded.admission().publication().root().scope(), verified.values()));
             sealed = receipt;
         }
     }

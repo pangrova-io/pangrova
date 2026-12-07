@@ -1,11 +1,8 @@
 """Rank-owned application cursor coverage over real PyArrow Flight loopback."""
 import json
-import os
-import subprocess
 import sys
 import tempfile
 import unittest
-from importlib.util import find_spec
 from pathlib import Path
 from threading import Thread
 
@@ -18,7 +15,7 @@ sys.path.insert(0, str(EXAMPLES))
 from trainer_rank import RankCursors, RankLayout
 
 
-class TrainerRankExampleTest(unittest.TestCase):
+class TrainerRankFixture(unittest.TestCase):
     def setUp(self):
         self.flight = FixtureFlight()
         serving = Thread(target=self.flight.serve)
@@ -36,6 +33,9 @@ class TrainerRankExampleTest(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
 
+
+
+class TrainerRankExampleTest(TrainerRankFixture):
     def test_rank_then_loader_assignment(self):
         for world in (1, 2, 4):
             for count in (1, 2, 3):
@@ -77,21 +77,3 @@ class TrainerRankExampleTest(unittest.TestCase):
         for changed, requests in [(RankLayout(0, 1, 4), self.requests), (layout, self.requests[::-1])]:
             with self.assertRaises(ValueError):
                 RankCursors(changed, requests, self.folder.name, resume=True)
-
-    @unittest.skipUnless(find_spec("torch") is not None, "requires optional external PyTorch")
-    def test_torchrun_two_ranks_consume_once_and_completed_restart_opens_no_flight(self):
-        folder = Path(self.folder.name)
-        ranges = folder / "ranges.json"
-        ranges.write_text(json.dumps([[req.start, req.stop] for req in self.requests]), encoding="utf-8")
-        cmd = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=2",
-               str(EXAMPLES / "pytorch_arrow.py"), "--dataset", "lake.training.samples", "--version", "7",
-               "--column", "id", "--workers", "2", "--ranges", str(ranges), "--checkpoint-dir", str(folder)]
-        env = dict(os.environ, PANGROVA_URL=f"http://127.0.0.1:{self.rest.http.server_port}",
-                   PANGROVA_ALLOW_INSECURE="1")
-        for flags in ([], ["--resume"]):
-            result = subprocess.run(cmd + flags, env=env, timeout=180, capture_output=True, text=True)
-            self.assertEqual(0, result.returncode, result.stderr)
-            self.assertEqual(4, self.flight.calls)
-            for rank in range(2):
-                state = RankCursors(RankLayout(rank, 2, 2), self.requests, folder, resume=True)
-                self.assertTrue(all(c.complete for c in state.cursors))

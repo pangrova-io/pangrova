@@ -5,17 +5,17 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
-import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.TaskRequest;
 
-import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.Arrays;
+import java.sql.ResultSet;
 import java.util.HexFormat;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 import java.util.List;
 import java.util.UUID;
 
@@ -131,36 +131,17 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
         }
     }
 
-    @Override public void sealOutputs(CompactionStage.Receipt receipt, List<CatalogObjectMembership.ExactReceipt> outputs) {
+    @Override public void sealOutputs(CompactionStage.Receipt receipt, PaimonStageOutputCommitment outputs) {
         var budget = attempt().plan().budget();
         if (!receipt.identity().equals(attempt().identity())
                 || receipt.outputFiles() > budget.maxOutputFilesPerGroup()
                 || receipt.outputBytes() > budget.maxOutputBytesPerGroup()
-                || outputs.size() > PaimonRetainedPublication.MAX_SDK_INVENTORY_OBJECTS
+                || receipt.outputBytes() != outputs.bytes() || receipt.outputFiles() > outputs.objectCount()
                 || !Sha256Digests.equalSha256(receipt.outputInventorySha256(),
                         Sha256Digests.sha256Hex(receipt.receiptReference()))) {
             throw new IllegalArgumentException("Paimon SDK stage receipt differs from its admitted output");
         }
         var scope = plan.root().scope();
-        long identityBytes = 0;
-        for (var member : outputs) {
-            identityBytes = Math.addExact(identityBytes,
-                    (long) member.uri().getBytes(StandardCharsets.UTF_8).length
-                            + member.revision().objectKey().getBytes(StandardCharsets.UTF_8).length
-                            + member.revision().versionId().getBytes(StandardCharsets.UTF_8).length + 128);
-            if (identityBytes > PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES) {
-                throw new IllegalArgumentException("Paimon stage receipts exceed the admitted metadata budget");
-            }
-        }
-        var expected = outputs.stream().map(row -> row.toMembershipReceipt(scope))
-                .sorted((a, b) -> Arrays.compareUnsigned(a.uri().getBytes(StandardCharsets.UTF_8),
-                        b.uri().getBytes(StandardCharsets.UTF_8))).toList();
-        var membership = CatalogObjectMembership.retained(scope, expected.iterator());
-        long bytes = 0;
-        for (var member : expected) bytes = Math.addExact(bytes, member.bytes());
-        if (bytes != receipt.outputBytes() || receipt.outputFiles() > expected.size()) {
-            throw new IllegalArgumentException("Paimon SDK receipt differs from its selected physical output");
-        }
         transaction(c -> {
             // Serialize seal against all V183 mutations on the same physical execution.
             try (var lock = c.prepareStatement("""
@@ -173,25 +154,19 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
                     if (!rows.next()) throw new IllegalStateException("Paimon original stage is absent or sealed");
                 }
             }
-            var actual = new ArrayList<CatalogObjectMembership.Receipt>();
+            PaimonStageOutputCommitment actual;
             try (var select = c.prepareStatement("""
                     SELECT uri,object_version,bytes,sha256,state,storage_scope
                     FROM paimon_reserved_append_objects WHERE compaction_issuance_event=?
                     ORDER BY convert_to(uri,'UTF8')
                     """)) {
                 select.setObject(1, event());
+                select.setFetchSize(256);
                 try (var rows = select.executeQuery()) {
-                    while (rows.next()) {
-                        if (actual.size() >= expected.size() || !"VERIFIED".equals(rows.getString("state"))) {
-                            throw new IllegalStateException("Paimon stage contains an unverified or unselected output");
-                        }
-                        actual.add(new CatalogObjectMembership.Receipt(rows.getString("storage_scope"),
-                                rows.getString("uri"), rows.getString("object_version"), rows.getLong("bytes"),
-                                HexFormat.of().formatHex(rows.getBytes("sha256"))));
-                    }
+                    actual = PaimonStageOutputCommitment.retained(scope, new VerifiedRows(rows));
                 }
             }
-            if (!actual.equals(expected)) {
+            if (!actual.equals(outputs)) {
                 throw new IllegalStateException("Paimon selected outputs differ from original verified reservations");
             }
             try (var update = c.prepareStatement("""
@@ -201,9 +176,9 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
                     WHERE issuance_event=? AND fingerprint=? AND sealed_at IS NULL
                     """)) {
                 update.setString(1, receipt.outputInventorySha256());
-                update.setString(2, membership.digest(scope));
+                update.setString(2, actual.membershipSha256());
                 update.setString(3, receipt.receiptReference());
-                update.setInt(4, expected.size());
+                update.setInt(4, actual.objectCount());
                 update.setInt(5, receipt.outputFiles());
                 update.setLong(6, receipt.outputBytes());
                 update.setObject(7, event());
@@ -213,4 +188,41 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
             return null;
         });
     }
+    private static final class VerifiedRows implements Iterator<CatalogObjectMembership.Receipt> {
+        private final ResultSet rows;
+        private boolean loaded;
+        private boolean available;
+
+        private VerifiedRows(ResultSet rows) {
+            this.rows = rows;
+        }
+
+        @Override public boolean hasNext() {
+            if (!loaded) {
+                try {
+                    available = rows.next();
+                    loaded = true;
+                } catch (SQLException failure) {
+                    throw new IllegalStateException("Cannot stream original Paimon stage reservations", failure);
+                }
+            }
+            return available;
+        }
+
+        @Override public CatalogObjectMembership.Receipt next() {
+            if (!hasNext()) throw new NoSuchElementException();
+            loaded = false;
+            try {
+                if (!"VERIFIED".equals(rows.getString("state"))) {
+                    throw new IllegalStateException("Paimon stage contains an unverified output");
+                }
+                return new CatalogObjectMembership.Receipt(rows.getString("storage_scope"),
+                        rows.getString("uri"), rows.getString("object_version"), rows.getLong("bytes"),
+                        HexFormat.of().formatHex(rows.getBytes("sha256")));
+            } catch (SQLException failure) {
+                throw new IllegalStateException("Cannot read original Paimon stage reservation", failure);
+            }
+        }
+    }
+
 }

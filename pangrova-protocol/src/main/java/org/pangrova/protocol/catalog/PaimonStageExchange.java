@@ -11,7 +11,6 @@ import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -90,13 +89,13 @@ public final class PaimonStageExchange {
 
     public record Confirmed(PaimonStagedObject slot, ExactObjectRevision revision, String sha256) {}
 
-    public record Seal(byte[] receipt, List<CatalogObjectMembership.ExactReceipt> outputs) {
+    public record Seal(byte[] receipt, PaimonStageOutputCommitment outputs) {
         public Seal {
             if (receipt.length == 0 || receipt.length > CompactionControlLimits.MAX_CANONICAL_STAGE_BYTES) {
                 throw new IllegalArgumentException("Invalid original compaction report");
             }
             receipt = receipt.clone();
-            outputs = List.copyOf(outputs);
+            Objects.requireNonNull(outputs);
         }
         @Override public byte[] receipt() { return receipt.clone(); }
     }

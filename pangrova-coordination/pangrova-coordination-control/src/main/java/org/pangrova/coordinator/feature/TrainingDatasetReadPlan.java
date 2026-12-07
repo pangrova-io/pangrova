@@ -139,12 +139,14 @@ final class TrainingDatasetReadPlan {
                     publication.version().definition().outputSchemaBase64()));
             String schemaSha256 = Sha256Digests.sha256Hex(source.toByteArray());
             if (!SubstraitRelationLayout.topLevelNames(source).equals(publication.version().definition().columns())
-                    || !publication.manifest().dependencySet().hasOutputSchema(publication.sourceSnapshots(), schemaSha256)
+                    || !publication.manifest().dependencySet()
+                            .hasOutputSchema(publication.sourceSnapshots(), schemaSha256)
                     || !Sha256Digests.equalSha256(schemaSha256,
                             publication.version().definition().outputSchemaSha256())
                     || !Sha256Digests.equalSha256(schemaSha256,
                             publication.version().published().orElseThrow().schemaSha256())) {
-                throw new IllegalArgumentException("Training read differs from its retained source vector or output schema");
+                throw new IllegalArgumentException(
+                        "Training read differs from its retained source vector or output schema");
             }
             return source;
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {

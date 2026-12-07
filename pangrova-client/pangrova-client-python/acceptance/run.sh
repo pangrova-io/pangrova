@@ -13,6 +13,9 @@ if [[ "${1:-}" == --consumer ]]; then
 elif [[ "${1:-}" == --large-file ]]; then
     driver=file_consumer.py
     shift
+elif [[ "${1:-}" == --torch-rank-contract ]]; then
+    driver=torch_rank_contract.py
+    shift
 fi
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     printf '%s\n' "Run from a committed same-revision SDK checkout and an independent Pangrova acceptance deployment." \
@@ -24,28 +27,35 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
         "Large FILE gate: run.sh --large-file --version-receipt PATH --expected-sha256 HEX --max-bytes N" \
         "              --worker-origin HTTPS_ORIGIN --rss-limit-mib N --timeout-seconds N" \
         "              --deployment-evidence PATH --metrics NEW_PATH" \
+        "Local external PyTorch rank/restart gate: run.sh --torch-rank-contract" \
         "Credentials, TLS, fixture and offline PyTorch wheelhouse: see docs/getting-started/clients/python-acceptance.md."
     exit 0
 fi
-: "${PANGROVA_URL:?Set the authenticated test Coordinator origin}"
+if [[ "$driver" == torch_rank_contract.py ]]; then
+    [[ "$#" == 0 ]]
+else
+    : "${PANGROVA_URL:?Set the authenticated test Coordinator origin}"
+fi
 if [[ -n "$(git -C "$root" status --porcelain --untracked-files=normal)" ]]; then
     printf '%s\n' "A clean, committed same-source checkout is required" >&2
     exit 1
 fi
 torch_required=false
-if [[ "$driver" == consumer.py ]]; then
+if [[ "$driver" == torch_rank_contract.py ]]; then
+    torch_required=true
+elif [[ "$driver" == consumer.py ]]; then
     torch_required=true
     for argument in "$@"; do
         if [[ "$argument" == --arrow-only ]]; then
             torch_required=false
         fi
     done
-    if [[ "$torch_required" == true ]]; then
-        : "${PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE:?Provide an approved offline PyTorch dependency wheelhouse}"
-        : "${PANGROVA_ACCEPTANCE_TORCH_VERSION:?Provide the exact PyTorch wheel version}"
-        [[ -d "$PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE" ]]
-        [[ "$PANGROVA_ACCEPTANCE_TORCH_VERSION" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]
-    fi
+fi
+if [[ "$torch_required" == true ]]; then
+    : "${PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE:?Provide an approved offline PyTorch dependency wheelhouse}"
+    : "${PANGROVA_ACCEPTANCE_TORCH_VERSION:?Provide the exact PyTorch wheel version}"
+    [[ -d "$PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE" ]]
+    [[ "$PANGROVA_ACCEPTANCE_TORCH_VERSION" =~ ^[0-9][0-9A-Za-z.+_-]*$ ]]
 fi
 export PANGROVA_ACCEPTANCE_REVISION
 PANGROVA_ACCEPTANCE_REVISION="$(git -C "$root" rev-parse HEAD)"

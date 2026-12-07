@@ -14,6 +14,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
 import java.io.IOException;
@@ -89,8 +90,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
 
                 @Override public void requireActive() {
                     var original = recorded.admission();
-                    if (!recorded.equals(authority.reopenRecorded(original.key(), original.principal(), original.run()))) {
-                        throw new IllegalStateException("Paimon retained plan differs from its durable original owner");
+                    if (!recorded.equals(authority.reopenRecorded(
+                            original.key(), original.principal(), original.run()))) {
+                        throw new IllegalStateException(
+                                "Paimon retained plan differs from its durable original owner");
                     }
                 }
 
@@ -202,8 +205,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         // Re-open the official original plan and verify the exact selected input receipts
         // before opening a write-capable provider or allocating a draft.
         maintenance.retainedInputs(page, attempt.group(), active);
-        var source = recorded.admission().publication();
-        var stagedPlan = new PaimonStagedObject.Plan(source.root(), source.revision(), source.snapshot(),
+        var publication = recorded.admission().publication();
+        var stagedPlan = new PaimonStagedObject.Plan(publication.root(), publication.revision(), publication.snapshot(),
                 recorded.admission().fingerprint());
         var prior = input.io().retainedInventory();
         // A restart or a lost reply must not produce another set of SDK names for this attempt.
@@ -215,13 +218,13 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         physicalStage = new PhysicalStage(Objects.requireNonNull(stores.get()));
         try {
             var io = physicalStage.open(stagedPlan, prior, reservations, drafts, fileBytes, spoolBytes);
-            var table = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()), schema,
+            var table = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
             physicalStage.sdk = maintenance.openRetainedStage(table, attempt, spill, active);
             var executed = physicalStage.sdk.execute(active);
             physicalStage.closeSdk();
             active.run();
-            var physical = exactOutputs(source.root().scope(), prior, io.freezeStagedMembers(), executed, active);
+            var physical = exactOutputs(publication.root().scope(), prior, io.freezeStagedMembers(), executed, active);
             var receipt = PaimonCompactionMaintenance.receiptFor(attempt, executed);
             if (receipt.outputFiles() > attempt.plan().budget().maxOutputFilesPerGroup()
                     || receipt.outputBytes() > attempt.plan().budget().maxOutputBytesPerGroup()) {
@@ -238,7 +241,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             throw failure;
         }
         requireActive(active);
-        reservations.sealOutputs(result.receipt(), result.outputs());
+        reservations.sealOutputs(result.receipt(), PaimonStageOutputCommitment.selected(
+                publication.root().scope(), result.outputs()));
         requireActive(active);
         return result;
     }
@@ -303,10 +307,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         if (!maintenance.plan(recorded.admission().run(), plan.table(), plan.budget(), active).equals(plan)) {
             throw new IllegalArgumentException("Paimon preparation differs from its exact original plan");
         }
-        var source = recorded.admission().publication();
+        var publication = recorded.admission().publication();
         var parent = input.loader().load().orElseThrow();
         var prior = input.io().retainedInventory();
-        var stagedPlan = new PaimonStagedObject.Plan(source.root(), source.revision(), source.snapshot(),
+        var stagedPlan = new PaimonStagedObject.Plan(publication.root(), publication.revision(), publication.snapshot(),
                 recorded.admission().fingerprint());
         var existing = preparation.restore();
         if (existing.isPresent()) {
@@ -314,7 +318,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             PaimonPreparedCompactionCommit.requireProposal(stagedPlan, input.loader().snapshotUuid(), proposal);
             return PaimonPreparedCompactionCommit.requirePublished(stagedPlan, proposal, preparation.publish(proposal));
         }
-        var originalTable = FileStoreTableFactory.create(input.io(), new Path(source.root().scope().tableRoot()),
+        var originalTable = FileStoreTableFactory.create(input.io(), new Path(publication.root().scope().tableRoot()),
                 schema, PaimonCatalogAppendSession.environment(input.loader(), null));
         var original = switch (recorded.admission().source().kind()) {
             case COMPACT -> PaimonManifestClosure.inspectCompactionSelection(originalTable, parent, input.io(),
@@ -327,7 +331,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         };
         preparation.begin();
         try (var io = openStage(stagedPlan, prior, preparation, drafts, fileBytes, spoolBytes)) {
-            var stagedTable = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()), schema,
+            var stagedTable = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
             var messages = new ArrayList<PaimonCompactionStageMessage.Encoded>();
             long messageBytes = 0;
@@ -358,8 +362,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 cursor = page.next().orElseThrow();
             }
             var callback = new PaimonPreparedCompactionCommit(stagedPlan, input.loader().snapshotUuid(), parent,
-                    original, messages, preparation, snapshot -> openCandidate(io, source.root().scope()), active);
-            try (callback; var commit = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()),
+                    original, messages, preparation, snapshot -> openCandidate(io, publication.root().scope()), active);
+            try (callback; var commit = FileStoreTableFactory.create(io,
+                    new Path(publication.root().scope().tableRoot()),
                     schema, PaimonCatalogAppendSession.environmentWithCommit(input.loader(), () -> callback))
                     .copyWithoutTimeTravel(java.util.Map.of(
                             org.apache.paimon.CoreOptions.COMMIT_MAX_RETRIES.key(), "0"))

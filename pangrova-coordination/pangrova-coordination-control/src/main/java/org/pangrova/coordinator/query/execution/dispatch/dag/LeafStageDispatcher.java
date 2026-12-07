@@ -182,7 +182,13 @@ final class LeafStageDispatcher {
         }
         List<StagePartitionDispatcher.Issued> issued;
         try {
-            issued = partitions.dispatchCohort(candidates);
+            if (input.writeConfig() != null && input.execution() instanceof StageExecutionContext.Live live
+                    && live.sdkWrite().isPresent()) {
+                var sdk = live.sdkWrite().orElseThrow();
+                issued = partitions.dispatchSdkWriteCohort(candidates, request -> sdk.allocate(request.taskRequest()));
+            } else {
+                issued = partitions.dispatchCohort(candidates);
+            }
         } catch (org.pangrova.coordinator.exception.CohortCapacityPendingException pending) {
             // A failure after entering the issuance boundary has uncertain side effects; never reissue it.
             throw cannotDefer(pending);

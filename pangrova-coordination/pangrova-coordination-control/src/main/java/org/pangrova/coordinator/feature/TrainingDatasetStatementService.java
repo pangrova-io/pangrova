@@ -305,7 +305,8 @@ public final class TrainingDatasetStatementService {
             inputs.add(new RetainedTrainingExportSources.Member(member.hold(), context.connector(),
                     context.deployment()));
         }
-        var prepared = planner.prepareRetained(publication.exportDefinition(), principal, publication.relation(), inputs);
+        var prepared = planner.prepareRetained(
+                publication.exportDefinition(), principal, publication.relation(), inputs);
         statuses.forEach(member -> retention.validate(version, member));
         return lifecycle.bindExport(key, prepared.request(), prepared.job(), prepared.dispatch(), prepared.pages(),
                 java.util.Base64.getEncoder().encodeToString(prepared.storageAuthority().toByteArray()),

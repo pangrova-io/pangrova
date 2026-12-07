@@ -187,7 +187,8 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
         var jobs = artifacts.builds(ds);
-        String left = "lake.raw.source", right = "lake.raw.tags";
+        String left = "lake.raw.source";
+        String right = "lake.raw.tags";
         var job = job(id, Instant.now(), 2, Map.of(left, "42", right, "17"));
         var input = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_COMPUTE,
                 new byte[]{1}, GenerationStageTemplate.of(new byte[0], List.of(), List.of()),

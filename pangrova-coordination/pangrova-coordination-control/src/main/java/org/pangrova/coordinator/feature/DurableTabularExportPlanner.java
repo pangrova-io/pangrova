@@ -43,7 +43,6 @@ import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationPage;
-import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
@@ -258,7 +257,8 @@ final class DurableTabularExportPlanner {
                                 + "\ntraining-tabular-output-ordered-chunks-v1"
                                 + "\ntraining-output-schema-v1:" + physicalSchemaSha256
                                 + "\ntraining-partition-allocation-v1:" + allocationDigest
-                                + (vectorIdentity.isEmpty() ? "" : "\nretained-export-input-vector-v1:" + vectorIdentity)))
+                                + (vectorIdentity.isEmpty() ? ""
+                                        : "\nretained-export-input-vector-v1:" + vectorIdentity)))
                         .getBytes(StandardCharsets.UTF_8));
         String tenantScope = Sha256Digests.sha256Hex(tenantId).substring(0, 32);
         String artifactDigest = Sha256Digests.sha256Hex(artifactId);

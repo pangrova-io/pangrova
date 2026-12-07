@@ -8,6 +8,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonStageExchange;
 import org.pangrova.protocol.catalog.PaimonStageMessages;
+import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -100,7 +101,7 @@ public final class PaimonStageControlClient {
                     digest), CatalogObjectMembership.Receipt.class);
         }
         @Override public void sealOutputs(CompactionStage.Receipt receipt,
-                List<CatalogObjectMembership.ExactReceipt> out) {
+                PaimonStageOutputCommitment out) {
             action(PaimonStageExchange.Operation.SEAL, new PaimonStageExchange.Seal(
                     CompactionStageCodec.encodeReceipt(receipt).toByteArray(), out));
         }

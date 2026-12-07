@@ -1,0 +1,60 @@
+package org.pangrova.execution.authority;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+
+import java.util.Objects;
+import java.util.function.Function;
+
+/** A trusted live planner's exact output and owner. Neither SQL text nor a format name can grant an allocation. */
+@org.pangrova.common.api.annotation.Internal
+public final class OriginalSdkWritePlan {
+    private final ExecutionAnchor owner;
+    private final String tenant;
+    private final ByteString output;
+    private final Function<TaskRequest, OriginalSdkWriteAdmission> allocation;
+
+    /** Creates a write plan bound to its original execution, tenant and connector output. */
+    public OriginalSdkWritePlan(ExecutionAnchor owner, String tenant, ByteString output,
+            Function<TaskRequest, OriginalSdkWriteAdmission> allocation) {
+        this.owner = Objects.requireNonNull(owner);
+        this.tenant = Objects.requireNonNull(tenant);
+        this.output = Objects.requireNonNull(output);
+        this.allocation = Objects.requireNonNull(allocation);
+        if (tenant.isBlank() || output.isEmpty()) {
+            throw new IllegalArgumentException("Expected tenant and exact SDK output");
+        }
+    }
+
+    void requireQuery(String queryId, String tenantId) {
+        if (!owner.executionId().equals(queryId) || !tenant.equals(tenantId)) {
+            throw new IllegalArgumentException("SDK write plan belongs to another query or tenant");
+        }
+    }
+
+    /** The SQL write context must carry the originally published connector handle, not a new latest handle. */
+    public void requireWrite(org.pangrova.protocol.rest.config.WriteConfig write) {
+        if (write == null || write.outputBindingBase64() == null || !output.equals(ByteString.copyFrom(
+                java.util.Base64.getDecoder().decode(write.outputBindingBase64())))) {
+            throw new IllegalArgumentException("SQL write config differs from its original SDK plan");
+        }
+    }
+
+    /** Allocates a write task from the original durable plan. */
+    public OriginalSdkWriteAdmission allocate(TaskRequest request) {
+        var attempt = request.getAttempt();
+        requireQuery(attempt.getQueryOrJobId(), request.getSecurity().getTenantId());
+        var actual = attempt.getExecutionOwner();
+        if (request.getTaskKind() != TaskKind.TASK_KIND_WRITE || !attempt.hasWorkerExecutionIdentity()
+                || !owner.ownerId().equals(actual.getOwnerId())
+                || !owner.ownerIncarnation().equals(actual.getOwnerIncarnation())
+                || owner.fencingToken() != actual.getFencingToken()
+                || !output.equals(request.getExecutionOptions().getWrite().getOutputBinding().toByteString())) {
+            throw new IllegalArgumentException("SDK write request differs from its planned owner or output");
+        }
+        return Objects.requireNonNull(allocation.apply(request), "Missing original SDK allocation");
+    }
+}

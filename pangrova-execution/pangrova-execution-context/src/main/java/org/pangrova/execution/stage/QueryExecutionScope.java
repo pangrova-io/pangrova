@@ -43,6 +43,9 @@ public record QueryExecutionScope(
         retrievalMerge = retrievalMerge != null
                 ? retrievalMerge : java.util.Optional.empty();
         rerank = rerank != null ? rerank : java.util.Optional.empty();
+        if (execution instanceof StageExecutionContext.Live live) {
+            live.sdkWrite().ifPresent(plan -> plan.requireWrite(writeConfig));
+        }
         requireMaterializationScope(execution, writeConfig, retrievalArtifacts, retrievalMerge, rerank);
         if (!(execution instanceof StageExecutionContext.Live)
                 && (originalSql != null || writeConfig != null || !retrievalArtifacts.isEmpty()

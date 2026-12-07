@@ -241,7 +241,8 @@ public class MaintenanceScheduler implements AutoCloseable {
                     if (result.candidates().size() > limit
                             || (cursor.isPresent() && result.nextAfter().isPresent()
                                 && result.nextAfter().get().toString().compareTo(cursor.get().toString()) <= 0)) {
-                        throw new IllegalArgumentException("Maintenance catalog page exceeded limit or failed to advance");
+                        throw new IllegalArgumentException(
+                                "Maintenance catalog page exceeded limit or failed to advance");
                     }
                     page = result;
                 }

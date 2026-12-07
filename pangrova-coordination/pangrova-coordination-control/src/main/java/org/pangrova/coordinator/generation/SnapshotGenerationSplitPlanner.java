@@ -106,6 +106,7 @@ public final class SnapshotGenerationSplitPlanner {
         return new SplitPlanningBudget(System.nanoTime() + ENUMERATION_TIMEOUT.toNanos(), MAX_SPLITS);
     }
 
+    /** Enumerates the selected retained source with a shared planning budget. */
     public List<GenerationSplit> enumerateSelected(QualifiedTableName table, String snapshotToken,
             ConnectorSession session, ConnectorReadSelection selected, RetainedCatalogDeployment deployment,
             SplitPlanningBudget budget) {

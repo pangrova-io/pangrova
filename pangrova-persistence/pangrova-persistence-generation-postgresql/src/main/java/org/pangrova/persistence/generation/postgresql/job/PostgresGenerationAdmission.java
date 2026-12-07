@@ -73,7 +73,8 @@ final class PostgresGenerationAdmission {
     }
 
     private static void validateStageCohorts(
-            GenerationJob job, org.pangrova.generation.api.graph.GenerationStageGraph graph, List<GenerationPage> pages) {
+            GenerationJob job, org.pangrova.generation.api.graph.GenerationStageGraph graph,
+            List<GenerationPage> pages) {
         var contract = GenerationSourceAllocation.of(job);
         contract.requireVectorCoverage(graph);
         var stages = graph.stages().stream().collect(Collectors.toMap(stage -> stage.stageId(), stage -> stage));

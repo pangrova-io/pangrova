@@ -61,13 +61,19 @@ public final class StagePartitionDispatcher {
      */
     public Issued dispatchSdkWrite(SubmitTaskRequest request, WorkerInfo worker,
             Function<SubmitTaskRequest, OriginalSdkWriteAdmission> allocate) {
+        return dispatchSdkWriteCohort(List.of(new Candidate(request, worker)), allocate).get(0);
+    }
+
+    /** Journal every allocation for one ordinary write window together, before its first network send. */
+    public List<Issued> dispatchSdkWriteCohort(List<Candidate> candidates,
+            Function<SubmitTaskRequest, OriginalSdkWriteAdmission> allocate) {
         java.util.Objects.requireNonNull(allocate, "allocate");
         if (recordIssuances == null) {
             throw new IllegalStateException("SDK write dispatch requires the durable task journal");
         }
-        return dispatchCohort(List.of(new Candidate(request, worker)), ignored -> { }, candidate ->
-                canceller.issuanceFact(candidate.request(), candidate.worker(), allocate.apply(candidate.request())))
-                .get(0);
+        return dispatchCohort(candidates, ignored -> { }, candidate -> canceller.issuanceFact(
+                candidate.request(), candidate.worker(), java.util.Objects.requireNonNull(
+                        allocate.apply(candidate.request()), "Original SDK allocation is missing")));
     }
 
     private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend) {

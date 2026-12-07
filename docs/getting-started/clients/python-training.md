@@ -189,6 +189,55 @@ Local tests verify real loopback HTTP/Flight protocol behavior. A deployed
 same-revision acceptance run is separately required; see
 [Live Python SDK acceptance](python-acceptance.md).
 
+## Plan bounded materialized pages for external consumers
+
+Frameworks which assign their own ranks, tasks, or export partitions can
+subdivide an exact ordered `DatasetRangeRequest` in constant space. The
+caller supplies the global partition count and index; no list of all rows,
+objects, or partitions is constructed. The same manifest, request and
+partition count produce the same logical boundaries. Empty partitions
+return `None`. These are ordinal allocations, not physical splits or
+load/byte balancing guarantees.
+
+Use `iter_dataset_pages` to discover one server-selected storage page at a time.
+It yields the exact immutable range plus the page's full referenced object
+bytes and object count. It closes each metadata Client before yielding.
+A plan does not open Flight, retain a lease, or acknowledge consumption.
+Limit any external metadata lookahead and reauthorize each read.
+
+```python
+from pangrova.dataset import DatasetRangeCheckpoint
+from pangrova.dataset_client import iter_dataset_pages, open_dataset_range
+
+# 'request' is one exact immutable, nonempty DatasetRangeRequest; 'connect'
+# supplies process-local authenticated Clients as above.
+# The external scheduler has assigned partition 2 of 8.
+assigned = request.partition(2, 8)
+if assigned is not None:
+    confirmed = DatasetRangeCheckpoint.begin(assigned)
+    remaining = confirmed.remaining_request(assigned)
+    if remaining is not None:
+        for page in iter_dataset_pages(connect, remaining):
+            print("planned storage bytes:", page.full_object_bytes)
+            with connect() as client, open_dataset_range(client, page.request) as session:
+                position = page.request.start
+                for batch in session.batches:
+                    # Replace printing with the application's own durable consumption.
+                    print(batch.num_rows)
+                    confirmed = confirmed.advance(position, position + batch.num_rows)
+                    position = confirmed.next_position
+                    # Persist confirmed.to_dict() with consumption state.
+```
+
+On restart, deserialize the saved confirmed checkpoint, validate it against
+the original assigned partition, and replan from its remaining request.
+A completed checkpoint needs no planning or Flight call. Discard any
+unconsumed planned pages: neither the planning sequence nor a queue position
+can be substituted for a consumption checkpoint. Physical page boundaries
+are determined by the current authorized server; the stable continuation is
+the immutable ordinal, not a page number. No equivalent global ordinal
+contract is advertised for a direct SNAPSHOT selection.
+
 ## External PyTorch consumption
 
 Pangrova does not run the trainer. Install PyTorch separately in your own

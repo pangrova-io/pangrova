@@ -329,7 +329,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             switch (command.getCommandType()) {
                 case RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS -> NativeRetainedManifestScan.requireResult(
-                        command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class), result);
+                        command.getPayload().unpack(org.pangrova.protocol.v2.DatasetScanPartitionsRequest.class),
+                        result);
                 case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> {
                     var request = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class);
                     if (request.hasBlobFieldId()) NativeDatasetReadPlanCodec.decodeBlobField(request, result);

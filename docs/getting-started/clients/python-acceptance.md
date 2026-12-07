@@ -123,6 +123,31 @@ a pass of this nine-row lifecycle harness; dependency installation or local
 contract fixtures alone do not. The following distinct scale and external
 consumer gate is additionally required for high-volume P1 consumption.
 
+## Local external PyTorch rank and restart contract
+
+The standard SDK contract gate is intentionally run without PyTorch and
+requires zero skipped tests. Framework-specific qualification is a separate
+explicit gate with real PyTorch, installed alongside the exact SDK wheel.
+Provide a trusted offline wheelhouse containing the chosen official PyTorch
+distribution and all of its dependencies, then select its exact version:
+
+```bash
+export PANGROVA_ACCEPTANCE_TORCH_WHEELHOUSE=/approved/pytorch-wheelhouse
+export PANGROVA_ACCEPTANCE_TORCH_VERSION='<exact approved version>'
+bash pangrova-client/pangrova-client-python/acceptance/run.sh --torch-rank-contract
+```
+
+This command builds and installs the current committed SDK wheel as usual.
+It runs the actual `torch.distributed.run` launcher, two ranks with two
+spawned DataLoader workers per rank, a real local Arrow Flight/HTTP fixture,
+and an exact immutable Dataset with disjoint ordinal ranges. It verifies
+each rank's application-confirmed checkpoint and requires that a completed
+restart opens no additional Flight query. It fails when PyTorch is absent
+or the test fails; there are no optional skips in the selected qualification.
+No external Coordinator or deployment credentials are required for this
+local fixture. Success is component-level framework integration evidence,
+not independent production deployment or high-volume acceptance.
+
 ## High-volume Arrow and external PyTorch consumer
 
 The same launcher has an explicit `--consumer` mode. It requires the operator

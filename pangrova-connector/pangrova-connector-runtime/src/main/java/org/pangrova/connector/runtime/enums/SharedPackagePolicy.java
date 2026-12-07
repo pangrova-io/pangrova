@@ -104,6 +104,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.PaimonCatalogFormat",
             "org.pangrova.protocol.catalog.PaimonCatalogProposal",
             "org.pangrova.protocol.catalog.PaimonCompactionAuthority",
+            "org.pangrova.protocol.catalog.PaimonStageOutputCommitment",
             "org.pangrova.protocol.catalog.PaimonInitialSchema",
             "org.pangrova.protocol.catalog.PaimonIssuedWrite",
             "org.pangrova.protocol.catalog.PaimonObjectReservationAuthority",

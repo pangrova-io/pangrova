@@ -159,7 +159,7 @@ successful full-scale provider run has not yet been established.
 
 The executable example `examples/python/stream_file.py` supports an explicit
 multipart upload of a local nonempty file, an explicit content-bound resume,
-and a conditional streamed download.
+and a conditional streamed download with an optional durable local checkpoint.
 Its upload adapter uses the real Worker begin/part/complete/abort endpoints.
 It does not issue storage credentials, invent an upload status operation, or
 implicitly retry writes.
@@ -217,6 +217,56 @@ reconcile operator/provider evidence instead. The existing Worker protocol
 does not expose a durable upload status/list-parts operation; a local receipt
 does not establish provider- or Worker-restart recovery. A successful response is an exact
 provider version receipt, which the caller may verify using conditional read.
+
+## Resume a bounded file download
+
+External consumers that need a local complete object can use the same
+`stream_file.py` example with a dedicated, private POSIX directory. The
+directory must not exist for a fresh download. The parent directory must
+already exist and have enough capacity for the object.
+
+```bash
+python examples/python/stream_file.py \
+  --kind stages --catalog lake --schema media --space landing \
+  --path videos/inspection.mp4 --worker-origin https://worker.example.test:8081 \
+  download-checkpointed --directory /private/inspection-download \
+  --window-bytes 67108864
+```
+
+The example observes the current provider version once, then uses fresh
+grants for bounded, version-conditional reads. Its SDK transfer chunks are
+1 MiB by default, with no full-object in-memory accumulation. The local
+`payload.part` file is flushed and fsynced before the corresponding
+`checkpoint.json` cursor is atomically replaced. The published `payload`
+file appears by atomic rename only after the exact object has been received.
+No provider credentials, URLs, or access tokens are saved in the checkpoint.
+
+After interruption, use the same deployment, location, and directory:
+
+```bash
+python examples/python/stream_file.py \
+  --kind stages --catalog lake --schema media --space landing \
+  --path videos/inspection.mp4 --worker-origin https://worker.example.test:8081 \
+  resume-download --directory /private/inspection-download \
+  --window-bytes 67108864
+```
+
+Only the dedicated unfinished payload's unacknowledged tail is discarded;
+confirmed windows are not fetched again. A local prefix shorter than its
+checkpoint needs operator reconciliation. The example does not observe a
+new version silently on restart, claim historical object retention, or turn
+an ETag into a content hash. An already completed, published local payload
+needs no new network read. Use only one active writer with protected local
+state; arbitrary modifications or local disk corruption are outside this
+example's recovery contract. For a downstream application transaction, the
+consumer must bind its resulting state and the cursor under its own durable
+protocol.
+
+The same `consume_file` loop can deliver chunks directly to an external
+decoder or streaming sink instead of the local download path. Its optional
+commit callback sees a candidate checkpoint only after a full conditional
+window has been consumed. Media decode, tensor transforms and training
+remain outside the SDK and the engine.
 
 ## Run a complete FILE-plane corpus example
 

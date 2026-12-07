@@ -435,7 +435,11 @@ class MaintenanceSchedulerTest {
             if (after.isEmpty()) return new MaintenanceTableSource.Page(List.of(), java.util.Optional.of(cursor));
             if (!after.get().equals(cursor)) throw new AssertionError("wrong cursor");
             arrived.countDown();
-            try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
             returned.countDown();
             return new MaintenanceTableSource.Page(List.of("stale"), java.util.Optional.empty());
         });

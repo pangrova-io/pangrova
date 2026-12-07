@@ -113,7 +113,7 @@ class AuthorizedRelationTest {
                 .setRoot(RelRoot.newBuilder().setInput(read).addNames("id"))).build();
         return new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT,
                 List.of(new AuthorizedStageGraph.SerializedStage(
-                0, 1, "OUTPUT", new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()),
+                    0, 1, "OUTPUT", new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()),
                 List.of(), List.of("id"), List.of(), List.of(), 0, 0)), List.of());
     }
 }

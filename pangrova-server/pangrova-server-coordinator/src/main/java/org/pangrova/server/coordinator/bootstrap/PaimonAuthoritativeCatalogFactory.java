@@ -387,6 +387,15 @@ public final class PaimonAuthoritativeCatalogFactory {
             return new Planned(selection, wire);
         }
 
+        /** The live planner may pass this query-bound allocation to its ordinary write cohort. */
+        public org.pangrova.execution.authority.OriginalSdkWritePlan dispatchPlan(ExecutionAnchor owner,
+                Planned planned) {
+            requireDeployment(planned.root().deployment());
+            return new org.pangrova.execution.authority.OriginalSdkWritePlan(owner, planned.root().tenant(),
+                    com.google.protobuf.ByteString.copyFrom(planned.outputWire()),
+                    request -> allocateWorker(planned, request));
+        }
+
         /** Private original allocation for the shared durable dispatcher, never a second latest-table selection. */
         public OriginalSdkWriteAdmission.PaimonAppend allocateWorker(
                 Planned planned, org.pangrova.protocol.v2.TaskRequest request) {

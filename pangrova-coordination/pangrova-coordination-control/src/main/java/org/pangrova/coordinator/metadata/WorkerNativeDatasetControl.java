@@ -343,11 +343,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var manifest = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
             var planField = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(catalogBinding())
                     .setSecurity(context.security()).setManifestPartition(manifest).setBlobFieldId(fieldId)
-                    .setDeadlineEpochMs(context.deadline()).setMetadataBudgetBytes(NativeLanceBlobCodec.MAX_METADATA_BYTES)
+                    .setDeadlineEpochMs(context.deadline())
+                    .setMetadataBudgetBytes(NativeLanceBlobCodec.MAX_METADATA_BYTES)
                     .build();
             NativeDatasetReadPlanCodec.requireRequest(planField);
             var fieldResponse = client.call(endpoint(), command(
-                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, planField), context.deadline());
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, planField),
+                    context.deadline());
             var field = NativeDatasetReadPlanCodec.decodeBlobField(planField, fieldResponse);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             var selection = NativeLanceBlobCodec.bind(snapshot, catalogBinding(), field, rowOffset, stableRowId, exact);

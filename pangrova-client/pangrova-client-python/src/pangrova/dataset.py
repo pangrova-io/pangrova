@@ -207,6 +207,23 @@ class DatasetRangeRequest:
         if not set(self.columns).issubset(self.manifest.columns):
             raise ValueError("projection contains a column absent from the published manifest")
 
+    def partition(self, index: int, count: int) -> DatasetRangeRequest | None:
+        """Select one caller-assigned ordinal partition in constant space.
+
+        For a fixed count and original range, partition boundaries are stable,
+        disjoint and complete; sizes differ by at most one row. Empty trailing
+        partitions return None. This is a logical subdivision, not a physical
+        split plan, read permission, shuffle, or a guarantee of equal bytes.
+        """
+        _integer(index, "partition index")
+        _integer(count, "partition count", 1)
+        if index >= count:
+            raise ValueError("partition index must be smaller than partition count")
+        width, extra = divmod(self.stop - self.start, count)
+        start = self.start + index * width + min(index, extra)
+        stop = start + width + (index < extra)
+        return replace(self, start=start, stop=stop) if start < stop else None
+
 
 @dataclass(frozen=True, slots=True)
 class DatasetRangeCheckpoint:
