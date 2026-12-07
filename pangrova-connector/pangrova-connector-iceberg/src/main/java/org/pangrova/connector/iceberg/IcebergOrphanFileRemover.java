@@ -15,9 +15,7 @@ import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 
 /**
  * Sweeps an Iceberg table location for orphan files — files that are not
@@ -60,7 +58,18 @@ final class IcebergOrphanFileRemover {
 
     static SweepResult sweep(Table table, SupportsPrefixOperations prefixIO, long olderThanMs, String tableName,
             boolean dryRun, CacheEvictionListener listener) {
-        Set<String> reachable = collectReachableFiles(table);
+        try (var reachable = new IcebergReachablePaths(table.location())) {
+            collectReachableFiles(table, reachable);
+            reachable.seal();
+            return sweepMarked(table, prefixIO, olderThanMs, tableName, dryRun, listener, reachable);
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Iceberg reachability operation incomplete for " + tableName, failure);
+        }
+    }
+
+    private static SweepResult sweepMarked(Table table, SupportsPrefixOperations prefixIO, long olderThanMs,
+            String tableName, boolean dryRun, CacheEvictionListener listener, IcebergReachablePaths reachable)
+            throws IOException {
         long orphanCount = 0;
         long deletedCount = 0;
         long deletedBytes = 0;
@@ -135,8 +144,7 @@ final class IcebergOrphanFileRemover {
      * Anything outside this set under the table location and older than the cutoff
      * is considered orphaned.
      */
-    private static Set<String> collectReachableFiles(Table table) {
-        Set<String> reachable = new HashSet<>();
+    private static void collectReachableFiles(Table table, IcebergReachablePaths reachable) throws IOException {
 
         // Store one canonical form per path: the previous code kept both the raw
         // and the scheme-stripped form for every reachable file, doubling peak
@@ -162,18 +170,16 @@ final class IcebergOrphanFileRemover {
                 addManifestEntryPaths(table, manifest, reachable);
             }
         }
-
-        return reachable;
     }
 
-    private static void addAllCanonical(Set<String> target, Iterable<String> paths) {
+    private static void addAllCanonical(IcebergReachablePaths target, Iterable<String> paths) throws IOException {
         for (String path : paths) {
             target.add(canonicalize(path));
         }
     }
 
     private static void addManifestEntryPaths(
-            Table table, ManifestFile manifest, Set<String> reachable) {
+            Table table, ManifestFile manifest, IcebergReachablePaths reachable) throws IOException {
         IcebergManifestCompatibility.requireManifest(table.specs(), manifest);
         try (org.apache.iceberg.io.CloseableIterable<String> paths =
                 org.apache.iceberg.ManifestFiles.readPaths(
