@@ -2643,11 +2643,11 @@ dependencies = [
  "lance-io",
  "lance-table",
  "object_store 0.14.2",
+ "pangrova-native-filesystem",
  "percent-encoding",
  "prost",
  "prost-build",
  "prost-types",
- "reqwest 0.13.5",
  "roaring",
  "serde_json",
  "sha2 0.10.9",
@@ -3645,6 +3645,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
 dependencies = [
  "num-traits",
+]
+
+[[package]]
+name = "pangrova-native-filesystem"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "futures",
+ "object_store 0.14.2",
+ "reqwest 0.13.5",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
 ]
 
 [[package]]

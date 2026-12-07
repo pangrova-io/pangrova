@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <iosfwd>
+#include <span>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -9,6 +11,8 @@
 
 #include "engine/resource/ArtifactObjectDraft.h"
 #include "engine/resource/ArtifactObjectRevision.h"
+#include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
 
@@ -32,13 +36,7 @@ class ScopedArtifactStorage {
   ArtifactObjectRevision putVersionedFile(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool* pool) {
     const auto expectedProvider = provider();
-    std::string_view scheme;
-    switch (expectedProvider) {
-      case ArtifactObjectProvider::S3: scheme = "s3://"; break;
-      case ArtifactObjectProvider::OSS: scheme = "oss://"; break;
-      default: throw std::invalid_argument("Unknown scoped artifact provider");
-    }
-    if (!draft.uri().starts_with(scheme)) {
+    if (!draft.uri().starts_with(artifactObjectProviderScheme(expectedProvider))) {
       throw std::invalid_argument("Prepared artifact differs from its scoped provider");
     }
     auto original = putPreparedVersion(source, draft, pool);
@@ -48,11 +46,44 @@ class ScopedArtifactStorage {
     return original;
   }
 
-  virtual void readVersionRange(const ArtifactObjectRevision& object,
-      uint64_t offset, uint64_t count, char* destination) = 0;
+  // Neither caller nor provider can bypass the common immutable version
+  // envelope and bounded payload window. Provider owns actual route/receipt
+  // verification and joined transport.
+  void readVersionRange(const ArtifactObjectRevision& original,
+      uint64_t offset, uint64_t count, char* destination) {
+    if (original.provider() != provider() || !destination || count == 0 || count > kExactReadRangeBytes) {
+      throw std::invalid_argument("Invalid scoped artifact version range");
+    }
+    requireExactReadRange(original.size(), offset, count);
+    readOriginalVersionRange(original, offset, count, destination);
+  }
+
+  // Materialize a retained original version to caller-owned private output,
+  // using bounded scratch and exactly one charge per backend window. The
+  // caller retains its original task/credential/cache lifecycle owner until
+  // the output and any failure cleanup have completed.
+  void copyVersionedFile(const ArtifactObjectRevision& original, std::span<char> scratch,
+      TaskObjectReadBudget& budget, const std::function<void(std::string_view)>& consume,
+      const std::function<void()>& checkpoint) {
+    if (original.provider() != provider() || scratch.empty() || scratch.size() > kExactReadRangeBytes) {
+      throw std::invalid_argument("Invalid scoped artifact materialization");
+    }
+    copyExactFileRanges({original.sha256(), original.size()}, scratch,
+        [&](uint64_t offset, std::span<char> window) -> std::string_view {
+          auto attempt = budget.begin(window.size());
+          checkpoint();
+          attempt.startCall();
+          readVersionRange(original, offset, window.size(), window.data());
+          attempt.completeCall(window.size());
+          return {window.data(), window.size()};
+        }, consume, checkpoint);
+  }
 
  protected:
   ScopedArtifactStorage() = default;
+
+  virtual void readOriginalVersionRange(const ArtifactObjectRevision& original,
+      uint64_t offset, uint64_t count, char* destination) = 0;
 
   virtual ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool* pool) = 0;

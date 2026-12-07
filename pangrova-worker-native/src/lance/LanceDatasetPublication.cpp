@@ -621,16 +621,55 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   return result;
 }
 
-proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
-    const proto::PrepareRowDeleteRequest& request, const std::string& storageBinding) {
+namespace {
+template <typename Request, typename Result>
+void validateMutationCandidate(const Request& request, const Result& result) {
+  validateKnownFields(result);
+  const auto& candidate = result.candidate();
+  constexpr size_t kMaxCandidateBytes = 8 * 1024 * 1024;
+  require(result.has_candidate() && result.sdk_joined() &&
+      result.new_version() == request.version() + 1 &&
+      checksum(result.manifest_sha256()) && checksum(candidate.source_manifest_sha256()) &&
+      checksum(candidate.candidate_manifest_sha256()) && checksum(candidate.transaction_sha256()) &&
+      canonical(result.manifest_sha256()) == canonical(request.manifest_sha256()) &&
+      canonical(candidate.source_manifest_sha256()) == canonical(request.manifest_sha256()) &&
+      canonical(candidate.intent()) == canonical(request.source().intent()) &&
+      !result.transaction_bytes().empty() && !candidate.candidate_manifest_bytes().empty() &&
+      result.transaction_bytes().size() + candidate.candidate_manifest_bytes().size() <= kMaxCandidateBytes &&
+      result.transaction_bytes().size() + candidate.candidate_manifest_bytes().size() <=
+          request.source().metadata_budget_bytes() &&
+      equal(sha256(result.transaction_bytes()), candidate.transaction_sha256().digest()) &&
+      equal(sha256(candidate.candidate_manifest_bytes()), candidate.candidate_manifest_sha256().digest()) &&
+      candidate.source_manifest_sha256().digest() != candidate.candidate_manifest_sha256().digest() &&
+      candidate.transaction_relative_path() == "_transactions/" +
+          std::to_string(request.version()) + "-" + request.source().intent().transaction_uuid() + ".txn",
+      "Mutation result violates the exact bounded candidate contract");
+}
+
+template <typename Request>
+void validateMutationSource(const Request& request) {
   validateKnownFields(request);
   validateCatalog(request.catalog());
   validateSecurity(request.security());
   validateDeadline(request.deadline_epoch_ms());
-  require(request.version() > 0 && text(request.dataset_uri(), 8192) &&
-      request.stable_row_ids_size() > 0 && request.stable_row_ids_size() <= 4096 &&
-      checksum(request.manifest_sha256()) && text(request.execution_id()),
-      "Row deletion requires a bounded stable-row selection against a published manifest");
+  require(request.version() > 0 && request.version() < std::numeric_limits<uint64_t>::max() &&
+      text(request.dataset_uri(), 8192) && checksum(request.manifest_sha256()) &&
+      text(request.execution_id()) && request.has_source() &&
+      request.source().has_accepted_snapshot() && request.source().has_exact_receipts() &&
+      request.source().has_intent() && request.source().metadata_budget_bytes() > 0 &&
+      request.source().metadata_budget_bytes() <= 8 * 1024 * 1024 &&
+      request.source().physical_row_budget() > 0 && request.source().physical_row_budget() <= 4096 &&
+      request.source().decoded_byte_budget() > 0 &&
+      request.source().decoded_byte_budget() <= 64 * 1024 * 1024,
+      "Mutation requires its original bounded exact retained source and owner");
+}
+} // namespace
+
+proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
+    const proto::PrepareRowDeleteRequest& request, const std::string& storageBinding) {
+  validateMutationSource(request);
+  require(request.stable_row_ids_size() > 0 && request.stable_row_ids_size() <= 4096,
+      "Row deletion requires its bounded stable row selection");
   ensureRuntime();
   LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
@@ -646,69 +685,33 @@ proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
   proto::PrepareRowDeleteResult result;
   const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
   lance_ffi_buffer_free(response);
-  require(parsed && result.sdk_joined() && result.new_version() == request.version() + 1 &&
-      checksum(result.manifest_sha256()) && result.transaction_bytes().size() > 0 &&
-      result.transaction_bytes().size() <= kMaxMetadataBytes,
-      "Row deletion result violates the bounded manifest contract");
+  require(parsed, "Row deletion returned an invalid candidate envelope");
+  validateMutationCandidate(request, result);
   return result;
 }
 
-protocol::v2::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolution(
-    const protocol::v2::PrepareSchemaEvolutionRequest& request,
-    const std::string& storageBinding) {
-  require(knownFields(request), "Unknown schema evolution request field");
-  require(!request.catalog().empty(), "Schema evolution requires a catalog");
-  require(!request.security().tenant_id().empty(), "Schema evolution requires tenant isolation");
-  require(request.deadline_epoch_ms() > 0, "Schema evolution requires a deadline");
-  require(request.operation() != protocol::v2::SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED,
-      "Schema evolution requires a valid operation");
-  require(!request.column_names().empty(), "Schema evolution requires at least one column name");
-  require(request.version() > 0, "Published schema evolution requires a positive version");
-  require(!storageBinding.empty(), "Schema evolution requires a storage binding");
+proto::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolution(
+    const proto::PrepareSchemaEvolutionRequest& request, const std::string& storageBinding) {
+  validateMutationSource(request);
+  require(request.has_rename_field() || request.has_drop_field(),
+      "Schema mutation requires a qualified typed rename or drop");
   ensureRuntime();
   LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
-  
-  // Convert column names to C arrays
-  std::vector<std::string> column_names_str;
-  std::vector<const uint8_t*> column_names_ptr;
-  std::vector<size_t> column_names_len;
-  for (const auto& name : request.column_names()) {
-    column_names_str.push_back(name);
-  }
-  for (const auto& name : column_names_str) {
-    column_names_ptr.push_back(reinterpret_cast<const uint8_t*>(name.data()));
-    column_names_len.push_back(name.size());
-  }
-  
-  const uint8_t* new_field_schema_ptr = nullptr;
-  size_t new_field_schema_len = 0;
-  if (!request.new_field_schema().empty()) {
-    new_field_schema_ptr = reinterpret_cast<const uint8_t*>(request.new_field_schema().data());
-    new_field_schema_len = request.new_field_schema().size();
-  }
-  
   LanceCBuffer response{};
   const int32_t rc = lance_ffi_prepare_schema_evolution(storage.get(),
-      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(),
-      request.operation(),
-      column_names_ptr.data(), column_names_len.data(), column_names_ptr.size(),
-      new_field_schema_ptr, new_field_schema_len,
-      &response);
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
   if (rc != 0) {
     lance_ffi_buffer_free(response);
     const char* error = lance_ffi_last_error();
-    throw std::runtime_error(std::string("Schema evolution failed: ") +
+    throw std::runtime_error(std::string("Schema mutation failed: ") +
         (error ? error : "no FFI diagnostic"));
   }
-  protocol::v2::PrepareSchemaEvolutionResult result;
+  proto::PrepareSchemaEvolutionResult result;
   const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
   lance_ffi_buffer_free(response);
-  const auto checksum = [](const std::string& sha) { return sha.size() == 64; };
-  require(parsed && result.sdk_joined() && result.new_version() == request.version() + 1 &&
-      checksum(result.manifest_sha256()) && result.transaction_bytes().size() > 0 &&
-      result.transaction_bytes().size() <= kMaxMetadataBytes,
-      "Schema evolution result violates the bounded manifest contract");
+  require(parsed, "Schema mutation returned an invalid candidate envelope");
+  validateMutationCandidate(request, result);
   return result;
 }
 

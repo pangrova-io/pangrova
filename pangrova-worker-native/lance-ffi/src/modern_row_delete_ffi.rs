@@ -1,29 +1,10 @@
-//! Bounded stable-row-ID deletion FFI bridge.
-//! Opens a manifest-only SnapshotReadSession from the accepted catalog reference
-//! and delegates to SnapshotReadSession::prepare_row_delete.
-
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use arrow_schema::Schema;
-use object_store::path::Path;
+//! Bounded ordinary stable-row mutation candidate; no provider publication.
 use prost::Message;
-use sha2::{Digest, Sha256};
-use uuid::Uuid;
-
 use crate::{
-    canonical::pangrova::protocol::v2::{
-        checksum::Algorithm, Checksum, PrepareRowDeleteRequest, PrepareRowDeleteResult,
-    },
-    control_metadata,
-    exact_object::ExactObject,
-    managed_reference::remaining_commit_time,
-    modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
+    canonical::pangrova::protocol::v2::{PrepareRowDeleteRequest, PrepareRowDeleteResult},
+    modern_mutation_source::{candidate_evidence, complete_mutation, digest32, open_mutation_source},
     modern_read_ffi::ffi,
     modern_storage_ffi::{into_c_buffer, LanceCBuffer, LanceCStorage},
-    physical_file::{legacy_digest, METADATA_BUDGET},
-    storage::StorageContext,
-    storage_sdk::scoped_lance_store,
 };
 
 #[no_mangle]
@@ -34,156 +15,46 @@ pub unsafe extern "C" fn lance_ffi_prepare_row_delete(
     out_result: *mut LanceCBuffer,
 ) -> i32 {
     ffi(-1, || {
-        if request_bytes.is_null()
-            || request_len == 0
-            || request_len > 8 * 1024 * 1024
-            || out_result.is_null()
+        if request_bytes.is_null() || request_len == 0
+            || request_len > 16 * 1024 * 1024 || out_result.is_null()
         {
-            return Err("Canonical bounded row-delete request and output are required".to_owned());
+            return Err("Canonical bounded row-delete request and output are required".into());
         }
-        unsafe {
-            *out_result = LanceCBuffer {
-                data: std::ptr::null_mut(),
-                len: 0,
-                capacity: 0,
-            };
-        }
+        unsafe { *out_result = LanceCBuffer { data: std::ptr::null_mut(), len: 0, capacity: 0 } };
         let bytes = unsafe { std::slice::from_raw_parts(request_bytes, request_len) };
         let request = PrepareRowDeleteRequest::decode(bytes)
             .map_err(|_| "Row-delete request is not canonical protobuf".to_owned())?;
-        if request.encode_to_vec() != bytes {
-            return Err("Row-delete request is not canonical protobuf".to_owned());
+        if request.encode_to_vec() != bytes || request.stable_row_ids.is_empty()
+            || request.stable_row_ids.len() > 4096
+            || request.stable_row_ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len()
+                != request.stable_row_ids.len()
+        {
+            return Err("Row deletion requires canonical bounded distinct stable IDs".into());
         }
-        let remaining = remaining_commit_time(request.deadline_epoch_ms)?;
-        let storage_ref = unsafe { storage.as_ref() }
-            .ok_or("Row deletion requires storage authority")?;
-        let context = storage_ref.context();
-        let security = request
-            .security
-            .as_ref()
-            .ok_or("Missing row-delete security")?;
-        let catalog = request
-            .catalog
-            .as_ref()
-            .ok_or("Missing row-delete catalog")?;
-        context.require_binding(catalog, &security.tenant_id)?;
-        context.require_uri(&request.dataset_uri, None)?;
-        let manifest_ref = request
-            .manifest_sha256
-            .as_ref()
-            .ok_or("Row deletion requires its exact manifest digest")?;
-        if manifest_ref.algorithm != Algorithm::Sha256 as i32 || manifest_ref.digest.len() != 32 {
-            return Err("Row deletion manifest digest is not SHA-256".to_owned());
-        }
-        let mut manifest_digest = [0u8; 32];
-        manifest_digest.copy_from_slice(&manifest_ref.digest);
-        let result = context.runtime().block_on(tokio::time::timeout(
-            remaining,
-            execute_row_delete(context, request, manifest_digest),
-        ))
-        .map_err(|_| "Row deletion deadline exceeded".to_owned())??;
-        unsafe { *out_result = into_c_buffer(result) };
+        let context = unsafe { storage.as_ref() }.ok_or("Row deletion requires storage authority")?.context();
+        let version = request.version.checked_add(1).ok_or("Row-delete version exceeds its bound")?;
+        let manifest_sha256 = request.manifest_sha256.clone();
+        let prepared = complete_mutation(request.deadline_epoch_ms, async {
+            let source = open_mutation_source(context,
+                request.source.as_ref().ok_or("Row deletion requires immutable source")?,
+                request.catalog.as_ref().ok_or("Row deletion requires catalog")?,
+                request.security.as_ref().ok_or("Row deletion requires security")?,
+                &request.dataset_uri, request.version, digest32(manifest_sha256.as_ref())?).await?;
+            let change = source.session.prepare_row_delete(&request.stable_row_ids,
+                &source.intent.publication_intent_id, source.transaction_id,
+                u128::from(source.intent.timestamp_epoch_nanos)).await.map_err(|error| error.to_string())?;
+            let frozen = change.freeze_in_memory(source.candidate_budget).await.map_err(|error| error.to_string())?;
+            if frozen.version != version { return Err("SDK candidate version differs from accepted source".into()); }
+            candidate_evidence(frozen, &source.intent)
+        })?;
+        let result = PrepareRowDeleteResult {
+            transaction_bytes: prepared.0,
+            manifest_sha256,
+            new_version: version,
+            sdk_joined: true,
+            candidate: Some(prepared.1),
+        };
+        unsafe { *out_result = into_c_buffer(result.encode_to_vec()) };
         Ok(0)
     })
-}
-
-async fn execute_row_delete(
-    context: &StorageContext,
-    request: PrepareRowDeleteRequest,
-    manifest_digest: [u8; 32],
-) -> Result<Vec<u8>, String> {
-    let session =
-        open_delete_session(context, &request.dataset_uri, request.version, manifest_digest).await?;
-    let change = session
-        .prepare_row_delete(
-            &request.stable_row_ids,
-            &request.execution_id,
-            Uuid::new_v4(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| "system clock".to_owned())?
-                .as_nanos(),
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(PrepareRowDeleteResult {
-        transaction_bytes: change.transaction_bytes,
-        manifest_sha256: Some(Checksum {
-            algorithm: Algorithm::Sha256 as i32,
-            digest: change.source_manifest_sha256.to_vec(),
-        }),
-        new_version: request.version + 1,
-        sdk_joined: true,
-    }
-    .encode_to_vec())
-}
-
-/// Opens a manifest-only SnapshotReadSession from the ordinary catalog storage.
-/// Reads the manifest bytes to extract the membership tag and schema digest,
-/// then constructs the SnapshotReadInput with CatalogV1 membership.
-async fn open_delete_session(
-    context: &StorageContext,
-    dataset_uri: &str,
-    version: u64,
-    expected_manifest_digest: [u8; 32],
-) -> Result<Arc<SnapshotReadSession>, String> {
-    let (store, base) = context.ordinary_object_store(dataset_uri).await?;
-    let manifest_path = base
-        .clone()
-        .join(format!("_versions/{version}.manifest"));
-    let manifest_bytes = control_metadata::read(
-        store.as_ref(),
-        &manifest_path,
-        None,
-        METADATA_BUDGET as usize,
-        None,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    let actual_digest = Sha256::digest(&manifest_bytes);
-    if actual_digest.as_slice() != expected_manifest_digest {
-        return Err("Row deletion manifest digest differs from the pinned dataset".to_owned());
-    }
-    let sdk = scoped_lance_store(store.clone());
-    let lance_manifest = lance_table::io::manifest::read_manifest(&sdk, &manifest_path, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    if lance_manifest.version != version {
-        return Err(format!(
-            "Row deletion manifest version {} differs from the pinned {}",
-            lance_manifest.version, version
-        ));
-    }
-    let membership_id = lance_manifest
-        .tag
-        .clone()
-        .ok_or("Row deletion manifest lacks its membership tag")?;
-    let schema: Schema = (&lance_manifest.schema).into();
-    let schema_digest = legacy_digest(&schema).map_err(|error| error.to_string())?;
-    let observed = control_metadata::observe(store.as_ref(), &manifest_path, None)
-        .await
-        .map_err(|error| error.to_string())?;
-    let manifest_object =
-        ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize)
-            .map_err(|error| error.to_string())?;
-    let session = SnapshotReadSession::open(
-        SnapshotReadInput {
-            membership: ReadMembership::CatalogV1 {
-                id: membership_id,
-                schema_sha256: schema_digest,
-            },
-            version,
-            manifest_sha256: expected_manifest_digest,
-            manifest: manifest_object,
-            dataset_root: base,
-            bases: HashMap::new(),
-            objects: HashMap::new(),
-        },
-        u32::MAX as u64,
-        METADATA_BUDGET,
-        MAX_DECODED_BYTES,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    Ok(session)
 }

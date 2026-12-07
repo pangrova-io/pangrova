@@ -103,14 +103,14 @@ final class DatasetPhysicalSplitManifest {
     static StoredPlan openOrSeal(DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
             DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
             TrainingDatasetLifecycleStore.Intent intent, java.time.Clock clock,
-            java.util.function.Supplier<DatasetPhysicalSplitPlan> enumerate) {
+            DatasetPhysicalManifest.Members enumerate) {
         var publication = DatasetPhysicalSplitPlan.requireRoute(context, route);
         var existing = store.find(key, intent, clock.instant());
         DatasetPhysicalManifest.Header header;
         if (existing.isPresent()) {
             header = existing.orElseThrow();
         } else {
-            var sealed = persist(enumerate.get(), context, store, key, intent, clock.instant());
+            var sealed = store.sealMembers(key, intent, context.storageScopeSha256(), enumerate, clock);
             header = store.find(key, intent, clock.instant()).orElseThrow();
             if (!sealed.equals(header)) {
                 throw new IllegalStateException("Persisted physical Dataset header differs from its seal");
@@ -121,18 +121,6 @@ final class DatasetPhysicalSplitManifest {
             throw new IllegalStateException("Stored physical Dataset manifest differs from its admitted context");
         }
         return new StoredPlan(context, route, publication, store, key, intent, clock, header);
-    }
-
-    /** Persist the exact plan already admitted by the original guarded source enumeration. */
-    static DatasetPhysicalManifest.Header persist(DatasetPhysicalSplitPlan plan,
-            DatasetPhysicalSplitPlan.Context context, DatasetPhysicalManifest.Store store,
-            TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent, java.time.Instant now) {
-        var header = new DatasetPhysicalManifest.Header(plan.sha256(), context.manifestSha256(),
-                context.storageScopeSha256(), plan.members().size());
-        return store.seal(key, intent, header, consumer ->
-                visit(plan, page -> consumer.accept(new DatasetPhysicalManifest.Page(page.planSha256(),
-                        page.ordinal(), page.previousMemberId().orElse(""),
-                        storedMembers(page.members()), page.pageSha256()))), now);
     }
 
     /**

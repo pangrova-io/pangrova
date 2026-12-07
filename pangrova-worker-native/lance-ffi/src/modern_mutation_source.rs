@@ -29,7 +29,7 @@ use crate::{
 const MAX_ARTIFACT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MUTATION_ROWS: u64 = 4096;
 
-fn digest32(checksum: Option<&Checksum>) -> Result<[u8; 32], String> {
+pub(crate) fn digest32(checksum: Option<&Checksum>) -> Result<[u8; 32], String> {
     let value = checksum.ok_or("Mutation source lacks its accepted digest")?;
     if value.algorithm != Algorithm::Sha256 as i32 || value.digest.len() != 32 {
         return Err("Mutation source requires SHA-256 evidence".into());
@@ -201,4 +201,23 @@ pub(crate) fn candidate_evidence(
         transaction_sha256: Some(checksum(frozen.transaction_sha256)),
         transaction_relative_path: format!("_transactions/{}", frozen.transaction_file),
     }))
+}
+
+/// Complete the whole bounded SDK command on a dedicated runtime. Do not
+/// drop an in-flight future on deadline: the Worker retains its allocation
+/// owner until this function has fully shut down its operation runtime.
+/// Only a successful result after shutdown can carry sdk_joined.
+pub(crate) fn complete_mutation<T>(
+    deadline_epoch_ms: u64,
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    crate::managed_reference::remaining_commit_time(deadline_epoch_ms)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all().build().map_err(|error| error.to_string())?;
+    let result = runtime.block_on(operation);
+    // Drop joins runtime blocking owners; no shutdown_timeout or abandoned
+    // SDK future is allowed to stand in for actual completion.
+    drop(runtime);
+    crate::managed_reference::remaining_commit_time(deadline_epoch_ms)?;
+    result
 }

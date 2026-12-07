@@ -92,10 +92,19 @@ public final class DatasetPhysicalManifest {
         void visit(Consumer<Page> visitor);
     }
 
+    @FunctionalInterface
+    public interface Members {
+        void visit(Consumer<Member> visitor);
+    }
+
     /** Durable metadata only; every operation is bound to the existing exact Dataset lifecycle and intent. */
     public interface Store {
         Header seal(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 Header header, Pages pages, java.time.Instant now);
+
+        /** First seal from an unordered bounded stream; storage owns sorting, uniqueness and commitment. */
+        Header sealMembers(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
+                String storageScopeSha256, Members members, java.time.Clock clock);
 
         Optional<Header> find(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 java.time.Instant now);
@@ -113,6 +122,15 @@ public final class DatasetPhysicalManifest {
     public record PlanIdentity(String logicalManifestSha256, String schemaSha256, String normalizedPlanSha256,
             String qualifiedSource, String snapshot, String sourceIdentity, String catalogSha256,
             String storageScopeSha256) {
+        public static PlanIdentity forVersion(TrainingDatasetLifecycleStore.Version version,
+                String normalizedPlanSha256, String storageScopeSha256) {
+            var snapshot = version.snapshot().orElseThrow();
+            var source = version.definition().source();
+            return new PlanIdentity(snapshot.manifestSha256(), version.definition().outputSchemaSha256(),
+                    normalizedPlanSha256, source.id(), source.snapshot(), snapshot.sourceReadIdentity(),
+                    version.definition().sourceCatalogSha256(), storageScopeSha256);
+        }
+
         /** Begin the canonical ordered member commitment without accumulating descriptor inventory. */
         public java.security.MessageDigest begin(int memberCount) {
             var digest = Sha256Digests.sha256();
@@ -142,12 +160,50 @@ public final class DatasetPhysicalManifest {
                 + revision.versionId().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
     }
 
+    /** Immutable descriptor verification shared by both bounded page replay and streamed first seal. */
+    public static final class MemberVerifier {
+        private final TrainingDatasetLifecycleStore.Version version;
+        private final ExactSourceReadContract.PhysicalLocatorPublication publication;
+
+        public MemberVerifier(TrainingDatasetLifecycleStore.Version version, String storageScopeSha256) {
+            this.version = Objects.requireNonNull(version);
+            var source = version.definition().source();
+            this.publication = ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
+                    source.format(), source.location(), storageScopeSha256);
+        }
+
+        public ExactObjectRevision require(Member member) {
+            var source = version.definition().source();
+            byte[] descriptor = member.split().canonicalSplitBytes();
+            try {
+                var split = DataSplit.parseFrom(descriptor);
+                var revision = publication.requireReceipt(split);
+                if (!java.util.Arrays.equals(canonical(split), descriptor)
+                        || !member.split().dataObjectId().equals(split.getDataObjectId())
+                        || !source.id().equals(split.getSourceId())
+                        || !source.snapshot().equals(split.getSourceSnapshot())
+                        || !source.format().equalsIgnoreCase(split.getConnectorId())
+                        || ExactSourceReadContract.publicationRoot(split).filter(source.location()::equals).isEmpty()
+                        || !version.definition().sourceCatalogSha256().equals(
+                                Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))) {
+                    throw new IllegalStateException("Physical manifest member differs from its enrolled source");
+                }
+                if (!member.memberId().equals(memberId(version.snapshot().orElseThrow().manifestSha256(),
+                        revision, member.split()))) {
+                    throw new IllegalStateException("Physical manifest member commitment differs");
+                }
+                return revision;
+            } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+                throw new IllegalArgumentException("Invalid retained physical descriptor", failure);
+            }
+        }
+    }
+
     /** Replays one complete ordered plan commitment without accumulating its descriptor inventory. */
     public static final class Verification {
         private final Header header;
-        private final TrainingDatasetLifecycleStore.Version version;
         private final java.security.MessageDigest hash;
-        private final ExactSourceReadContract.PhysicalLocatorPublication publication;
+        private final MemberVerifier members;
         private final java.util.HashSet<String> objects = new java.util.HashSet<>();
         private int count;
         private int pages;
@@ -159,17 +215,11 @@ public final class DatasetPhysicalManifest {
         /** Begin verification from immutable logical publication and selected storage scope. */
         public Verification(Header header, TrainingDatasetLifecycleStore.Version version, String normalizedPlanSha256) {
             this.header = Objects.requireNonNull(header);
-            this.version = Objects.requireNonNull(version);
-            var snapshot = version.snapshot().orElseThrow();
-            var source = version.definition().source();
-            this.publication = ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
-                    source.format(), source.location(), header.storageScopeSha256());
-            if (!header.logicalManifestSha256().equals(snapshot.manifestSha256())) {
+            members = new MemberVerifier(version, header.storageScopeSha256());
+            if (!header.logicalManifestSha256().equals(version.snapshot().orElseThrow().manifestSha256())) {
                 throw new IllegalStateException("Physical manifest differs from the published logical Dataset");
             }
-            this.hash = new PlanIdentity(snapshot.manifestSha256(), version.definition().outputSchemaSha256(),
-                    normalizedPlanSha256, source.id(), source.snapshot(), snapshot.sourceReadIdentity(),
-                    version.definition().sourceCatalogSha256(), header.storageScopeSha256())
+            this.hash = PlanIdentity.forVersion(version, normalizedPlanSha256, header.storageScopeSha256())
                     .begin(header.memberCount());
         }
 
@@ -197,35 +247,14 @@ public final class DatasetPhysicalManifest {
         }
 
         private void acceptMember(Member member) {
-            var source = version.definition().source();
-            byte[] descriptor = member.split().canonicalSplitBytes();
-            try {
-                var split = DataSplit.parseFrom(descriptor);
-                var revision = publication.requireReceipt(split);
-                if (!objects.add(revision.objectKey() + "\0" + revision.versionId())) {
-                    throw new IllegalStateException("Physical manifest repeats a retained object");
-                }
-                if (!java.util.Arrays.equals(canonical(split), descriptor)
-                        || !member.split().dataObjectId().equals(split.getDataObjectId())
-                        || !source.id().equals(split.getSourceId())
-                        || !source.snapshot().equals(split.getSourceSnapshot())
-                        || !source.format().equalsIgnoreCase(split.getConnectorId())
-                        || !ExactSourceReadContract.publicationRoot(split).filter(source.location()::equals).isPresent()
-                        || !version.definition().sourceCatalogSha256().equals(
-                                Sha256Digests.sha256Hex(split.getCatalog().toByteArray()))
-                        || !header.storageScopeSha256().equals(revision.scopeSha256())) {
-                    throw new IllegalStateException("Physical manifest member differs from its enrolled source");
-                }
-                if (!member.memberId().equals(memberId(header.logicalManifestSha256(), revision, member.split()))) {
-                    throw new IllegalStateException("Physical manifest member commitment differs");
-                }
-                bytes += retainedBytes(revision, member.split());
-                if (bytes > MAX_PLAN_BYTES) throw new IllegalStateException("Physical manifest exceeds plan budget");
-                Sha256Digests.updateUtf8Frame(hash, member.memberId());
-                count++;
-            } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-                throw new IllegalArgumentException("Invalid retained physical descriptor", failure);
+            var revision = members.require(member);
+            if (!objects.add(revision.objectKey() + "\0" + revision.versionId())) {
+                throw new IllegalStateException("Physical manifest repeats a retained object");
             }
+            bytes += retainedBytes(revision, member.split());
+            if (bytes > MAX_PLAN_BYTES) throw new IllegalStateException("Physical manifest exceeds plan budget");
+            Sha256Digests.updateUtf8Frame(hash, member.memberId());
+            count++;
         }
 
         /** Return the complete page count only when the original plan commitment is confirmed. */

@@ -36,6 +36,9 @@ public interface TableControlMaintenanceStore {
     /** Point read of the original run, never an unrelated latest attempt. */
     Optional<TableMaintenanceRun> findRun(UUID runId);
 
+    /** Finds unresolved Worker compaction independently of newer skipped history. */
+    Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId);
+
     Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation);
 
     List<TableMaintenanceRun> listRuns(UUID tableId, int limit);

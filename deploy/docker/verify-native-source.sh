@@ -18,6 +18,7 @@ for relative in \
     pangrova-worker-native/jni_exported_symbols.map pangrova-worker-native/jni_exported_symbols_macos.list \
     pangrova-worker-native/patch_flight_types.py \
     pangrova-worker-native/lance-ffi/src pangrova-worker-native/lance-ffi/include \
+    pangrova-worker-native/filesystem-transport/src pangrova-worker-native/filesystem-transport/Cargo.toml \
     pangrova-worker-native/lance-ffi/.cargo pangrova-worker-native/lance-ffi/build.rs \
     pangrova-worker-native/lance-ffi/Cargo.toml \
     pangrova-worker-native/lance-ffi/Cargo.lock pangrova-worker-native/lance-ffi/rust-toolchain.toml; do

@@ -75,7 +75,7 @@ mod modern_staged_writer;
 #[cfg(feature = "qualification")]
 #[path = "modern_dataset_stage.rs"]
 mod modern_dataset_stage;
-#[cfg(feature = "qualification")]
+#[cfg(any(feature = "qualification", feature = "official-candidate"))]
 #[path = "modern_snapshot_change.rs"]
 mod modern_snapshot_change;
 #[cfg(feature = "catalog")]
@@ -132,9 +132,6 @@ mod modern_read_ffi;
 #[path = "modern_plan_partition_read_ffi.rs"]
 mod modern_plan_partition_read_ffi;
 #[cfg(feature = "native-read-abi")]
-#[path = "exact_range_policy.rs"]
-mod exact_range_policy;
-#[cfg(feature = "native-read-abi")]
 #[path = "exact_s3_transport.rs"]
 mod exact_s3_transport;
 #[cfg(feature = "native-read-abi")]
@@ -182,13 +179,13 @@ mod modern_preparation;
 #[cfg(all(feature = "managed-dataset-abi", feature = "staged-writer"))]
 #[path = "modern_source_cleanup_ffi.rs"]
 mod modern_source_cleanup_ffi;
-#[cfg(all(feature = "official-candidate", feature = "qualification"))]
+#[cfg(feature = "official-candidate")]
 #[path = "modern_mutation_source.rs"]
 mod modern_mutation_source;
-#[cfg(all(feature = "official-candidate", feature = "qualification"))]
+#[cfg(feature = "official-candidate")]
 #[path = "modern_row_delete_ffi.rs"]
 mod modern_row_delete_ffi;
-#[cfg(all(feature = "official-candidate", feature = "qualification"))]
+#[cfg(feature = "official-candidate")]
 #[path = "modern_schema_evolution_ffi.rs"]
 mod modern_schema_evolution_ffi;
 #[cfg(feature = "native-read-abi")]

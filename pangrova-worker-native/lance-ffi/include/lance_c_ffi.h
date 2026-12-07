@@ -444,23 +444,13 @@ int32_t lance_ffi_prepare_row_delete(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 
 /**
- * Prepares a metadata-only schema evolution operation (DROP_COLUMN, RENAME_COLUMN,
- * or ADD_NULL_COLUMN) on a published Lance dataset. Validates the manifest digest,
- * delegates to the Lance SDK schema evolution API, and returns the transaction bytes
- * and new manifest digest for the catalog to persist. No data files are rewritten
- * for metadata-only operations.
+ * Prepares one bounded typed metadata-only rename or drop of a stable field
+ * in the exact retained manifest. Returns the original SDK transaction and
+ * candidate manifest bytes after the command's owned SDK runtime joins.
+ * The candidate is not published and no data file is rewritten here.
  */
 int32_t lance_ffi_prepare_schema_evolution(
-    const LanceCStorage* storage,
-    const uint8_t* request_bytes,
-    size_t request_len,
-    int32_t operation,
-    const uint8_t** column_names_ptr,
-    const size_t* column_names_len,
-    size_t column_names_count,
-    const uint8_t* new_field_schema_ptr,
-    size_t new_field_schema_len,
-    LanceCBuffer* out_result);
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 
 /**
  * Stops new Dataset input and joins the retained writer thread, whose SDK

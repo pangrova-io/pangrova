@@ -69,14 +69,9 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     std::string buffer(kIoChunkBytes, '\0');
     return resource::ArtifactObjectDraft::inspect(input, staging_uri, object_role, {buffer.data(), buffer.size()});
   }();
-  if (draft.uri().starts_with("s3://") && !storage_binding.empty()) {
-    auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, storage_binding);
-    resource::rewindFileContent(input);
-    const auto revision = storage->putVersionedFile(input, draft, task_pool);
-    return ImmutableArtifactObject(revision);
-  }
-  if (draft.uri().starts_with("oss://") && !storage_binding.empty()) {
-    auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::OSS, storage_binding);
+  if (const auto provider = resource::artifactObjectProviderForUri(draft.uri());
+      provider && !storage_binding.empty()) {
+    auto storage = resource::openScopedArtifactStorage(*provider, storage_binding);
     resource::rewindFileContent(input);
     const auto revision = storage->putVersionedFile(input, draft, task_pool);
     return ImmutableArtifactObject(revision);

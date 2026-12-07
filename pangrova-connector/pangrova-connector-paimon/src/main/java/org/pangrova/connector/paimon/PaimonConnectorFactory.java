@@ -5,6 +5,10 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.options.Options;
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
@@ -15,6 +19,8 @@ import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
 import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
 
 import java.util.Map;
+import java.util.Objects;
+import java.util.function.Function;
 import java.util.Set;
 
 /**
@@ -27,6 +33,18 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     private static final String METASTORE_REST = "rest";
     private static final String REST_URI_KEY = "uri";
     private static final String REST_CONTENT_TYPE_KEY = "header.Content-Type";
+
+    private final Function<StorageType, ObjectStoreAccessorProvider> compactionProviders;
+
+    /** Discovers the shared filesystem providers visible to the installed connector. */
+    public PaimonConnectorFactory() {
+        this(type -> ObjectStoreProviders.open(type, PaimonConnectorFactory.class.getClassLoader()));
+    }
+
+    /** Allows a trusted host to supply the same filesystem SPI implementation explicitly. */
+    public PaimonConnectorFactory(Function<StorageType, ObjectStoreAccessorProvider> compactionProviders) {
+        this.compactionProviders = Objects.requireNonNull(compactionProviders);
+    }
 
     @Override
     public int apiVersion() {
@@ -84,13 +102,17 @@ public class PaimonConnectorFactory implements ConnectorFactory {
     public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
         validateConfiguration(config);
         if ("pangrova".equals(config.get(METASTORE_KEY))) {
-            var host = context.managedSourceCatalog().map(source -> {
+            var managed = context.managedSourceCatalog();
+            var host = managed.map(source -> {
                 if (!(source instanceof org.pangrova.protocol.catalog.PaimonServingCatalog.Provider provider)) {
                     throw new IllegalStateException("Paimon serving requires its catalog publication authority");
                 }
                 return provider.paimonServingCatalog();
             });
-            return new PaimonServingConnector(catalogName, config, host);
+            var compaction = managed.filter(PaimonCompactionAuthority.Provider.class::isInstance)
+                    .map(PaimonCompactionAuthority.Provider.class::cast)
+                    .map(PaimonCompactionAuthority.Provider::paimonCompactionAuthority);
+            return new PaimonServingConnector(catalogName, config, host, compaction, compactionProviders);
         }
         String tempDir = config.getOrDefault("temp-dir", defaultTempDir());
         Catalog catalog = buildCatalog(config);

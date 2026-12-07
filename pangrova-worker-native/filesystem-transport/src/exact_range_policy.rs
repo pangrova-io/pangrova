@@ -3,20 +3,20 @@
 use chrono::DateTime;
 use reqwest::{header, StatusCode};
 
-pub(crate) const MAX_RANGE_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_RANGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STAT_HEADER_BYTES: usize = 16 * 1024;
 pub(crate) const MAX_STAT_VERSION_BYTES: usize = 1024;
 pub(crate) const MAX_STAT_ETAG_BYTES: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ExactStatFailure {
+pub enum ExactStatFailure {
     Transport,
     Deadline,
     Authorization,
     Response,
 }
 
-pub(crate) struct ExactVersionStat {
+pub struct ExactVersionStat {
     pub version: String,
     pub size: u64,
     pub last_modified_seconds: i64,

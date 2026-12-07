@@ -129,6 +129,19 @@ void readExactFileBytes(std::istream& source, std::span<char> destination) {
   requireCleanEof(source);
 }
 
+void readExactFileBytes(std::istream& source, std::span<char> destination,
+    const FileContentIdentity& expected) {
+  if (expected.sha256.size() != 32 || expected.size != destination.size()) {
+    throw std::invalid_argument("Prepared file payload differs from its inspected size");
+  }
+  readExactFileBytes(source, destination);
+  FileContentDigest digest;
+  digest.append({destination.data(), destination.size()});
+  if (digest.finish() != expected) {
+    throw FileContentError("Prepared file payload differs from its inspected identity");
+  }
+}
+
 void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,
     std::span<char> scratch, const std::function<void(std::string_view)>& consume) {
   checkedWindow(scratch);

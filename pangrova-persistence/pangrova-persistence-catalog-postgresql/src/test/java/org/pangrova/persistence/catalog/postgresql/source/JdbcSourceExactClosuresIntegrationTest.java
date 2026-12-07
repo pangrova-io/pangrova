@@ -242,6 +242,169 @@ class JdbcSourceExactClosuresIntegrationTest {
         }
     }
 
+    @Test
+    void v259RetainsExactSchemaCandidateAndPublishesUnderOneSourceHead() throws Exception {
+        assertSchemaMutationV259(MigratedPostgres.create());
+    }
+
+    /** Database lifecycle fixture; byte and provider receipts stand in for the separately qualified SDK. */
+    static void assertSchemaMutationV259(javax.sql.DataSource source) throws Exception {
+        Chain chain;
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            try (var statement = connection.createStatement()) {
+                statement.execute("""
+                        INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
+                        VALUES('scope','CONNECTOR','lance','ACTIVE',
+                        '{"warehouse":"s3://bucket/warehouse","native.storage.s3.endpoint":"https://localhost:9000",
+                          "native.storage.s3.region":"us-east-1","native.storage.s3.path-style-access":"true",
+                          "native.storage.s3.tls-enabled":"true"}','instance',1)
+                        """);
+                statement.execute("INSERT INTO managed_source_schemas VALUES ('scope','instance','tenant','db')");
+                statement.execute("""
+                        INSERT INTO managed_source_heads VALUES('scope','instance','tenant','db','records',
+                        'table-id','s3://bucket/warehouse/table.lance',1,3,2,4,
+                        decode(repeat('ab',32),'hex'),decode('01','hex'))
+                        """);
+                statement.execute("""
+                        INSERT INTO tenants(tenant_id,name,status,created_at,updated_at)
+                        VALUES('tenant','fixture tenant','ACTIVE',clock_timestamp(),clock_timestamp())
+                        """);
+                statement.execute("INSERT INTO tenant_user_memberships VALUES ('schema-user','tenant','MEMBER')");
+            }
+            assertThat(JdbcSourceNamespace.exactRevisionScope(connection, DEPLOYMENT, ROOT)).isEqualTo(SCOPE);
+            chain = createAppend(connection);
+            connection.commit();
+        }
+        var ownerStore = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(source);
+        var duration = java.time.Duration.ofMinutes(5);
+        String execution = "schema-mutation-v259";
+        var owner = new java.util.concurrent.atomic.AtomicReference<>(ownerStore.tryAcquire(
+                execution, "coordinator", "process", duration).orElseThrow());
+        var guardChecks = new java.util.concurrent.atomic.AtomicInteger();
+        var catalog = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner.get(),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                new org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority() {
+                    @Override public List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot>
+                            observe(Connection c, String principal, java.util.Set<String> names) {
+                        throw new AssertionError();
+                    }
+                    @Override public void requireCurrent(Connection c, String principal,
+                            List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot> models) {
+                        throw new AssertionError();
+                    }
+                }, (connection, principal, scope) -> {
+                    assertThat(principal).isEqualTo("schema-user");
+                    assertThat(scope.permissions()).hasSize(2);
+                    guardChecks.incrementAndGet();
+                    return java.util.Set.of("fixture");
+                });
+        var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
+        assertThat(base.reference().membershipId()).isEqualTo(chain.appended().membershipId());
+        var target = new SourceTableState(KEY, "table-id", ROOT, 1, 4, 3, 4, digestBytes("new-schema"),
+                new byte[]{2});
+        var rename = new org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent.RenameColumn(
+                7, "label", "category");
+        var intent = new org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent(execution, base, target,
+                rename);
+        var catalogWire = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("scope")
+                .setConnectorProvider("lance").setCatalogIncarnationId("instance").setCatalogRevision(1)
+                .setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
+                        digestBytes("catalog"))).build();
+        String fingerprint = Sha256Digests.sha256Hex("mutation intent");
+        String transactionUuid = "8fa7bc7a-c1cf-4fd3-a480-8fadb8dbf988";
+        var frozenIdentity = org.pangrova.protocol.v2.LanceMutationIntent.newBuilder()
+                .setPublicationIntentId(fingerprint).setTransactionUuid(transactionUuid)
+                .setTimestampEpochNanos(1_800_000_000_000_000_000L).build();
+        var sourceWire = org.pangrova.protocol.catalog.NativeDatasetMutationCodec.bind(
+                base.reference(), catalogWire, catalog, frozenIdentity);
+        var request = org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest.newBuilder()
+                .setCatalog(catalogWire).setSource(sourceWire).setDatasetUri(ROOT).setVersion(2)
+                .setManifestSha256(sourceWire.getAcceptedSnapshot().getManifestSha256())
+                .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder().setTenantId("tenant")
+                        .setPrincipal("schema-user"))
+                .setExecutionId(execution).setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity
+                        .newBuilder().setOwnerId(owner.get().ownerId()).setOwnerIncarnation(owner.get().ownerIncarnation())
+                        .setFencingToken(owner.get().fencingToken()))
+                .setControlEpoch(1).setDeadlineEpochMs(owner.get().expiresAt().toEpochMilli())
+                .setOperation(org.pangrova.protocol.v2.SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
+                .addAllColumnNames(List.of("label", "category")).setRenameField(
+                        org.pangrova.protocol.v2.LanceRenameField.newBuilder().setFieldId(7)
+                                .setSourceName("label").setTargetName("category")).build();
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName("scope", "db", "records");
+        var permission = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encode(
+                org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
+                        table, java.util.Set.of("label"), table));
+        var issued = catalog.issueSchemaMutation(intent, request, "https://worker.fixture", permission);
+        assertThat(catalog.issueSchemaMutation(intent, request, "https://worker.fixture", permission)
+                .invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
+        assertThat(catalog.reopenSchemaMutation(intent).orElseThrow().request()).isEqualTo(request);
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
+
+        var manifestBytes = com.google.protobuf.ByteString.copyFromUtf8("fixture candidate manifest");
+        var transactionBytes = com.google.protobuf.ByteString.copyFromUtf8("fixture sdk transaction");
+        String transactionPath = "_transactions/" + transactionUuid + ".txn";
+        var candidate = org.pangrova.protocol.v2.LanceMutationCandidate.newBuilder()
+                .setSourceManifestSha256(request.getManifestSha256()).setCandidateManifestBytes(manifestBytes)
+                .setCandidateManifestSha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
+                        manifestBytes.toByteArray())).setIntent(frozenIdentity)
+                .setTransactionSha256(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
+                        transactionBytes.toByteArray())).setTransactionRelativePath(transactionPath).build();
+        var result = org.pangrova.protocol.v2.PrepareSchemaEvolutionResult.newBuilder().setCandidate(candidate)
+                .setManifestSha256(request.getManifestSha256()).setTransactionBytes(transactionBytes)
+                .setNewVersion(3).setSdkJoined(true).build();
+        var joined = catalog.joinSchemaMutation(intent, issued, result);
+        assertThat(catalog.reopenSchemaMutation(intent).orElseThrow().joined()).contains(result);
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
+
+        var manifest = new ExactReceipt(ROOT + "/" + issued.reservation().manifestRelativePath(),
+                new ExactObjectRevision(StorageType.S3, SCOPE,
+                        "warehouse/table.lance/" + issued.reservation().manifestRelativePath(),
+                        "fixture-next-manifest", manifestBytes.size()),
+                HexFormat.of().formatHex(candidate.getCandidateManifestSha256().getDigest().toByteArray()));
+        var transaction = new ExactReceipt(ROOT + "/" + transactionPath,
+                new ExactObjectRevision(StorageType.S3, SCOPE, "warehouse/table.lance/" + transactionPath,
+                        "fixture-next-transaction", transactionBytes.size()),
+                HexFormat.of().formatHex(candidate.getTransactionSha256().getDigest().toByteArray()));
+        String fieldCodec = Sha256Digests.sha256Hex("fixture-field-codec");
+        String semantics = Sha256Digests.sha256Hex("string");
+        var before = new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.ManifestEvidence(
+                2, 4, HexFormat.of().formatHex(base.table().schemaSha256()), chain.appendSeal().manifest(), fieldCodec,
+                List.of(new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.FieldEvidence(
+                        7, -1, "label", semantics)));
+        var after = new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.ManifestEvidence(
+                3, 4, HexFormat.of().formatHex(target.schemaSha256()), manifest, fieldCodec,
+                List.of(new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.FieldEvidence(
+                        7, -1, "category", semantics)));
+        var members = List.of(chain.firstData(), chain.addedData());
+        var proof = org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.verify(intent,
+                issued.reservation(), new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.BaseObservation(
+                        before, chain.appendSeal(), new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof
+                            .Closure(required(members).iterator(), members.iterator())),
+                new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.CandidateObservation(
+                        after, transaction, rename, new org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof
+                            .Closure(required(members).iterator(), members.iterator())));
+        var accepted = catalog.adoptSchemaMutation(intent, joined, proof);
+        assertThat(accepted.reference().membershipId()).isEqualTo(fingerprint);
+        assertThat(catalog.load(KEY).orElseThrow().schemaSha256()).containsExactly(target.schemaSha256());
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(3);
+        assertThat(catalog.acceptedExactClosure(accepted.reference()).orElseThrow().dataMembershipSha256())
+                .isEqualTo(chain.appendSeal().dataMembershipSha256());
+        assertThat(catalog.acceptedExactClosure(base.reference()).orElseThrow()).isEqualTo(chain.appendSeal());
+        var originalOwner = owner.get();
+        assertThat(ownerStore.yield(originalOwner)).isTrue();
+        owner.set(ownerStore.tryAcquire(execution, "coordinator", "recovered", duration).orElseThrow());
+        var recovered = catalog.reopenSchemaMutation(intent).orElseThrow();
+        assertThat(recovered.request()).isEqualTo(request);
+        assertThat(recovered.joined()).contains(result);
+        assertThat(catalog.adoptSchemaMutation(intent, recovered, proof).reference().membershipId())
+                .isEqualTo(fingerprint);
+        assertThat(guardChecks.get()).isGreaterThan(3);
+        try (var connection = source.getConnection()) {
+            assertThat(count(connection, "managed_source_schema_mutation_preparations")).isOne();
+        }
+    }
+
     private static Map<String, String> originalSealWitnesses(Connection connection) throws Exception {
         var seals = new TreeMap<String, String>();
         try (var query = connection.prepareStatement("""

@@ -52,6 +52,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         this(List.of(resources), maxConcurrent, queueCapacity);
     }
 
+    /** Creates bounded execution across the installed qualified resource providers. */
     public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
             int maxConcurrent, int queueCapacity) {
         this.providers = List.copyOf(Objects.requireNonNull(providers, "qualified compaction providers"));
@@ -282,7 +283,9 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
                 try {
                     executor.execute(() -> ExecutorDrain.runOwned(executor, () -> closeLease(closing)));
                 } catch (RuntimeException rejected) {
-                    synchronized (this) { closingLease = false; }
+                    synchronized (this) {
+                        closingLease = false;
+                    }
                     // Saturation never turns retained resources into an exit. A bounded later
                     // poll or retirement may retry the exact lease without replacing it.
                 }
@@ -325,7 +328,8 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             return WorkerTerminalTaskReports.unsuccessfulWithError(request, state, ExecutionError.newBuilder()
                     .setErrorClass(kind).setCode(code).setMessage(message)
                     .setFailedComponent("worker-compaction-stage").build(), null).toBuilder()
-                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER)
+                    .setExecutionDrainState(
+                            ExecutionDrainState.EXECUTION_DRAIN_STATE_ADMISSION_CLOSED_WITHOUT_NATIVE_OWNER)
                     .build();
         }
     }

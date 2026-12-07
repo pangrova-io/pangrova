@@ -354,7 +354,8 @@ class WorkerCompactionStageDispatcherTest {
         public State settleAfterDrains(Issued issued, List<CompactionStage.Receipt> receipts) {
             assertEquals(state.issued(), issued);
             settlements++;
-            return state = new State(issued, Optional.of(receipts));
+            state = new State(issued, Optional.of(receipts));
+            return state;
         }
     }
 

@@ -110,6 +110,50 @@ final class JdbcSourceExactClosures {
         }
     }
 
+    /** Metadata-only mutation retains the exact original complete data rows and actual joined result digest. */
+    static void adoptUnchangedSchemaClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] responseDigest,
+            org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof proof) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolled(connection, reservation) || !inheritance.equals(baseMembership(reservation))) {
+            throw new IllegalStateException("Schema mutation requires its original accepted exact closure");
+        }
+        var base = reservation.baseSnapshot().orElseThrow();
+        var original = accepted(connection, base).orElseThrow();
+        if (!original.equals(proof.acceptedBase()) || proof.dataObjects() != original.dataObjects()
+                || !proof.dataMembershipSha256().equals(original.dataMembershipSha256())) {
+            throw new IllegalStateException("Schema candidate differs from the durable original data closure");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, responseDigest);
+        // Target schema differs from the original reserved schema; freeze it before the V191 closure seal.
+        try (var update = connection.prepareStatement("UPDATE managed_source_publications SET schema_sha256=? "
+                + "WHERE fingerprint=? AND state='PREPARED' AND schema_sha256=?")) {
+            update.setBytes(1, prepared.candidate().schemaSha256());
+            update.setString(2, reservation.fingerprint());
+            update.setBytes(3, reservation.base().schemaSha256());
+            if (update.executeUpdate() != 1) {
+                throw new IllegalStateException("Schema mutation lost its original reserved schema");
+            }
+        }
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
+                proof.targetManifest());
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_exact_closure_members(fingerprint,relative_path,receipt_fingerprint)
+                SELECT ?,relative_path,receipt_fingerprint FROM managed_source_exact_closure_members
+                WHERE fingerprint=?
+                """)) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, base.membershipId());
+            if (insert.executeLargeUpdate() != original.dataObjects()) {
+                throw new IllegalStateException("Schema mutation original dependency count differs");
+            }
+        }
+        insertSeal(connection, reservation, invocation, responseDigest, original.dataObjects(),
+                original.dataMembershipSha256());
+    }
+
     private static void verifyClosure(SourcePublicationReservation reservation, Iterator<Required> selected,
             Iterator<ExactReceipt> receipts, long count, String expectedDigest) {
         var scope = scope(reservation);

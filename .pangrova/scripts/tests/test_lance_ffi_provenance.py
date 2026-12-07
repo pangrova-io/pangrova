@@ -35,6 +35,9 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         for name in ("Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
                      ".cargo/config.toml", "src/lib.rs"):
             self.write(self.crate / name, name)
+        self.transport = self.native / "filesystem-transport"
+        self.write(self.transport / "Cargo.toml", "transport manifest")
+        self.write(self.transport / "src/lib.rs", "format-neutral transport")
         self.header = self.crate / "include/lance_c_ffi.h"
         self.write(self.header, HEADER)
         self.write(self.native / "bin/build-lance-ffi.sh", "build the official SDK")
@@ -75,6 +78,14 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.archive.write_text("different archive at the same path")
         with self.assertRaisesRegex(ValueError, "provenance differs"):
             self.verify()
+
+    def test_shared_native_filesystem_is_part_of_the_compiled_inputs(self):
+        captured = PROVENANCE.inputs(self.root)
+        transport = "pangrova-worker-native/filesystem-transport"
+        self.assertEqual(captured[f"{transport}/Cargo.toml"],
+                         PROVENANCE.digest(self.transport / "Cargo.toml"))
+        self.assertEqual(captured[f"{transport}/src/lib.rs"],
+                         PROVENANCE.digest(self.transport / "src/lib.rs"))
 
     def test_incomplete_abi_surface_is_rejected(self):
         self.use_symbols(["lance_ffi_abi_version"])

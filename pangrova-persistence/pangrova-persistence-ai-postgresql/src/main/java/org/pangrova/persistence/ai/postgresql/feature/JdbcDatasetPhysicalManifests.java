@@ -54,24 +54,27 @@ final class JdbcDatasetPhysicalManifests {
         });
         if (aborted.get()) throw new IllegalStateException("Physical Dataset manifest seal is aborted");
         int pageCount = verification.finish();
-        if (existing.isEmpty()) {
-            try (var statement = connection.prepareStatement("""
-                    INSERT INTO dataset_physical_split_manifests(tenant_id,catalog_name,schema_name,dataset_name,
-                        version,plan_sha256,logical_manifest_sha256,storage_scope_sha256,
-                        member_count,page_count,sealed_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?)
-                    """)) {
-                int i = bindKey(statement, key, 1);
-                statement.setString(i++, header.planSha256());
-                statement.setString(i++, header.logicalManifestSha256());
-                statement.setString(i++, header.storageScopeSha256());
-                statement.setInt(i++, header.memberCount());
-                statement.setInt(i++, pageCount);
-                setInstant(statement, i, now);
-                statement.executeUpdate();
-            }
-        }
+        if (existing.isEmpty()) insertHeader(connection, key, header, pageCount, now);
         return header;
+    }
+
+    static void insertHeader(Connection connection, Key key, DatasetPhysicalManifest.Header header,
+            int pageCount, Instant now) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO dataset_physical_split_manifests(tenant_id,catalog_name,schema_name,dataset_name,
+                    version,plan_sha256,logical_manifest_sha256,storage_scope_sha256,
+                    member_count,page_count,sealed_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """)) {
+            int i = bindKey(statement, key, 1);
+            statement.setString(i++, header.planSha256());
+            statement.setString(i++, header.logicalManifestSha256());
+            statement.setString(i++, header.storageScopeSha256());
+            statement.setInt(i++, header.memberCount());
+            statement.setInt(i++, pageCount);
+            setInstant(statement, i, now);
+            statement.executeUpdate();
+        }
     }
 
     static Optional<DatasetPhysicalManifest.Header> find(Connection connection, Key key) throws SQLException {
@@ -86,7 +89,7 @@ final class JdbcDatasetPhysicalManifests {
         }
     }
 
-    private static void insertPage(Connection connection, Key key, DatasetPhysicalManifest.Page page)
+    static void insertPage(Connection connection, Key key, DatasetPhysicalManifest.Page page)
             throws SQLException, IOException {
         String json = CanonicalJsonMapper.writeValueAsString(page.members());
         try (var statement = connection.prepareStatement("""

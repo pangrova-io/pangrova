@@ -266,6 +266,7 @@ public final class ControlledTableMaintenance {
         var held = acquireClusteringLease(target).orElseThrow(() ->
                 new AccessDeniedException("Table maintenance is already in progress for " + target.name()));
         try (var guard = new MaintenanceLeaseGuard(lease, held, leaseTtl)) {
+            requireNoPendingWorkerCompaction(target.record());
             var authority = guardedClustering(target, guard);
             authority.run();
             return action.execute(authority);
@@ -397,6 +398,9 @@ public final class ControlledTableMaintenance {
         Throwable primaryFailure = null;
         LeaseEntry held = acquired.orElseThrow();
         try (var ownership = new MaintenanceLeaseGuard(lease, held, leaseTtl)) {
+            // A prior distributed run may have unresolved physical ownership even after
+            // its table lease expired. Do not start another operation or local fallback.
+            requireNoPendingWorkerCompaction(record);
             String versionBefore = observeVersion(metadata, session, handle);
             var admission = operation.isCompaction() ? ConnectorMaintenanceRun.admission(
                     session.getProperties().getOrDefault("tenant_id", ""), held.holderId(), held.epoch())
@@ -481,6 +485,12 @@ public final class ControlledTableMaintenance {
         } finally {
             releaseMaintenanceLease(held, primaryFailure, durable);
         }
+    }
+
+    private void requireNoPendingWorkerCompaction(TableControlRecord record) {
+        policyService.findPendingWorkerCompaction(record.tableId()).ifPresent(pending -> {
+            throw new IllegalStateException("Worker compaction requires original run recovery: " + pending.runId());
+        });
     }
 
     private void settleFailure(TableMaintenanceRun run, MaintenanceRunState state,

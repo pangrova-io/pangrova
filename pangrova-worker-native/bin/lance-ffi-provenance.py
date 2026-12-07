@@ -24,8 +24,10 @@ def inputs(root):
     crate = native / "lance-ffi"
     files = [crate / name for name in ("Cargo.toml", "Cargo.lock", "build.rs",
                                       "rust-toolchain.toml", ".cargo/config.toml")]
-    files += [native / "bin/build-lance-ffi.sh", native / "bin/lance-ffi-provenance.py"]
-    for directory in (crate / "src", crate / "include",
+    transport = native / "filesystem-transport"
+    files += [native / "bin/build-lance-ffi.sh", native / "bin/lance-ffi-provenance.py",
+              transport / "Cargo.toml"]
+    for directory in (crate / "src", crate / "include", transport / "src",
                       root / "pangrova-protocol/src/main/proto",
                       root / "pangrova-protocol/src/main/proto-imports"):
         if not directory.is_dir():
@@ -130,6 +132,31 @@ def verify_official_resolution(root, metadata):
     if {(entry["name"], entry["version"]) for entry in root_dependencies
             if entry["name"] == "object_store"} != {("object_store", expected_object_store)}:
         raise ValueError("Expected the pinned official Object Store at the SDK adapter")
+
+    transport = [entry for entry in root_dependencies if entry["name"] == "pangrova-native-filesystem"]
+    transport_manifest = (root / "pangrova-worker-native/filesystem-transport/Cargo.toml").resolve()
+    if len(transport) != 1 or transport[0]["source"] is not None or \
+            Path(transport[0]["manifest_path"]).resolve() != transport_manifest:
+        raise ValueError("Expected the local format-neutral Native filesystem transport")
+    transport_id = transport[0]["id"]
+    transport_dependencies = [packages[identifier] for identifier in compiled_dependencies(nodes[transport_id])]
+    if {(entry["name"], entry["version"]) for entry in transport_dependencies
+            if entry["name"] == "object_store"} != {("object_store", expected_object_store)}:
+        raise ValueError("Expected the same pinned official Object Store at the filesystem transport")
+
+    # The transport is lower-level than table formats. Its selected closure
+    # must not introduce a second SDK or Arrow representation.
+    pending = [transport_id]
+    transport_selected = set()
+    while pending:
+        node = pending.pop()
+        if node not in transport_selected:
+            transport_selected.add(node)
+            pending.extend(compiled_dependencies(nodes[node]) - transport_selected)
+    for identifier in transport_selected:
+        name = packages[identifier]["name"]
+        if name in ("lance", "arrow") or name.startswith(("lance-", "arrow-")):
+            raise ValueError(f"Native filesystem transport depends on format code: {name}")
 
     registry = "registry+https://github.com/rust-lang/crates.io-index"
     versions = {}

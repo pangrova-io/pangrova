@@ -40,6 +40,12 @@ final class JdbcSourceSchemaEvolutionIntents {
             statement.setLong(parameter, owner.fencingToken());
             statement.executeUpdate();
         }
+        requireRecorded(connection, intent, owner);
+    }
+
+    /** Verify an existing immutable intent without attempting to insert it again. */
+    static void requireRecorded(Connection connection, SourceSchemaEvolutionIntent intent, ExecutionAnchor owner)
+            throws SQLException {
         // A new owner may recover the exact intended target, but may not change it or rewrite original provenance.
         try (var statement = connection.prepareStatement("SELECT owner_id,owner_incarnation,owner_token "
                 + "FROM managed_source_schema_evolution_intents WHERE " + MATCH + " FOR SHARE")) {

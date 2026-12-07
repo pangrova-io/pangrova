@@ -7,12 +7,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace pangrova::resource {
 namespace {
@@ -48,16 +51,25 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
  public:
   explicit RecordingArtifactStorage(ArtifactObjectProvider provider) : provider_(provider) {}
   ArtifactObjectProvider provider() const noexcept override { return provider_; }
-  void readVersionRange(const ArtifactObjectRevision&, uint64_t, uint64_t, char*) override {
-    throw std::logic_error("Recording test owns preparation only");
-  }
+  const std::vector<std::pair<uint64_t, uint64_t>>& reads() const { return reads_; }
   const std::string& observed() const { return observed_; }
   int calls() const { return calls_; }
 
  private:
+  void readOriginalVersionRange(const ArtifactObjectRevision& original,
+      uint64_t offset, uint64_t count, char* destination) override {
+    if (original.version() != "recorded-original" || original.uri() != originalUri_
+        || original.size() != observed_.size()) {
+      throw std::logic_error("Recording test requires the original write receipt");
+    }
+    reads_.emplace_back(offset, count);
+    std::copy_n(observed_.data() + offset, count, destination);
+  }
+
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool*) override {
     ++calls_;
+    originalUri_ = draft.uri();
     std::array<char, 3> window{};
     copyExactFileContent(source, draft.content(), window, [&](std::string_view bytes) {
       observed_.append(bytes);
@@ -68,6 +80,8 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
 
   const ArtifactObjectProvider provider_;
   std::string observed_;
+  std::string originalUri_;
+  std::vector<std::pair<uint64_t, uint64_t>> reads_;
   int calls_ = 0;
 };
 
@@ -95,9 +109,60 @@ TEST(ArtifactObjectDraftTest, TransfersOnePreparedIdentityThroughTheCommonScoped
     EXPECT_EQ(storage.calls(), 1);
     EXPECT_EQ(storage.observed(), bytes);
     EXPECT_EQ(original.provider(), provider);
+    EXPECT_EQ(artifactObjectProviderForUri(original.uri()), provider);
     EXPECT_EQ(original.version(), "recorded-original");
     EXPECT_TRUE(draft.matches(original));
   }
+}
+
+TEST(ArtifactObjectDraftTest, ReadsOriginalProviderVersionWithBoundedCommonBudget) {
+  const std::string bytes = "original version contents";
+  for (const auto provider : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
+    const auto root = provider == ArtifactObjectProvider::S3 ?
+        "s3://warehouse/generation" : "oss://warehouse/generation";
+    std::istringstream source(bytes);
+    std::array<char, 4> window{};
+    const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window);
+    rewindFileContent(source);
+    RecordingArtifactStorage storage(provider);
+    const auto original = storage.putVersionedFile(source, draft, nullptr);
+
+    std::string output;
+    auto budget = std::make_shared<TaskObjectReadBudget>(bytes.size());
+    const auto owner = budget->begin(0, TaskObjectReadBudget::Operation::METADATA);
+    storage.copyVersionedFile(original, window, *budget,
+        [&](std::string_view part) {
+          EXPECT_LE(part.size(), window.size());
+          output.append(part);
+        }, [] {});
+    EXPECT_EQ(output, bytes);
+    EXPECT_EQ(storage.reads().size(), (bytes.size() + window.size() - 1) / window.size());
+    uint64_t offset = 0;
+    for (const auto& [start, count] : storage.reads()) {
+      EXPECT_EQ(start, offset);
+      EXPECT_GT(count, 0U);
+      EXPECT_LE(count, window.size());
+      offset += count;
+    }
+    EXPECT_EQ(offset, bytes.size());
+    const auto counters = budget->snapshot();
+    EXPECT_EQ(counters.requested_bytes, bytes.size());
+    EXPECT_EQ(counters.returned_bytes, bytes.size());
+    EXPECT_EQ(counters.payload_calls, storage.reads().size());
+    EXPECT_EQ(counters.failed_calls, 0U);
+    EXPECT_EQ(budget->activeReads(), 1U);
+  }
+}
+
+TEST(ArtifactObjectDraftTest, LoadsPreparedPayloadWithOriginalContentIdentity) {
+  const std::string bytes("ordinary payload with binary\0suffix", 35);
+  std::array<char, 5> scratch{};
+  std::istringstream source(bytes);
+  const auto expected = inspectFileContent(source, scratch);
+  rewindFileContent(source);
+  std::string payload(bytes.size(), '\0');
+  readExactFileBytes(source, {payload.data(), payload.size()}, expected);
+  EXPECT_EQ(payload, bytes);
 }
 
 TEST(ArtifactObjectDraftTest, PreservesLocalAndTrailingSlashContentAddress) {

@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
@@ -184,6 +185,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final NativeDatasetControlClient client;
     private final SourcePublicationOperations sourceOperations;
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
+    private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
     public WorkerNativeDatasetControl(CatalogDescriptor catalog, Dependencies dependencies,
@@ -193,6 +195,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.sourceOperations = new SourcePublicationOperations(sourceCatalog);
         this.readReceiptAuthority = sourceCatalog instanceof SourceExactClosureAuthority exact
                 ? Optional.of(exact) : Optional.empty();
+        this.schemaMutationAuthority = sourceCatalog instanceof SourceSchemaMutationAuthority mutation
+                ? Optional.of(mutation) : Optional.empty();
         this.client = Objects.requireNonNull(client);
     }
 
@@ -469,6 +473,29 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var request = builder.build();
         NativeDatasetMutationCodec.requireRequest(request);
         return request;
+    }
+
+    /** Private preparation host: preserve the original issued request and do not invent a new retry. */
+    SourceSchemaMutationAuthority.Issued issueSchemaMutation(ConnectorSession session,
+            SourceSchemaEvolutionIntent change, LanceMutationIntent intent, byte[] authorizationScope) {
+        var query = session.getQueryAuthority().orElseThrow(() ->
+                new IllegalStateException("Mutation requires the admitted query owner"));
+        if (query.isClosed() || !query.queryId().equals(change.executionId())) {
+            throw new IllegalStateException("Mutation query owner differs from its original execution");
+        }
+        var authority = schemaMutationAuthority.orElseThrow(() ->
+                new IllegalStateException("Durable schema mutation authority is unavailable"));
+        var existing = authority.reopenSchemaMutation(change);
+        if (existing.isPresent()) {
+            var issued = existing.orElseThrow();
+            if (!issued.request().getSource().getIntent().equals(intent)
+                    || !security(session).equals(issued.request().getSecurity())) {
+                throw new IllegalArgumentException("Schema mutation retry differs from original request");
+            }
+            return issued;
+        }
+        return authority.issueSchemaMutation(change, schemaEvolutionRequest(session, change, intent),
+                endpoint().toString(), authorizationScope);
     }
 
     private record MutationPreparation(LanceMutationSource source, SecurityContext security, String executionId,

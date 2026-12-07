@@ -23,7 +23,7 @@ physical-fixtures = ["catalog", "dep:serde_json", "dep:arrow-ipc", "arrow-ipc/zs
 lineage-fixtures = ["physical-fixtures"]
 schema-fixtures = ["lineage-fixtures", "snapshot-reader", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
 native-owner-fixtures = ["snapshot-reader"]
-native-read-abi = ["snapshot-reader", "dep:reqwest", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]
+native-read-abi = ["snapshot-reader", "dep:pangrova-native-filesystem", "dep:prost", "dep:prost-build", "dep:prost-types", "dep:percent-encoding"]
 managed-dataset-abi = ["native-read-abi", "dep:lance", "dep:lance-index", "dep:datafusion-common"]
 official-candidate = ["managed-dataset-abi", "staged-writer", "schema-project", "ordinary-append", "ordinary-create", "ordinary-row-delete"]
 # Qualification-only modules: fixtures, ordinary staging/change and the
@@ -34,7 +34,7 @@ catalog = ["transport", "dep:lance-table", "dep:lance-io", "dep:lance-core", "de
 
 [dependencies]
 object_store = { version = "=0.14.2", features = ["aws"], optional = true }
-reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"], optional = true }
+pangrova-native-filesystem = { path = "../filesystem-transport", optional = true }
 bytes = { version = "1", optional = true }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util"], optional = true }

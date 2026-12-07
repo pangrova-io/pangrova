@@ -202,9 +202,13 @@ pub(crate) struct SnapshotReadSession {
     decoded_budget: usize,
 }
 
-#[cfg(all(feature = "ordinary-row-delete", feature = "qualification"))]
+#[cfg(all(feature = "ordinary-row-delete", any(feature = "qualification", feature = "official-candidate")))]
 #[path = "modern/row_delete.rs"]
 mod row_delete;
+
+#[cfg(feature = "official-candidate")]
+#[path = "modern/schema_mutation.rs"]
+mod schema_mutation;
 
 #[cfg(feature = "managed-dataset-abi")]
 #[path = "modern/index_query.rs"]
@@ -534,7 +538,7 @@ impl SnapshotReadSession {
     /// Positive complete ordinary mutation closure derived from the actual
     /// accepted format manifest, not from the caller's echoed seal. The
     /// first cohort is stable-row, no-index, no-Blob, single-base snapshots.
-    #[cfg(all(feature = "official-candidate", feature = "qualification"))]
+    #[cfg(feature = "official-candidate")]
     pub(crate) fn require_complete_mutation_scope(&self) -> Result<()> {
         if !self.manifest.uses_stable_row_ids()
             || self.manifest.index_section.is_some()

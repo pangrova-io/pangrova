@@ -283,7 +283,7 @@ class OssScopedArtifactStorage final : public ScopedArtifactStorage {
 
   ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::OSS; }
 
-  void readVersionRange(const ArtifactObjectRevision& object,
+  void readOriginalVersionRange(const ArtifactObjectRevision& object,
       uint64_t offset, uint64_t count, char* destination) override;
 
  private:
@@ -330,7 +330,7 @@ ArtifactObjectRevision OssScopedArtifactStorage::putPreparedVersion(
     int64_t bytes;
     ~PoolGuard() { if (data) pool->free(data, bytes); }
   } guard{pool, data, static_cast<int64_t>(size)};
-  readExactFileBytes(source, {static_cast<char*>(data), static_cast<size_t>(size)});
+  readExactFileBytes(source, {static_cast<char*>(data), static_cast<size_t>(size)}, draft.content());
 
   // Compute Content-MD5 for the PUT (base64 of MD5 digest).
   std::array<unsigned char, EVP_MAX_MD_SIZE> md5digest{};
@@ -432,13 +432,9 @@ ArtifactObjectRevision OssScopedArtifactStorage::putPreparedVersion(
   return ArtifactObjectRevision(provider(), uri, transfer.versionId, size, sha256);
 }
 
-void OssScopedArtifactStorage::readVersionRange(const ArtifactObjectRevision& object,
+void OssScopedArtifactStorage::readOriginalVersionRange(const ArtifactObjectRevision& object,
     uint64_t offset, uint64_t count, char* destination) {
   const auto object_size = object.size();
-  if (object.provider() != provider() || !destination || count == 0 || count > kExactReadRangeBytes ||
-      offset > object_size || count > object_size - offset) {
-    throw std::runtime_error("Invalid OSS artifact version range");
-  }
   const auto [bucket, objectKey] = parseOssUri(object.uri());
   const auto interval = std::to_string(offset) + "-" + std::to_string(offset + count - 1);
   const auto signedUrl = signUrl(bucket, objectKey, object.version(), sdk::Http::Get, 300);

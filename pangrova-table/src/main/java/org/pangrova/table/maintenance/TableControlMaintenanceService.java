@@ -152,6 +152,29 @@ public final class TableControlMaintenanceService {
         return run;
     }
 
+    /**
+     * Persists a host-reserved identifier so the execution anchor and maintenance history
+     * refer to the same logical work. On an uncertain acknowledgement, only the exact
+     * original receipt confirms admission.
+     */
+    public TableMaintenanceRun admitRun(UUID runId, TableControlRecord record,
+            MaintenanceOperation operation, String mode, String versionBefore, String actor,
+            Map<String, String> details) {
+        TableMaintenanceRun run = TableMaintenanceRun.running(
+                runId, record, operation, mode, versionBefore, actor, clock.instant(), details);
+        try {
+            store.createRun(run);
+        } catch (RuntimeException failure) {
+            try {
+                if (store.findRun(run.runId()).filter(run::equals).isPresent()) return run;
+            } catch (RuntimeException unavailable) {
+                if (unavailable != failure) failure.addSuppressed(unavailable);
+            }
+            throw failure;
+        }
+        return run;
+    }
+
     /** Persists the terminal state of a run. */
     public TableMaintenanceRun finishRun(TableMaintenanceRun run, MaintenanceRunState state,
             String versionAfter, Map<String, String> details) {
@@ -177,6 +200,16 @@ public final class TableControlMaintenanceService {
         }
         new MaintenanceRunTransition(admission, current);
         return Optional.of(current);
+    }
+
+    /** Reopens only the durable original admission by identity, independent of newer history. */
+    public TableMaintenanceRun requireRun(UUID runId) {
+        return store.findRun(runId).orElseThrow(() ->
+                new TableControlException("Original maintenance admission is absent: " + runId));
+    }
+
+    public Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId) {
+        return store.findPendingWorkerCompaction(tableId);
     }
 
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {

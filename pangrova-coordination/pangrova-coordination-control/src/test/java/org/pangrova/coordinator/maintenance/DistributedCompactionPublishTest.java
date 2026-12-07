@@ -10,7 +10,6 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
-import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;

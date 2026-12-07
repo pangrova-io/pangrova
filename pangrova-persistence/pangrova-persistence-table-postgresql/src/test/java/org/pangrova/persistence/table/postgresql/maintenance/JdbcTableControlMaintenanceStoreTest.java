@@ -123,6 +123,33 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void pendingWorkerCompactionIsUniqueAndIndependentOfNewerHistory() {
+        UUID tableId = UUID.randomUUID();
+        var table = record(tableId, "orders");
+        var original = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", "v1",
+                "alice", NOW, Map.of("compaction_execution", "WORKER"));
+        store.createRun(original);
+        var other = TableMaintenanceRun.running(table, MaintenanceOperation.OPTIMIZE, "MANUAL", "v1",
+                "alice", NOW.plusSeconds(1), Map.of("compaction_execution", "WORKER"));
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.createRun(other))
+                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+        var skipped = TableMaintenanceRun.running(table, MaintenanceOperation.OPTIMIZE,
+                "MANUAL", "v1", "bob", NOW.plusSeconds(2));
+        store.createRun(skipped);
+        store.applyTerminalTransition(new MaintenanceRunTransition(skipped,
+                skipped.finished(MaintenanceRunState.SKIPPED, "", Map.of(), NOW.plusSeconds(3))));
+
+        var reopened = new JdbcTableControlMaintenanceStore(dataSource);
+        assertThat(reopened.findPendingWorkerCompaction(tableId)).contains(original);
+        assertThat(reopened.findRun(original.runId())).contains(original);
+        reopened.applyTerminalTransition(new MaintenanceRunTransition(original,
+                original.finished(MaintenanceRunState.SKIPPED, "v1", Map.of(), NOW.plusSeconds(4))));
+        assertThat(reopened.findPendingWorkerCompaction(tableId)).isEmpty();
+        reopened.createRun(other);
+        assertThat(reopened.findPendingWorkerCompaction(tableId)).contains(other);
+    }
+
+    @Test
     void originalTerminalReceiptAndAdmissionAreImmutable() {
         JdbcMaintenanceRunContract.exactTerminalReceipt(dataSource);
     }

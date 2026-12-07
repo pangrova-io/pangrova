@@ -42,9 +42,12 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     }
 
     @Override
-    public void createRun(TableMaintenanceRun run) {
+    public synchronized void createRun(TableMaintenanceRun run) {
         if (run.state() != MaintenanceRunState.RUNNING) {
             throw new IllegalArgumentException("A maintenance admission must be RUNNING");
+        }
+        if (run.isWorkerCompaction() && findPendingWorkerCompaction(run.tableId()).isPresent()) {
+            throw TableControlException.staleWrite("Original Worker compaction must settle first: " + run.tableId());
         }
         if (runs.putIfAbsent(run.runId(), run) != null) {
             throw TableControlException.staleWrite("Maintenance run already exists: " + run.runId());
@@ -71,6 +74,13 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     @Override
     public Optional<TableMaintenanceRun> findRun(UUID runId) {
         return Optional.ofNullable(runs.get(runId));
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId) {
+        return runs.values().stream().filter(run -> run.tableId().equals(tableId)
+                        && run.state() == MaintenanceRunState.RUNNING && run.isWorkerCompaction())
+                .min(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));
     }
 
     @Override

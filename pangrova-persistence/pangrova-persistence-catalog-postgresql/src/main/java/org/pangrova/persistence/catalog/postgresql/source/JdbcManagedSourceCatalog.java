@@ -48,6 +48,15 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
+import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
+import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority.Issued;
+import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
+import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
+import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -68,6 +77,7 @@ import java.util.function.Function;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
+        SourceSchemaMutationAuthority,
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
@@ -410,6 +420,305 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireExecutionOwner(connection, expected);
             return null;
         });
+    }
+
+    @Override public Issued issueSchemaMutation(SourceSchemaEvolutionIntent intent,
+            PrepareSchemaEvolutionRequest request, String workerEndpoint, byte[] authorizationScope) {
+        requireSchemaMutationRequest(intent, request);
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var previous = reopenMutation(connection, intent, expected);
+            if (previous.isPresent()) {
+                var stored = previous.orElseThrow();
+                if (!stored.issued().request().equals(request)
+                        || !Arrays.equals(stored.authorizationScope(), authorizationScope)) {
+                    throw new IllegalArgumentException("Schema mutation differs from original durable request");
+                }
+                return stored.issued();
+            }
+            var owner = request.getExecutionOwner();
+            if (owner.getFencingToken() != expected.fencingToken()
+                    || !owner.getOwnerId().equals(expected.ownerId())
+                    || !owner.getOwnerIncarnation().equals(expected.ownerIncarnation())
+                    || request.getDeadlineEpochMs() <= System.currentTimeMillis()
+                    || request.getDeadlineEpochMs() > expected.expiresAt().toEpochMilli()) {
+                throw new IllegalStateException("Schema mutation request lacks the current execution lease");
+            }
+            guard.requireSchemaMutationAuthority(connection, request.getSecurity().getPrincipal(),
+                    intent.base().table().key(), authorizationScope);
+            requireCurrentSchemaMutationBase(connection, intent);
+            requireOriginalMutationSource(connection, intent, request);
+            JdbcSourceSchemaEvolutionIntents.record(connection, intent, expected);
+            var reservation = schemaMutationReservation(intent,
+                    request.getSource().getIntent().getPublicationIntentId());
+            insertSchemaMutationReservation(connection, reservation, expected);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, expected, 0, "",
+                    workerEndpoint, ProtocolChecksums.sha256(request.toByteArray()).getDigest().toByteArray());
+            JdbcSourceSchemaMutationPreparations.insert(connection, reservation, invocation, request,
+                    authorizationScope);
+            return new Issued(reservation, invocation, request, Optional.empty());
+        });
+    }
+
+    @Override public Optional<Issued> reopenSchemaMutation(SourceSchemaEvolutionIntent intent) {
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection ->
+                reopenMutation(connection, intent, expected).map(JdbcSourceSchemaMutationPreparations.Stored::issued));
+    }
+
+    @Override public Issued joinSchemaMutation(SourceSchemaEvolutionIntent intent, Issued issued,
+            PrepareSchemaEvolutionResult result) {
+        NativeDatasetMutationCodec.requireCandidate(issued.request(), result);
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var original = requireOriginalMutation(connection, intent, expected, issued);
+            if (original.joined().isPresent()) {
+                if (!original.joined().orElseThrow().equals(result)) {
+                    throw new IllegalArgumentException("Schema mutation differs from original joined result");
+                }
+                return original;
+            }
+            requireCurrentSchemaMutationBase(connection, intent);
+            JdbcSourceSchemaMutationPreparations.join(connection, original, result);
+            return new Issued(original.reservation(), original.invocation(), original.request(), Optional.of(result));
+        });
+    }
+
+    @Override public SourceSnapshot adoptSchemaMutation(SourceSchemaEvolutionIntent intent, Issued issued,
+            LanceSchemaEvolutionCandidateProof proof) {
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var original = requireOriginalMutation(connection, intent, expected, issued);
+            var reservation = original.reservation();
+            JdbcSourceSchemaEvolutionIntents.requireRecorded(connection, proof.intent(), expected);
+            LanceSchemaEvolutionCandidateProof.requireExactScope(intent, reservation);
+            if (!reservation.fingerprint().equals(proof.candidateFingerprint())) {
+                throw new IllegalArgumentException("Schema observation differs from original candidate reservation");
+            }
+            var result = original.joined().orElseThrow(() ->
+                    new IllegalStateException("Mutation requires its actual joined producer response"));
+            var candidate = NativeDatasetMutationCodec.requireCandidate(original.request(), result);
+            requireMutationObjectBytes(candidate, result, proof);
+            var next = intent.target();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    candidate.getCandidateManifestSha256().getDigest().toByteArray(), next.schemaSha256(),
+                    proof.targetManifest().revision().sizeBytes(), intent.base().reference().namingScheme(),
+                    reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())) {
+                    throw new IllegalStateException("Schema mutation differs from durable accepted publication");
+                }
+                JdbcSourceSchemaMutationPreparations.retainTransaction(connection, original,
+                        candidate.getTransactionRelativePath(), proof.targetTransaction());
+                return accepted.orElseThrow();
+            }
+            requireCurrentSchemaMutationBase(connection, intent);
+            var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(),
+                            proof.targetManifest().revision().sizeBytes(), SourceObjectPurpose.SOURCE),
+                    new SourceObjectPage.ObjectReference(candidate.getTransactionRelativePath(),
+                            proof.targetTransaction().revision().sizeBytes(), SourceObjectPurpose.SOURCE))
+                    .stream().sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath))
+                    .toList();
+            byte[] inventory = SourceObjectPage.digest(objects);
+            var prepared = new PreparedSourcePublication(reference, next.rows(), objects.size(), inventory,
+                    intent.base().reference().membershipId());
+            JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
+                    new SourceObjectPage(0, "", objects, inventory, true));
+            var responseDigest = ProtocolChecksums.sha256(result.toByteArray()).getDigest().toByteArray();
+            JdbcSourceExactClosures.adoptUnchangedSchemaClosure(connection, reservation, prepared,
+                    original.invocation(), responseDigest, proof);
+            JdbcSourceSchemaMutationPreparations.retainTransaction(connection, original,
+                    candidate.getTransactionRelativePath(), proof.targetTransaction());
+            acceptCandidate(connection, reservation, prepared, next);
+            updateSchemaMutationHead(connection, intent);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    private static void requireMutationObjectBytes(org.pangrova.protocol.v2.LanceMutationCandidate candidate,
+            PrepareSchemaEvolutionResult result, LanceSchemaEvolutionCandidateProof proof) {
+        var manifest = proof.targetManifest();
+        var txn = proof.targetTransaction();
+        var hex = java.util.HexFormat.of();
+        if (manifest.revision().sizeBytes() != candidate.getCandidateManifestBytes().size()
+                || !manifest.sha256().equals(hex.formatHex(candidate.getCandidateManifestSha256().getDigest()
+                        .toByteArray()))
+                || txn.revision().sizeBytes() != result.getTransactionBytes().size()
+                || !txn.sha256().equals(hex.formatHex(candidate.getTransactionSha256().getDigest().toByteArray()))
+                || !txn.uri().equals(proof.intent().base().reference().datasetUri() + "/"
+                        + candidate.getTransactionRelativePath())) {
+            throw new IllegalArgumentException("Schema mutation object receipts differ from original SDK bytes");
+        }
+    }
+
+    private <T> T schemaMutationTransaction(SourceSchemaEvolutionIntent intent, ExecutionAnchor expected,
+            SqlOperation<T> operation) {
+        if (!intent.executionId().equals(expected.executionId())
+                || !deployment.equals(intent.base().reference().deployment())) {
+            throw new IllegalArgumentException("Schema mutation belongs to another owner or deployment");
+        }
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            var base = intent.base().table();
+            guard.requireCatalog(connection, base.key().tenant());
+            requireStableIncarnation(head(connection, base.key(), true), base);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, base.datasetUri(),
+                    intent.base().reference().exactRevisionScopeSha256());
+            T result = operation.execute(connection);
+            requireExecutionOwner(connection, expected);
+            return result;
+        });
+    }
+
+    private Optional<JdbcSourceSchemaMutationPreparations.Stored> reopenMutation(Connection connection,
+            SourceSchemaEvolutionIntent intent, ExecutionAnchor expected) throws SQLException {
+        var fingerprint = JdbcSourceSchemaMutationPreparations.fingerprint(connection, intent.executionId());
+        if (fingerprint.isEmpty()) {
+            return Optional.empty();
+        }
+        JdbcSourceSchemaEvolutionIntents.requireRecorded(connection, intent, expected);
+        var reservation = schemaMutationReservation(intent, fingerprint.orElseThrow());
+        var stored = JdbcSourceSchemaMutationPreparations.read(connection, reservation).orElseThrow();
+        requireSchemaMutationRequest(intent, stored.issued().request());
+        guard.requireSchemaMutationAuthority(connection, stored.principal(), intent.base().table().key(),
+                stored.authorizationScope());
+        return Optional.of(stored);
+    }
+
+    private Issued requireOriginalMutation(Connection connection, SourceSchemaEvolutionIntent intent,
+            ExecutionAnchor owner, Issued issued) throws SQLException {
+        var original = reopenMutation(connection, intent, owner).orElseThrow().issued();
+        if (!original.request().equals(issued.request())
+                || !original.invocation().invocationId().equals(issued.invocation().invocationId())
+                || !original.invocation().workerEndpoint().equals(issued.invocation().workerEndpoint())
+                || !Arrays.equals(original.invocation().requestSha256(), issued.invocation().requestSha256())) {
+            throw new IllegalArgumentException("Schema mutation belongs to another durable invocation");
+        }
+        return original;
+    }
+
+    private void requireCurrentSchemaMutationBase(Connection connection, SourceSchemaEvolutionIntent intent)
+            throws SQLException {
+        var base = intent.base().table();
+        requireBase(head(connection, base.key(), true), base);
+        var accepted = exactSnapshot(connection, base);
+        if (!sameReference(accepted.reference(), intent.base().reference())
+                || JdbcSourceExactClosures.accepted(connection, accepted.reference()).isEmpty()) {
+            throw new IllegalStateException("Schema mutation requires its original accepted exact source");
+        }
+    }
+
+    private static void requireOriginalMutationSource(Connection connection, SourceSchemaEvolutionIntent intent,
+            PrepareSchemaEvolutionRequest request) throws SQLException {
+        var original = JdbcSourceExactClosures.accepted(connection, intent.base().reference()).orElseThrow();
+        var encoded = request.getSource().getExactReceipts();
+        var hex = java.util.HexFormat.of();
+        if (encoded.getCompleteDataObjects() != original.dataObjects()
+                || !hex.formatHex(encoded.getCompleteMembershipSha256().getDigest().toByteArray())
+                    .equals(original.dataMembershipSha256())
+                || !encoded.getManifest().getRevision().equals(
+                    org.pangrova.protocol.storage.ObjectRevisionCodec.encode(original.manifest().revision()))) {
+            throw new IllegalArgumentException("Mutation wire differs from its original durable exact receipts");
+        }
+    }
+
+    private static SourcePublicationReservation schemaMutationReservation(SourceSchemaEvolutionIntent intent,
+            String fingerprint) {
+        return new SourcePublicationReservation(intent.base().table(), intent.executionId(), fingerprint,
+                "_pangrova/prepared/" + fingerprint + ".manifest", Optional.of(intent.base().reference()),
+                intent.base().reference().exactRevisionScopeSha256(), SourcePublicationReservation.WINNER_CHECKSUM_V3);
+    }
+
+    private static void requireSchemaMutationRequest(SourceSchemaEvolutionIntent intent,
+            PrepareSchemaEvolutionRequest request) {
+        NativeDatasetMutationCodec.requireRequest(request);
+        if (!request.getExecutionId().equals(intent.executionId())
+                || !request.getSource().getAcceptedSnapshot().equals(
+                    SourceSnapshotCodec.encode(intent.base().reference(), request.getCatalog()))) {
+            throw new IllegalArgumentException("Schema mutation source differs from the original intent");
+        }
+        boolean same = false;
+        if (intent.change() instanceof SourceSchemaEvolutionIntent.RenameColumn rename && request.hasRenameField()) {
+            var field = request.getRenameField();
+            same = field.getFieldId() == rename.fieldId() && field.getSourceName().equals(rename.sourceName())
+                    && field.getTargetName().equals(rename.targetName());
+        } else if (intent.change() instanceof SourceSchemaEvolutionIntent.DropColumn drop && request.hasDropField()) {
+            var field = request.getDropField();
+            same = field.getFieldId() == drop.fieldId() && field.getSourceName().equals(drop.sourceName());
+        }
+        if (!same) {
+            throw new IllegalArgumentException("Schema mutation field operation differs from the original intent");
+        }
+    }
+
+    private void insertSchemaMutationReservation(Connection connection, SourcePublicationReservation reservation,
+            ExecutionAnchor owner) throws SQLException {
+        var base = reservation.base();
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
+                    catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
+                    base_version,state,manifest_relative_path,published_version,schema_sha256,intent_owner_id,
+                    intent_owner_incarnation,intent_owner_token,inherited_membership,
+                    exact_revision_scope_sha256,exact_receipt_protocol)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARING',?,?,?,?,?,?,?,?,?)
+                """)) {
+            int p = 1;
+            statement.setString(p++, reservation.fingerprint());
+            statement.setString(p++, reservation.executionId());
+            statement.setString(p++, deployment.catalog());
+            statement.setString(p++, deployment.incarnation());
+            statement.setLong(p++, deployment.revision());
+            statement.setString(p++, base.key().tenant());
+            statement.setString(p++, base.key().table().schema());
+            statement.setString(p++, base.key().table().table());
+            statement.setString(p++, base.tableId());
+            statement.setString(p++, base.datasetUri());
+            statement.setLong(p++, base.generation());
+            statement.setLong(p++, base.revision());
+            statement.setLong(p++, base.version());
+            statement.setString(p++, reservation.manifestRelativePath());
+            statement.setLong(p++, Math.addExact(base.version(), 1));
+            statement.setBytes(p++, base.schemaSha256());
+            statement.setString(p++, owner.ownerId());
+            statement.setString(p++, owner.ownerIncarnation());
+            statement.setLong(p++, owner.fencingToken());
+            statement.setString(p++, reservation.baseSnapshot().orElseThrow().membershipId());
+            statement.setString(p++, reservation.exactRevisionScopeSha256());
+            statement.setInt(p, reservation.receiptProtocol());
+            statement.executeUpdate();
+        }
+    }
+
+    private void updateSchemaMutationHead(Connection connection, SourceSchemaEvolutionIntent intent)
+            throws SQLException {
+        var next = intent.target();
+        var previous = intent.base().table();
+        try (var statement = connection.prepareStatement("UPDATE managed_source_heads SET revision=?,visible_version=?,"
+                + "row_count=?,schema_sha256=?,payload=? WHERE " + HEAD_KEY
+                + " AND revision=? AND visible_version=?")) {
+            int p = 1;
+            statement.setLong(p++, next.revision());
+            statement.setLong(p++, next.version());
+            statement.setLong(p++, next.rows());
+            statement.setBytes(p++, next.schemaSha256());
+            statement.setBytes(p++, next.payload());
+            statement.setString(p++, deployment.catalog());
+            statement.setString(p++, deployment.incarnation());
+            statement.setString(p++, next.key().tenant());
+            statement.setString(p++, next.key().table().schema());
+            statement.setString(p++, next.key().table().table());
+            statement.setLong(p++, previous.revision());
+            statement.setLong(p, previous.version());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Schema mutation lost its original head CAS");
+            }
+        }
     }
 
     /** Private read-only evidence authority bound to this catalog deployment's external registrations. */

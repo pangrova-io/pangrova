@@ -57,32 +57,32 @@ class WorkerCompactionStageTest {
             @Override public Lease open(TaskRequest admission, CompactionStageCodec.Work selected) {
                 assertThat(selected).isEqualTo(work);
                 return new CompactionWorkerResources.Lease() {
-                @Override
-                public void requireActive() {
-                    assertThat(closed.get()).isFalse();
-                }
-
-                @Override
-                public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
-                    try {
-                        requireActive.run();
-                        try (var source = Files.newInputStream(input);
-                                var target = Files.newOutputStream(output)) {
-                            source.transferTo(target);
-                        }
-                        requireActive.run();
-                        byte[] bytes = Files.readAllBytes(output);
-                        return new CompactionStage.Receipt(attempt.identity(),
-                                Sha256Digests.sha256Hex(bytes), output.toString(), 1, bytes.length);
-                    } catch (IOException failure) {
-                        throw new UncheckedIOException(failure);
+                    @Override
+                    public void requireActive() {
+                        assertThat(closed.get()).isFalse();
                     }
-                }
 
-                @Override
-                public void close() {
-                    closed.set(true);
-                }
+                    @Override
+                    public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+                        try {
+                            requireActive.run();
+                            try (var source = Files.newInputStream(input);
+                                    var target = Files.newOutputStream(output)) {
+                                source.transferTo(target);
+                            }
+                            requireActive.run();
+                            byte[] bytes = Files.readAllBytes(output);
+                            return new CompactionStage.Receipt(attempt.identity(),
+                                    Sha256Digests.sha256Hex(bytes), output.toString(), 1, bytes.length);
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    }
+
+                    @Override
+                    public void close() {
+                        closed.set(true);
+                    }
                 };
             }
         });

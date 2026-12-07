@@ -260,6 +260,156 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void streamedFirstSealKeepsCanonicalPagesAcrossUnsortedEnumeration() throws Exception {
+        verifyStreamedPhysicalManifest(MigratedPostgres.create(), 513, 128);
+    }
+
+    /** Independent canonical descriptor generator; no list of descriptors is retained by the producer. */
+    static void verifyStreamedPhysicalManifest(DataSource db, int memberCount, int payloadBytes) throws Exception {
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "streamed_manifest"), 89);
+        String root = "s3://bucket/table";
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setCatalogName("lake").setCatalogIncarnationId("instance").setCatalogRevision(1)
+                .setConnectorProvider("iceberg").setConfigurationFingerprint(
+                        org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[32])).build();
+        String catalogSha = Sha256Digests.sha256Hex(catalog.toByteArray());
+        var source = new Source("lake.raw.source", "42", "ICEBERG", "uuid", root, "schema");
+        var base = definition(key, source);
+        var definition = new Definition(key, source, base.columns(), base.outputSchemaBase64(),
+                base.outputSchemaSha256(), base.retentionUntil(), base.pinOwner(), base.strategy(), catalogSha);
+        var hold = new DatasetSourceHold(source, catalogSha, "exact-owner-selection", definition.pinOwner());
+        var logical = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
+        var authScope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("id"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("id", Optional.empty()))), new TablePermission(
+                new QualifiedTableName("lake", "ml", "streamed_manifest"),
+                Set.of(), Privilege.ALTER, AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", authScope);
+        var store = store(db);
+        store.createWithSources(logical, definition, List.of(hold), false, NOW);
+        store.reservePublication(key, intent, NOW);
+        store.confirmSourceHold(key, intent, hold, ignored -> {}, NOW);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(authScope), hold.readIdentity());
+        store.markSnapshotPublished(key, new SnapshotPublication(manifest, hold.readIdentity(), NOW), intent, NOW);
+        String storageScope = "d".repeat(64);
+        var clock = java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC);
+        java.util.function.IntFunction<org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member> member =
+                index -> streamedMember(index, payloadBytes, catalog, root, source, manifest, storageScope);
+
+        // A failed original source visit cannot commit a partial manifest or a surviving temporary table.
+        assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
+            visitor.accept(member.apply(0));
+            throw new IllegalStateException("Simulated original source visit interruption");
+        }, clock)).hasMessageContaining("interruption");
+        assertThat(store.physicalManifests().find(key, intent, NOW)).isEmpty();
+
+        // Independent expectation retains only digests, not the canonical descriptor payloads.
+        var expectedCosts = new java.util.TreeMap<String, Long>();
+        long inputBytes = 0;
+        for (int index = 0; index < memberCount; index++) {
+            var generated = member.apply(index);
+            long descriptorBytes = generated.split().canonicalSplitBase64().length() * 2L;
+            expectedCosts.put(generated.memberId(), descriptorBytes
+                    + ("table/member-" + index + ".parquet").length() + "v1".length());
+            inputBytes += descriptorBytes;
+        }
+        var expected = List.copyOf(expectedCosts.keySet());
+        var pageEnds = new java.util.ArrayList<String>();
+        long currentBytes = 0;
+        int currentMembers = 0;
+        String last = "";
+        for (var entry : expectedCosts.entrySet()) {
+            if (currentMembers == 256 || entry.getValue() > 1024 * 1024 - currentBytes) {
+                pageEnds.add(last);
+                currentMembers = 0;
+                currentBytes = 0;
+            }
+            currentMembers++;
+            currentBytes += entry.getValue();
+            last = entry.getKey();
+        }
+        if (currentMembers > 0) pageEnds.add(last);
+        expectedCosts.clear();
+        var plan = Sha256Digests.sha256();
+        frame(plan, "dataset-physical-plan-v2", "physical-locator-asc-v1", manifest,
+                definition.outputSchemaSha256(), logical.normalizedPlanSha256(), source.id(), source.snapshot(),
+                hold.readIdentity(), catalogSha, storageScope, Integer.toString(memberCount));
+        expected.forEach(id -> Sha256Digests.updateUtf8Frame(plan, id));
+        var memory = java.lang.management.ManagementFactory.getMemoryMXBean();
+        long before = memory.getHeapMemoryUsage().getUsed();
+        var sampled = new java.util.concurrent.atomic.AtomicLong(before);
+        var emitted = new AtomicInteger();
+        var header = store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
+            for (int index = memberCount - 1; index >= 0; index--) {
+                visitor.accept(member.apply(index));
+                emitted.incrementAndGet();
+                if ((index & 63) == 0) sampled.accumulateAndGet(memory.getHeapMemoryUsage().getUsed(), Math::max);
+            }
+        }, clock);
+        assertThat(emitted.get()).isEqualTo(memberCount);
+        assertThat(header.memberCount()).isEqualTo(memberCount);
+        assertThat(header.planSha256()).isEqualTo(java.util.HexFormat.of().formatHex(plan.digest()));
+        // A second request uses the original immutable seal, not another connector enumeration.
+        var reopened = store(db).physicalManifests();
+        assertThat(reopened.sealMembers(key, intent, storageScope,
+                visitor -> { throw new AssertionError("Sealed manifest was re-enumerated"); }, clock)).isEqualTo(header);
+        int next = 0;
+        int pages = 0;
+        String previous = "";
+        while (next < memberCount) {
+            var page = reopened.page(key, intent, header.planSha256(), previous, NOW).orElseThrow();
+            assertThat(page.ordinal()).isEqualTo(pages);
+            assertThat(page.lastMemberId()).isEqualTo(pageEnds.get(pages++));
+            for (var item : page.members()) {
+                assertThat(item.memberId()).isEqualTo(expected.get(next++));
+            }
+            previous = page.lastMemberId();
+        }
+        assertThat(reopened.page(key, intent, header.planSha256(), previous, NOW)).isEmpty();
+        assertThat(pages).isEqualTo(pageEnds.size());
+        try (var c = db.getConnection(); var statement = c.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT count(*) FROM pg_class WHERE relname='dataset_physical_member_staging'
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isZero();
+        }
+        store.retire(key, NOW);
+        Instant expired = NOW.plusSeconds(61);
+        assertThat(store.acknowledgeSourceRelease(store.claimSourceReleases(key, expired).get(0), expired).state())
+                .isEqualTo(TrainingDatasetState.RETIRED);
+        System.out.printf("streamed Dataset members=%d pages=%d descriptorBytes=%d sampledHeapBefore=%d "
+                        + "sampledHeapPeak=%d heapLimit=%d%n",
+                memberCount, pages, inputBytes, before, sampled.get(), memory.getHeapMemoryUsage().getMax());
+    }
+
+    private static org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member streamedMember(int index,
+            int payloadBytes, org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String root,
+            Source source, String manifest, String scopeSha) {
+        String name = "member-" + index + ".parquet";
+        String uri = root + "/" + name;
+        var detail = org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
+                .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET)
+                .setIceberg(org.pangrova.protocol.v2.IcebergSplitDetail.newBuilder()
+                        .setReadMode(org.pangrova.protocol.v2.IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
+                        .setSnapshotId(42).setDataFileSizeBytes(200)).build();
+        var raw = org.pangrova.protocol.source.DataSplitProtoCodec.buildFileSplit(
+                new org.pangrova.protocol.source.DataSplitProtoCodec.FileSplitInput(
+                        "iceberg", source.id(), source.snapshot(), uri, uri, 0, 200,
+                        Map.of("payload", "p".repeat(payloadBytes)), detail))
+                .toBuilder().setCatalog(catalog).build();
+        var revision = new org.pangrova.common.file.ExactObjectRevision(
+                org.pangrova.common.enums.StorageType.S3, scopeSha, "table/" + name, "v1", 200);
+        var descriptor = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(raw, revision, root);
+        var split = org.pangrova.generation.api.page.GenerationSplit.of(uri,
+                org.pangrova.ai.control.feature.DatasetPhysicalManifest.canonical(descriptor));
+        return new org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member(
+                org.pangrova.ai.control.feature.DatasetPhysicalManifest.memberId(manifest, revision, split), split);
+    }
+
     private static void frame(java.security.MessageDigest digest, String... fields) {
         for (String field : fields) Sha256Digests.updateUtf8Frame(digest, field);
     }

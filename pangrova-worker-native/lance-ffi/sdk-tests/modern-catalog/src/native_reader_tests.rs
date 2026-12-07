@@ -259,6 +259,52 @@ fn native_mutation_freezes_real_official_candidate_bytes_before_publication() {
     });
 }
 
+#[cfg(feature = "official-candidate")]
+#[test]
+fn joined_mutation_sdk_project_preserves_selected_field_ids_and_carrier_receipts() {
+    runtime().block_on(async {
+        use object_store::ObjectStoreExt;
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let document: Value = serde_json::from_slice(
+            &std::fs::read(root.join("lineage-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = document.as_array().unwrap().iter()
+            .find(|entry| entry["label"] == "2.0-inline").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = SnapshotReadSession::open(input(&root, fixture, &store).await,
+            4096, 8 * 1024 * 1024, MAX_DECODED_BYTES).await.unwrap();
+        let key_id = session.manifest.schema.fields.iter()
+            .find(|field| field.name == "key").unwrap().id;
+        let value_id = session.manifest.schema.fields.iter()
+            .find(|field| field.name == "value").unwrap().id;
+        let timestamp = session.manifest.timestamp_nanos + 1;
+        let intent = "9".repeat(64);
+        let renamed = session.prepare_schema_field_change(key_id, "key", Some("renamed_key"),
+            &intent, uuid::Uuid::new_v4(), timestamp).await.unwrap();
+        let renamed_key = renamed.manifest.schema.fields.iter()
+            .find(|field| field.id == key_id).unwrap();
+        assert_eq!(renamed_key.name, "renamed_key");
+        assert_eq!(renamed.manifest.fragments, session.manifest.fragments);
+        let dropped = session.prepare_schema_field_change(value_id, "value", None,
+            &intent, uuid::Uuid::new_v4(), timestamp).await.unwrap();
+        assert!(!dropped.manifest.schema.fields.iter().any(|field| field.id == value_id));
+        assert_eq!(dropped.manifest.fragments, session.manifest.fragments);
+        let frozen = dropped.freeze_in_memory(8 * 1024 * 1024).await.unwrap();
+        assert_eq!(frozen.source_manifest_sha256, session.manifest_sha256);
+        assert_eq!(frozen.version, session.manifest.version + 1);
+        assert_eq!(frozen.transaction_sha256, <[u8; 32]>::from(Sha256::digest(&frozen.transaction_bytes)));
+        assert_eq!(frozen.candidate_manifest_sha256, <[u8; 32]>::from(Sha256::digest(&frozen.manifest_bytes)));
+        let sdk = LanceStore::memory();
+        let path = Path::from("private-schema-candidate.manifest");
+        sdk.inner.put(&path, frozen.manifest_bytes.into()).await.unwrap();
+        let reopened = read_manifest(&sdk, &path, None).await.unwrap();
+        assert_eq!(reopened.fragments, session.manifest.fragments);
+        assert!(reopened.schema.fields.iter().any(|field| field.id == key_id && field.name == "key"));
+        assert!(!reopened.schema.fields.iter().any(|field| field.id == value_id));
+        assert!(session.manifest.schema.fields.iter().any(|field| field.id == value_id));
+    });
+}
+
 #[test]
 fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
     verify_ordinary_append("2.0-inline", lance_file::version::ConcreteFileVersion::V2_0);

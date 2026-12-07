@@ -443,13 +443,12 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       std::unique_ptr<resource::ScopedArtifactStorage> versioned_storage;
       std::optional<resource::ArtifactObjectRevision> original_revision;
       if (versioned) {
-        const auto provider = object.opaque_uri().starts_with("oss://")
-            ? resource::ArtifactObjectProvider::OSS
-            : resource::ArtifactObjectProvider::S3;
-        original_revision.emplace(provider,
+        const auto provider = resource::artifactObjectProviderForUri(object.opaque_uri());
+        if (!provider) throw std::invalid_argument("Unknown versioned artifact provider");
+        original_revision.emplace(*provider,
             object.opaque_uri(), object.has_exact_revision() ? object.exact_revision().version_id()
                 : object.s3_version_id(), object.size_bytes(), expected_digest);
-        versioned_storage = resource::openScopedArtifactStorage(provider, storage_binding);
+        versioned_storage = resource::openScopedArtifactStorage(*provider, storage_binding);
       } else {
         auto fs = facebook::velox::filesystems::getFileSystem(object.opaque_uri(), nullptr);
         if (!fs) throw std::runtime_error("No registered filesystem for artifact object");
@@ -467,21 +466,20 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       }
       std::string buffer(
           std::min<uint64_t>(kIoChunkBytes, object.size_bytes()), '\0');
-      resource::copyExactFileRanges({expected_digest, object.size_bytes()},
-          {buffer.data(), buffer.size()},
-          [&](uint64_t offset, std::span<char> window) -> std::string_view {
-            if (!versioned) return input->pread(offset, window.size(), window.data());
-            auto attempt = task_budget->begin(window.size());
-            requireLive();
-            attempt.startCall();
-            versioned_storage->readVersionRange(*original_revision, offset, window.size(), window.data());
-            attempt.completeCall(window.size());
-            return {window.data(), window.size()};
-          },
-          [&](std::string_view bytes) {
-            output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-            if (!output) throw std::runtime_error("Failed writing artifact cache object");
-          }, requireLive);
+      const auto consume = [&](std::string_view bytes) {
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (!output) throw std::runtime_error("Failed writing artifact cache object");
+      };
+      if (versioned) {
+        versioned_storage->copyVersionedFile(*original_revision, {buffer.data(), buffer.size()},
+            *task_budget, consume, requireLive);
+      } else {
+        resource::copyExactFileRanges({expected_digest, object.size_bytes()},
+            {buffer.data(), buffer.size()},
+            [&](uint64_t offset, std::span<char> window) {
+              return input->pread(offset, window.size(), window.data());
+            }, consume, requireLive);
+      }
       output.flush();
       if (!output) throw std::runtime_error("Failed flushing artifact cache object");
       output.close();

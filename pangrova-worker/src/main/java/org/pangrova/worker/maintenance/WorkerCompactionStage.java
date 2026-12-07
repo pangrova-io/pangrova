@@ -54,7 +54,8 @@ public final class WorkerCompactionStage {
     }
 
     /** Builds a stage-only report after the scoped execution has returned and released its stage resources. */
-    public static org.pangrova.protocol.v2.TaskReport executeReport(TaskRequest request, CompactionWorkerResources resources) {
+    public static org.pangrova.protocol.v2.TaskReport executeReport(
+            TaskRequest request, CompactionWorkerResources resources) {
         return CompactionStageCodec.stageReport(request, execute(request, resources));
     }
 

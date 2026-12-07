@@ -103,4 +103,21 @@ final class JdbcCatalogWriteGuard {
         }
     }
 
+    /** Reuse current deferred authority for private metadata-only schema preparation and adoption. */
+    void requireSchemaMutationAuthority(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        var scope = DeferredAuthorizationScopeCodec.decode(encoded);
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                deployment.catalog(), key.table().schema(), key.table().table());
+        if (!java.util.Arrays.equals(encoded, DeferredAuthorizationScopeCodec.encode(scope))
+                || scope.definitionSnapshot().isPresent()
+                || scope.permissions().stream().anyMatch(permission -> !permission.table().equals(table)
+                    || !java.util.Set.of(org.pangrova.security.api.enums.Privilege.SELECT,
+                        org.pangrova.security.api.enums.Privilege.ALTER).contains(permission.privilege()))) {
+            throw new IllegalArgumentException("Schema mutation requires exact same-table deferred authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, principal, key.tenant(), scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
+    }
+
 }

@@ -12,9 +12,12 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Function;
 import org.pangrova.connector.api.enums.WriterFenceKind;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
@@ -31,10 +34,14 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableCapabilities;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonServingCatalog.Selected;
@@ -48,14 +55,20 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     private final String catalog;
     private final Map<String, String> config;
     private final PaimonServingCatalog host;
+    private final Optional<PaimonCompactionAuthority> compaction;
+    private final Function<StorageType, ObjectStoreAccessorProvider> compactionProviders;
     private final PaimonSdkCatalogFormat format = new PaimonSdkCatalogFormat();
     private final Map<ConnectorQueryAuthority, Map<PaimonRetainedPublication, SnapshotPinOwner>> holds =
             new IdentityHashMap<>();
 
-    PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host) {
+    PaimonServingReads(String catalog, Map<String, String> config, PaimonServingCatalog host,
+            Optional<PaimonCompactionAuthority> compaction,
+            Function<StorageType, ObjectStoreAccessorProvider> compactionProviders) {
         this.catalog = catalog;
         this.config = Map.copyOf(config);
         this.host = host;
+        this.compaction = compaction;
+        this.compactionProviders = compactionProviders;
     }
 
     private record Handle(Selected observed, long version, ConnectorReadSelection schema)
@@ -152,6 +165,28 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
 
     @Override public Optional<TableIdentity> getTableIdentity(ConnectorSession session, ConnectorTableHandle table) {
         return selected(session, table).tableIdentity();
+    }
+
+    @Override public Optional<TableVersionToken> observeVersion(ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.of(PaimonCompactionAuthority.version(selected(session, table).observed().publication()));
+    }
+
+    /** Only binds the exact retained candidate; the host's qualified Worker scheduler owns activation. */
+    @Override public Optional<CompactionMaintenance> compactionMaintenance(
+            ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+        if (compaction.isEmpty()) return Optional.empty();
+        var observed = selected(session, table).observed();
+        var root = observed.publication().root();
+        var key = new SourceTableKey(tenant(session), new SchemaTableName(root.schema(), root.table()));
+        var current = host.select(key, OptionalLong.empty()).orElseThrow();
+        if (!current.equals(observed)) {
+            throw new IllegalStateException("Paimon maintenance requires the current original accepted publication");
+        }
+        var target = new PaimonRetainedCompactionMaintenance.Target(key, session.getUser(), run, current);
+        var drafts = java.nio.file.Path.of(config.getOrDefault("temp-dir", PaimonConnectorFactory.defaultTempDir()))
+                .toAbsolutePath().normalize();
+        return Optional.of(new PaimonRetainedCompactionMaintenance(target, compaction.orElseThrow(), config, drafts,
+                compactionProviders));
     }
 
     @Override public TableCapabilities getTableCapabilities(ConnectorSession session, ConnectorTableHandle table) {

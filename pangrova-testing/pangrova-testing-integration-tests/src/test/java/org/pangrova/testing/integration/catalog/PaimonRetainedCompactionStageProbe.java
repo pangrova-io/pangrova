@@ -4,7 +4,12 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.connector.paimon.PaimonRetainedCompactionSession;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.plugin.Connector;
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.paimon.PaimonConnectorFactory;
 import org.pangrova.connector.paimon.PaimonSdkCatalogFormat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -27,6 +32,10 @@ import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -47,14 +56,37 @@ final class PaimonRetainedCompactionStageProbe {
     static PaimonRetainedPublication execute(DataSource db, PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, Path drafts, Issuer issuer) throws Exception {
-        var physical = new PaimonRetainedCompactionSession.PhysicalBudget(16, 16_000_000, 8, 16_000_000);
-        try (var planner = PaimonRetainedCompactionSession.open(authority, recorded, location, stores, physical, () -> {})) {
-            var plan = planner.plan(new CompactionPlan.Budget(1, 65_536, 16, 16_000_000,
-                    16_000_000_000L, 8, 16_000_000), () -> {});
+        var admitted = recorded.admission();
+        var root = admitted.publication().root();
+        assertThat(location.revisionScopeSha256()).isEqualTo(root.scope().namespaceId());
+        var config = new HashMap<>(admitted.declaration().properties());
+        config.put("temp-dir", drafts.toString());
+        var coordinatorOpens = new java.util.concurrent.atomic.AtomicInteger();
+        var connector = coordinator(db, admitted, config, () -> {
+            coordinatorOpens.incrementAndGet();
+            return stores.get();
+        });
+        try {
+            var session = new org.pangrova.worker.connector.session.TaskConnectorSession(root.tenant(), admitted.principal(),
+                    Set.of(), org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setTaskId("compact-coordinator")
+                            .setQueryOrJobId(admitted.run().runId().toString()).build(), root.deployment().catalog(), Map.of());
+            var metadata = connector.getMetadata(session);
+            var tableHandle = metadata.getTableHandle(session, admitted.key().table());
+            assertThat(tableHandle).isNotNull();
+            assertThat(metadata.observeVersion(session, tableHandle)).contains(PaimonCompactionAuthority.version(admitted.publication()));
+            // The exact candidate is bound, but ordinary SQL cannot activate it until the
+            // installed distributed host independently qualifies its production run service.
+            assertThat(metadata.getTableCapabilities(session, tableHandle).allowsMaintenanceOperation("COMPACT")).isFalse();
+            var planner = metadata.compactionMaintenance(session, tableHandle, admitted.run()).orElseThrow();
+            var plan = planner.plan(admitted.run(), metadata.getTableIdentity(session, tableHandle).orElseThrow(),
+                    new CompactionPlan.Budget(1, 65_536, 16, 16_000_000,
+                            16_000_000_000L, 8, 16_000_000), () -> {});
             var page = planner.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
             assertThat(page.groups()).hasSize(1);
             assertThat(page.groups().get(0).inputFiles()).isGreaterThanOrEqualTo(2);
             var issued = issuer.issue(page);
+            assertThatThrownBy(() -> planner.stage(issued.page().attempts().get(0), () -> {}))
+                    .hasMessageContaining("independently issued Worker");
             var expected = CompactionStageCodec.decodeTask(issued.request());
             var request = issued.request();
             var originalDeployment = recorded.admission().declaration();
@@ -111,10 +143,45 @@ final class PaimonRetainedCompactionStageProbe {
             assertThat(outputs).isNotEmpty();
             assertThat(outputs.stream().mapToLong(row -> row.receipt().revision().sizeBytes()).sum())
                     .isEqualTo(receipt.outputBytes());
-            var preparation = authority.prepare(recorded, new PaimonSdkCatalogFormat());
-            var accepted = planner.publish(plan, preparation, drafts, 16_000_000, 128_000_000L, () -> {});
-            assertThat(authority.published(recorded)).contains(accepted);
-            return accepted;
+            var settlements = (CompactionMaintenance.SettlementSource) visitor -> visitor.accept(
+                    new CompactionMaintenance.Settlement(page, List.of(receipt)));
+            assertThatThrownBy(() -> planner.publish(plan, ignored -> {}, () -> {}))
+                    .hasMessageContaining("incomplete or has no physical rewrite");
+            assertThat(authority.published(recorded)).isEmpty();
+            var publication = planner.publish(plan, settlements, () -> {});
+            assertThat(publication.inputFilesReplaced()).isEqualTo(page.groups().get(0).inputFiles());
+            assertThat(publication.outputFilesPublished()).isEqualTo(receipt.outputFiles());
+            assertThat(publication.alreadyPublished()).isFalse();
+            int beforeReplay = coordinatorOpens.get();
+            assertThat(planner.publish(plan, settlements, () -> {})).isEqualTo(
+                    new CompactionMaintenance.Publication(publication.inputFilesReplaced(),
+                            publication.outputFilesPublished(), true));
+            assertThat(coordinatorOpens).hasValue(beforeReplay);
+            return authority.published(recorded).orElseThrow();
+        } finally {
+            connector.shutdown();
         }
+    }
+
+    private static Connector coordinator(DataSource db, PaimonCompactionAuthority.Admission admitted,
+            Map<String, String> config, Supplier<ObjectStoreAccessorProvider> stores) {
+        var models = new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(
+                new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader());
+        var tableAuthority = new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
+                new org.pangrova.metadata.security.MetadataTableControlPolicyProjections());
+        var host = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
+                admitted.publication().root().deployment(), ignored -> {
+                    throw new AssertionError("Coordinator metadata cannot dispatch ordinary writes");
+                }, new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                models, tableAuthority);
+        return new PaimonConnectorFactory(ignored -> stores.get()).create(
+                admitted.publication().root().deployment().catalog(), config, new ConnectorContext() {
+                    @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
+                        return Optional.empty();
+                    }
+                    @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() {
+                        return Optional.of(host);
+                    }
+                });
     }
 }

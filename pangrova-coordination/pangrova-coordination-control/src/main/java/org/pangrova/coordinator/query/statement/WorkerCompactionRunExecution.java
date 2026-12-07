@@ -24,6 +24,7 @@ public final class WorkerCompactionRunExecution {
     private final CompactionMaintenance connector;
     private final CompactionPageAuthority pages;
     private final CompactionSettlementReplay settlements;
+    private final Runnable requireOwned;
     private Optional<CompactionPlanPage.Cursor> next;
     private Optional<CompactionWorkStatistics> statistics = Optional.of(CompactionWorkStatistics.empty());
     private CompactionMaintenance.SettlementSource sealed;
@@ -31,6 +32,12 @@ public final class WorkerCompactionRunExecution {
 
     public WorkerCompactionRunExecution(CompactionPlan plan, WorkerCompactionRunScheduler scheduler,
             CompactionMaintenance connector, CompactionPageAuthority pages) {
+        this(plan, scheduler, connector, pages, () -> {});
+    }
+
+    WorkerCompactionRunExecution(CompactionPlan plan, WorkerCompactionRunScheduler scheduler,
+            CompactionMaintenance connector, CompactionPageAuthority pages, Runnable requireOwned) {
+        this.requireOwned = Objects.requireNonNull(requireOwned);
         this.scheduler = Objects.requireNonNull(scheduler);
         if (!Objects.requireNonNull(plan).equals(scheduler.plan())) {
             throw new IllegalArgumentException("Compaction continuation requires the original admitted plan");
@@ -47,7 +54,7 @@ public final class WorkerCompactionRunExecution {
         if (next.isEmpty()) {
             throw new IllegalStateException("All original pages settled; publication is a separate owned operation");
         }
-        var progress = scheduler.visit(next.orElseThrow(), pageLimit, elapsedLimit, requireAuthority,
+        var progress = scheduler.visit(next.orElseThrow(), pageLimit, elapsedLimit, owned(requireAuthority),
                 this::acceptSettlement);
         if (!next.equals(progress.next())) {
             throw new IllegalStateException("Compaction continuation differs from its durable settled prefix");
@@ -75,12 +82,20 @@ public final class WorkerCompactionRunExecution {
      */
     public synchronized CompactionMaintenance.Publication publish(Runnable requireAuthority) {
         if (!readyToPublish()) throw new IllegalStateException("Original compaction groups have not all settled");
+        requireAuthority = owned(requireAuthority);
         requireAuthority.run();
         if (publication != null) return publication;
         if (sealed == null) sealed = settlements.seal(pages, requireAuthority);
         publication = Objects.requireNonNull(connector.publish(scheduler.plan(), sealed, requireAuthority),
                 "actual compaction publication");
         return publication;
+    }
+
+    private Runnable owned(Runnable requireAuthority) {
+        return () -> {
+            requireOwned.run();
+            requireAuthority.run();
+        };
     }
 
 }

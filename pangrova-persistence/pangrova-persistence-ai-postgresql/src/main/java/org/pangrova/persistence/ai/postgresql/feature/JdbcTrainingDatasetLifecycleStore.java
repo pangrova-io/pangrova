@@ -420,6 +420,19 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public DatasetPhysicalManifest.Header sealMembers(Key key, Intent intent, String storageScopeSha256,
+            DatasetPhysicalManifest.Members members, java.time.Clock clock) {
+        return transaction(connection -> {
+            var version = requirePhysicalManifestOwner(connection, key, intent, clock.instant());
+            var result = JdbcDatasetPhysicalManifestSeal.seal(
+                    connection, version, storageScopeSha256, members, clock);
+            requireUnexpired(version, clock.instant());
+            authorize(connection, key, intent);
+            return result;
+        });
+    }
+
+    @Override
     public Optional<DatasetPhysicalManifest.Header> find(Key key, Intent intent, Instant now) {
         return transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, now);

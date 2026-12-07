@@ -170,6 +170,7 @@ WORKDIR /workspace/pangrova-worker-native
 COPY pangrova-worker-native/bin/build-lance-ffi.sh /workspace/pangrova-worker-native/bin/build-lance-ffi.sh
 COPY pangrova-worker-native/bin/lance-ffi-provenance.py /workspace/pangrova-worker-native/bin/
 COPY pangrova-worker-native/lance-ffi/ /workspace/pangrova-worker-native/lance-ffi/
+COPY pangrova-worker-native/filesystem-transport/ /workspace/pangrova-worker-native/filesystem-transport/
 COPY pangrova-protocol/src/main/proto/ /workspace/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /workspace/pangrova-protocol/src/main/proto-imports/
 COPY .pangrova/scripts/proto-descriptors/ /workspace/.pangrova/scripts/proto-descriptors/

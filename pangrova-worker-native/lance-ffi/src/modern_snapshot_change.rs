@@ -41,44 +41,71 @@ pub(crate) struct FrozenSnapshotCandidate {
 
 #[cfg(feature = "staged-writer")]
 impl PreparedSnapshotChange {
-    /// Serialize the already prepared official SDK manifest through the
-    /// existing bounded single-file staging owner. Consumes the candidate
-    /// so callers cannot mutate and reserialize it as a retry result.
+    /// Serialize the official SDK candidate on a private local file stage.
+    /// This path remains available for independent SDK qualification.
+    #[cfg(feature = "qualification")]
     pub(crate) async fn freeze_candidate(
-        mut self,
+        self,
         parent: &std::path::Path,
         metadata_budget: u64,
     ) -> Result<FrozenSnapshotCandidate> {
-        use lance_table::io::{commit::write_manifest_file_to_path, manifest::read_manifest};
         use object_store::local::LocalFileSystem;
-        use sha2::{Digest, Sha256};
         use std::sync::Arc;
 
-        let manifest_budget = metadata_budget.checked_sub(self.transaction_bytes.len() as u64)
-            .filter(|remaining| *remaining > 0)
-            .ok_or_else(|| invalid("Mutation metadata exceeds its original byte grant"))?;
+        let manifest_budget = self.manifest_budget(metadata_budget)?;
+        let stage = crate::physical_stage::FileStage::new(parent, manifest_budget)
+            .map_err(Error::invalid_input)?;
+        let storage = Arc::new(stage.bounded_store(Arc::new(LocalFileSystem::new())));
+        self.freeze_into(storage, stage.object(), manifest_budget).await
+    }
+
+    /// Native command owns the bounded metadata memory grant until completion.
+    /// No guessed temporary filesystem path or provider write permission.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn freeze_in_memory(
+        self, metadata_budget: u64,
+    ) -> Result<FrozenSnapshotCandidate> {
+        let budget = self.manifest_budget(metadata_budget)?;
+        let object = object_store::path::Path::from("mutation-candidate.manifest");
+        let storage = std::sync::Arc::new(
+            crate::physical_stage::BoundedStore::private_metadata(object.clone(), budget));
+        self.freeze_into(storage, &object, budget).await
+    }
+
+    fn manifest_budget(&self, metadata_budget: u64) -> Result<u64> {
         if self.transaction_bytes.is_empty() || metadata_budget > crate::physical_file::METADATA_BUDGET {
             return Err(invalid("Invalid bounded mutation metadata candidate"));
         }
+        metadata_budget.checked_sub(self.transaction_bytes.len() as u64)
+            .filter(|remaining| *remaining > 0)
+            .ok_or_else(|| invalid("Mutation metadata exceeds its original byte grant"))
+    }
+
+    async fn freeze_into(
+        mut self,
+        storage: std::sync::Arc<dyn object_store::ObjectStore>,
+        object: &object_store::path::Path,
+        manifest_budget: u64,
+    ) -> Result<FrozenSnapshotCandidate> {
+        use lance_table::io::{commit::write_manifest_file_to_path, manifest::read_manifest};
+        use object_store::ObjectStoreExt;
+        use sha2::{Digest, Sha256};
+
         let intent = self.manifest.tag.clone()
             .ok_or_else(|| invalid("Mutation candidate lacks its original intent"))?;
         let transaction_file = self.manifest.transaction_file.clone()
             .ok_or_else(|| invalid("Mutation candidate lacks its original transaction path"))?;
         let transaction_uuid = self.transaction.uuid.clone();
-
-        let stage = crate::physical_stage::FileStage::new(parent, manifest_budget)
-            .map_err(Error::invalid_input)?;
-        let storage = Arc::new(stage.bounded_store(Arc::new(LocalFileSystem::new())));
-        let sdk = crate::storage_sdk::scoped_lance_store(storage);
+        let sdk = crate::storage_sdk::scoped_lance_store(storage.clone());
         let transaction = lance_table::format::Transaction::try_from(&self.transaction)?;
         let written = write_manifest_file_to_path(
-            &sdk, &mut self.manifest, None, stage.object(), Some(transaction),
+            &sdk, &mut self.manifest, None, object, Some(transaction),
         ).await?;
-        let size = stage.size().map_err(Error::invalid_input)?;
-        if size != written.size as u64 {
+        let size = storage.head(object).await?.size;
+        if size == 0 || size > manifest_budget || size != written.size as u64 {
             return Err(invalid("Closed mutation manifest differs from its official write receipt"));
         }
-        let reopened = read_manifest(&sdk, stage.object(), Some(size)).await?;
+        let reopened = read_manifest(&sdk, object, Some(size)).await?;
         if reopened.version != self.manifest.version
             || reopened.tag.as_ref() != Some(&intent)
             || reopened.transaction_file.as_ref() != Some(&transaction_file)
@@ -100,8 +127,18 @@ impl PreparedSnapshotChange {
         let mut manifest_bytes = Vec::new();
         manifest_bytes.try_reserve_exact(size)
             .map_err(|_| invalid("Mutation manifest cannot fit its admitted output allocation"))?;
-        manifest_bytes.resize(size, 0);
-        let candidate_manifest_sha256 = stage.load(&mut manifest_bytes).map_err(Error::invalid_input)?;
+        use futures::TryStreamExt;
+        let mut stream = storage.get(object).await?.into_stream();
+        while let Some(chunk) = stream.try_next().await? {
+            if manifest_bytes.len().checked_add(chunk.len()).is_none_or(|bytes| bytes > size) {
+                return Err(invalid("Closed mutation manifest exceeds its original write receipt"));
+            }
+            manifest_bytes.extend_from_slice(&chunk);
+        }
+        if manifest_bytes.len() != size {
+            return Err(invalid("Closed mutation manifest differs from its original write receipt"));
+        }
+        let candidate_manifest_sha256 = Sha256::digest(&manifest_bytes).into();
         let transaction_sha256 = Sha256::digest(&self.transaction_bytes).into();
         Ok(FrozenSnapshotCandidate {
             source_manifest_sha256: self.source_manifest_sha256,
@@ -183,6 +220,34 @@ pub(crate) fn prepare_reorder(
         return Err(invalid(
             "SDK schema project changed unrelated snapshot facts",
         ));
+    }
+    Ok(candidate)
+}
+
+/// Metadata-only field rename or removal. The official Dataset drop planner
+/// resolves version-specific schema semantics; the rename mirrors its
+/// metadata Project operation while preserving the original persistent ID.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn prepare_field_project(
+    original: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    schema: lance_core::datatypes::Schema,
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    schema.validate()?;
+    let candidate = build_ordinary_change(original, source_manifest_sha256,
+        Operation::Project { schema: schema.clone(), preserves_nullability: true },
+        intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+    if candidate.manifest.schema.fields != schema.fields
+        || candidate.manifest.schema.metadata != schema.metadata
+        || candidate.manifest.fragments != original.fragments
+        || candidate.manifest.next_row_id != original.next_row_id
+        || candidate.manifest.max_fragment_id != original.max_fragment_id
+    {
+        return Err(invalid("SDK field project changed unrelated ordinary carriers or row allocation"));
     }
     Ok(candidate)
 }

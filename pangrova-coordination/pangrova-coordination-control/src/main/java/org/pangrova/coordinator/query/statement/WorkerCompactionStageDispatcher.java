@@ -197,7 +197,8 @@ public final class WorkerCompactionStageDispatcher {
             if (!issued.workerId().equals(worker.workerId())
                     || !issued.issuance().workerHost().equals(worker.host())
                     || issued.issuance().workerHttpPort() != worker.httpPort()
-                    || !seal.getAttempt().getWorkerExecutionIdentity().equals(worker.workerExecutionIdentity().toProto())) {
+                    || !seal.getAttempt().getWorkerExecutionIdentity()
+                            .equals(worker.workerExecutionIdentity().toProto())) {
                 throw new IllegalStateException("Original compaction Worker authority changed");
             }
             return sendOriginal(request, worker);

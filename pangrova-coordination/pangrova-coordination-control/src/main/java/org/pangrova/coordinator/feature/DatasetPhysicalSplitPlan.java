@@ -206,9 +206,16 @@ public final class DatasetPhysicalSplitPlan {
         return DatasetPhysicalSplitManifest.openOrSeal(context, route, lifecycle.physicalManifests(),
                 version.definition().key(),
                 version.intent().orElseThrow(), clock,
-                () -> prepareIncrementally(context, route, MAX_PLAN_BYTES, visitor ->
-                        SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
-                                relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor)));
+                visitor -> {
+                    var publication = requireRoute(context, route);
+                    SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
+                            relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, split -> {
+                                var file = new QualifiedFile(CanonicalConnectorSplit.from(split));
+                                requireQualified(context, route, publication, file);
+                                visitor.accept(new DatasetPhysicalManifest.Member(memberId(context, file),
+                                        file.encoded()));
+                            });
+                });
     }
 
     private static Context context(TrainingDatasetLifecycleStore.Version version,

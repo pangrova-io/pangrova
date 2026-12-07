@@ -357,6 +357,18 @@ pub(crate) struct BoundedStore {
     opened: Arc<AtomicBool>,
 }
 impl BoundedStore {
+    /// Isolated metadata candidate memory owned by one admitted synchronous
+    /// mutation command. The same write-before byte ledger as file staging
+    /// prevents an allocation from exceeding its granted artifact bytes.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn private_metadata(object: Path, limit: u64) -> Self {
+        Self {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            object,
+            quota: Arc::new(Quota { used: AtomicU64::new(0), limit }),
+            opened: Arc::new(AtomicBool::new(false)),
+        }
+    }
     fn claim(&self, location: &Path) -> Result<()> {
         self.require(location)?;
         if self.opened.swap(true, Ordering::AcqRel) {

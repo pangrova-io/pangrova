@@ -152,6 +152,11 @@ class DatasetPhysicalSplitPlanTest {
         var pointReads = new AtomicInteger();
         var storedHeader = new AtomicReference<DatasetPhysicalManifest.Header>();
         var storedPages = new ArrayList<DatasetPhysicalManifest.Page>();
+        var files = new ArrayList<DataSplit>();
+        for (int index = 0; index < 257; index++) {
+            files.add(exactFile("member-" + index + ".parquet", "version-" + index));
+        }
+        var original = plan(files);
         var store = new DatasetPhysicalManifest.Store() {
             @Override
             public DatasetPhysicalManifest.Header seal(TrainingDatasetLifecycleStore.Key requestedKey,
@@ -163,6 +168,28 @@ class DatasetPhysicalSplitPlanTest {
                 pages.visit(storedPages::add);
                 storedHeader.set(header);
                 return header;
+            }
+
+            @Override
+            public DatasetPhysicalManifest.Header sealMembers(TrainingDatasetLifecycleStore.Key requestedKey,
+                    TrainingDatasetLifecycleStore.Intent requestedIntent, String storageScopeSha256,
+                    DatasetPhysicalManifest.Members source, java.time.Clock lifecycleClock) {
+                assertThat(requestedKey).isEqualTo(key);
+                assertThat(requestedIntent).isEqualTo(intent);
+                assertThat(storageScopeSha256).isEqualTo(route.revisionScopeSha256());
+                var staged = new ArrayList<DatasetPhysicalManifest.Member>();
+                source.visit(staged::add);
+                assertThat(staged).containsExactlyElementsOf(original.members().stream()
+                        .map(member -> new DatasetPhysicalManifest.Member(member.id(), member.file().encoded()))
+                        .toList());
+                var header = new DatasetPhysicalManifest.Header(original.sha256(), context().manifestSha256(),
+                        storageScopeSha256, original.members().size());
+                return seal(requestedKey, requestedIntent, header, consumer ->
+                        DatasetPhysicalSplitManifest.visit(original, page ->
+                                consumer.accept(new DatasetPhysicalManifest.Page(page.planSha256(), page.ordinal(),
+                                        page.previousMemberId().orElse(""), page.members().stream()
+                                                .map(m -> new DatasetPhysicalManifest.Member(m.id(), m.file().encoded()))
+                                                .toList(), page.pageSha256()))), lifecycleClock.instant());
             }
 
             @Override
@@ -198,18 +225,16 @@ class DatasetPhysicalSplitPlanTest {
             }
         };
         var enumerations = new AtomicInteger();
-        var files = new ArrayList<DataSplit>();
-        for (int index = 0; index < 257; index++) {
-            files.add(exactFile("member-" + index + ".parquet", "version-" + index));
-        }
-        var original = plan(files);
-        var first = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, () -> {
+        var first = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, visitor -> {
             enumerations.incrementAndGet();
-            return original;
+            original.members().forEach(member ->
+                    visitor.accept(new DatasetPhysicalManifest.Member(member.id(), member.file().encoded())));
         });
-        var reopened = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, () -> {
+        var reopened = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, visitor -> {
             enumerations.incrementAndGet();
-            return plan(List.of(exactFile("a.parquet", "v3")));
+            var file = new DatasetPhysicalSplitPlan.QualifiedFile(exactFile("a.parquet", "v3"));
+            visitor.accept(new DatasetPhysicalManifest.Member(DatasetPhysicalSplitPlan.memberId(context(), file),
+                    file.encoded()));
         });
         assertThat(enumerations.get()).isEqualTo(1);
         assertThat(storedPages).hasSize(2);

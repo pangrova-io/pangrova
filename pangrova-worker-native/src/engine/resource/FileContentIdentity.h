@@ -55,6 +55,11 @@ void rewindFileContent(std::istream& source);
 // must still check the payload's expected digest before physical publication.
 void readExactFileBytes(std::istream& source, std::span<char> destination);
 
+// When the C++ transport owns the final prepared payload, verify its exact
+// inspected SHA-256 as well as length and clean EOF before provider I/O.
+void readExactFileBytes(std::istream& source, std::span<char> destination,
+    const FileContentIdentity& expected);
+
 // Stream no more than the previously inspected length, and only succeed if
 // every byte, length and clean EOF still match the original identity.
 void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,

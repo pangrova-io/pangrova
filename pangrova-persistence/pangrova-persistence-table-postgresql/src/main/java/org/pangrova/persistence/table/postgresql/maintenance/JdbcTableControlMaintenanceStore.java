@@ -91,6 +91,14 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             ORDER BY started_at DESC, run_id DESC LIMIT 1
             """;
 
+    private static final String PENDING_WORKER_COMPACTION = """
+            SELECT run_id, table_id, operation, mode, state, version_before, version_after,
+                   details, actor, started_at, finished_at
+            FROM table_control_maintenance_run
+            WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE') AND state='RUNNING'
+              AND details->>'compaction_execution'='WORKER'
+            """;
+
     private final DataSource dataSource;
 
     public JdbcTableControlMaintenanceStore(DataSource dataSource) {
@@ -256,6 +264,19 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             return findRun(conn, runId);
         } catch (SQLException failure) {
             throw new TableControlException("Failed to read original maintenance run " + runId, failure);
+        }
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId) {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(PENDING_WORKER_COMPACTION)) {
+            ps.setObject(1, tableId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapRun(rs)) : Optional.empty();
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to reopen pending compaction for tableId=" + tableId, failure);
         }
     }
 
