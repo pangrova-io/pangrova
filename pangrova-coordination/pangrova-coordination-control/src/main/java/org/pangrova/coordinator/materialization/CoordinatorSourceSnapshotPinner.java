@@ -26,8 +26,6 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
 
     private final CatalogRegistry catalogs;
     private final Optional<OriginalFullAuthority> originalFull;
-    private final java.util.Set<String> validatedCapabilities =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs) {
         this(catalogs, Optional.empty());
@@ -77,7 +75,10 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
     public PinnedSource pin(String tenant, SourceRef source, SourceSnapshotRef expected,
             String pinOwner) {
         SourceProvider provider = provider(source);
-        requireCompatibleCapabilities(provider, source);
+        if (!capabilities(provider, source).snapshotPin()) {
+            throw MaterializationException.capabilityUnavailable(
+                    "connector " + provider.connectorId() + " cannot retain " + source.canonicalName());
+        }
         return provider.pin(source, tenant, expected, pinOwner);
     }
 
@@ -122,29 +123,10 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         return provider;
     }
 
-    /**
-     * Rejects a provider whose capability format this kernel does not understand.
-     *
-     * <p>Validation runs on the first pin of a catalog/connector pair instead of
-     * on unpin, where the source table may already be gone.</p>
-     */
-    private void requireCompatibleCapabilities(SourceProvider provider, SourceRef source) {
-        String key = source.catalog() + '\u0000' + provider.connectorId();
-        if (!validatedCapabilities.add(key)) {
-            return;
-        }
-        try {
-            provider.capabilities(source).requireCompatibleVersion();
-        } catch (RuntimeException failure) {
-            validatedCapabilities.remove(key);
-            throw failure;
-        }
-    }
-
-    private MaterializationCapabilities capabilities(SourceProvider provider, SourceRef source) {
+    // The SPI declares capabilities per source, not per catalog or connector ID.
+    private static MaterializationCapabilities capabilities(SourceProvider provider, SourceRef source) {
         MaterializationCapabilities capabilities = provider.capabilities(source);
         capabilities.requireCompatibleVersion();
-        validatedCapabilities.add(source.catalog() + '\u0000' + provider.connectorId());
         return capabilities;
     }
 }

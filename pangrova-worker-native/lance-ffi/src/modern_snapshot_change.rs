@@ -2,8 +2,6 @@
 //! It produces a candidate and exact transaction bytes, not a publication.
 //! The original accepted closure still owns every input object and the
 //! governing catalog must admit the new manifest and transaction separately.
-use std::collections::HashMap;
-
 use lance_core::{Error, Result};
 use lance_table::{
     format::{is_detached_version, pb, Manifest, ManifestBuildConfig},
@@ -12,14 +10,14 @@ use lance_table::{
 use prost::Message;
 use uuid::Uuid;
 
-use crate::schema_projection::select_schema;
-
 pub(crate) struct PreparedSnapshotChange {
     pub(crate) source_manifest_sha256: [u8; 32],
     pub(crate) transaction: Transaction,
     pub(crate) transaction_bytes: Vec<u8>,
     pub(crate) manifest: Manifest,
-    #[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
+    // Only the qualification staging path carries file receipts here.
+    // Production mutation candidates do not own staged payloads.
+    #[cfg(feature = "qualification")]
     pub(crate) files: Vec<crate::modern_staged_writer::VerifiedStagedFile>,
 }
 
@@ -162,6 +160,7 @@ fn invalid(message: &'static str) -> Error {
 /// parent's persistent IDs, including nested identities and metadata.
 /// No field addition, drop, re-type, rename, storage rewrite or index
 /// publication is inferred from an Arrow schema supplied by the caller.
+#[cfg(all(feature = "schema-project", feature = "qualification"))]
 pub(crate) fn prepare_reorder(
     original: &Manifest,
     source_manifest_sha256: [u8; 32],
@@ -171,6 +170,9 @@ pub(crate) fn prepare_reorder(
     timestamp_nanos: u128,
     metadata_budget: u64,
 ) -> Result<PreparedSnapshotChange> {
+    use crate::schema_projection::select_schema;
+    use std::collections::HashMap;
+
     if order.len() != original.schema.fields.len() || order.is_empty() || order.len() > 256 {
         return Err(invalid("Unqualified ordinary schema reorder candidate"));
     }
@@ -273,7 +275,7 @@ pub(crate) fn build_ordinary_change(
 
 /// Replacement alone advances the existing field-identity high water mark.
 /// Append/project/delete still prove that it did not change.
-#[cfg(feature = "ordinary-create")]
+#[cfg(all(feature = "ordinary-create", feature = "qualification"))]
 pub(crate) fn build_ordinary_replacement(
     original: &Manifest,
     source_manifest_sha256: [u8; 32],
@@ -385,7 +387,7 @@ fn build_ordinary_change_with_mark(
         transaction,
         transaction_bytes,
         manifest,
-        #[cfg(any(feature = "ordinary-append", feature = "ordinary-create"))]
+        #[cfg(feature = "qualification")]
         files: Vec::new(),
     })
 }
@@ -393,7 +395,7 @@ fn build_ordinary_change_with_mark(
 /// Ordinary allocated files of the exact accepted format, on an unindexed
 /// stable dataset. Each closed file came from the caller's original exact
 /// receipt. Only native SDK fragment metadata is aggregated here.
-#[cfg(feature = "ordinary-append")]
+#[cfg(all(feature = "ordinary-append", feature = "qualification"))]
 pub(crate) fn prepare_append_many(
     original: &Manifest,
     source_manifest_sha256: [u8; 32],

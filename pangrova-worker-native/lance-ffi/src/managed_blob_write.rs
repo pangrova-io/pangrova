@@ -20,7 +20,7 @@ use lance_table::{
     rowids::read_row_ids,
     transaction::{validate_operation, Operation, TransactionBuilder},
 };
-use object_store::{path::Path, ObjectStore, ObjectStoreExt};
+use object_store::{path::Path, ObjectStoreExt};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;

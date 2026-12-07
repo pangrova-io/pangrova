@@ -37,7 +37,8 @@ public final class NativeRetainedManifestScan {
             return;
         }
         if (!request.hasRetainedManifest() || request.getMetadataBudgetBytes() < original.manifestSize()
-                || request.getMetadataBudgetBytes() > MAX_METADATA_BYTES || request.getSecurity().getPrincipal().isBlank()
+                || request.getMetadataBudgetBytes() > MAX_METADATA_BYTES
+                || request.getSecurity().getPrincipal().isBlank()
                 || !original.tenant().equals(request.getSecurity().getTenantId())
                 || !original.datasetUri().equals(request.getDatasetUri()) || original.version() != request.getVersion()
                 || !original.datasetUri().startsWith("s3://")
@@ -49,7 +50,8 @@ public final class NativeRetainedManifestScan {
         var member = NativeDatasetReadReceiptCodec.decodeObject(original.datasetUri(), receipt)
                 .toMembershipReceipt(new CatalogObjectMembership.Scope(original.exactRevisionScopeSha256(),
                         original.datasetUri()));
-        if (!original.manifestRelativePath().equals(receipt.getRelativePath()) || member.bytes() != original.manifestSize()
+        if (!original.manifestRelativePath().equals(receipt.getRelativePath())
+                || member.bytes() != original.manifestSize()
                 || !request.getAcceptedSnapshot().getManifestSha256().equals(receipt.getContentSha256())) {
             throw new IllegalArgumentException("Original manifest object differs from its frozen snapshot");
         }

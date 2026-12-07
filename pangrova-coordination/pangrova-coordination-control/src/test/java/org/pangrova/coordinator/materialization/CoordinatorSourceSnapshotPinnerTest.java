@@ -70,6 +70,36 @@ class CoordinatorSourceSnapshotPinnerTest {
     }
 
     @Test
+    void plansAndAcquiresOnlyTheHoldsSupportedByEachSource() {
+        FakeProvider provider = pinningProvider();
+        CoordinatorSourceSnapshotPinner pinning = pinning(provider);
+        pinning.changeSet(held("snap-1"), held("snap-2"), ChangeSetMode.APPEND_ONLY);
+        pinning.pin("tenant", SOURCE, SNAPSHOT, "attempt-1");
+
+        SourceRef unpinnable = new SourceRef("iceberg", "lake", "db", "staging");
+        provider.noRetention = Optional.of(unpinnable);
+        assertThatThrownBy(() -> pinning.pin("tenant", unpinnable, SNAPSHOT, "attempt-1"))
+                .isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("cannot retain");
+        assertThat(provider.pins).isEqualTo(1);
+    }
+
+    @Test
+    void newPinUsesCurrentCapabilityVersionEvenAfterPriorSuccessfulPin() {
+        FakeProvider provider = pinningProvider();
+        CoordinatorSourceSnapshotPinner pinning = pinning(provider);
+        PinnedSource original = pinning.pin("tenant", SOURCE, SNAPSHOT, "attempt-1");
+        provider.version++;
+
+        assertThatThrownBy(() -> pinning.pin("tenant", SOURCE, NEXT_SNAPSHOT, "attempt-2"))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Unsupported materialization capability version");
+        assertThat(provider.pins).isEqualTo(1);
+        pinning.unpin(original);
+        assertThat(provider.unpins).isEqualTo(1);
+    }
+
+    @Test
     void rejectsASourceWhoseConnectorDoesNotOwnTheCatalog() {
         FakeProvider provider = new FakeProvider(
                 MaterializationCapabilities.CURRENT_VERSION);
@@ -170,7 +200,8 @@ class CoordinatorSourceSnapshotPinnerTest {
     }
 
     private static final class FakeProvider implements SourceProvider {
-        private final int version;
+        private int version;
+        private Optional<SourceRef> noRetention = Optional.empty();
         private final boolean snapshotPin;
         private final boolean appendOnlyProof;
         private final boolean changeSet;
@@ -207,6 +238,9 @@ class CoordinatorSourceSnapshotPinnerTest {
         public MaterializationCapabilities capabilities(SourceRef source) {
             if (capabilitiesFailure != null) {
                 throw capabilitiesFailure;
+            }
+            if (noRetention.filter(source::equals).isPresent()) {
+                return new MaterializationCapabilities(version, false, false, false, false, false, false, false, false);
             }
             return new MaterializationCapabilities(version, snapshotPin, appendOnlyProof,
                     changeSet, partitionReplace, affectedKey, cdc, true, true);
