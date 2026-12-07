@@ -18,6 +18,12 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
 /** Complete one bounded physical descriptor seal under the original retained Dataset row lock. */
 final class JdbcDatasetPhysicalManifests {
+    private static final String SELECT_SEALED_PAGE = """
+            SELECT p.*, (p.ordinal=m.page_count-1) AS final_page
+            FROM dataset_physical_split_pages p JOIN dataset_physical_split_manifests m
+            USING (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
+            """ + WHERE_KEY;
+
     private JdbcDatasetPhysicalManifests() {}
 
     static DatasetPhysicalManifest.Header seal(Connection connection, Version version,
@@ -37,7 +43,7 @@ final class JdbcDatasetPhysicalManifests {
             try {
                 if (existing.isPresent()) {
                     if (!page(connection, key, header.planSha256(), page.previousMemberId())
-                            .orElseThrow().equals(page)) {
+                            .orElseThrow().page().equals(page)) {
                         throw new IllegalStateException(
                                 "Physical Dataset manifest page differs from its sealed replay");
                     }
@@ -109,16 +115,17 @@ final class JdbcDatasetPhysicalManifests {
         }
     }
 
-    static Optional<DatasetPhysicalManifest.Page> page(Connection connection, Key key, String planSha,
+    static Optional<DatasetPhysicalManifest.LocatedPage> page(Connection connection, Key key, String planSha,
             String previousMemberId) throws SQLException, IOException {
-        try (var statement = connection.prepareStatement("SELECT * FROM dataset_physical_split_pages" + WHERE_KEY
+        try (var statement = connection.prepareStatement(SELECT_SEALED_PAGE
                 + " AND plan_sha256=? AND previous_member_id=?")) {
             int i = bindKey(statement, key, 1);
             statement.setString(i++, planSha);
             statement.setString(i, previousMemberId);
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
-                return Optional.of(readPage(rows));
+                return Optional.of(new DatasetPhysicalManifest.LocatedPage(
+                        readPage(rows), rows.getBoolean("final_page")));
             }
         }
     }
@@ -126,11 +133,7 @@ final class JdbcDatasetPhysicalManifests {
     /** The composite binary-collated page-ending index selects at most one bounded page. */
     static Optional<DatasetPhysicalManifest.LocatedPage> pageContaining(Connection connection, Key key,
             String planSha, String memberId) throws SQLException, IOException {
-        try (var statement = connection.prepareStatement("""
-                SELECT p.*, (p.ordinal=m.page_count-1) AS final_page
-                FROM dataset_physical_split_pages p JOIN dataset_physical_split_manifests m
-                USING (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
-                """ + WHERE_KEY + """
+        try (var statement = connection.prepareStatement(SELECT_SEALED_PAGE + """
                  AND plan_sha256=? AND p.last_member_id COLLATE "C">=?
                  AND p.previous_member_id COLLATE "C"<?
                 ORDER BY p.last_member_id COLLATE "C" LIMIT 1

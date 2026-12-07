@@ -201,14 +201,16 @@ class DatasetPhysicalSplitPlanTest {
             }
 
             @Override
-            public Optional<DatasetPhysicalManifest.Page> page(TrainingDatasetLifecycleStore.Key requestedKey,
+            public Optional<DatasetPhysicalManifest.LocatedPage> page(TrainingDatasetLifecycleStore.Key requestedKey,
                     TrainingDatasetLifecycleStore.Intent requestedIntent, String planSha256, String previousMemberId,
                     Instant instant) {
                 assertThat(requestedKey).isEqualTo(key);
                 assertThat(requestedIntent).isEqualTo(intent);
                 readPages.incrementAndGet();
                 return storedPages.stream().filter(page -> page.planSha256().equals(planSha256)
-                        && page.previousMemberId().equals(previousMemberId)).findFirst();
+                        && page.previousMemberId().equals(previousMemberId))
+                        .map(page -> new DatasetPhysicalManifest.LocatedPage(page,
+                                page.ordinal() == storedPages.size() - 1)).findFirst();
             }
 
             @Override
@@ -271,14 +273,14 @@ class DatasetPhysicalSplitPlanTest {
             int before = readPages.get() + pointReads.get();
             var page = reopened.metadataPage(cursor, 100);
             assertThat(page.memberIds()).hasSizeBetween(1, 100);
-            assertThat(readPages.get() + pointReads.get() - before).isBetween(1, 3);
+            assertThat(readPages.get() + pointReads.get() - before).isBetween(1, 2);
             discovered.addAll(page.memberIds());
             cursor = page.next();
             if (cursor.isEmpty()) break;
         }
         assertThat(discovered).containsExactlyElementsOf(original.members().stream()
                 .map(DatasetPhysicalSplitPlan.Member::id).toList());
-        assertThat(readPages.get() + pointReads.get() - readsBefore).isLessThanOrEqualTo(6);
+        assertThat(readPages.get() + pointReads.get() - readsBefore).isEqualTo(5);
         assertThat(reopened.metadataPage(Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(
                 reopened.sha256(), discovered.get(discovered.size() - 1))), 100).memberIds()).isEmpty();
         assertThat(enumerations.get()).isEqualTo(1);

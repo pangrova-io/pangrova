@@ -109,7 +109,8 @@ public final class DatasetPhysicalManifest {
         Optional<Header> find(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 java.time.Instant now);
 
-        Optional<Page> page(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
+        /** Reads the exact successor and its terminal status together under the same sealed owner. */
+        Optional<LocatedPage> page(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 String planSha256, String previousMemberId, java.time.Instant now);
 
         /** Finds only the bounded page containing this exact member; no preceding inventory scan. */

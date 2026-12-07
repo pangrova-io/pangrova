@@ -156,7 +156,7 @@ final class DatasetPhysicalSplitManifest {
         Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() {
             if (header.memberCount() == 0) return Optional.empty();
             var page = readNext("", 0);
-            return Optional.of(initial(page.members().get(0).id()));
+            return Optional.of(initial(page.page().members().get(0).id()));
         }
 
         Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
@@ -169,7 +169,7 @@ final class DatasetPhysicalSplitManifest {
             }
             if (located.finalPage()) return Optional.empty();
             var next = readNext(page.lastMemberId(), Math.addExact(page.ordinal(), 1));
-            return Optional.of(initial(next.members().get(0).id()));
+            return Optional.of(initial(next.page().members().get(0).id()));
         }
 
         /** Discover only bounded opaque member identities, independently from consumer progress. */
@@ -184,8 +184,9 @@ final class DatasetPhysicalSplitManifest {
             int start;
             if (after.isEmpty()) {
                 if (header.memberCount() == 0) return emptyMetadataPage();
-                page = readNext("", 0);
-                finalPage = page.members().size() == header.memberCount();
+                var first = readNext("", 0);
+                page = first.page();
+                finalPage = first.finalPage();
                 start = 0;
             } else {
                 var cursor = after.orElseThrow();
@@ -196,8 +197,9 @@ final class DatasetPhysicalSplitManifest {
                 start = located.index() + 1;
                 if (start == page.members().size()) {
                     if (finalPage) return emptyMetadataPage();
-                    page = readNext(page.lastMemberId(), Math.addExact(page.ordinal(), 1));
-                    finalPage = locate(initial(page.lastMemberId())).finalPage();
+                    var next = readNext(page.lastMemberId(), Math.addExact(page.ordinal(), 1));
+                    page = next.page();
+                    finalPage = next.finalPage();
                     start = 0;
                 }
             }
@@ -244,14 +246,15 @@ final class DatasetPhysicalSplitManifest {
             throw new IllegalStateException("Stored physical page does not contain its requested member");
         }
 
-        private Page readNext(String previous, int ordinal) {
+        private Located readNext(String previous, int ordinal) {
             var stored = store.page(key, intent, sha256(), previous, clock.instant()).orElseThrow(
                     () -> new IllegalStateException("Sealed physical Dataset page is missing"));
-            var page = decode(stored);
-            if (page.ordinal() != ordinal || !page.previousMemberId().orElse("").equals(previous)) {
+            var page = decode(stored.page());
+            if (page.ordinal() != ordinal || !page.previousMemberId().orElse("").equals(previous)
+                    || (ordinal == 0 && stored.finalPage() != (page.members().size() == header.memberCount()))) {
                 throw new IllegalStateException("Sealed physical Dataset successor differs from its page chain");
             }
-            return page;
+            return new Located(page, 0, stored.finalPage());
         }
 
         private Page decode(DatasetPhysicalManifest.Page stored) {

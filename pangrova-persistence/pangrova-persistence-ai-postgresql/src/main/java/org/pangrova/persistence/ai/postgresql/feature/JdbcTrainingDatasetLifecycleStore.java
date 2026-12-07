@@ -470,7 +470,7 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
-    public Optional<DatasetPhysicalManifest.Page> page(Key key, Intent intent, String planSha256,
+    public Optional<DatasetPhysicalManifest.LocatedPage> page(Key key, Intent intent, String planSha256,
             String previousMemberId, Instant now) {
         return transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, now);

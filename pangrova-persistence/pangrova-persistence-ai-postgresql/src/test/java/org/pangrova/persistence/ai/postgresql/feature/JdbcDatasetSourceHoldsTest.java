@@ -235,8 +235,10 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         afterSeal.run();
         var reopened = store(db);
         assertThat(reopened.physicalManifests().find(key, intent, NOW)).contains(header);
-        assertThat(reopened.physicalManifests().page(key, intent, planSha, "", NOW)).contains(first);
-        assertThat(reopened.physicalManifests().page(key, intent, planSha, first.lastMemberId(), NOW)).contains(second);
+        assertThat(reopened.physicalManifests().page(key, intent, planSha, "", NOW))
+                .contains(new org.pangrova.ai.control.feature.DatasetPhysicalManifest.LocatedPage(first, false));
+        assertThat(reopened.physicalManifests().page(key, intent, planSha, first.lastMemberId(), NOW))
+                .contains(new org.pangrova.ai.control.feature.DatasetPhysicalManifest.LocatedPage(second, true));
         assertThat(reopened.physicalManifests().page(key, intent, planSha, second.lastMemberId(), NOW)).isEmpty();
         assertThat(reopened.physicalManifests().pageContaining(key, intent, planSha, first.lastMemberId(), NOW))
                 .contains(new org.pangrova.ai.control.feature.DatasetPhysicalManifest.LocatedPage(first, false));
@@ -382,12 +384,14 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         int pages = 0;
         String previous = "";
         while (next < memberCount) {
-            var page = reopened.page(key, intent, header.planSha256(), previous, NOW).orElseThrow();
+            var located = reopened.page(key, intent, header.planSha256(), previous, NOW).orElseThrow();
+            var page = located.page();
             assertThat(page.ordinal()).isEqualTo(pages);
             assertThat(page.lastMemberId()).isEqualTo(pageEnds.get(pages++));
             for (var item : page.members()) {
                 assertThat(item.memberId()).isEqualTo(expected.get(next++));
             }
+            assertThat(located.finalPage()).isEqualTo(next == memberCount);
             previous = page.lastMemberId();
         }
         assertThat(reopened.page(key, intent, header.planSha256(), previous, NOW)).isEmpty();
