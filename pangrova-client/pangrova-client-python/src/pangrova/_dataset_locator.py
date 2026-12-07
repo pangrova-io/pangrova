@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .client import Client, QueryBatchStream
 
 POSITION = "$pangrova$row_position"
+MAX_METADATA_MEMBERS = 256
 MAX_PAGE_ROWS = 4096
 MAX_PAGE_BYTES = 64 * 1024 * 1024
 _MAX_I64 = (1 << 63) - 1
@@ -228,6 +229,72 @@ def discover_physical_member(
     elif result != checkpoint:
         raise ProtocolError("Physical Dataset discovery changed unexhausted application progress")
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class LocatorMetadataCursor:
+    """Metadata discovery progress, not an application row checkpoint."""
+
+    plan_sha256: str
+    last_member_id: str
+
+    def __post_init__(self) -> None:
+        LocatorCheckpoint(self.plan_sha256, self.last_member_id)
+
+
+@dataclass(frozen=True, slots=True)
+class LocatorMemberPage:
+    plan_sha256: str
+    starts: tuple[LocatorCheckpoint, ...]
+    next: LocatorMetadataCursor | None
+
+
+def discover_physical_members(
+    client: Client, manifest: SnapshotDatasetManifest, after: LocatorMetadataCursor | None = None,
+    *, limit: int = MAX_METADATA_MEMBERS,
+) -> LocatorMemberPage:
+    """Private bounded metadata allocation for independently assigned Native readers.
+
+    Each start refers to one immutable member and can be passed to the existing
+    physical-page reader under fresh authorization. A short metadata page can
+    have a successor. Do not substitute its continuation for consumed row state.
+    """
+    if type(limit) is not int or not 0 < limit <= MAX_METADATA_MEMBERS:
+        raise ValueError("Invalid physical Dataset metadata page limit")
+    if after is not None and not isinstance(after, LocatorMetadataCursor):
+        raise ValueError("Expected a physical Dataset metadata cursor")
+    _check_expiry(manifest.retention_until)
+    _, response = client._request_json("POST", _qualification_path(manifest) + "/physical-members", body={
+        "manifestSha256": manifest.manifest_sha256,
+        "after": None if after is None else {"planSha256": after.plan_sha256, "lastMemberId": after.last_member_id},
+        "limit": limit,
+    })
+    wire = object_value(response, "physical Dataset member page")
+    plan = wire.get("planSha256")
+    tokens = wire.get("checkpointTokens")
+    next_id = wire.get("nextMemberId")
+    if (set(wire) != {"manifestSha256", "planSha256", "checkpointTokens", "nextMemberId"}
+            or wire.get("manifestSha256") != manifest.manifest_sha256
+            or type(plan) is not str or fullmatch(r"[0-9a-f]{64}", plan) is None
+            or (after is not None and after.plan_sha256 != plan)
+            or type(tokens) is not list or len(tokens) > limit):
+        raise ProtocolError("Physical Dataset member page differs from its exact plan")
+    previous = "" if after is None else after.last_member_id
+    starts = []
+    for token in tokens:
+        try:
+            start = LocatorCheckpoint.from_token(token)
+        except ValueError as exc:
+            raise ProtocolError("Invalid physical Dataset member start") from exc
+        if (start.plan_sha256 != plan or start.confirmed_position != -1 or start.exhausted
+                or start.member_id <= previous):
+            raise ProtocolError("Physical Dataset member starts must advance in the same plan")
+        previous = start.member_id
+        starts.append(start)
+    if next_id is not None and (not starts or next_id != starts[-1].member_id):
+        raise ProtocolError("Physical Dataset member continuation differs from its page")
+    return LocatorMemberPage(plan, tuple(starts),
+                             None if next_id is None else LocatorMetadataCursor(plan, next_id))
 
 
 def read_and_confirm_physical_page(

@@ -229,6 +229,20 @@ public final class PaimonAuthoritativeCatalogFactory {
         return new Catalog(deployment);
     }
 
+    /** Worker control borrows the exact serving catalog authority; no publication port is exported. */
+    org.pangrova.protocol.catalog.PaimonCompactionAuthority.WorkerAccess stageAccess(
+            SourceCatalogDeployment deployment) {
+        var descriptor = current(deployment);
+        requireStorageDescriptor(descriptor);
+        if (descriptor.deploymentUse() != CatalogDeploymentUse.SERVING
+                || !"pangrova".equals(descriptor.properties().get("metastore"))) {
+            throw new IllegalArgumentException("Compaction stage requires an authoritative serving Paimon catalog");
+        }
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
+                data, deployment);
+        return authority::openIssuedStage;
+    }
+
     private static void requireStorageDescriptor(CatalogDescriptor descriptor) {
         CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
         var root = descriptor.properties().getOrDefault("warehouse", "");

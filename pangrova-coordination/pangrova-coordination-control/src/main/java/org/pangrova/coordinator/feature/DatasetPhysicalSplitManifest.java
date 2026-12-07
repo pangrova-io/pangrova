@@ -172,6 +172,49 @@ final class DatasetPhysicalSplitManifest {
             return Optional.of(initial(next.members().get(0).id()));
         }
 
+        /** Discover only bounded opaque member identities, independently from consumer progress. */
+        DatasetPhysicalSplitPlan.MetadataPage metadataPage(
+                Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit) {
+            Objects.requireNonNull(after);
+            if (limit <= 0 || limit > MAX_PAGE_MEMBERS) {
+                throw new IllegalArgumentException("Invalid Dataset metadata page limit");
+            }
+            Page page;
+            boolean finalPage;
+            int start;
+            if (after.isEmpty()) {
+                if (header.memberCount() == 0) return emptyMetadataPage();
+                page = readNext("", 0);
+                finalPage = page.members().size() == header.memberCount();
+                start = 0;
+            } else {
+                var cursor = after.orElseThrow();
+                var located = locate(new DatasetPhysicalSplitPlan.Checkpoint(
+                        cursor.planSha256(), cursor.lastMemberId(), -1));
+                page = located.page();
+                finalPage = located.finalPage();
+                start = located.index() + 1;
+                if (start == page.members().size()) {
+                    if (finalPage) return emptyMetadataPage();
+                    page = readNext(page.lastMemberId(), Math.addExact(page.ordinal(), 1));
+                    finalPage = locate(initial(page.lastMemberId())).finalPage();
+                    start = 0;
+                }
+            }
+            // A response contains identities from at most one stored page. A
+            // short response may therefore still have a continuation.
+            int end = Math.min(page.members().size(), start + limit);
+            var ids = page.members().subList(start, end).stream().map(DatasetPhysicalSplitPlan.Member::id).toList();
+            var next = end < page.members().size() || !finalPage
+                    ? Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(sha256(), ids.get(ids.size() - 1)))
+                    : Optional.<DatasetPhysicalSplitPlan.MetadataCursor>empty();
+            return new DatasetPhysicalSplitPlan.MetadataPage(ids, next);
+        }
+
+        private static DatasetPhysicalSplitPlan.MetadataPage emptyMetadataPage() {
+            return new DatasetPhysicalSplitPlan.MetadataPage(List.of(), Optional.empty());
+        }
+
         DatasetPhysicalSplitPlan.Member requireCheckpoint(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
             var located = locate(checkpoint);
             return located.page().members().get(located.index());

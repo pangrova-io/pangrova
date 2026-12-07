@@ -173,6 +173,51 @@ public final class TrainingDatasetsResource {
                 });
     }
 
+    /** Bounded member starts for external parallel qualification; no read authority is returned. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-members")
+    public void discoverPhysicalMembers(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requirePhysicalQualification();
+        var scope = parsePhysicalMembers(request);
+        var session = session(context);
+        reads.discoverPhysicalMembers(key(session, catalog, schema, name, version), scope.manifestSha256(),
+                scope.after(), scope.limit(), session).whenComplete((result, failure) -> {
+                    if (failure == null) response.resume(noStore(Response.ok(result)).build());
+                    else response.resume(failure instanceof CompletionException && failure.getCause() != null
+                            ? failure.getCause() : failure);
+                });
+    }
+
+    record PhysicalMembersRequest(String manifestSha256, Optional<DatasetPhysicalSplitPlan.MetadataCursor> after,
+            int limit) { }
+
+    static PhysicalMembersRequest parsePhysicalMembers(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 3
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())
+                || !request.has("after") || !request.path("limit").isIntegralNumber()
+                || !request.path("limit").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid physical Dataset member page");
+        }
+        int limit = request.path("limit").intValue();
+        if (limit <= 0 || limit > org.pangrova.ai.control.feature.DatasetPhysicalManifest.MAX_PAGE_MEMBERS) {
+            throw new IllegalArgumentException("Invalid physical Dataset member page limit");
+        }
+        var after = request.get("after");
+        Optional<DatasetPhysicalSplitPlan.MetadataCursor> cursor = Optional.empty();
+        if (!after.isNull()) {
+            if (!after.isObject() || after.size() != 2 || !after.path("planSha256").isTextual()
+                    || !after.path("lastMemberId").isTextual()) {
+                throw new IllegalArgumentException("Invalid physical Dataset metadata cursor");
+            }
+            cursor = Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(
+                    after.path("planSha256").asText(), after.path("lastMemberId").asText()));
+        }
+        return new PhysicalMembersRequest(request.path("manifestSha256").asText(), cursor, limit);
+    }
+
     /** Opens a bounded physical page for private deployment qualification. */
     @POST
     @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-page")

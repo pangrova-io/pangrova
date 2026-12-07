@@ -20,11 +20,12 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Objects;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 
 /** Coordinator-only original-task lookup. The service transport supplies an independently authenticated Worker peer. */
 @Internal
-public final class PaimonWorkerStageOperations {
+public final class PaimonWorkerStageOperations implements AutoCloseable {
     public record Peer(String id, WorkerExecutionIdentity identity) {
         public Peer {
             if (id == null || id.isBlank() || identity.getAdmissionDomainId().isBlank()
@@ -46,6 +47,8 @@ public final class PaimonWorkerStageOperations {
             .maximumWeight(SESSION_METADATA_BUDGET)
             .weigher((Key key, Opened opened) -> opened.metadataWeight())
             .expireAfterAccess(Duration.ofMinutes(1)).build();
+    private final ReentrantReadWriteLock lifetime = new ReentrantReadWriteLock(true);
+    private boolean closed;
     private final CompactionWorkerTaskAuthority tasks;
     private final Function<SourceCatalogDeployment, PaimonCompactionAuthority.WorkerAccess> authorities;
 
@@ -57,13 +60,34 @@ public final class PaimonWorkerStageOperations {
 
     /** Run one bounded stage operation after resolving its original request and authenticated owner. */
     public JsonNode execute(Peer authenticated, PaimonStageMessages.Call call) throws IOException {
-        var key = new Key(Objects.requireNonNull(authenticated), call.ref());
-        var opened = sessions.getIfPresent(key);
-        if (opened == null) {
-            opened = reopen(key);
-            sessions.put(key, opened);
+        var active = lifetime.readLock();
+        active.lock();
+        try {
+            if (closed) throw new IllegalStateException("Compaction stage control is closed");
+            var key = new Key(Objects.requireNonNull(authenticated), call.ref());
+            var opened = sessions.getIfPresent(key);
+            if (opened == null) {
+                opened = reopen(key);
+                sessions.put(key, opened);
+            }
+            return PaimonStageMessages.value(apply(opened.stage(), opened.work(), call));
+        } finally {
+            active.unlock();
         }
-        return PaimonStageMessages.value(apply(opened.stage(), opened.work(), call));
+    }
+
+    /** Drain admitted control calls before retiring the shared catalog and persistence owners. */
+    @Override
+    public void close() {
+        var drain = lifetime.writeLock();
+        drain.lock();
+        try {
+            closed = true;
+            sessions.invalidateAll();
+            sessions.cleanUp();
+        } finally {
+            drain.unlock();
+        }
     }
 
     private Opened reopen(Key key) throws IOException {

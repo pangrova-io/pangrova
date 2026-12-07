@@ -374,6 +374,56 @@ public final class WorkerOptions {
             .withDescription("Shared secret for X-Internal-Auth header between Coordinator and Worker")
             .build();
 
+    // ---- Qualified Worker compaction stage control ----
+
+    public static final ConfigOption<Boolean> COMPACTION_STAGE_ENABLED =
+            ConfigOptions.key("worker.compaction.stage.enabled")
+                    .booleanType().defaultValue(false)
+                    .withDescription("Enable explicitly qualified Worker compaction stage resources")
+                    .build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_ORIGIN =
+            ConfigOptions.key("worker.compaction.stage.control-origin")
+                    .stringType()
+                    .withDescription("Authenticated HTTPS origin of the qualified Coordinator stage service")
+                    .build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_CREDENTIAL_FILE =
+            ConfigOptions.key("worker.compaction.stage.peer-credential-file")
+                    .stringType()
+                    .withDescription("Mounted Worker-specific stage service credential file")
+                    .build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_DIRECTORY =
+            ConfigOptions.key("worker.compaction.stage.directory")
+                    .stringType()
+                    .withDescription("Existing absolute directory for physical stage drafts")
+                    .build();
+
+    public static final ConfigOption<Long> COMPACTION_STAGE_FILE_LIMIT =
+            ConfigOptions.key("worker.compaction.stage.max-file-bytes")
+                    .longType().defaultValue(1024L * 1024 * 1024)
+                    .withDescription("Maximum bytes in one Worker compaction draft")
+                    .build();
+
+    public static final ConfigOption<Long> COMPACTION_STAGE_SPOOL_LIMIT =
+            ConfigOptions.key("worker.compaction.stage.max-spool-bytes")
+                    .longType().defaultValue(4L * 1024 * 1024 * 1024)
+                    .withDescription("Maximum total draft bytes per active compaction stage")
+                    .build();
+
+    public static final ConfigOption<Integer> COMPACTION_STAGE_CONCURRENCY =
+            ConfigOptions.key("worker.compaction.stage.max-concurrent")
+                    .intType().defaultValue(1)
+                    .withDescription("Maximum qualified physical compaction stages executing concurrently")
+                    .build();
+
+    public static final ConfigOption<Integer> COMPACTION_STAGE_QUEUE =
+            ConfigOptions.key("worker.compaction.stage.queue-capacity")
+                    .intType().defaultValue(1)
+                    .withDescription("Maximum queued physical compaction stages")
+                    .build();
+
     // ---- Feature Flags (all default true except security, per R1.3) ----
 
     public static final ConfigOption<Boolean> OBSERVABILITY_ENABLED = CommonOptions.OBSERVABILITY_ENABLED;

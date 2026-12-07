@@ -36,10 +36,16 @@ public final class PangrovaWorkerMain {
             WorkerBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionConfig(config);
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
-            bootstrap.installProductionCatalogRuntime();
-            CdcWorkerRuntimeBootstrap.install(pangrovaConfig, bootstrap);
-            Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
-            bootstrap.start();
+            try {
+                bootstrap.installProductionCatalogRuntime();
+                WorkerCompactionRuntimeBootstrap.install(pangrovaConfig, bootstrap);
+                CdcWorkerRuntimeBootstrap.install(pangrovaConfig, bootstrap);
+                Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
+                bootstrap.start();
+            } catch (RuntimeException | Error failure) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
+                throw failure;
+            }
             LOG.info("event=worker_process_started workerId={}", config.workerId());
             try {
                 bootstrap.awaitShutdown();

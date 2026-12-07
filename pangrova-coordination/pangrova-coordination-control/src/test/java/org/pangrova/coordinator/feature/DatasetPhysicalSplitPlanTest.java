@@ -261,6 +261,27 @@ class DatasetPhysicalSplitPlanTest {
                 next.planSha256(), next.memberId(), 17, true))).isEmpty();
         assertThat(pointReads.get()).isEqualTo(4);
         assertThat(readPages.get()).isEqualTo(2);
+
+        // Discovery is independent of row consumption. Restart after an emitted
+        // member ID and collect further complete, ordered, bounded metadata.
+        Optional<DatasetPhysicalSplitPlan.MetadataCursor> cursor = Optional.empty();
+        var discovered = new ArrayList<String>();
+        int readsBefore = readPages.get() + pointReads.get();
+        while (true) {
+            int before = readPages.get() + pointReads.get();
+            var page = reopened.metadataPage(cursor, 100);
+            assertThat(page.memberIds()).hasSizeBetween(1, 100);
+            assertThat(readPages.get() + pointReads.get() - before).isBetween(1, 3);
+            discovered.addAll(page.memberIds());
+            cursor = page.next();
+            if (cursor.isEmpty()) break;
+        }
+        assertThat(discovered).containsExactlyElementsOf(original.members().stream()
+                .map(DatasetPhysicalSplitPlan.Member::id).toList());
+        assertThat(readPages.get() + pointReads.get() - readsBefore).isLessThanOrEqualTo(6);
+        assertThat(reopened.metadataPage(Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(
+                reopened.sha256(), discovered.get(discovered.size() - 1))), 100).memberIds()).isEmpty();
+        assertThat(enumerations.get()).isEqualTo(1);
     }
 
     @Test

@@ -4664,6 +4664,7 @@ artifacts:
       pangrova-worker: compile
     imports:
       main:
+        - pangrova-common
         - pangrova-config
         - pangrova-observability-sdk
         - pangrova-protocol
@@ -4677,6 +4678,7 @@ artifacts:
         - pangrova-config
         - pangrova-filesystem-api
         - pangrova-protocol
+        - pangrova-security-access
         - pangrova-server-bootstrap
         - pangrova-streaming-api
         - pangrova-streaming-pipeline

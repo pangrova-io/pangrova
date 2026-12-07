@@ -10,7 +10,7 @@ import pyarrow.flight as flight
 
 from pangrova._dataset_locator import (
     LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page,
-    discover_physical_member, read_and_confirm_physical_page,
+    discover_physical_member, discover_physical_members, read_and_confirm_physical_page,
 )
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from test_dataset_client import FixtureRest
@@ -70,6 +70,56 @@ class LocatorPageTest(unittest.TestCase):
         finally:
             server.shutdown()
             thread.join(5)
+
+    def test_bounded_physical_member_discovery_and_standalone_read(self):
+        server = _Flight([pa.record_batch([pa.array([7], pa.int64()), pa.array(["row"])], schema=WIRE)], WIRE)
+        thread = Thread(target=server.serve)
+        thread.start()
+        rest = FixtureRest(server)
+        try:
+            manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
+                                               "c" * 64, ("body",), rest.retention,
+                                               (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "1"),))
+            second = LocatorCheckpoint(INITIAL.plan_sha256, "c" * 64)
+            third = LocatorCheckpoint(INITIAL.plan_sha256, "d" * 64)
+            rest.qualification_member_pages = [
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [INITIAL.to_token(), second.to_token()], "nextMemberId": second.member_id},
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [third.to_token()], "nextMemberId": None},
+            ]
+            rest.qualification_pages = [{"read": {
+                "manifestSha256": manifest.manifest_sha256, "readId": "fixture-snapshot",
+                "admissionDeadlineEpochMs": rest.read_expiry,
+                "resultEndpoint": {"host": "127.0.0.1", "port": server.port,
+                                   "ticket": "admitted", "protocol": "grpc"}},
+                "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                          "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+                          "columns": list(manifest.columns), "checkpointToken": second.to_token(), "maxRows": 3}}]
+            with rest.client() as client:
+                page = discover_physical_members(client, manifest, limit=2)
+                self.assertEqual((INITIAL, second), page.starts)
+                self.assertIsNotNone(page.next)
+                self.assertEqual(0, rest.opened)
+                next_page = discover_physical_members(client, manifest, page.next)
+                self.assertEqual((third,), next_page.starts)
+                self.assertIsNone(next_page.next)
+                # Allocate the second member independently; no exhaustion of
+                # the first has been claimed, and later members remain unread.
+                delivered = []
+                candidate = read_and_confirm_physical_page(client, manifest, page.starts[1], SCHEMA,
+                    3, 64 * 1024, lambda batches, next_cursor: delivered.extend(
+                        value for batch in batches for value in batch.column(0).to_pylist()))
+                self.assertEqual(["row"], delivered)
+                self.assertEqual(LocatorCheckpoint(INITIAL.plan_sha256, second.member_id, 7, True), candidate)
+                metadata_events = [event[2] for event in rest.events if event[0] == "POST"
+                                   and event[1].endswith("/qualification/physical-members")]
+                self.assertEqual({"planSha256": INITIAL.plan_sha256, "lastMemberId": second.member_id},
+                                 metadata_events[1]["after"])
+        finally:
+            rest.close()
+            server.shutdown()
+            thread.join()
 
     def test_sparse_locator_pages_are_independent_of_transport_batches_and_do_not_ack(self):
         first = self._read([_batch([2]), _batch([5, 9])])

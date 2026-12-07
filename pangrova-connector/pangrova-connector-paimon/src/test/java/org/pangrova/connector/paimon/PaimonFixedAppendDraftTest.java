@@ -14,6 +14,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Test;
+import org.pangrova.testfixtures.tableformat.PaimonCommitFixture;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -88,6 +89,7 @@ class PaimonFixedAppendDraftTest {
                     .containsExactlyInAnyOrder(0, 1);
             assertThat(prepared.stream().flatMap(p -> p.outputs().stream()).toList()).hasSize(2);
             var selection = new PaimonAppendSelection(root, identity.parentRevision(), 0, seed, Optional.empty());
+            requireRetainedOwner(selection);
             var admission = new OriginalSdkWriteAdmission.PaimonFixed(slots.fixedOutputs(), selection);
             byte[] wire = new PaimonFixedAppendSubmission(admission, prepared).submit(
                     exactAuthorityFixture(admission), location, provider);
@@ -107,6 +109,26 @@ class PaimonFixedAppendDraftTest {
         try (var remaining = Files.list(temp)) {
             assertThat(remaining).isEmpty();
         }
+    }
+
+    private static void requireRetainedOwner(PaimonAppendSelection selected) throws Exception {
+        var declaration = new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(
+                selected.root().deployment(), "paimon", java.util.Map.of(), Set.of(selected.root().tenant()));
+        var format = new PaimonSdkCatalogFormat();
+        var wire = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(format.planOutput(declaration, selected));
+        var handle = PaimonWriteLifecycle.boundHandle(wire);
+        var catalog = (org.apache.paimon.catalog.Catalog) java.lang.reflect.Proxy.newProxyInstance(
+                org.apache.paimon.catalog.Catalog.class.getClassLoader(),
+                new Class<?>[] {org.apache.paimon.catalog.Catalog.class},
+                (ignored, method, args) -> { throw new AssertionError("Unexpected catalog access: " + method); });
+        var metadata = new PaimonMetadata(catalog, "lake", new PaimonSplitRegistry());
+        var session = PaimonDeleteFixture.SESSION;
+        var fragments = List.<byte[]>of();
+        var context = PaimonCommitFixture.context(metadata, session, handle, fragments);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                metadata.finishDistributedWrite(session, handle, fragments, context))
+                .hasMessageContaining("original catalog owner");
+        assertThat(metadata.reclaimObservedStaging(session, handle, fragments, context)).isFalse();
     }
 
     private static PaimonTaskReadAccess exactAuthorityFixture(OriginalSdkWriteAdmission.PaimonFixed expected) {

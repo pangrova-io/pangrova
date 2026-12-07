@@ -128,6 +128,28 @@ final class QueryBootstrap {
     private SqlSessionStore sqlSessions;
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
     private QueryExecutionBootstrap queryExecutionBootstrap;
+    private org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations paimonStageOperations;
+    private boolean paimonStageControlClosed;
+
+    synchronized org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations paimonStageOperations(
+            PaimonAuthoritativeCatalogFactory factory) {
+        if (paimonStageControlClosed || metadataDataSource == null || stateJournal == null) {
+            throw new IllegalStateException("Qualified compaction stage control is unavailable");
+        }
+        if (paimonStageOperations == null) {
+            paimonStageOperations = new org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations(
+                    new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                            metadataDataSource),
+                    factory::stageAccess);
+        }
+        return paimonStageOperations;
+    }
+
+    private synchronized void closePaimonStageOperations() {
+        paimonStageControlClosed = true;
+        if (paimonStageOperations != null) paimonStageOperations.close();
+    }
+
     private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
 
     /**
@@ -420,6 +442,7 @@ final class QueryBootstrap {
     private void drainSubmissions() {
         sealAdmission();
         if (workerCompactionHost != null) workerCompactionHost.close();
+        closePaimonStageOperations();
         if (stageImportPoll != null) stageImportPoll.cancel(false);
         if (stageImports != null) stageImports.close();
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);

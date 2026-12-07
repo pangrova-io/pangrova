@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
@@ -49,6 +50,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -325,10 +327,59 @@ public final class TrainingDatasetReadService {
      */
     public CompletionStage<PhysicalMember> discoverPhysicalMember(Key key, String manifestSha256,
             java.util.Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint, QuerySession caller) {
-        requireSnapshotIdentity(key, manifestSha256, caller);
         Objects.requireNonNull(checkpoint);
+        return discoverPhysicalMetadata(key, manifestSha256, caller, plan -> {
+            var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
+            return new PhysicalMember(manifestSha256, plan.sha256(),
+                    next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
+        });
+    }
+
+    /** Private metadata-only work allocation. Tokens are starts, not consumption or read receipts. */
+    public record PhysicalMemberPage(String manifestSha256, String planSha256, List<String> checkpointTokens,
+            String nextMemberId) {
+        public PhysicalMemberPage {
+            checkpointTokens = List.copyOf(checkpointTokens);
+            if (!Sha256Digests.isSha256Hex(manifestSha256) || !Sha256Digests.isSha256Hex(planSha256)
+                    || checkpointTokens.size() > DatasetPhysicalManifest.MAX_PAGE_MEMBERS) {
+                throw new IllegalArgumentException("Invalid physical member page");
+            }
+            String previous = "";
+            for (String token : checkpointTokens) {
+                var value = DatasetPhysicalSplitPlan.Checkpoint.fromToken(token);
+                if (!value.planSha256().equals(planSha256) || value.exhausted() || value.confirmedPosition() != -1
+                        || previous.compareTo(value.memberId()) >= 0) {
+                    throw new IllegalArgumentException("Invalid physical member start");
+                }
+                previous = value.memberId();
+            }
+            if (nextMemberId != null && (previous.isEmpty() || !previous.equals(nextMemberId))) {
+                throw new IllegalArgumentException("Physical member continuation differs from its page");
+            }
+        }
+    }
+
+    /** Discovers a bounded page of members for the original retained Dataset plan. */
+    public CompletionStage<PhysicalMemberPage> discoverPhysicalMembers(Key key, String manifestSha256,
+            Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit, QuerySession caller) {
+        Objects.requireNonNull(after);
+        if (limit <= 0 || limit > DatasetPhysicalManifest.MAX_PAGE_MEMBERS) {
+            throw new IllegalArgumentException("Invalid Dataset metadata page limit");
+        }
+        return discoverPhysicalMetadata(key, manifestSha256, caller, plan -> {
+            var page = plan.metadataPage(after, limit);
+            var tokens = page.memberIds().stream()
+                    .map(id -> new DatasetPhysicalSplitPlan.Checkpoint(plan.sha256(), id, -1).token()).toList();
+            return new PhysicalMemberPage(manifestSha256, plan.sha256(), tokens,
+                    page.next().map(DatasetPhysicalSplitPlan.MetadataCursor::lastMemberId).orElse(null));
+        });
+    }
+
+    private <T> CompletionStage<T> discoverPhysicalMetadata(Key key, String manifestSha256, QuerySession caller,
+            Function<DatasetPhysicalSplitManifest.StoredPlan, T> discover) {
+        requireSnapshotIdentity(key, manifestSha256, caller);
         String queryId = UUID.randomUUID().toString();
-        var discovered = new AtomicReference<PhysicalMember>();
+        var discovered = new AtomicReference<T>();
         return submitRead.submit(queryId, "DATASET PHYSICAL MEMBER", caller.withQueryId(queryId), (state, session) -> {
             try (var operation = enterReadOperation.apply(session.queryId())) {
                 if (!state.hasJournalOwnership() || state.journalGrant() == null
@@ -337,9 +388,7 @@ public final class TrainingDatasetReadService {
                 }
                 if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
                 var plan = statements.preparePhysicalManifest(key, manifestSha256, session);
-                var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
-                discovered.set(new PhysicalMember(manifestSha256, plan.sha256(),
-                        next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty()));
+                discovered.set(Objects.requireNonNull(discover.apply(plan)));
                 state.markNoResult();
                 state.toFinisher().run();
                 return CompletableFuture.completedFuture(QueryDispatchOutcome.none());

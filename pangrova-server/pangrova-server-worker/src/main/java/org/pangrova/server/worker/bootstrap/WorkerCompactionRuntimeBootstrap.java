@@ -1,0 +1,105 @@
+package org.pangrova.server.worker.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.config.constants.WorkerOptions;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.worker.bootstrap.WorkerBootstrap;
+import org.pangrova.worker.catalog.PaimonStageControlClient;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+
+import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+/** Opt-in deployment composition. Catalog discovery alone never installs a physical compaction backend. */
+@Internal
+public final class WorkerCompactionRuntimeBootstrap {
+    private static final int MAX_PEER_CREDENTIAL_BYTES = 4096;
+
+    private WorkerCompactionRuntimeBootstrap() {}
+
+    /** Installs the qualified stage resources before the production Worker starts accepting tasks. */
+    public static void install(PangrovaConfiguration config, WorkerBootstrap bootstrap) {
+        var configured = read(config);
+        if (configured.isEmpty()) return;
+        var settings = configured.orElseThrow();
+        if (!(bootstrap.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs)) {
+            throw new IllegalStateException("Qualified compaction requires the installed Worker catalog runtime");
+        }
+        String credential = loadCredential(settings.credentialFile());
+        if (credential.equals(config.getString(WorkerOptions.INTERNAL_AUTH_SECRET))) {
+            throw new IllegalStateException("Compaction peer credential must be independently provisioned");
+        }
+        var stageControl = new PaimonStageControlClient(settings.origin(), credential);
+        var resources = catalogs.compactionResources(PaimonCatalogFormat.class,
+                (declaration, tenant) -> stageControl.access(declaration),
+                settings.directory(), settings.fileLimit(), settings.spoolLimit());
+        // WorkerBootstrap owns backend draining; the catalog/plugin inventory closes only after it joins.
+        bootstrap.installCompactionResources(List.of(resources), settings.concurrent(), settings.queue());
+    }
+
+    static Optional<Settings> read(PangrovaConfiguration config) {
+        if (!config.getBoolean(WorkerOptions.COMPACTION_STAGE_ENABLED)) return Optional.empty();
+        String origin = config.getString(WorkerOptions.COMPACTION_STAGE_ORIGIN);
+        var settings = new Settings(URI.create(required(origin, "control origin")),
+                Path.of(required(config.getString(WorkerOptions.COMPACTION_STAGE_CREDENTIAL_FILE),
+                        "peer credential file")),
+                Path.of(required(config.getString(WorkerOptions.COMPACTION_STAGE_DIRECTORY), "stage directory")),
+                config.getLong(WorkerOptions.COMPACTION_STAGE_FILE_LIMIT),
+                config.getLong(WorkerOptions.COMPACTION_STAGE_SPOOL_LIMIT),
+                config.getInt(WorkerOptions.COMPACTION_STAGE_CONCURRENCY),
+                config.getInt(WorkerOptions.COMPACTION_STAGE_QUEUE));
+        return Optional.of(settings);
+    }
+
+    private static String required(String value, String description) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Qualified compaction requires " + description);
+        }
+        return value;
+    }
+
+    private static String loadCredential(Path file) {
+        try (var input = Files.newInputStream(file)) {
+            byte[] bytes = input.readNBytes(MAX_PEER_CREDENTIAL_BYTES + 1);
+            if (bytes.length == 0 || bytes.length > MAX_PEER_CREDENTIAL_BYTES) {
+                throw new IllegalStateException("Invalid stage peer credential file size");
+            }
+            return required(new String(bytes, StandardCharsets.UTF_8).strip(), "peer credential");
+        } catch (IOException failure) {
+            throw new IllegalStateException("Cannot read configured compaction peer credential file", failure);
+        }
+    }
+
+    record Settings(URI origin, Path credentialFile, Path directory, long fileLimit, long spoolLimit,
+            int concurrent, int queue) {
+        Settings {
+            requireOrigin(origin);
+            if (!credentialFile.isAbsolute() || !Files.isRegularFile(credentialFile)
+                    || !directory.isAbsolute() || !Files.isDirectory(directory)) {
+                throw new IllegalArgumentException("Qualified compaction requires existing absolute paths");
+            }
+            if (fileLimit <= 0 || spoolLimit < fileLimit || concurrent <= 0 || queue <= 0) {
+                throw new IllegalArgumentException("Qualified compaction requires bounded resources");
+            }
+            Math.addExact(concurrent, queue);
+            Math.multiplyExact(spoolLimit, concurrent);
+        }
+
+        private static void requireOrigin(URI origin) {
+            Objects.requireNonNull(origin);
+            // A local role configuration never weakens the independently authenticated HTTPS control transport.
+            if (!"https".equals(origin.getScheme()) || origin.getHost() == null || origin.getRawUserInfo() != null
+                    || origin.getRawQuery() != null || origin.getRawFragment() != null
+                    || (!origin.getRawPath().isEmpty() && !"/".equals(origin.getRawPath()))) {
+                throw new IllegalArgumentException("Compaction control requires a qualified HTTPS origin");
+            }
+        }
+    }
+}

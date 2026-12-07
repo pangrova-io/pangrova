@@ -46,7 +46,10 @@ final class PaimonWriteLifecycle {
     boolean reclaimObservedStaging(ConnectorSession session, PaimonOutputTableHandle verifiedOutput,
             List<byte[]> fragments,
             DistributedWriteCommitContext context) {
-        if (verifiedOutput.nativePhysicalWriteAllocation().isPresent()) return false;
+        // Retained SDK outputs belong to their exact issuance journal, including every fixed bucket slot.
+        // Neither they nor physical files can be reclaimed using ordinary SDK staging names.
+        if (verifiedOutput.authoritativeAppend().isPresent()
+                || verifiedOutput.nativePhysicalWriteAllocation().isPresent()) return false;
         if (!tenantId(session).equals(context.tenantId()) || context.copyFile() != null) {
             throw new IllegalArgumentException("Paimon cleanup context differs from the bound tenant");
         }
@@ -130,6 +133,9 @@ final class PaimonWriteLifecycle {
         byte[] bindingBytes = context.writeOutputBinding();
         WriteOutputBinding binding = parseWriteBinding(bindingBytes);
         PaimonOutputTableHandle journaled = boundHandle(binding);
+        if (handle.authoritativeAppend().isPresent() || journaled.authoritativeAppend().isPresent()) {
+            throw new IllegalStateException("Retained Paimon APPEND must be published by its original catalog owner");
+        }
         requireSameTarget(handle, journaled);
         String tenant = tenantId(session);
         validateFingerprint(tenant, journaled, fragments, context, bindingBytes);

@@ -3,6 +3,7 @@ package org.pangrova.server.worker.embedding;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.server.worker.bootstrap.CdcWorkerRuntimeBootstrap;
 import org.pangrova.server.worker.bootstrap.WorkerConfiguration;
+import org.pangrova.server.worker.bootstrap.WorkerCompactionRuntimeBootstrap;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -36,9 +37,15 @@ public final class EmbeddedWorker implements AutoCloseable {
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
-        bootstrap.installProductionCatalogRuntime();
-        CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
-        bootstrap.start();
+        try {
+            bootstrap.installProductionCatalogRuntime();
+            WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap);
+            CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
+            bootstrap.start();
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
+            throw failure;
+        }
         return new EmbeddedWorker(config, bootstrap);
     }
 

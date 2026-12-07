@@ -97,6 +97,20 @@ public final class CoordinatorBootstrap {
     }
 
     /**
+     * Internal stage control assembly for a trusted deployment transport that independently
+     * authenticates exact Worker incarnations. Obtaining this service does not enable SQL COMPACT,
+     * register a public HTTP route, or grant dispatch authority.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations qualifiedPaimonStageControl() {
+        if (!lifecycle.isRunning() || query == null) {
+            throw new IllegalStateException("Coordinator query and maintenance owners are not running");
+        }
+        return query.paimonStageOperations(paimonCatalogFactory.orElseThrow(
+                () -> new IllegalStateException("No authoritative Paimon catalog stage owner")));
+    }
+
+    /**
      * Installs a qualified storage deployment's actual Worker compaction route. Calling
      * start alone does not enable a format whose distributed resources are not installed.
      */

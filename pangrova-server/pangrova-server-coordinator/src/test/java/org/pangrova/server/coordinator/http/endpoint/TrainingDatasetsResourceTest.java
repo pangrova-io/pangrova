@@ -74,6 +74,29 @@ class TrainingDatasetsResourceTest {
     }
 
     @Test
+    void physicalMemberMetadataPageCarriesIndependentStartsAndContinuation() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var manifest = "a".repeat(64);
+        var plan = "b".repeat(64);
+        var first = new org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan.Checkpoint(plan, "c".repeat(64), -1);
+        var second = new org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan.Checkpoint(plan, "d".repeat(64), -1);
+        var initial = mapper.createObjectNode().put("manifestSha256", manifest).putNull("after").put("limit", 2);
+        assertThat(TrainingDatasetsResource.parsePhysicalMembers(initial).after()).isEmpty();
+        var page = new TrainingDatasetReadService.PhysicalMemberPage(manifest, plan,
+                List.of(first.token(), second.token()), second.memberId());
+        var response = mapper.readTree(mapper.writeValueAsBytes(page));
+        assertThat(response.get("checkpointTokens")).isEqualTo(
+                mapper.valueToTree(List.of(first.token(), second.token())));
+        var request = initial.deepCopy();
+        request.putObject("after").put("planSha256", response.get("planSha256").asText())
+                .put("lastMemberId", response.get("nextMemberId").asText());
+        var continuation = TrainingDatasetsResource.parsePhysicalMembers(request);
+        assertThat(continuation.limit()).isEqualTo(2);
+        assertThat(continuation.after().orElseThrow().lastMemberId()).isEqualTo(second.memberId());
+        assertThat(continuation.after().orElseThrow().planSha256()).isEqualTo(plan);
+    }
+
+    @Test
     void versionMetadataOwnsImmutableColumnAndSplitSnapshots() {
         var columns = new java.util.ArrayList<>(java.util.List.of("id"));
         var counts = new java.util.HashMap<>(java.util.Map.of("all", 3L));
