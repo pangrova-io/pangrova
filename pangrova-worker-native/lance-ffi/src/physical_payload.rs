@@ -4,6 +4,7 @@ pub(crate) use pangrova_native_filesystem::payload::{NativePayload, OwnedPayload
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
