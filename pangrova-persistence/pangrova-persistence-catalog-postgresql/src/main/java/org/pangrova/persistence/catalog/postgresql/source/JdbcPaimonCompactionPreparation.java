@@ -68,7 +68,9 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
                     ON CONFLICT(fingerprint) DO NOTHING
                     """)) {
                 insert.setString(1, plan.fingerprint());
-                if (insert.executeUpdate() != 1) throw new IllegalStateException("Original Paimon preparation already started");
+                if (insert.executeUpdate() != 1) {
+                    throw new IllegalStateException("Original Paimon preparation already started");
+                }
             }
             return null;
         });
@@ -111,7 +113,9 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     }
 
     private void requireSlot(Connection c, PaimonStagedObject slot, boolean write) throws SQLException {
-        if (!plan.equals(slot.plan())) throw new IllegalArgumentException("Paimon reservation has another preparation owner");
+        if (!plan.equals(slot.plan())) {
+            throw new IllegalArgumentException("Paimon reservation has another preparation owner");
+        }
         try (var select = c.prepareStatement("""
                 SELECT s.compaction_preparation,s.state,
                     EXISTS(SELECT 1 FROM compaction_group_worker_issuances i
@@ -175,7 +179,8 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
                 SELECT EXISTS(SELECT 1 FROM paimon_reserved_append_objects s WHERE s.fingerprint=?
                     AND (s.state<>'VERIFIED' OR (s.compaction_issuance_event IS NOT NULL AND NOT EXISTS(
                         SELECT 1 FROM paimon_catalog_members m WHERE m.fingerprint=s.fingerprint
-                          AND m.uri=s.uri AND m.object_version=s.object_version AND m.bytes=s.bytes AND m.sha256=s.sha256))))
+                          AND m.uri=s.uri AND m.object_version=s.object_version
+                          AND m.bytes=s.bytes AND m.sha256=s.sha256))))
                 """)) {
             query.setString(1, plan.fingerprint());
             try (var rows = query.executeQuery()) {
@@ -213,7 +218,8 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
             var accepted = new PaimonRetainedPublication(plan.root(), next, snapshot, proposal.fingerprint(),
                     proposal.requestDigest(), proposal.membershipDigest(), count);
             try (var update = c.prepareStatement("""
-                    UPDATE table_control_maintenance_run SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp()
+                    UPDATE table_control_maintenance_run
+                    SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp()
                     WHERE run_id=? AND state='RUNNING' AND version_before=?
                     """)) {
                 update.setString(1, PaimonCompactionAuthority.version(accepted).token());
@@ -228,9 +234,11 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
 
     private void requireProposal(PaimonCatalogProposal proposal) {
         format.verifyCompactionProposal(completed.recorded(), proposal);
-        if (!plan.fingerprint().equals(proposal.fingerprint()) || !plan.parentRevision().equals(proposal.parentRevision())
+        if (!plan.fingerprint().equals(proposal.fingerprint())
+                || !plan.parentRevision().equals(proposal.parentRevision())
                 || plan.parentSnapshot() != proposal.parentSnapshot() || !plan.root().scope().equals(proposal.scope())
-                || !plan.root().tableUuid().equals(proposal.tableUuid()) || !plan.root().branch().equals(proposal.branch())) {
+                || !plan.root().tableUuid().equals(proposal.tableUuid())
+                || !plan.root().branch().equals(proposal.branch())) {
             throw mismatch();
         }
     }

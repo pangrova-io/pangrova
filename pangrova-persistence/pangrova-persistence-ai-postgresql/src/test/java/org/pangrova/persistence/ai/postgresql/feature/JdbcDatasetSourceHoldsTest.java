@@ -160,6 +160,10 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     }
 
     static void verifyPhysicalManifest(DataSource db, Runnable upgrade) throws Exception {
+        verifyPhysicalManifest(db, upgrade, () -> {});
+    }
+
+    static void verifyPhysicalManifest(DataSource db, Runnable upgrade, Runnable afterSeal) throws Exception {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "physical_manifest"), 88);
         String root = "s3://bucket/table";
         var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
@@ -228,11 +232,16 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 planSha, 1, first.lastMemberId(), List.of(members.get(1)));
         assertThat(store.physicalManifests().seal(key, intent, header,
                 visitor -> List.of(first, second).forEach(visitor), NOW)).isEqualTo(header);
+        afterSeal.run();
         var reopened = store(db);
         assertThat(reopened.physicalManifests().find(key, intent, NOW)).contains(header);
         assertThat(reopened.physicalManifests().page(key, intent, planSha, "", NOW)).contains(first);
         assertThat(reopened.physicalManifests().page(key, intent, planSha, first.lastMemberId(), NOW)).contains(second);
         assertThat(reopened.physicalManifests().page(key, intent, planSha, second.lastMemberId(), NOW)).isEmpty();
+        assertThat(reopened.physicalManifests().pageContaining(key, intent, planSha, first.lastMemberId(), NOW))
+                .contains(new org.pangrova.ai.control.feature.DatasetPhysicalManifest.LocatedPage(first, false));
+        assertThat(reopened.physicalManifests().pageContaining(key, intent, planSha, second.lastMemberId(), NOW))
+                .contains(new org.pangrova.ai.control.feature.DatasetPhysicalManifest.LocatedPage(second, true));
         assertThat(reopened.physicalManifests().seal(key, intent, header,
                 visitor -> List.of(first, second).forEach(visitor), NOW)).isEqualTo(header);
         reopened.retire(key, NOW);

@@ -12,6 +12,7 @@ import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.partition.PartitionStatistics;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataTypes;
@@ -263,22 +264,15 @@ class PaimonStagedFileIOTest {
                         fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(),
                                 new byte[(int) entry.getValue().size()]);
                     }
-                    var values = new java.util.ArrayList<Long>();
-                    try (var selected = PaimonCatalogAppendSession.openAccepted(compactRequest,
-                            prepared.members.iterator(), location,
-                            () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store))) {
-                        var remote = FileStoreTableFactory.create(selected.io(), new Path(root.scope().tableRoot()),
-                                schema.schema(), PaimonCatalogAppendSession.environment(selected.loader(), null));
-                        var read = remote.newReadBuilder();
-                        try (var rows = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
-                            while (rows.hasNext()) values.add(rows.next().getLong(0));
-                        }
-                    }
-                    assertThat(values).containsExactlyInAnyOrder(1L, 2L);
+                    assertThat(readAcceptedRows(compactRequest, prepared.members, location, provider,
+                            fixture.store, root, schema.schema())).containsExactlyInAnyOrder(1L, 2L);
                     int afterPublication = fixture.store.reservedPuts;
                     assertThat(planning.publish(plan, prepared, scratch, 16_000_000, 128_000_000, () -> {}))
                             .isEqualTo(acceptedCompact);
                     assertThat(fixture.store.reservedPuts).isEqualTo(afterPublication);
+                    assertUnjoinedStageRetainsOwner(authority, recorded, location, provider, fixture.store,
+                            groupBudget, schemaBudget, planBudget);
+                    assertPartialOpenRetainsProvider(authority, recorded, location, provider, fixture.store, groupBudget);
                     authority.active = false;
                     assertThatThrownBy(() -> planning.nextPage(cursor, () -> {}))
                             .hasMessageContaining("Original maintenance lease");
@@ -289,6 +283,88 @@ class PaimonStagedFileIOTest {
                 assertThat(authority.membersOpened).isPositive();
             }
         }
+    }
+
+    private void assertUnjoinedStageRetainsOwner(OriginalCompactionOwner authority,
+            PaimonCompactionAuthority.Recorded recorded, ObjectLocation location, StorageType provider,
+            PaimonSharedObjectFileIOTest.Store store, PaimonCompactionGroupBudget groupBudget,
+            PaimonManifestClosure.Budget schemaBudget, CompactionPlan.Budget planBudget) throws Exception {
+        var parentCloses = new java.util.concurrent.atomic.AtomicInteger();
+        var physicalCloses = new java.util.concurrent.atomic.AtomicInteger();
+        var openings = new java.util.concurrent.atomic.AtomicInteger();
+        var planning = PaimonRetainedCompactionPlanning.open(authority, recorded, location, () -> {
+            boolean parent = openings.incrementAndGet() == 1;
+            return new org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider() {
+                @Override public StorageType storageType() { return provider; }
+                @Override public org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor(
+                        org.pangrova.filesystem.api.profile.StorageProfile profile) {
+                    return store;
+                }
+                @Override
+                public void close() {
+                    if (parent) parentCloses.incrementAndGet();
+                    else {
+                        physicalCloses.incrementAndGet();
+                        throw new IllegalStateException("Original fixture provider retirement pending");
+                    }
+                }
+            };
+        }, groupBudget, schemaBudget, () -> {});
+        var plan = planning.plan(planBudget, () -> {});
+        var page = planning.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+        var attempt = new CompactionStage.Attempt(plan, page.groups().get(0), UUID.randomUUID());
+        var reservations = new OriginalStageReservations(authority, recorded, attempt);
+        assertThatThrownBy(() -> planning.stage(page, attempt, reservations, scratch,
+                scratch.resolve("pending-spill"), 16_000_000, 128_000_000, () -> {}))
+                .hasMessageContaining("provider retirement failed");
+        // Neither a failed stage nor its close can erase the original failed sub-owner.
+        assertThat(reservations.sealed).isNull();
+        assertThatThrownBy(planning::close).hasMessageContaining("provider retirement failed");
+        assertThatThrownBy(planning::close).hasMessageContaining("provider retirement failed");
+        assertThat(parentCloses).hasValue(0);
+        assertThat(physicalCloses).hasValue(1);
+    }
+
+    private static void assertPartialOpenRetainsProvider(OriginalCompactionOwner authority,
+            PaimonCompactionAuthority.Recorded recorded, ObjectLocation location, StorageType provider,
+            PaimonSharedObjectFileIOTest.Store store, PaimonCompactionGroupBudget groupBudget) {
+        var closes = new java.util.concurrent.atomic.AtomicInteger();
+        var partial = new PaimonRetainedCompactionPlanning.Opening();
+        // A deliberately small, valid decoding budget stops ordinary schema
+        // acquisition after the original exact provider has been opened.
+        var tooSmall = new PaimonManifestClosure.Budget(1, 2, 100, 100, 200_000);
+        assertThatThrownBy(() -> partial.open(authority, recorded, location,
+                () -> new org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider() {
+                    @Override public StorageType storageType() { return provider; }
+                    @Override public org.pangrova.filesystem.api.object.ObjectStoreAccessor accessor(
+                            org.pangrova.filesystem.api.profile.StorageProfile profile) {
+                        return store;
+                    }
+                    @Override public void close() {
+                        closes.incrementAndGet();
+                        throw new IllegalStateException("Fixture metadata owner retirement pending");
+                    }
+                }, groupBudget, tooSmall, () -> {})).hasMessageContaining("schema exceeds its decoding budget");
+        assertThatThrownBy(partial::close).hasMessageContaining("provider retirement failed");
+        assertThatThrownBy(partial::close).hasMessageContaining("provider retirement failed");
+        assertThat(closes).hasValue(1);
+    }
+
+    private static List<Long> readAcceptedRows(PaimonAcceptedRequest request,
+            List<CatalogObjectMembership.Receipt> members, ObjectLocation location, StorageType provider,
+            PaimonSharedObjectFileIOTest.Store store, PaimonRetainedPublication.Root root, TableSchema schema)
+            throws Exception {
+        var values = new java.util.ArrayList<Long>();
+        try (var selected = PaimonCatalogAppendSession.openAccepted(request, members.iterator(), location,
+                () -> new PaimonSharedObjectFileIOTest.Owner(provider, store))) {
+            var remote = FileStoreTableFactory.create(selected.io(), new Path(root.scope().tableRoot()),
+                    schema, PaimonCatalogAppendSession.environment(selected.loader(), null));
+            var read = remote.newReadBuilder();
+            try (var rows = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
+                while (rows.hasNext()) values.add(rows.next().getLong(0));
+            }
+        }
+        return values;
     }
 
     /** Fixture for the still-independent Worker-owned durable session port, not a production JDBC grant. */
@@ -332,7 +408,10 @@ class PaimonStagedFileIOTest {
             return slots.reserve(plan, uri, bytes, digest);
         }
 
-        @Override public void start(PaimonStagedObject slot) { requireActive(); slots.start(slot); }
+        @Override public void start(PaimonStagedObject slot) {
+            requireActive();
+            slots.start(slot);
+        }
 
         @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision) {
             requireActive();
@@ -408,7 +487,10 @@ class PaimonStagedFileIOTest {
         }
 
         @Override public Optional<PaimonCatalogProposal> restore() { return Optional.ofNullable(proposal); }
-        @Override public void begin() { assertThat(started).isFalse(); started = true; }
+        @Override public void begin() {
+            assertThat(started).isFalse();
+            started = true;
+        }
         @Override public void retain(PaimonCatalogProposal value, List<CatalogObjectMembership.Receipt> rows) {
             assertThat(started).isTrue();
             assertThat(proposal).isNull();

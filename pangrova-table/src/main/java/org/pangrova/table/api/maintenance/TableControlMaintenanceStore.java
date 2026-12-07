@@ -33,6 +33,9 @@ public interface TableControlMaintenanceStore {
      */
     MaintenanceRunTransition.Settlement applyTerminalTransition(MaintenanceRunTransition transition);
 
+    /** Point read of the original run, never an unrelated latest attempt. */
+    Optional<TableMaintenanceRun> findRun(UUID runId);
+
     Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation);
 
     List<TableMaintenanceRun> listRuns(UUID tableId, int limit);

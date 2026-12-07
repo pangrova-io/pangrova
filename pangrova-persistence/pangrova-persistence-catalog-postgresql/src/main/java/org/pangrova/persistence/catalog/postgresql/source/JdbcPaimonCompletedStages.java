@@ -50,7 +50,8 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
             check.setObject(2, recorded.admission().run().runId());
             try (var rows = check.executeQuery()) {
                 if (!rows.next() || !rows.getBoolean(1)) {
-                    throw new IllegalStateException("Paimon compaction requires its full original sealed and drained page chain");
+                    throw new IllegalStateException(
+                            "Paimon compaction requires its full original sealed and drained page chain");
                 }
             }
         }
@@ -107,7 +108,8 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
 
     @Override public List<PaimonCompactionAuthority.CompletedObject> outputs(CompactionStage.Attempt attempt,
             CompactionStage.Receipt receipt) {
-        if (!attempt.plan().run().equals(recorded.admission().run()) || !attempt.identity().equals(receipt.identity())) {
+        if (!attempt.plan().run().equals(recorded.admission().run())
+                || !attempt.identity().equals(receipt.identity())) {
             throw mismatch();
         }
         return authority.currentTransaction(recorded, c -> {
@@ -116,7 +118,8 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
             try (var select = c.prepareStatement("""
                     SELECT i.canonical_request,s.receipt_reference,s.output_inventory_sha256,s.output_file_count,
                         s.output_bytes,s.output_object_count,s.output_membership_sha256
-                    FROM compaction_group_worker_issuances i JOIN compaction_group_attempts g USING(run_id,page_ordinal,group_ordinal)
+                    FROM compaction_group_worker_issuances i
+                    JOIN compaction_group_attempts g USING(run_id,page_ordinal,group_ordinal)
                       JOIN compaction_pages p USING(run_id,page_ordinal)
                       JOIN paimon_compaction_stage_executions s ON s.issuance_event=i.issuance_event_id
                     WHERE i.issuance_event_id=? AND i.run_id=? AND s.fingerprint=? AND s.sealed_at IS NOT NULL
@@ -129,7 +132,8 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
                 select.setObject(2, run);
                 select.setString(3, plan.fingerprint());
                 try (var rows = select.executeQuery()) {
-                    if (!rows.next() || !work(rows).attempt().equals(attempt) || !receipt(rows, attempt).equals(receipt)) {
+                    if (!rows.next() || !work(rows).attempt().equals(attempt)
+                            || !receipt(rows, attempt).equals(receipt)) {
                         throw mismatch();
                     }
                     digest = rows.getString("output_membership_sha256");
@@ -172,7 +176,9 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
             }
             if (result.size() != count || bytes != receipt.outputBytes()
                     || !Sha256Digests.equalSha256(digest, CatalogObjectMembership.retained(plan.root().scope(),
-                            members.iterator()).digest(plan.root().scope()))) throw mismatch();
+                            members.iterator()).digest(plan.root().scope()))) {
+                throw mismatch();
+            }
             return List.copyOf(result);
         });
     }
@@ -195,16 +201,19 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
         }
     }
 
-    private static CompactionStage.Receipt receipt(ResultSet rows, CompactionStage.Attempt attempt) throws SQLException {
+    private static CompactionStage.Receipt receipt(ResultSet rows, CompactionStage.Attempt attempt)
+            throws SQLException {
         var result = new CompactionStage.Receipt(attempt.identity(), rows.getString("output_inventory_sha256"),
                 rows.getString("receipt_reference"), rows.getInt("output_file_count"), rows.getLong("output_bytes"));
-        if (!Sha256Digests.equalSha256(result.outputInventorySha256(), Sha256Digests.sha256Hex(result.receiptReference()))) {
+        if (!Sha256Digests.equalSha256(result.outputInventorySha256(),
+                Sha256Digests.sha256Hex(result.receiptReference()))) {
             throw mismatch();
         }
         return result;
     }
 
     private static IllegalStateException mismatch() {
-        return new IllegalStateException("Paimon completed physical evidence differs from its original page or receipt");
+        return new IllegalStateException(
+                "Paimon completed physical evidence differs from its original page or receipt");
     }
 }

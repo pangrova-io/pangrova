@@ -25,6 +25,7 @@ import java.util.function.Supplier;
 public interface PaimonRetainedCompactionSession extends AutoCloseable {
     record PhysicalBudget(int maxInputObjects, long maxInputBytes, int maxOutputObjects, long maxOutputBytes) {}
 
+    /** Opens the exact original retained SDK session with borrowed host and storage authority. */
     static PaimonRetainedCompactionSession open(PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, PhysicalBudget budget, Runnable checkpoint)

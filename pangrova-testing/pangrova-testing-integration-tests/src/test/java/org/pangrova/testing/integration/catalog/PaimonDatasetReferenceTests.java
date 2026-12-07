@@ -60,7 +60,51 @@ final class PaimonDatasetReferenceTests {
 
     static Held enroll(DataSource db, JdbcPaimonRetainedPublications retained, PaimonRetainedPublication proof) {
         var root = proof.root();
-        var catalog = openDescriptorRegistry(db, root.deployment().catalog(), root.tenant());
+        return enroll(db, retained, proof, openDescriptorRegistry(db, root.deployment().catalog(), root.tenant()));
+    }
+
+    /** Uses the actual enrolled serving connector for a valid declared object-storage deployment. */
+    static Held enrollServing(DataSource db, JdbcPaimonRetainedPublications retained, PaimonRetainedPublication proof) {
+        var root = proof.root();
+        var stores = new PostgresTableStoreFactory().create(Optional.of(db));
+        var repository = new PostgresCatalogDeploymentRepository(db);
+        var models = new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(
+                new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader());
+        var tableAuthority = new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
+                new org.pangrova.metadata.security.MetadataTableControlPolicyProjections());
+        var host = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
+                root.deployment(), ignored -> { throw new AssertionError("Dataset metadata must not dispatch writes"); },
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
+                models, tableAuthority);
+        var registry = new CatalogRegistry(stores, repository, descriptor -> {
+            var connector = new org.pangrova.connector.paimon.PaimonConnectorFactory().create(descriptor.name(),
+                    descriptor.properties(), new org.pangrova.connector.api.plugin.ConnectorContext() {
+                        @Override
+                        public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane>
+                                nativeDatasetControlPlane() {
+                            return Optional.empty();
+                        }
+                        @Override
+                        public Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> managedSourceCatalog() {
+                            return Optional.of(host);
+                        }
+                    });
+            return new org.pangrova.metadata.connector.ConnectorCatalogHandle(descriptor, connector);
+        }, null, null);
+        try {
+            registry.initialize();
+            assertThat(registry.reconcileFromStore().loadFailed()).isEmpty();
+            assertThat(registry.listCatalogNames()).contains(root.deployment().catalog());
+            return enroll(db, retained, proof, registry);
+        } catch (RuntimeException | Error failure) {
+            registry.shutdown();
+            throw failure;
+        }
+    }
+
+    private static Held enroll(DataSource db, JdbcPaimonRetainedPublications retained,
+            PaimonRetainedPublication proof, CatalogRegistry catalog) {
+        var root = proof.root();
         try {
             var deployment = RetainedCatalogDeployment.openPaimonMetadata(catalog, root.deployment().catalog(), root.tenant());
             var name = new QualifiedTableName(root.deployment().catalog(), root.schema(), root.table());

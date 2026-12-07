@@ -183,6 +183,9 @@ mod modern_preparation;
 #[path = "modern_source_cleanup_ffi.rs"]
 mod modern_source_cleanup_ffi;
 #[cfg(all(feature = "official-candidate", feature = "qualification"))]
+#[path = "modern_mutation_source.rs"]
+mod modern_mutation_source;
+#[cfg(all(feature = "official-candidate", feature = "qualification"))]
 #[path = "modern_row_delete_ffi.rs"]
 mod modern_row_delete_ffi;
 #[cfg(all(feature = "official-candidate", feature = "qualification"))]

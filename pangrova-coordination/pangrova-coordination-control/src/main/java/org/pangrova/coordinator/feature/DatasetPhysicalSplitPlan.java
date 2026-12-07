@@ -179,9 +179,10 @@ public final class DatasetPhysicalSplitPlan {
     }
 
     /** Internal durable preparation, not a read lease or an exposed stable-cursor capability. */
-    static DatasetPhysicalSplitPlan prepareStored(TrainingDatasetLifecycleStore.Version version,
+    static DatasetPhysicalSplitManifest.StoredPlan prepareStored(TrainingDatasetLifecycleStore.Version version,
             QuerySession guarded, AuthorizedRelation relation, CatalogRegistry registry,
-            TrainingDatasetLifecycleStore lifecycle, Instant now) {
+            TrainingDatasetLifecycleStore lifecycle, java.time.Clock clock) {
+        Instant now = clock.instant();
         var fence = guarded.snapshotReadFence().orElseThrow(
                 () -> new IllegalStateException("Dataset split plan requires its admitted query fence"));
         var source = version.definition().source();
@@ -204,7 +205,7 @@ public final class DatasetPhysicalSplitPlan {
         requireCompilation(context, relation);
         return DatasetPhysicalSplitManifest.openOrSeal(context, route, lifecycle.physicalManifests(),
                 version.definition().key(),
-                version.intent().orElseThrow(), now,
+                version.intent().orElseThrow(), clock,
                 () -> prepareIncrementally(context, route, MAX_PLAN_BYTES, visitor ->
                         SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
                                 relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, visitor)));
@@ -245,7 +246,11 @@ public final class DatasetPhysicalSplitPlan {
 
     /** Recheck the exact protected plan before forming the next bounded physical page. */
     public PreparedPage preparePage(Checkpoint from, AuthorizedRelation current, int maxRows) {
-        var member = requireCheckpoint(from);
+        return preparePage(context, requireCheckpoint(from), from, current, maxRows);
+    }
+
+    static PreparedPage preparePage(Context context, Member member, Checkpoint from,
+            AuthorizedRelation current, int maxRows) {
         if (from.exhausted()) throw new IllegalStateException("Physical Dataset checkpoint member is exhausted");
         requireCompilation(context, current);
         return new PreparedPage(member, from,
@@ -334,16 +339,7 @@ public final class DatasetPhysicalSplitPlan {
         private boolean failed;
 
         private Accumulator(Context context, ObjectLocation route, long limit) {
-            this.publication = new ExactSourceReadContract.PhysicalLocatorPublication(
-                    context.format(), route.profile().type(), route.profile().name(), context.publicationRoot(),
-                    context.storageScopeSha256());
-            var root = java.net.URI.create(publication.tableRoot());
-            if (!route.profile().prefix().equals(route.baseKey())
-                    || !route.profile().bucket().equals(root.getHost())
-                    || !route.baseKey().equals(root.getPath().substring(1))
-                    || !Sha256Digests.equalSha256(context.storageScopeSha256(), route.revisionScopeSha256())) {
-                throw new IllegalArgumentException("Physical split plan route differs from the immutable publication");
-            }
+            this.publication = requireRoute(context, route);
             if (limit <= 0 || limit > MAX_PLAN_BYTES) {
                 throw new IllegalArgumentException("Invalid physical split plan byte bound");
             }
@@ -466,7 +462,21 @@ public final class DatasetPhysicalSplitPlan {
         throw new IllegalStateException("Checkpoint does not address an admitted member");
     }
 
-    private static void requireQualified(Context context, ObjectLocation route,
+    static ExactSourceReadContract.PhysicalLocatorPublication requireRoute(Context context, ObjectLocation route) {
+        var publication = new ExactSourceReadContract.PhysicalLocatorPublication(
+                context.format(), route.profile().type(), route.profile().name(), context.publicationRoot(),
+                context.storageScopeSha256());
+        var root = java.net.URI.create(publication.tableRoot());
+        if (!route.profile().prefix().equals(route.baseKey())
+                || !route.profile().bucket().equals(root.getHost())
+                || !route.baseKey().equals(root.getPath().substring(1))
+                || !Sha256Digests.equalSha256(context.storageScopeSha256(), route.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Physical split plan route differs from the immutable publication");
+        }
+        return publication;
+    }
+
+    static void requireQualified(Context context, ObjectLocation route,
             ExactSourceReadContract.PhysicalLocatorPublication publication, QualifiedFile file) {
         var split = file.descriptor();
         var revision = publication.requireReceipt(split);

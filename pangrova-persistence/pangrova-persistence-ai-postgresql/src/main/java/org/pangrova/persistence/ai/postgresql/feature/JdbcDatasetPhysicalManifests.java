@@ -115,18 +115,47 @@ final class JdbcDatasetPhysicalManifests {
             statement.setString(i, previousMemberId);
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
-                List<DatasetPhysicalManifest.Member> members = CanonicalJsonMapper.readValue(
-                        rows.getString("members_json"),
-                        new com.fasterxml.jackson.core.type.TypeReference<List<DatasetPhysicalManifest.Member>>() {});
-                var page = new DatasetPhysicalManifest.Page(planSha, rows.getInt("ordinal"), previousMemberId, members,
-                        rows.getString("page_sha256"));
-                if (!page.lastMemberId().equals(rows.getString("last_member_id"))
-                        || page.members().size() != rows.getInt("member_count")) {
-                    throw new IllegalStateException(
-                            "Stored physical Dataset page index differs from its exact payload");
-                }
-                return Optional.of(page);
+                return Optional.of(readPage(rows));
             }
         }
+    }
+
+    /** The composite binary-collated page-ending index selects at most one bounded page. */
+    static Optional<DatasetPhysicalManifest.LocatedPage> pageContaining(Connection connection, Key key,
+            String planSha, String memberId) throws SQLException, IOException {
+        try (var statement = connection.prepareStatement("""
+                SELECT p.*, (p.ordinal=m.page_count-1) AS final_page
+                FROM dataset_physical_split_pages p JOIN dataset_physical_split_manifests m
+                USING (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
+                """ + WHERE_KEY + """
+                 AND plan_sha256=? AND p.last_member_id COLLATE "C">=?
+                 AND p.previous_member_id COLLATE "C"<?
+                ORDER BY p.last_member_id COLLATE "C" LIMIT 1
+                """)) {
+            int i = bindKey(statement, key, 1);
+            statement.setString(i++, planSha);
+            statement.setString(i++, memberId);
+            statement.setString(i, memberId);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var page = readPage(rows);
+                if (page.members().stream().noneMatch(member -> member.memberId().equals(memberId))) {
+                    return Optional.empty();
+                }
+                return Optional.of(new DatasetPhysicalManifest.LocatedPage(page, rows.getBoolean("final_page")));
+            }
+        }
+    }
+
+    private static DatasetPhysicalManifest.Page readPage(java.sql.ResultSet rows) throws SQLException, IOException {
+        List<DatasetPhysicalManifest.Member> members = CanonicalJsonMapper.readValue(rows.getString("members_json"),
+                new com.fasterxml.jackson.core.type.TypeReference<List<DatasetPhysicalManifest.Member>>() {});
+        var page = new DatasetPhysicalManifest.Page(rows.getString("plan_sha256"), rows.getInt("ordinal"),
+                rows.getString("previous_member_id"), members, rows.getString("page_sha256"));
+        if (!page.lastMemberId().equals(rows.getString("last_member_id"))
+                || page.members().size() != rows.getInt("member_count")) {
+            throw new IllegalStateException("Stored physical Dataset page index differs from its exact payload");
+        }
+        return page;
     }
 }

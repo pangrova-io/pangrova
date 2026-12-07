@@ -51,13 +51,16 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
     }
 
     @Override
-    public synchronized boolean commit(String suppliedBase, Snapshot snapshot, String branch, List<PartitionStatistics> stats)
-            throws Exception {
-        if (closed || entered) throw new IllegalStateException("Original Paimon compact callback already entered or closed");
+    public synchronized boolean commit(String suppliedBase, Snapshot snapshot, String branch,
+            List<PartitionStatistics> stats) throws Exception {
+        if (closed || entered) {
+            throw new IllegalStateException("Original Paimon compact callback already entered or closed");
+        }
         entered = true;
         active.run();
         var head = PaimonCatalogAppendSession.head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
-        PaimonSnapshotCommitPolicy.requireSdkBase(head, baseUuid, suppliedBase, snapshot, PaimonAcceptedRequest.Kind.COMPACT);
+        PaimonSnapshotCommitPolicy.requireSdkBase(head, baseUuid, suppliedBase, snapshot,
+                PaimonAcceptedRequest.Kind.COMPACT);
         if (!plan.root().branch().equals(branch) || !plan.fingerprint().equals(snapshot.commitUser())
                 || snapshot.id() != Math.addExact(plan.parentSnapshot(), 1)) {
             throw new IllegalArgumentException("SDK compact changed the original catalog plan");
@@ -86,14 +89,16 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
         owner.retain(proposal, members);
         result = requirePublished(plan, proposal, owner.publish(proposal));
         if (result.memberCount() != members.size()) {
-            throw new IllegalStateException("Published Paimon compact membership count differs from the original closure");
+            throw new IllegalStateException(
+                    "Published Paimon compact membership count differs from the original closure");
         }
         return true;
     }
 
     static void requireProposal(PaimonStagedObject.Plan plan, String baseUuid, PaimonCatalogProposal proposal) {
         var head = PaimonCatalogAppendSession.head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
-        var request = JsonSerdeUtil.fromJson(new String(proposal.requestWire(), StandardCharsets.UTF_8), CommitTableRequest.class);
+        var request = JsonSerdeUtil.fromJson(new String(proposal.requestWire(), StandardCharsets.UTF_8),
+                CommitTableRequest.class);
         var snapshot = request.getSnapshot();
         PaimonSnapshotCommitPolicy.requireSdkBase(head, baseUuid, request.getBaseSnapshotUuid(), snapshot,
                 PaimonAcceptedRequest.Kind.COMPACT);
@@ -102,8 +107,10 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
                 || !proposal.parentRevision().equals(head.revision()) || proposal.parentSnapshot() != head.snapshotId()
                 || !proposal.scope().equals(head.scope()) || !proposal.fingerprint().equals(plan.fingerprint())
                 || !plan.fingerprint().equals(snapshot.commitUser()) || snapshot.id() != head.snapshotId() + 1
-                || snapshot.schemaId() != plan.root().schemaId() || !request.getTableId().equals(head.tableId().toString())
-                || !Sha256Digests.equalSha256(proposal.requestDigest(), PaimonSnapshotCommitPolicy.requestDigest(request))
+                || snapshot.schemaId() != plan.root().schemaId()
+                || !request.getTableId().equals(head.tableId().toString())
+                || !Sha256Digests.equalSha256(proposal.requestDigest(),
+                        PaimonSnapshotCommitPolicy.requestDigest(request))
                 || !PaimonSnapshotCommitPolicy.attests(head, proposal, snapshot)) {
             throw new IllegalArgumentException("Original retained Paimon compact proposal differs from its SDK plan");
         }

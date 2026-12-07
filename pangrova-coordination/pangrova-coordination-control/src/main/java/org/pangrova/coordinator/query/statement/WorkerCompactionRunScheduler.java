@@ -38,9 +38,17 @@ public final class WorkerCompactionRunScheduler {
      */
     public CompactionPageExecution.VisitProgress visit(CompactionPlanPage.Cursor requested, int pageLimit,
             Duration elapsedLimit, Runnable requireAuthority) {
+        return visit(requested, pageLimit, elapsedLimit, requireAuthority, ignored -> {});
+    }
+
+    CompactionPlan plan() { return plan; }
+
+    CompactionPageExecution.VisitProgress visit(CompactionPlanPage.Cursor requested, int pageLimit,
+            Duration elapsedLimit, Runnable requireAuthority,
+            java.util.function.Consumer<CompactionPageAuthority.State> onSettled) {
         if (!plan.equals(requested.plan())) {
             throw new IllegalArgumentException("Compaction visitor requires its original admitted plan");
         }
-        return execution.advanceAvailableBatch(requested, pageLimit, elapsedLimit, requireAuthority);
+        return execution.advanceAvailableBatch(requested, pageLimit, elapsedLimit, requireAuthority, onSettled);
     }
 }

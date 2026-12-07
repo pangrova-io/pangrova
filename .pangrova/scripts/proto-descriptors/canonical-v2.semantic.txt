@@ -4648,6 +4648,47 @@ file {
     field { name: "inventory" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CapabilityInventory" json_name: "inventory" }
   }
   message_type {
+    name: "LanceMutationSource"
+    field { name: "accepted_snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
+    field { name: "exact_receipts" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReceipts" }
+    field { name: "metadata_budget_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "physical_row_budget" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalRowBudget" }
+    field { name: "decoded_byte_budget" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "decodedByteBudget" }
+    field { name: "intent" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationIntent" json_name: "intent" }
+  }
+  message_type {
+    name: "LanceMutationIntent"
+    field { name: "publication_intent_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "publicationIntentId" }
+    field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionUuid" }
+    field { name: "timestamp_epoch_nanos" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "timestampEpochNanos" }
+  }
+  message_type {
+    name: "LanceRenameField"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "fieldId" }
+    field { name: "source_name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceName" }
+    field { name: "target_name" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetName" }
+  }
+  message_type {
+    name: "LanceDropField"
+    field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "fieldId" }
+    field { name: "source_name" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceName" }
+  }
+  message_type {
+    name: "LanceAddNullableField"
+    field { name: "arrow_field_schema" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "arrowFieldSchema" }
+    field { name: "allocated_field_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "allocatedFieldId" }
+    field { name: "field_allocation_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldAllocationId" }
+  }
+  message_type {
+    name: "LanceMutationCandidate"
+    field { name: "source_manifest_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "sourceManifestSha256" }
+    field { name: "candidate_manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "candidateManifestSha256" }
+    field { name: "candidate_manifest_bytes" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "candidateManifestBytes" }
+    field { name: "intent" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationIntent" json_name: "intent" }
+    field { name: "transaction_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "transactionSha256" }
+    field { name: "transaction_relative_path" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "transactionRelativePath" }
+  }
+  message_type {
     name: "PrepareRowDeleteRequest"
     field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
     field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
@@ -4659,6 +4700,7 @@ file {
     field { name: "execution_owner" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
     field { name: "control_epoch" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
     field { name: "deadline_epoch_ms" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "source" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationSource" json_name: "source" }
   }
   message_type {
     name: "PrepareRowDeleteResult"
@@ -4666,6 +4708,7 @@ file {
     field { name: "manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
     field { name: "new_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "newVersion" }
     field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "candidate" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationCandidate" json_name: "candidate" }
   }
   message_type {
     name: "PrepareSchemaEvolutionRequest"
@@ -4681,6 +4724,11 @@ file {
     field { name: "execution_owner" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
     field { name: "control_epoch" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
     field { name: "deadline_epoch_ms" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "source" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationSource" json_name: "source" }
+    field { name: "rename_field" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRenameField" oneof_index: 0 json_name: "renameField" }
+    field { name: "drop_field" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDropField" oneof_index: 0 json_name: "dropField" }
+    field { name: "add_nullable_field" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceAddNullableField" oneof_index: 0 json_name: "addNullableField" }
+    oneof_decl { name: "change" }
   }
   message_type {
     name: "PrepareSchemaEvolutionResult"
@@ -4688,6 +4736,7 @@ file {
     field { name: "manifest_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
     field { name: "new_version" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "newVersion" }
     field { name: "sdk_joined" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "candidate" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceMutationCandidate" json_name: "candidate" }
   }
   enum_type {
     name: "RuntimeCommandType"

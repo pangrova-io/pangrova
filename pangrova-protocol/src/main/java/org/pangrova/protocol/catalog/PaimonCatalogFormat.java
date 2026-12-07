@@ -9,6 +9,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 
 import java.nio.file.Path;
 import java.util.Iterator;
@@ -41,6 +42,13 @@ public interface PaimonCatalogFormat {
     /** The installed format validates the exact typed original SDK compact request before catalog publication. */
     default void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
         throw new UnsupportedOperationException("Paimon compact proposal is not supported by this format");
+    }
+
+    /** Exact stage resources for a host-resolved catalog deployment. Does not grant dispatch or publication. */
+    default CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
+            String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority authority, Path drafts,
+            long fileLimit, long spoolLimit) {
+        throw new UnsupportedOperationException("Paimon Worker compaction is unavailable");
     }
 
     /** Pure route proof; no provider is opened for metadata admission or transactional checks. */

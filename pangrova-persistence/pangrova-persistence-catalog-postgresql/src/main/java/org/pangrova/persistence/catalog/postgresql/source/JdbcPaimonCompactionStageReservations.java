@@ -114,7 +114,9 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
             select.setObject(2, event());
             select.setString(3, plan.fingerprint());
             try (var rows = select.executeQuery()) {
-                if (!rows.next()) throw new IllegalStateException("Paimon reservation has another physical stage owner");
+                if (!rows.next()) {
+                    throw new IllegalStateException("Paimon reservation has another physical stage owner");
+                }
             }
         }
     }

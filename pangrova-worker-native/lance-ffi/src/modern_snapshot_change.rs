@@ -23,6 +23,100 @@ pub(crate) struct PreparedSnapshotChange {
     pub(crate) files: Vec<crate::modern_staged_writer::VerifiedStagedFile>,
 }
 
+/// Candidate metadata owned by the original mutation intent, not a published
+/// manifest or provider write receipt. The governing catalog must retain
+/// these exact bytes and settle its existing publication/CAS authority.
+#[cfg(feature = "staged-writer")]
+pub(crate) struct FrozenSnapshotCandidate {
+    pub(crate) source_manifest_sha256: [u8; 32],
+    pub(crate) candidate_manifest_sha256: [u8; 32],
+    pub(crate) transaction_sha256: [u8; 32],
+    pub(crate) version: u64,
+    pub(crate) publication_intent_id: String,
+    pub(crate) transaction_uuid: String,
+    pub(crate) transaction_file: String,
+    pub(crate) transaction_bytes: Vec<u8>,
+    pub(crate) manifest_bytes: Vec<u8>,
+}
+
+#[cfg(feature = "staged-writer")]
+impl PreparedSnapshotChange {
+    /// Serialize the already prepared official SDK manifest through the
+    /// existing bounded single-file staging owner. Consumes the candidate
+    /// so callers cannot mutate and reserialize it as a retry result.
+    pub(crate) async fn freeze_candidate(
+        mut self,
+        parent: &std::path::Path,
+        metadata_budget: u64,
+    ) -> Result<FrozenSnapshotCandidate> {
+        use lance_table::io::{commit::write_manifest_file_to_path, manifest::read_manifest};
+        use object_store::local::LocalFileSystem;
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+
+        let manifest_budget = metadata_budget.checked_sub(self.transaction_bytes.len() as u64)
+            .filter(|remaining| *remaining > 0)
+            .ok_or_else(|| invalid("Mutation metadata exceeds its original byte grant"))?;
+        if self.transaction_bytes.is_empty() || metadata_budget > crate::physical_file::METADATA_BUDGET {
+            return Err(invalid("Invalid bounded mutation metadata candidate"));
+        }
+        let intent = self.manifest.tag.clone()
+            .ok_or_else(|| invalid("Mutation candidate lacks its original intent"))?;
+        let transaction_file = self.manifest.transaction_file.clone()
+            .ok_or_else(|| invalid("Mutation candidate lacks its original transaction path"))?;
+        let transaction_uuid = self.transaction.uuid.clone();
+
+        let stage = crate::physical_stage::FileStage::new(parent, manifest_budget)
+            .map_err(Error::invalid_input)?;
+        let storage = Arc::new(stage.bounded_store(Arc::new(LocalFileSystem::new())));
+        let sdk = crate::storage_sdk::scoped_lance_store(storage);
+        let transaction = lance_table::format::Transaction::try_from(&self.transaction)?;
+        let written = write_manifest_file_to_path(
+            &sdk, &mut self.manifest, None, stage.object(), Some(transaction),
+        ).await?;
+        let size = stage.size().map_err(Error::invalid_input)?;
+        if size != written.size as u64 {
+            return Err(invalid("Closed mutation manifest differs from its official write receipt"));
+        }
+        let reopened = read_manifest(&sdk, stage.object(), Some(size)).await?;
+        if reopened.version != self.manifest.version
+            || reopened.tag.as_ref() != Some(&intent)
+            || reopened.transaction_file.as_ref() != Some(&transaction_file)
+            || reopened.timestamp_nanos != self.manifest.timestamp_nanos
+            || reopened.schema.fields != self.manifest.schema.fields
+            || reopened.schema.metadata != self.manifest.schema.metadata
+            || reopened.fragments != self.manifest.fragments
+            || reopened.base_paths != self.manifest.base_paths
+            || reopened.next_row_id != self.manifest.next_row_id
+            || reopened.max_fragment_id != self.manifest.max_fragment_id
+            || reopened.max_allocated_field_id != self.manifest.max_allocated_field_id
+            || reopened.reader_feature_flags != self.manifest.reader_feature_flags
+            || reopened.writer_feature_flags != self.manifest.writer_feature_flags
+            || reopened.index_section.is_some()
+        {
+            return Err(invalid("Official mutation manifest serialization changed the prepared candidate"));
+        }
+        let size = usize::try_from(size).map_err(|_| invalid("Mutation manifest exceeds memory bounds"))?;
+        let mut manifest_bytes = Vec::new();
+        manifest_bytes.try_reserve_exact(size)
+            .map_err(|_| invalid("Mutation manifest cannot fit its admitted output allocation"))?;
+        manifest_bytes.resize(size, 0);
+        let candidate_manifest_sha256 = stage.load(&mut manifest_bytes).map_err(Error::invalid_input)?;
+        let transaction_sha256 = Sha256::digest(&self.transaction_bytes).into();
+        Ok(FrozenSnapshotCandidate {
+            source_manifest_sha256: self.source_manifest_sha256,
+            candidate_manifest_sha256,
+            transaction_sha256,
+            version: reopened.version,
+            publication_intent_id: intent,
+            transaction_uuid,
+            transaction_file,
+            transaction_bytes: self.transaction_bytes,
+            manifest_bytes,
+        })
+    }
+}
+
 fn invalid(message: &'static str) -> Error {
     Error::invalid_input(message)
 }

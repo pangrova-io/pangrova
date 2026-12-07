@@ -82,6 +82,11 @@ public final class DatasetPhysicalManifest {
         }
     }
 
+    /** Indexed page hit and exact immutable header's terminal ordinal fact. */
+    public record LocatedPage(Page page, boolean finalPage) {
+        public LocatedPage { Objects.requireNonNull(page); }
+    }
+
     @FunctionalInterface
     public interface Pages {
         void visit(Consumer<Page> visitor);
@@ -97,6 +102,11 @@ public final class DatasetPhysicalManifest {
 
         Optional<Page> page(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 String planSha256, String previousMemberId, java.time.Instant now);
+
+        /** Finds only the bounded page containing this exact member; no preceding inventory scan. */
+        Optional<LocatedPage> pageContaining(TrainingDatasetLifecycleStore.Key key,
+                TrainingDatasetLifecycleStore.Intent intent, String planSha256, String memberId,
+                java.time.Instant now);
     }
 
     /** All immutable logical and physical plan inputs, shared by preparation and durable verification. */

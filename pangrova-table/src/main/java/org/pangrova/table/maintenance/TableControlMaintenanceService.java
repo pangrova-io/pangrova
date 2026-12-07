@@ -8,6 +8,7 @@ import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
+import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -158,6 +159,24 @@ public final class TableControlMaintenanceService {
                 state, versionAfter, details, clock.instant());
         MaintenanceRunTransition transition = new MaintenanceRunTransition(run, finished);
         return transition.requireConfirmedReceipt(store.applyTerminalTransition(transition));
+    }
+
+    /**
+     * Reopens the exact original run after a format-owned atomic publication. The format may
+     * have committed its terminal evidence in the same transaction as the catalog pointer.
+     * Observing that receipt never proposes an additional transition.
+     */
+    public Optional<TableMaintenanceRun> confirmedTerminal(TableMaintenanceRun admission) {
+        var current = store.findRun(admission.runId()).orElseThrow(() ->
+                new TableControlException("Original maintenance admission is absent: " + admission.runId()));
+        if (current.state() == MaintenanceRunState.RUNNING) {
+            if (!admission.equals(current)) {
+                throw TableControlException.staleWrite("Original maintenance admission changed: " + admission.runId());
+            }
+            return Optional.empty();
+        }
+        new MaintenanceRunTransition(admission, current);
+        return Optional.of(current);
     }
 
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {

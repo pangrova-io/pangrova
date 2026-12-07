@@ -142,10 +142,12 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         requireAuthority.run();
         requireIdentity(plan, table);
         var snapshot = requireSnapshotMatching(plan, table);
-        if (!page.groups().contains(selected) || !page.equals(planPage(page.cursor(), table, snapshot, requireAuthority))) {
+        if (!page.groups().contains(selected)
+                || !page.equals(planPage(page.cursor(), table, snapshot, requireAuthority))) {
             throw new IOException("Paimon input group differs from its original SDK page");
         }
-        var inputs = decodeInputs(snapshot, decodeReference(selected.inputReference()), selected.inputInventorySha256());
+        var inputs = decodeInputs(snapshot, decodeReference(selected.inputReference()),
+                selected.inputInventorySha256());
         var scope = retained.publication().root().scope();
         if (!(table.fileIO() instanceof PaimonSharedObjectFileIO exact)) {
             throw new IllegalStateException("Paimon retained planning requires exact shared FileIO");
@@ -263,14 +265,21 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         }
     }
 
-    /** Stage-only retained SDK rewrite in the caller's independently granted private exact FileIO. */
-    PaimonAppendCompactionStage.Result retainedStage(FileStoreTable table, CompactionStage.Attempt attempt,
+    /** Transfers the stage owner to the retained session before any writer begins. */
+    PaimonAppendCompactionStage openRetainedStage(FileStoreTable table, CompactionStage.Attempt attempt,
             Path spill, Runnable requireActive) throws IOException {
         if (retained == null) throw new IllegalStateException("Expected a retained Paimon planning session");
-        return executeStage(table, attempt, spill, requireActive);
+        return openSdkStage(table, attempt, spill, requireActive);
     }
 
     private PaimonAppendCompactionStage.Result executeStage(FileStoreTable table, CompactionStage.Attempt attempt,
+            Path spill, Runnable requireActive) throws IOException {
+        try (var stage = openSdkStage(table, attempt, spill, requireActive)) {
+            return stage.execute(requireActive);
+        }
+    }
+
+    private PaimonAppendCompactionStage openSdkStage(FileStoreTable table, CompactionStage.Attempt attempt,
             Path spill, Runnable requireActive) throws IOException {
         requireActive.run();
         var plan = attempt.plan();
@@ -287,10 +296,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                 .toList();
         String commitUser = table.coreOptions().createCommitUser()
                 + "_compact_" + plan.run().runId();
-        try (var stage = new PaimonAppendCompactionStage(table, snapshot, expected, inputs.partition(),
-                inputs.files(), commitUser, spill.resolve(attempt.attemptId().toString()), budget)) {
-            return stage.execute(requireActive);
-        }
+        return new PaimonAppendCompactionStage(table, snapshot, expected, inputs.partition(),
+                inputs.files(), commitUser, spill.resolve(attempt.attemptId().toString()), budget);
     }
 
     private FileStoreTable readTable() {
@@ -501,6 +508,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             Sha256Digests.updateUtf8Frame(digest, retained.fingerprint());
         }
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** The host-issued Worker page ordinal has already been bound to the exact durable task. */
+    static CompactionPlanPage.Cursor issuedCursor(CompactionPlan plan, long ordinal) {
+        return ordinal == 0 ? CompactionPlanPage.Cursor.start(plan)
+                : new CompactionPlanPage.Cursor(plan, ordinal,
+                        Optional.of(continuationToken(plan.fingerprint(), ordinal)));
     }
 
     private static String continuationToken(String planFingerprint, long nextOrdinal) {

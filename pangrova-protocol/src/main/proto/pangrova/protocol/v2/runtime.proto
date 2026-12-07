@@ -554,10 +554,57 @@ message StartShuffleServerResponse {
 
 message CapabilityResponse { CapabilityInventory inventory = 1; }
 
+// Exact accepted source for bounded, private SDK mutation preparation. All
+// retained members are required by this initial cohort; a partial receipt set
+// must not be promoted to a complete mutation input. The SDK must independently
+// validate the manifest's actual dependencies before preparing a candidate.
+message LanceMutationSource {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  LancePartitionReadReceipts exact_receipts = 2;
+  uint64 metadata_budget_bytes = 3;
+  uint64 physical_row_budget = 4;
+  uint64 decoded_byte_budget = 5;
+  LanceMutationIntent intent = 6;
+}
+
+// Caller-owned immutable preparation identity. Retries do not allocate a new
+// transaction UUID or timestamp. A wire identity is not publication authority.
+message LanceMutationIntent {
+  string publication_intent_id = 1;
+  string transaction_uuid = 2;
+  uint64 timestamp_epoch_nanos = 3;
+}
+
+message LanceRenameField {
+  int32 field_id = 1;
+  string source_name = 2;
+  string target_name = 3;
+}
+
+message LanceDropField {
+  int32 field_id = 1;
+  string source_name = 2;
+}
+
+message LanceAddNullableField {
+  bytes arrow_field_schema = 1;
+  int32 allocated_field_id = 2;
+  string field_allocation_id = 3;
+}
+
+// Exact candidate bytes are evidence to be adopted by the catalog, never an
+// accepted snapshot. The accepted source digest cannot stand in for candidate
+// manifest digest, even for metadata-only evolution.
+message LanceMutationCandidate {
+  Checksum source_manifest_sha256 = 1;
+  Checksum candidate_manifest_sha256 = 2;
+  bytes candidate_manifest_bytes = 3;
+  LanceMutationIntent intent = 4;
+  Checksum transaction_sha256 = 5;
+  string transaction_relative_path = 6;
+}
+
 // Bounded stable-row-ID deletion against one accepted Lance manifest.
-// The coordinator sends exact row IDs from query execution; the Worker
-// builds deletion vectors through the Lance SDK and returns the prepared
-// transaction for the catalog to persist and publish.
 message PrepareRowDeleteRequest {
   CatalogExecutionBinding catalog = 1;
   SecurityContext security = 2;
@@ -569,6 +616,7 @@ message PrepareRowDeleteRequest {
   ExecutionOwnerIdentity execution_owner = 8;
   uint64 control_epoch = 9;
   uint64 deadline_epoch_ms = 10;
+  LanceMutationSource source = 11;
 }
 
 message PrepareRowDeleteResult {
@@ -576,6 +624,7 @@ message PrepareRowDeleteResult {
   Checksum manifest_sha256 = 2;
   uint64 new_version = 3;
   bool sdk_joined = 4;
+  LanceMutationCandidate candidate = 5;
 }
 
 message PrepareSchemaEvolutionRequest {
@@ -585,16 +634,18 @@ message PrepareSchemaEvolutionRequest {
   uint64 version = 4;
   Checksum manifest_sha256 = 5;
   SchemaEvolutionOperation operation = 6;
-  // DROP_COLUMN: [column_name]
-  // RENAME_COLUMN: [old_name, new_name]
-  // ADD_NULL_COLUMN: [column_name]
   repeated string column_names = 7;
-  // ADD_NULL_COLUMN only: Arrow IPC schema bytes for the single new field
   bytes new_field_schema = 8;
   string execution_id = 9;
   ExecutionOwnerIdentity execution_owner = 10;
   uint64 control_epoch = 11;
   uint64 deadline_epoch_ms = 12;
+  LanceMutationSource source = 13;
+  oneof change {
+    LanceRenameField rename_field = 14;
+    LanceDropField drop_field = 15;
+    LanceAddNullableField add_nullable_field = 16;
+  }
 }
 
 enum SchemaEvolutionOperation {
@@ -609,4 +660,5 @@ message PrepareSchemaEvolutionResult {
   Checksum manifest_sha256 = 2;
   uint64 new_version = 3;
   bool sdk_joined = 4;
+  LanceMutationCandidate candidate = 5;
 }

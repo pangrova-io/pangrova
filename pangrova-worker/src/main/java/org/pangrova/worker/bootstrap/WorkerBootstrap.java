@@ -256,6 +256,23 @@ public final class WorkerBootstrap {
     }
 
     /**
+     * Installs explicitly trusted, deployment-qualified compaction resources into the existing
+     * Worker task owner before startup. No ordinary connector discovery activates this capability.
+     */
+    public void installCompactionResources(
+            java.util.Collection<? extends org.pangrova.protocol.maintenance.CompactionWorkerResources> providers,
+            int maxConcurrent, int queueCapacity) {
+        var backend = new org.pangrova.worker.maintenance.WorkerCompactionTaskBackend(
+                providers, maxConcurrent, queueCapacity);
+        try {
+            registerWorkerExecutedTaskBackend(backend);
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, backend::close);
+            throw failure;
+        }
+    }
+
+    /**
      * Injects a catalog resource resolver for the native write path. Must be called before {@link
      * #start()} if write tasks are expected. The resolver is used to construct a {@link
      * org.pangrova.worker.write.NativeWriteExecutor} that the native engine calls back into for

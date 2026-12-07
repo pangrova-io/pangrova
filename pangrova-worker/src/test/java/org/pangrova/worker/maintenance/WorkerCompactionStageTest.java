@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -49,9 +50,13 @@ class WorkerCompactionStageTest {
         assertThat(CompactionStageCodec.decodeTask(request.taskRequest())).isEqualTo(work);
         var closed = new AtomicBoolean();
 
-        var report = WorkerCompactionStage.executeReport(request.taskRequest(), (admission, selected) -> {
-            assertThat(selected).isEqualTo(work);
-            return new WorkerCompactionStage.Lease() {
+        var report = WorkerCompactionStage.executeReport(request.taskRequest(), new CompactionWorkerResources() {
+            @Override public boolean supports(TaskRequest admission, CompactionStageCodec.Work selected) {
+                return admission.equals(request.taskRequest()) && selected.equals(work);
+            }
+            @Override public Lease open(TaskRequest admission, CompactionStageCodec.Work selected) {
+                assertThat(selected).isEqualTo(work);
+                return new CompactionWorkerResources.Lease() {
                 @Override
                 public void requireActive() {
                     assertThat(closed.get()).isFalse();
@@ -78,7 +83,8 @@ class WorkerCompactionStageTest {
                 public void close() {
                     closed.set(true);
                 }
-            };
+                };
+            }
         });
         assertThat(closed.get()).isTrue();
         assertThat(report.hasCompactionStageReceipt()).isTrue();
@@ -104,13 +110,13 @@ class WorkerCompactionStageTest {
         var allowClose = new AtomicBoolean();
         var closeAttempted = new java.util.concurrent.CountDownLatch(1);
         var closed = new AtomicBoolean();
-        var resources = new WorkerCompactionStage.QualifiedResources() {
+        var resources = new CompactionWorkerResources() {
             @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work planned) {
                 return request.equals(selected) && work.equals(planned);
             }
-            @Override public WorkerCompactionStage.Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
+            @Override public CompactionWorkerResources.Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
                 assertThat(selected).isEqualTo(request);
-                return new WorkerCompactionStage.Lease() {
+                return new CompactionWorkerResources.Lease() {
                     @Override public void requireActive() { assertThat(closed.get()).isFalse(); }
                     @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable checkpoint) {
                         checkpoint.run();
@@ -163,11 +169,11 @@ class WorkerCompactionStageTest {
     @Test
     void unqualifiedRequestCannotOpenAnyStageResources() throws Exception {
         var request = request(work(Files.writeString(root.resolve("unsupported-source"), "x")));
-        try (var backend = new WorkerCompactionTaskBackend(new WorkerCompactionStage.QualifiedResources() {
+        try (var backend = new WorkerCompactionTaskBackend(new CompactionWorkerResources() {
             @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work planned) {
                 return false;
             }
-            @Override public WorkerCompactionStage.Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
+            @Override public CompactionWorkerResources.Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
                 throw new AssertionError("Unqualified request cannot open stage resources");
             }
         }, 1, 1)) {

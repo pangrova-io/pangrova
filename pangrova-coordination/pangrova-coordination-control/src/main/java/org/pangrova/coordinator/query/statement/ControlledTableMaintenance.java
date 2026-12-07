@@ -416,11 +416,31 @@ public final class ControlledTableMaintenance {
                         held.epoch(), versionBefore);
                 rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun, handle,
                         admittedIdentity.orElseThrow(), ownership::requireHeld);
-                versionAfter = observeVersionFresh(metadata, session, ref);
+                if (operation.isCompaction()) {
+                    durable = policyService.confirmedTerminal(run).orElse(null);
+                }
+                if (durable != null && durable.state() != MaintenanceRunState.SUCCEEDED) {
+                    throw new IllegalStateException("Compaction output conflicts with its durable terminal receipt");
+                }
+                // A retained format may commit the exact catalog pointer and run together.
+                // Its terminal version is authoritative, not a mutable later observation.
+                versionAfter = durable == null ? observeVersionFresh(metadata, session, ref) : durable.versionAfter();
                 control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
                         operation.name());
                 ownership.requireHeld();
             } catch (RuntimeException failure) {
+                if (operation.isCompaction() && executionStarted) {
+                    // An uncertain format publication is not evidence for an opposite terminal write.
+                    if (durable == null) {
+                        try {
+                            durable = policyService.confirmedTerminal(run).orElse(null);
+                        } catch (RuntimeException confirmationFailure) {
+                            if (confirmationFailure != failure) failure.addSuppressed(confirmationFailure);
+                            throw failure;
+                        }
+                    }
+                    if (durable != null) throw failure;
+                }
                 boolean rejected = !executionStarted && failure instanceof AccessDeniedException;
                 settleFailure(run, rejected ? MaintenanceRunState.SKIPPED : MaintenanceRunState.FAILED,
                         context, ref, failure);
@@ -430,8 +450,10 @@ public final class ControlledTableMaintenance {
             // The physical procedure and its authority checks have returned.
             // A terminal persistence exception may be an unknown acknowledgement.
             // No exception from here on is evidence for an opposite terminal write.
-            durable = policyService.finishRun(run, MaintenanceRunState.SUCCEEDED, versionAfter,
-                    Map.of("rows", String.valueOf(rows.size())));
+            if (durable == null) {
+                durable = policyService.finishRun(run, MaintenanceRunState.SUCCEEDED, versionAfter,
+                        Map.of("rows", String.valueOf(rows.size())));
+            }
             auditTerminal(context, ref, durable, null);
             try {
                 refreshControlVersion(control, record, versionAfter);

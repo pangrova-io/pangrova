@@ -1,0 +1,181 @@
+package org.pangrova.connector.paimon;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.TaskRequest;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Function;
+
+/**
+ * Deployment-scoped Worker resources for the retained ordinary Paimon SDK cohort.
+ * Only the borrowed host can reopen an already issued task and its reservation
+ * authority. The Worker cannot create a maintenance owner or commit a snapshot.
+ * No Paimon SDK object crosses the generic Worker resource port.
+ */
+@Internal
+public final class PaimonWorkerCompactionResources implements CompactionWorkerResources {
+    private final SourceCatalogDeclaration declaration;
+    private final String tenant;
+    private final Map<String, String> resolved;
+    private final PaimonCompactionAuthority authority;
+    private final Path drafts;
+    private final long fileLimit;
+    private final long spoolLimit;
+    private final Function<StorageType, ObjectStoreAccessorProvider> providers;
+
+    /** Builds the tenant-local resources from the already resolved immutable deployment. */
+    public PaimonWorkerCompactionResources(SourceCatalogDeclaration declaration, String tenant,
+            Map<String, String> resolvedCatalog,
+            PaimonCompactionAuthority authority, Path drafts, long fileLimit, long spoolLimit,
+            Function<StorageType, ObjectStoreAccessorProvider> providers) {
+        this.declaration = Objects.requireNonNull(declaration);
+        this.tenant = Objects.requireNonNull(tenant);
+        if (tenant.isBlank() || (!declaration.allowedTenants().isEmpty()
+                && !declaration.allowedTenants().contains(tenant))) {
+            throw new IllegalArgumentException("Tenant does not belong to this Paimon Worker deployment");
+        }
+        this.resolved = Map.copyOf(resolvedCatalog);
+        this.authority = Objects.requireNonNull(authority);
+        this.drafts = Objects.requireNonNull(drafts);
+        if (!drafts.isAbsolute() || !Files.isDirectory(drafts)
+                || fileLimit <= 0 || fileLimit > PaimonSharedObjectFileIO.MAX_METADATA_BYTES
+                || spoolLimit < fileLimit || spoolLimit > PaimonWriteStage.MAX_SPOOL_BYTES) {
+            throw new IllegalArgumentException("Invalid Paimon Worker staging resource limits");
+        }
+        this.fileLimit = fileLimit;
+        this.spoolLimit = spoolLimit;
+        this.providers = Objects.requireNonNull(providers);
+        if (!"paimon".equals(declaration.provider()) || !"pangrova".equals(resolved.get("metastore"))
+                || !"pangrova".equals(declaration.properties().get("metastore"))) {
+            throw new IllegalArgumentException("Expected an enrolled Paimon catalog declaration");
+        }
+        var installed = new PaimonConnectorFactory().storageContract();
+        CatalogStorageRoutingContract.requireInstalledIdentity(installed, declaration.storageContract());
+        CatalogStorageRoutingContract.validateResolved(installed, declaration.properties(), resolved);
+        // Reject alternate filesystem or SDK-specific routes before any provider opens.
+        PaimonObjectStoreCatalog.route(resolved);
+    }
+
+    /** Recognition is metadata-only. Membership, provider capability and lease are checked by open. */
+    @Override
+    public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
+        CanonicalTaskRequests.validateForAdmission(request);
+        if (!CompactionStageCodec.decodeTask(request).equals(work)) return false;
+        var target = declaration.deployment();
+        var binding = work.catalog();
+        var plan = work.attempt().plan();
+        var grant = request.getResourceGrant();
+        return declaration.provider().equals(binding.getConnectorProvider())
+                && target.catalog().equals(binding.getCatalogName())
+                && target.incarnation().equals(binding.getCatalogIncarnationId())
+                && target.revision() == binding.getCatalogRevision()
+                && CatalogDeploymentFingerprint.checksum(declaration).equals(binding.getConfigurationFingerprint())
+                && tenant.equals(request.getSecurity().getTenantId())
+                && "PAIMON".equals(plan.table().format())
+                && grant.getSpillBytes() >= spoolLimit
+                && plan.budget().maxOutputBytesPerGroup() <= spoolLimit;
+    }
+
+    @Override
+    public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
+        if (!supports(request, work)) {
+            throw new IllegalArgumentException("Worker request differs from its enrolled Paimon deployment or budget");
+        }
+        var attempt = work.attempt();
+        var key = new SourceTableKey(request.getSecurity().getTenantId(),
+                new SchemaTableName(work.schemaName(), work.tableName()));
+        var recorded = authority.reopenRecorded(key, request.getSecurity().getPrincipal(), attempt.plan().run());
+        if (!declaration.equals(recorded.admission().declaration())) {
+            throw new IllegalStateException("Paimon Worker differs from the original catalog declaration");
+        }
+        // The durable host matches this exact original Worker issuance, page and attempt.
+        var reservation = authority.openStage(recorded, request);
+        var scope = recorded.admission().publication().root().scope();
+        var location = PaimonObjectStoreCatalog.retainedRoute(resolved, scope.tableRoot());
+        PaimonCatalogAppendSession.requireRetainedRoute(scope, location);
+        var budget = attempt.plan().budget();
+        var physical = new PaimonCompactionGroupBudget(
+                PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxInputBytesPerGroup(),
+                PaimonManifestClosure.Budget.MAX_OBJECTS, budget.maxOutputBytesPerGroup());
+        return new StageLease(recorded, reservation, location, physical, work);
+    }
+
+    /** Scoped SDK session and already issued physical reservation. Never creates authority locally. */
+    private final class StageLease implements Lease {
+        private final PaimonCompactionAuthority.Recorded recorded;
+        private final PaimonCompactionAuthority.StageReservations reservation;
+        private final ObjectLocation location;
+        private final PaimonCompactionGroupBudget physical;
+        private final CompactionStageCodec.Work work;
+        private final PaimonRetainedCompactionPlanning.Opening opening = new PaimonRetainedCompactionPlanning.Opening();
+        private Path local;
+
+        StageLease(PaimonCompactionAuthority.Recorded recorded,
+                PaimonCompactionAuthority.StageReservations reservation, ObjectLocation location,
+                PaimonCompactionGroupBudget physical, CompactionStageCodec.Work work) {
+            this.recorded = recorded;
+            this.reservation = reservation;
+            this.location = location;
+            this.physical = physical;
+            this.work = work;
+        }
+
+        @Override public void requireActive() { reservation.requireActive(); }
+
+        @Override
+        public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
+            if (!work.attempt().equals(attempt)) {
+                throw new IllegalArgumentException("Paimon Worker lease has a different original attempt");
+            }
+            active.run();
+            try {
+                if (local != null) throw new IllegalStateException("Paimon Worker lease already staged");
+                // Resource acquisition occurs after the Worker owns the lease, so a
+                // partial opening or close failure cannot lose the original owner.
+                var session = opening.open(authority, recorded, location,
+                        () -> providers.apply(location.profile().type()), physical,
+                        PaimonManifestClosure.Budget.maximum(), active);
+                var cursor = PaimonCompactionMaintenance.issuedCursor(attempt.plan(), work.pageOrdinal());
+                var page = session.nextPage(cursor, active);
+                local = Files.createTempDirectory(drafts, "compact-" + attempt.attemptId() + "-");
+                var spill = Files.createDirectory(local.resolve("spill"));
+                return session.stage(page, attempt, reservation, local, spill,
+                        Math.min(fileLimit, attempt.plan().budget().maxOutputBytesPerGroup()), spoolLimit,
+                        active).receipt();
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot execute retained Paimon Worker stage", failure);
+            }
+        }
+
+        @Override public void close() {
+            try {
+                opening.close();
+                if (local != null) {
+                    Files.deleteIfExists(local.resolve("spill"));
+                    Files.deleteIfExists(local);
+                    local = null;
+                }
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Paimon Worker stage has not joined", failure);
+            }
+        }
+    }
+}

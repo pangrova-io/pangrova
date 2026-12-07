@@ -11,6 +11,7 @@ import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -43,11 +44,10 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private static final int MAX_OBJECT_PAGES = 4096;
     private static final int MAX_FRAGMENTS = 4096;
     private static final int MAX_SCHEMA_NAMES = 4096;
-    private static final int MAX_BATCH_SELECTION_SIZE = 4096;
     private final TaskManager tasks;
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener nativeAllocationListener;
-    private final AtomicBoolean planDrainUnconfirmed = new AtomicBoolean();
+    private final AtomicBoolean nativeDrainUnconfirmed = new AtomicBoolean();
     private final NativeDatasetControlAdmission admission = new NativeDatasetControlAdmission();
 
     /** Creates the synchronous control service with the production catalog authority. */
@@ -114,6 +114,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     var request = command.getPayload().unpack(
                             org.pangrova.protocol.v2.PrepareRowDeleteRequest.class);
                     catalog.requireDatasetLocation(request.getDatasetUri());
+                    WorkerStorageRevisionScope.requireSourceSnapshot(
+                            request.getSource().getAcceptedSnapshot(), catalog.storageBinding());
+                    return executeMutation(command, catalog, request.getSource(), intent.deadline());
                 }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
@@ -121,6 +124,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     var request = command.getPayload().unpack(
                             org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest.class);
                     catalog.requireDatasetLocation(request.getDatasetUri());
+                    WorkerStorageRevisionScope.requireSourceSnapshot(
+                            request.getSource().getAcceptedSnapshot(), catalog.storageBinding());
+                    return executeMutation(command, catalog, request.getSource(), intent.deadline());
                 }
                 if (command.getCommandType()
                         == org.pangrova.protocol.v2.RuntimeCommandType
@@ -164,7 +170,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
         catalog.requireDatasetLocation(source.datasetUri());
         catalog.requireDatasetLocation(original.manifest().uri());
         WorkerStorageRevisionScope.requireSourceSnapshot(partition.getAcceptedSnapshot(), catalog.storageBinding());
-        if (nativeAllocationListener == null || planDrainUnconfirmed.get()) {
+        if (nativeAllocationListener == null || nativeDrainUnconfirmed.get()) {
             throw new IllegalStateException("Retained read planning requires a confirmed original Native memory owner");
         }
         long granted = nativeAllocationListener.reserve(request.getMetadataBudgetBytes());
@@ -183,7 +189,37 @@ public final class NativeDatasetControlService implements AutoCloseable {
             return result;
         } finally {
             if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
-            if (!release) planDrainUnconfirmed.set(true);
+            if (!release) nativeDrainUnconfirmed.set(true);
+        }
+    }
+
+    /** Use the same Native memory owner as private retained planning until the actual SDK joins. */
+    private byte[] executeMutation(RuntimeCommand command, CatalogControlLease catalog,
+            org.pangrova.protocol.v2.LanceMutationSource source, long deadline)
+            throws InvalidProtocolBufferException {
+        if (nativeAllocationListener == null || nativeDrainUnconfirmed.get()) {
+            throw new IllegalStateException("Mutation requires a confirmed original Native memory owner");
+        }
+        long requested = Math.addExact(source.getMetadataBudgetBytes(), source.getDecodedByteBudget());
+        long granted = nativeAllocationListener.reserve(requested);
+        boolean release = true;
+        try {
+            if (granted != requested) {
+                throw new org.pangrova.worker.exception.ControlAdmissionRejectedException();
+            }
+            requireDeadline(deadline);
+            release = false;
+            byte[] result = NativeRuntime.nativeCommand(0, command.toBuilder()
+                    .addWorkerLocalStorageBindings(catalog.storageBinding()).build().toByteArray());
+            requireNativeResponse(result, command);
+            var response = RuntimeCommandResponse.parseFrom(result);
+            // Unlike read-only planning, mutation errors do not yet carry an independent
+            // durable join proof. Preserve the reservation for reconciliation on UNKNOWN.
+            release = response.getSuccess();
+            return result;
+        } finally {
+            if (granted > 0 && release) nativeAllocationListener.unreserve(granted);
+            if (!release) nativeDrainUnconfirmed.set(true);
         }
     }
 
@@ -242,6 +278,15 @@ public final class NativeDatasetControlService implements AutoCloseable {
             if (!result.getPayload().getTypeUrl().equals("type.googleapis.com/" + expected)) {
                 throw new IllegalStateException(
                         "Native metadata response payload type differs from command");
+            }
+            switch (command.getCommandType()) {
+                case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> NativeDatasetMutationCodec.requireCandidate(
+                        command.getPayload().unpack(org.pangrova.protocol.v2.PrepareRowDeleteRequest.class),
+                        result.getPayload().unpack(org.pangrova.protocol.v2.PrepareRowDeleteResult.class));
+                case RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION -> NativeDatasetMutationCodec.requireCandidate(
+                        command.getPayload().unpack(org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest.class),
+                        result.getPayload().unpack(org.pangrova.protocol.v2.PrepareSchemaEvolutionResult.class));
+                default -> { }
             }
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalStateException("Malformed Native metadata response", malformed);
@@ -426,17 +471,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
         tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
         requireDeadline(request.getDeadlineEpochMs());
         requireCatalog(request.getCatalog());
-        if (request.getVersion() <= 0
-                || request.getDatasetUri().isBlank()
-                || request.getStableRowIdsCount() == 0
-                || request.getStableRowIdsCount() > MAX_BATCH_SELECTION_SIZE
-                || request.getManifestSha256().getAlgorithm()
-                        != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
-                || request.getManifestSha256().getDigest().size() != 32
-                || request.getExecutionId().isBlank()) {
-            throw new IllegalArgumentException(
-                    "Row deletion requires a bounded stable-row selection against a published manifest");
-        }
+        NativeDatasetMutationCodec.requireRequest(request);
         return new Intent(
                 request.getCatalog(),
                 request.getSecurity(),
@@ -454,19 +489,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
         tasks.verifyExecutionOwnerForControl(request.getExecutionId(), request.getExecutionOwner());
         requireDeadline(request.getDeadlineEpochMs());
         requireCatalog(request.getCatalog());
-        if (request.getVersion() <= 0
-                || request.getDatasetUri().isBlank()
-                || request.getOperation() == org.pangrova.protocol.v2.SchemaEvolutionOperation
-                        .SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED
-                || request.getColumnNamesCount() == 0
-                || request.getColumnNamesCount() > MAX_BATCH_SELECTION_SIZE
-                || request.getManifestSha256().getAlgorithm()
-                        != org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256
-                || request.getManifestSha256().getDigest().size() != 32
-                || request.getExecutionId().isBlank()) {
-            throw new IllegalArgumentException(
-                    "Schema evolution requires a bounded operation against a published manifest");
-        }
+        NativeDatasetMutationCodec.requireRequest(request);
         return new Intent(
                 request.getCatalog(),
                 request.getSecurity(),

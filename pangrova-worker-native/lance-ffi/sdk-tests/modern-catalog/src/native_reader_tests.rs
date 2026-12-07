@@ -194,6 +194,71 @@ fn official_row_delete_preserves_parent_and_reopens_inline_visibility() {
     });
 }
 
+#[cfg(all(feature = "official-candidate", feature = "qualification"))]
+#[test]
+fn native_mutation_scope_derives_actual_complete_sdk_dependencies() {
+    runtime().block_on(async {
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let fixtures: Value = serde_json::from_slice(
+            &std::fs::read(root.join("lineage-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = fixtures.as_array().unwrap().iter()
+            .find(|entry| entry["label"] == "2.0-inline").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let accepted = input(&root, fixture, &store).await;
+        let session = SnapshotReadSession::open(accepted, 4096, 8 * 1024 * 1024,
+            MAX_DECODED_BYTES).await.unwrap();
+        session.require_complete_mutation_scope().unwrap();
+        // Source is the already admitted real SDK closure; Native must not
+        // compute a mutation from a manifest-only receipt selection.
+        let mut manifest_only = input(&root, fixture, &store).await;
+        manifest_only.objects.clear();
+        let incomplete = SnapshotReadSession::open(manifest_only, 4096,
+            8 * 1024 * 1024, MAX_DECODED_BYTES).await.unwrap();
+        assert!(incomplete.require_complete_mutation_scope().is_err());
+    });
+}
+
+#[test]
+fn native_mutation_freezes_real_official_candidate_bytes_before_publication() {
+    runtime().block_on(async {
+        use object_store::ObjectStoreExt;
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let document: Value = serde_json::from_slice(
+            &std::fs::read(root.join("lineage-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = document.as_array().unwrap().iter()
+            .find(|entry| entry["label"] == "2.0-inline").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = open(input(&root, fixture, &store).await).await.unwrap();
+        let intent = "8".repeat(64);
+        let transaction = uuid::Uuid::new_v4();
+        let change = session.prepare_row_delete(&[1], &intent, transaction,
+            session.manifest.timestamp_nanos + 1).await.unwrap();
+        let original = change.transaction_bytes.clone();
+        let expected_fragments = change.manifest.fragments.clone();
+        let frozen = change.freeze_candidate(&std::env::temp_dir(), METADATA_BUDGET)
+            .await.unwrap();
+        assert_eq!(frozen.source_manifest_sha256, session.manifest_sha256);
+        assert_eq!(frozen.version, session.manifest.version + 1);
+        assert_eq!(frozen.publication_intent_id, intent);
+        assert_eq!(frozen.transaction_uuid, transaction.hyphenated().to_string());
+        assert_eq!(frozen.transaction_file, format!("{}-{transaction}.txn", session.manifest.version));
+        assert_eq!(frozen.transaction_bytes, original);
+        assert_eq!(frozen.transaction_sha256, <[u8; 32]>::from(Sha256::digest(&original)));
+        assert_eq!(frozen.candidate_manifest_sha256,
+            <[u8; 32]>::from(Sha256::digest(&frozen.manifest_bytes)));
+        let sdk = LanceStore::memory();
+        let path = Path::from("private-candidate.manifest");
+        sdk.inner.put(&path, frozen.manifest_bytes.into()).await.unwrap();
+        let reopened = read_manifest(&sdk, &path, None).await.unwrap();
+        assert_eq!(reopened.fragments, expected_fragments);
+        assert_eq!(reopened.version, frozen.version);
+        assert_eq!(reopened.tag.as_deref(), Some(intent.as_str()));
+        assert!(session.manifest.fragments[0].deletion_file.is_none());
+    });
+}
+
 #[test]
 fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
     verify_ordinary_append("2.0-inline", lance_file::version::ConcreteFileVersion::V2_0);
@@ -1505,6 +1570,32 @@ fn exact_selected_sdk_scalar_count_consumes_real_index_receipts() {
                 offset = next;
             }
             assert_eq!(actual, expected);
+            let mut expected_payloads = fixture["index_match_rows"].as_array().unwrap().iter()
+                .filter(|row| row["key"].as_i64() == Some(key))
+                .map(|row| (number(&row["_rowaddr"]), row["payload"].as_i64().unwrap()))
+                .collect::<Vec<_>>();
+            expected_payloads.sort_unstable();
+            let mut projected = Vec::new();
+            let mut offset = 0;
+            loop {
+                let page = selected.read_page(digest, offset, 1, &["payload", "key"])
+                    .await.unwrap();
+                assert_eq!(page.version, number(&fixture["version"]));
+                assert_eq!(page.manifest_sha256, digest);
+                assert_eq!(page.segment_uuid, segment.uuid);
+                assert_eq!(page.total_matches, expected.len());
+                assert_eq!(page.batch.num_rows(), 1);
+                assert_eq!(page.batch.schema().field(0).name(), "payload");
+                assert_eq!(page.batch.schema().field(1).name(), "key");
+                let payload = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let matched = page.batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                let actual_addr = page.batch.column(2).as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap();
+                assert_eq!(matched.value(0), key);
+                projected.push((actual_addr.value(0), payload.value(0)));
+                let Some(next) = page.next_offset else { break };
+                offset = next;
+            }
+            assert_eq!(projected, expected_payloads);
         }
         assert!(exact.stable_rows.get().is_none());
     });

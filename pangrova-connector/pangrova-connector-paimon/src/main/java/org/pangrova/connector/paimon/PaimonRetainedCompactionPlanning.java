@@ -12,7 +12,6 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
-import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
@@ -42,6 +41,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     private final Supplier<ObjectStoreAccessorProvider> stores;
     private final TableSchema schema;
     private boolean closed;
+    private PhysicalStage physicalStage;
 
     private PaimonRetainedCompactionPlanning(PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, PaimonCatalogAppendSession.AcceptedInput input,
@@ -60,13 +60,42 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
             PaimonManifestClosure.Budget schemaBudget, Runnable checkpoint) throws IOException {
-        checkpoint.run();
-        requireRecorded(authority, recorded);
-        var admission = recorded.admission();
-        var publication = admission.publication();
-        var input = PaimonCatalogAppendSession.openAccepted(admission.source(),
-                originalMembers(authority, recorded), location, stores, checkpoint);
+        var opening = new Opening();
         try {
+            return opening.open(authority, recorded, location, stores, groupBudget, schemaBudget, checkpoint);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                opening.close();
+            } catch (IOException | RuntimeException | Error close) {
+                if (failure != close) failure.addSuppressed(close);
+            }
+            throw failure;
+        }
+    }
+
+    /** A Worker retains this owner before any SDK/provider acquisition can fail. */
+    static final class Opening implements AutoCloseable {
+        private boolean begun;
+        private ObjectStoreAccessorProvider provider;
+        private PaimonCatalogAppendSession.AcceptedInput input;
+        private PaimonRetainedCompactionPlanning session;
+
+        PaimonRetainedCompactionPlanning open(PaimonCompactionAuthority authority,
+                PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
+                Supplier<ObjectStoreAccessorProvider> stores, PaimonCompactionGroupBudget groupBudget,
+                PaimonManifestClosure.Budget schemaBudget, Runnable checkpoint) throws IOException {
+            if (begun) throw new IllegalStateException("Original Paimon opening already started");
+            begun = true;
+            checkpoint.run();
+            requireRecorded(authority, recorded);
+            var admission = recorded.admission();
+            var publication = admission.publication();
+            input = PaimonCatalogAppendSession.openAccepted(admission.source(),
+                    originalMembers(authority, recorded), location, () -> {
+                        provider = Objects.requireNonNull(stores.get());
+                        return provider;
+                    }, checkpoint);
+            provider = null; // The created FileIO owns the provider now.
             var snapshot = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(),
                     snapshot, input.io(), schemaBudget);
@@ -74,15 +103,25 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     bound.schema(), PaimonCatalogAppendSession.environment(input.loader(), null));
             requireRecorded(authority, recorded);
             checkpoint.run();
-            return new PaimonRetainedCompactionPlanning(authority, recorded, input,
+            session = new PaimonRetainedCompactionPlanning(authority, recorded, input,
                     new PaimonCompactionMaintenance(table, groupBudget, admission), location, stores, bound.schema());
-        } catch (IOException | RuntimeException | Error failure) {
-            try {
-                input.close();
-            } catch (IOException | RuntimeException | Error close) {
-                failure.addSuppressed(close);
+            input = null; // The session owns the complete accepted input.
+            return session;
+        }
+
+        @Override public void close() throws IOException {
+            if (session != null) {
+                session.close();
+                session = null;
             }
-            throw failure;
+            if (input != null) {
+                input.close();
+                input = null;
+            }
+            if (provider != null) {
+                provider.close();
+                provider = null;
+            }
         }
     }
 
@@ -135,6 +174,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             reservations.requireActive();
         };
         requireActive(active);
+        if (physicalStage != null) {
+            throw new IllegalStateException("An original Paimon physical stage has not joined");
+        }
         // Re-open the official original plan and verify the exact selected input receipts
         // before opening a write-capable provider or allocating a draft.
         maintenance.retainedInputs(page, attempt.group(), active);
@@ -146,10 +188,16 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         reservations.beginStage();
         active.run();
         StageResult result;
-        try (var io = openStage(stagedPlan, prior, reservations, drafts, fileBytes, spoolBytes)) {
+        // A failed SDK writer close must leave the exact sub-owner reachable by
+        // the Worker lease. Do not close its FileIO before the writer has joined.
+        physicalStage = new PhysicalStage(Objects.requireNonNull(stores.get()));
+        try {
+            var io = physicalStage.open(stagedPlan, prior, reservations, drafts, fileBytes, spoolBytes);
             var table = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
-            var executed = maintenance.retainedStage(table, attempt, spill, active);
+            physicalStage.sdk = maintenance.openRetainedStage(table, attempt, spill, active);
+            var executed = physicalStage.sdk.execute(active);
+            physicalStage.closeSdk();
             active.run();
             var physical = exactOutputs(source.root().scope(), prior, io.freezeStagedMembers(), executed, active);
             var receipt = PaimonCompactionMaintenance.receiptFor(attempt, executed);
@@ -158,11 +206,63 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 throw new IOException("Retained Paimon stage output exceeds its admitted Worker budget");
             }
             result = new StageResult(receipt, physical);
+            closePhysicalStage();
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                closePhysicalStage();
+            } catch (IOException | RuntimeException | Error close) {
+                if (close != failure) failure.addSuppressed(close);
+            }
+            throw failure;
         }
         requireActive(active);
         reservations.sealOutputs(result.receipt(), result.outputs());
         requireActive(active);
         return result;
+    }
+
+    private void closePhysicalStage() throws IOException {
+        if (physicalStage != null) {
+            physicalStage.close();
+            physicalStage = null;
+        }
+    }
+
+    /** Stores the exact SDK and provider owner until both actually join, in dependency order. */
+    private final class PhysicalStage implements AutoCloseable {
+        private ObjectStoreAccessorProvider provider;
+        private PaimonSharedObjectFileIO io;
+        private PaimonAppendCompactionStage sdk;
+
+        PhysicalStage(ObjectStoreAccessorProvider provider) { this.provider = provider; }
+
+        PaimonSharedObjectFileIO open(PaimonStagedObject.Plan plan, PaimonRetainedObjects prior,
+                PaimonCompactionAuthority.StageReservations reservations, java.nio.file.Path drafts,
+                long fileBytes, long spoolBytes) throws IOException {
+            io = PaimonSharedObjectFileIO.staging(plan, input.loader(), Optional.of(prior), reservations,
+                    location, provider, drafts, fileBytes, spoolBytes);
+            provider = null; // FileIO now owns the original provider.
+            return io;
+        }
+
+        void closeSdk() throws IOException {
+            if (sdk != null) {
+                sdk.close();
+                sdk = null;
+            }
+        }
+
+        @Override public void close() throws IOException {
+            closeSdk();
+            if (io != null) {
+                io.close();
+                io = null;
+            }
+            if (provider != null) {
+                provider.close();
+                provider = null;
+            }
+        }
     }
 
     @Override
@@ -239,7 +339,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                     original, messages, preparation, snapshot -> openCandidate(io, source.root().scope()), active);
             try (callback; var commit = FileStoreTableFactory.create(io, new Path(source.root().scope().tableRoot()),
                     schema, PaimonCatalogAppendSession.environmentWithCommit(input.loader(), () -> callback))
-                    .copyWithoutTimeTravel(java.util.Map.of(org.apache.paimon.CoreOptions.COMMIT_MAX_RETRIES.key(), "0"))
+                    .copyWithoutTimeTravel(java.util.Map.of(
+                            org.apache.paimon.CoreOptions.COMMIT_MAX_RETRIES.key(), "0"))
                     .newCommit(stagedPlan.fingerprint())) {
                 commit.withOperation(Snapshot.Operation.WRITE);
                 var restored = new ArrayList<org.apache.paimon.table.sink.CommitMessage>(messages.size());
@@ -250,8 +351,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         }
     }
 
-    private PaimonSharedObjectFileIO openCandidate(PaimonSharedObjectFileIO staging, CatalogObjectMembership.Scope scope)
-            throws IOException {
+    private PaimonSharedObjectFileIO openCandidate(PaimonSharedObjectFileIO staging,
+            CatalogObjectMembership.Scope scope) throws IOException {
         var inventory = staging.freezeStagedMembers();
         var owner = Objects.requireNonNull(stores.get());
         try {
@@ -299,7 +400,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 if (original.containsKey(object.uri()) || member == null || !seen.add(object.uri())) {
                     throw new IOException("Retained Paimon stage output is not a fresh exact acknowledged object");
                 }
-                var receipt = new CatalogObjectMembership.ExactReceipt(object.uri(), member.revision(), member.sha256());
+                var receipt = new CatalogObjectMembership.ExactReceipt(object.uri(),
+                        member.revision(), member.sha256());
                 var row = receipt.toMembershipReceipt(scope);
                 if (object.expectedBytes() >= 0 && object.expectedBytes() != row.bytes()) {
                     throw new IOException("Retained Paimon stage output differs from the SDK physical size");
@@ -336,7 +438,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         return new Iterator<>() {
             private final long count = recorded.admission().publication().memberCount();
             private long start;
-            private Iterator<CatalogObjectMembership.Receipt> page = List.<CatalogObjectMembership.Receipt>of().iterator();
+            private Iterator<CatalogObjectMembership.Receipt> page =
+                    List.<CatalogObjectMembership.Receipt>of().iterator();
 
             @Override
             public boolean hasNext() {
@@ -363,6 +466,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     @Override
     public synchronized void close() throws IOException {
         closed = true;
+        closePhysicalStage();
         input.close();
     }
 }

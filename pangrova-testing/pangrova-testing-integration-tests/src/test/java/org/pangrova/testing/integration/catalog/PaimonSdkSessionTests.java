@@ -242,8 +242,12 @@ final class PaimonSdkSessionTests {
                 Map.of("partition-by", "region", "manifest.merge-min-count", "1000"));
         var seed = new PaimonSdkCatalogFormat().initialSchema(definition, uri);
         var schema = TableSchema.fromJson(seed.json());
+        String prefix = "native.storage." + provider.name().toLowerCase(java.util.Locale.ROOT) + ".";
         var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", warehouse, "metastore", "pangrova"), "", Set.of("tenant"));
+                Map.of("warehouse", warehouse, "metastore", "pangrova",
+                        prefix + "endpoint", "https://fixture.invalid", prefix + "region", "region",
+                        prefix + "path-style-access", "true", prefix + "tls-enabled", "true",
+                        prefix + "access-key", "fixture", prefix + "secret-key", "fixture"), "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
         var deployment = new SourceCatalogDeployment("lake", descriptor.incarnationId(), 1);
         var declaration = new SourceCatalogDeclaration(deployment, "paimon", descriptor.properties(),
@@ -465,7 +469,8 @@ final class PaimonSdkSessionTests {
                                 System.currentTimeMillis(), "leader"), run.runId().toString(), request.getAttempt().getTaskId(),
                                 workerId, "SCHEDULED", 0, 0, new TaskIssuance("worker", 8081,
                                 "coordinator-incarnation", anchor.fencingToken(), seal.toByteArray(), null, null,
-                                new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
+                                    new TaskIssuance.DrainIdentity(
+                                            Sha256Digests.sha256Hex(seal.getAttempt().toByteArray()), false)));
                         assertThat(new JdbcCompactionWorkerAuthority(db).enroll(event, request.toByteArray())).isTrue();
                         return new PaimonRetainedCompactionStageProbe.Issued(issued, request, event);
                     });
@@ -514,7 +519,7 @@ final class PaimonSdkSessionTests {
                     .isEqualTo(publishedCompact);
             assertThat(authority.published(originalStage)).contains(publishedCompact);
             var retainedAuthority = new JdbcPaimonRetainedPublications(db);
-            try (var hold = PaimonDatasetReferenceTests.enroll(db, retainedAuthority, publishedCompact)) {
+            try (var hold = PaimonDatasetReferenceTests.enrollServing(db, retainedAuthority, publishedCompact)) {
                 var accepted = retainedAuthority.acceptedRequest(publishedCompact, hold.owner());
                 assertThat(accepted.kind()).isEqualTo(PaimonAcceptedRequest.Kind.COMPACT);
                 var members = new ArrayList<CatalogObjectMembership.Receipt>();
@@ -566,7 +571,7 @@ final class PaimonSdkSessionTests {
                 .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
                 .setSecurity(SecurityContext.newBuilder().setTenantId(tenant).setPrincipal("alice"))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
-                        .setJvmHeapBytes(16_000_000_000L).setObjectStoreReadBytes(16_000_000)
+                        .setJvmHeapBytes(16_000_000_000L).setSpillBytes(128_000_000).setObjectStoreReadBytes(16_000_000)
                         .setObjectStoreWriteBytes(16_000_000))
                 .setDeadlineEpochMs(Instant.now().plusSeconds(600).toEpochMilli())
                 .setCompactionStage(CompactionStageCodec.encode(work)).build();

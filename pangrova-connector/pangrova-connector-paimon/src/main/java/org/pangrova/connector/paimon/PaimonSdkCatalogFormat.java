@@ -26,6 +26,7 @@ import org.pangrova.protocol.catalog.PaimonCatalogCommit;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
@@ -63,6 +64,14 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
         var parent = PaimonOriginalAppendParent.from(head, source.root(), source.root().schemaFingerprint(),
                 java.util.Optional.of(admitted.source()));
         PaimonPreparedCompactionCommit.requireProposal(plan, parent.snapshotUuid(), proposal);
+    }
+
+    @Override
+    public CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
+            String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority authority, Path drafts,
+            long fileLimit, long spoolLimit) {
+        return new PaimonWorkerCompactionResources(declaration, tenant, resolvedCatalog, authority, drafts,
+                fileLimit, spoolLimit, type -> ObjectStoreProviders.open(type, getClass().getClassLoader()));
     }
 
     @Override public PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot) {

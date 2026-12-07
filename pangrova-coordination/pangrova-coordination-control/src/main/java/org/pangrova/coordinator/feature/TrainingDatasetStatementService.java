@@ -52,7 +52,6 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.AccessControl;
 
 import java.time.Clock;
-import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -84,7 +83,7 @@ public final class TrainingDatasetStatementService {
 
     @FunctionalInterface
     private interface PhysicalManifestPlanner {
-        DatasetPhysicalSplitPlan prepare(SnapshotRead read, Instant now);
+        DatasetPhysicalSplitManifest.StoredPlan prepare(SnapshotRead read, Clock clock);
     }
 
     /** Borrowed V215/V180 authority for accepted Paimon metadata and durable Dataset owners. */
@@ -132,8 +131,8 @@ public final class TrainingDatasetStatementService {
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
-        physicalManifestPlanner = (read, now) -> DatasetPhysicalSplitPlan.prepareStored(
-                read.version(), read.session(), read.relation(), catalogs, lifecycle, now);
+        physicalManifestPlanner = (read, lifecycleClock) -> DatasetPhysicalSplitPlan.prepareStored(
+                read.version(), read.session(), read.relation(), catalogs, lifecycle, lifecycleClock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
                 this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets)::reclaim, clock);
@@ -672,7 +671,7 @@ public final class TrainingDatasetStatementService {
      * This API does not activate a read, return a Flight endpoint or qualify additional storage formats.
      */
     @org.pangrova.common.api.annotation.Internal
-    public DatasetPhysicalSplitPlan preparePhysicalManifest(Key key, String manifestSha256, QuerySession caller) {
+    DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(Key key, String manifestSha256, QuerySession caller) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
             var read = snapshotRead(key, caller, manifestSha256);
             if (caller.queryAuthority().orElseThrow().isClosed()) {
@@ -683,8 +682,8 @@ public final class TrainingDatasetStatementService {
     }
 
     /** The read service already owns the guarded compilation and its durable read lease. */
-    DatasetPhysicalSplitPlan preparePhysicalManifest(SnapshotRead read) {
-        return physicalManifestPlanner.prepare(read, clock.instant());
+    DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(SnapshotRead read) {
+        return physicalManifestPlanner.prepare(read, clock);
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

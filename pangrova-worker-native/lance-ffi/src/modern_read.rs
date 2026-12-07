@@ -531,6 +531,46 @@ impl SnapshotReadSession {
         })
     }
 
+    /// Positive complete ordinary mutation closure derived from the actual
+    /// accepted format manifest, not from the caller's echoed seal. The
+    /// first cohort is stable-row, no-index, no-Blob, single-base snapshots.
+    #[cfg(all(feature = "official-candidate", feature = "qualification"))]
+    pub(crate) fn require_complete_mutation_scope(&self) -> Result<()> {
+        if !self.manifest.uses_stable_row_ids()
+            || self.manifest.index_section.is_some()
+            || self.manifest.has_managed_blobs()
+            || self.manifest.branch.is_some()
+            || !self.manifest.base_paths.is_empty()
+            || self.manifest.fragments.iter().any(|fragment| !fragment.overlays.is_empty())
+        {
+            return Err(invalid("Mutation requires an ordinary complete stable-row snapshot"));
+        }
+        let mut required = HashSet::new();
+        let mut rows = 0u64;
+        for fragment in self.manifest.fragments.iter() {
+            let physical_rows = fragment.physical_rows
+                .ok_or_else(|| invalid("Mutation scope lacks its physical row count"))? as u64;
+            rows = rows.checked_add(physical_rows)
+                .filter(|count| *count <= self.row_budget)
+                .ok_or_else(|| invalid("Mutation scope exceeds its accepted physical row grant"))?;
+            for file in &fragment.files {
+                let receipt = self.objects.file(&self.manifest, file)?;
+                required.insert((file.base_id, receipt.location().clone()));
+            }
+            if let Some(deletion) = fragment.deletion_file.as_ref().filter(|file| !file.is_inline()) {
+                let path = self.objects.deletion_path(&self.manifest, fragment.id, deletion)?;
+                self.objects.require(deletion.base_id, &path)?;
+                required.insert((deletion.base_id, path));
+            }
+        }
+        if required.len() != self.objects.receipts.len()
+            || self.objects.receipts.keys().any(|key| !required.contains(key))
+        {
+            return Err(invalid("Mutation receipt scope differs from the complete SDK manifest dependencies"));
+        }
+        Ok(())
+    }
+
     /// Read the complete stored index declarations for this selected snapshot
     /// from its original exact manifest receipt. Unlike the high-level SDK
     /// index selection API, the raw metadata reader preserves unknown and

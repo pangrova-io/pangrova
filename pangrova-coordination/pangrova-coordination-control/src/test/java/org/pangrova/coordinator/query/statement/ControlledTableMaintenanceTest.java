@@ -202,6 +202,40 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void compactionAdoptsAlreadyCommittedFormatTerminalWithoutRewritingIt() {
+        var record = adopt("external");
+        policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");
+        metadata.onExecute = () -> {
+            var original = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+            policies.finishRun(original, MaintenanceRunState.SUCCEEDED, "uuid:v2", Map.of("format_commit", "exact"));
+        };
+        maintenance.execute(MaintenanceOperation.COMPACT,
+                Identifier.of("test_cat", "default", "external"), context());
+        var terminal = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+        assertThat(terminal.versionAfter()).isEqualTo("uuid:v2");
+        assertThat(terminal.details()).containsEntry("format_commit", "exact").doesNotContainKey("rows");
+    }
+
+    @Test
+    void postPublicationFailureNeverRewritesAlreadyCommittedFormatTerminal() {
+        var record = adopt("external");
+        policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");
+        metadata.onExecute = () -> {
+            var original = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+            policies.finishRun(original, MaintenanceRunState.SUCCEEDED, "uuid:v2", Map.of("format_commit", "exact"));
+            throw new IllegalStateException("Uncertain post-publication acknowledgement");
+        };
+        assertThatThrownBy(() -> maintenance.execute(MaintenanceOperation.COMPACT,
+                Identifier.of("test_cat", "default", "external"), context()))
+                .isInstanceOf(MaintenancePostSettlementException.class);
+        var terminal = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+        assertThat(terminal.versionAfter()).isEqualTo("uuid:v2");
+        assertThat(terminal.details()).containsEntry("format_commit", "exact");
+    }
+
+    @Test
     void anActiveExternalWriterAbandonsTheRun() {
         TableControlRecord record = adopt("external");
         policies.applyAdoptionProperties(record,

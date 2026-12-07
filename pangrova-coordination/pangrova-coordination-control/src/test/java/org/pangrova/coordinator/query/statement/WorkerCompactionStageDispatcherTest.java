@@ -51,6 +51,29 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorkerCompactionStageDispatcherTest {
     @Test
+    void sharedAdmissionBuildsExactOriginalRequestAndBoundedGrant() {
+        var f = new Fixture();
+        var original = f.request.taskRequest();
+        var grant = original.getResourceGrant().toBuilder().setSpillBytes(8192).build();
+        var submitted = WorkerCompactionAdmissionSelector.request(f.work, f.anchor, original.getSecurity(),
+                original.getDeadlineEpochMs(), original.getAttempt().getControlEpoch(), f.workerIdentity, grant);
+        var request = submitted.taskRequest();
+        assertEquals(f.work, CompactionStageCodec.decodeTask(request));
+        assertEquals(f.workerIdentity.toProto(), request.getAttempt().getWorkerExecutionIdentity());
+        assertEquals(CompactionWorkerTaskAuthority.taskId(f.work.attempt().attemptId()),
+                request.getAttempt().getTaskId());
+        assertEquals(request.getAttempt().getTaskId() + ":stage", request.getResourceGrant().getGrantId());
+        assertEquals(8192, request.getResourceGrant().getSpillBytes());
+        assertEquals(f.work.attempt().attemptId(),
+                org.pangrova.coordinator.task.TaskJournalEventContext.scheduled(request, f.now.toEpochMilli())
+                        .eventId());
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> WorkerCompactionAdmissionSelector.request(f.work, f.anchor, original.getSecurity(),
+                        original.getDeadlineEpochMs(), 1, f.workerIdentity,
+                        grant.toBuilder().setJvmHeapBytes(1).build()));
+    }
+
+    @Test
     void exactOriginalIssuancePrecedesDispatchAndRecoveryRetainsOnlyDrain() throws Exception {
         var f = new Fixture();
         assertEquals(WorkerCompactionStageDispatcher.Status.DISPATCH_ACKNOWLEDGED,
@@ -241,9 +264,52 @@ class WorkerCompactionStageDispatcherTest {
         assertEquals(List.of("stage-output", "recover", "retain"), f.calls);
     }
 
+    @Test
+    void boundedRunPublishesOnlyAfterDurableStageAndDrainAndReusesExactReceiptOnReplay() {
+        var f = new Fixture();
+        var request = f.request.taskRequest();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        var plan = f.work.attempt().plan();
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
+                List.of(f.work.attempt().group()), Optional.empty());
+        var fixture = new SchedulerPage(new CompactionPageAuthority.Issued(page, List.of(f.work.attempt())));
+        var stage = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.successor(), work -> {
+                    throw new AssertionError("Recovery cannot select a replacement Worker");
+                }, 1);
+        var scheduler = new WorkerCompactionRunScheduler(plan, fixture, fixture, stage);
+        var run = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture);
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> run.publish(() -> {}));
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
+        f.adapter.retainStageReport(request, f.original.workerId(), 1, f.now.toEpochMilli(),
+                CompactionStageCodec.stageReport(request, receipt).toByteArray());
+        assertTrue(!run.visit(1, java.time.Duration.ofSeconds(1), () -> {}).pending());
+        assertTrue(run.readyToPublish());
+        assertEquals(0, fixture.publications);
+        var actual = run.publish(() -> {});
+        assertEquals(1, actual.outputFilesPublished());
+        assertEquals(1, fixture.publications);
+        assertEquals(actual, run.publish(() -> {}));
+        assertEquals(1, fixture.publications);
+
+        // A new process reconstructs the original settled chain in bounded visits.
+        var reopened = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture);
+        assertTrue(!reopened.visit(1, java.time.Duration.ofSeconds(1), () -> {}).pending());
+        assertEquals(1, fixture.settlements);
+        assertTrue(reopened.publish(() -> {}).alreadyPublished());
+        assertEquals(2, fixture.publications);
+    }
+
     private static final class SchedulerPage implements CompactionMaintenance, CompactionPageAuthority {
         private State state;
         private int settlements;
+        private int publications;
 
         private SchedulerPage(Issued issued) {
             this.state = new State(issued, Optional.empty());
@@ -263,6 +329,14 @@ class WorkerCompactionStageDispatcherTest {
         @Override
         public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable fence) {
             throw new AssertionError("Worker candidate must not execute the coordinator-local stage");
+        }
+
+        @Override
+        public Publication publish(CompactionPlan plan, SettlementSource source, Runnable fence) {
+            var observed = new ArrayList<Settlement>();
+            source.visit(observed::add);
+            assertEquals(List.of(new Settlement(state.issued().page(), state.settled().orElseThrow())), observed);
+            return new Publication(1, 1, publications++ > 0);
         }
 
         @Override
@@ -300,13 +374,18 @@ class WorkerCompactionStageDispatcherTest {
                 attempts.stream().map(CompactionStage.Attempt::group).toList(), Optional.empty());
         var issued = new CompactionPageAuthority.Issued(page, attempts);
         var selected = new AtomicInteger();
+        var visited = new java.util.HashSet<Long>();
         var executor = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
                 f.work.tableName(), f.anchor, work -> {
                     selected.incrementAndGet();
+                    visited.add(work.attempt().group().ordinal());
                     return Optional.empty();
                 }, 2);
         assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
         assertEquals(2, selected.get());
+        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(4, selected.get());
+        assertEquals(java.util.Set.of(0L, 1L, 2L), visited);
         assertTrue(f.calls.isEmpty());
     }
 

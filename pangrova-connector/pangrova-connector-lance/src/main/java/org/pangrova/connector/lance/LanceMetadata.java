@@ -26,7 +26,6 @@ import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
-import org.pangrova.connector.api.metadata.DatasetSchemaEvolutionOperation;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -249,22 +248,8 @@ public final class LanceMetadata implements ConnectorMetadata {
             ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
         LanceSchemaEvolutionPlan.requireUserColumnName(column.name());
         if (defaultValue != null) throw new UnsupportedOperationException("Lance ADD COLUMN DEFAULT is unsupported");
-        var selected = requireTable(session, table);
-        if (selected.version() > 0 || selected.rowCount() > 0) {
-            var current = store.get().load(selected.catalog(), selected.tenantId(), selected.table());
-            if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
-                throw new IllegalArgumentException("Lance column already exists");
-            }
-            var added = LanceColumn.from(column);
-            added.requireManagedWriteSupported();
-            var snapshot = store.get().loadSnapshot(selected).reference();
-            nativeControl().prepareSchemaEvolution(session, snapshot,
-                    DatasetSchemaEvolutionOperation.ADD_NULL_COLUMN,
-                    List.of(column.name()), new byte[0]);
-            return;
-        }
-        var current = LanceSnapshotResolver.requireExactEmptyDefinition(
-                store.get().load(selected.catalog(), selected.tenantId(), selected.table()), selected);
+        // A prepared candidate is not a published schema revision. Do not discard its result.
+        var current = unpublished(session, table);
         if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
             throw new IllegalArgumentException("Lance column already exists");
         }
@@ -318,31 +303,13 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
 
     @Override public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String column) {
-        var selected = requireTable(session, table);
-        if (selected.version() > 0 || selected.rowCount() > 0) {
-            var snapshot = store.get().loadSnapshot(selected).reference();
-            nativeControl().prepareSchemaEvolution(session, snapshot,
-                    DatasetSchemaEvolutionOperation.DROP_COLUMN,
-                    List.of(column), new byte[0]);
-            return;
-        }
-        var current = LanceSnapshotResolver.requireExactEmptyDefinition(
-                store.get().load(selected.catalog(), selected.tenantId(), selected.table()), selected);
+        var current = unpublished(session, table);
         var next = LanceSchemaEvolutionPlan.drop(current, column);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
 
     @Override public void renameColumn(ConnectorSession session, ConnectorTableHandle table, String from, String to) {
-        var selected = requireTable(session, table);
-        if (selected.version() > 0 || selected.rowCount() > 0) {
-            var snapshot = store.get().loadSnapshot(selected).reference();
-            nativeControl().prepareSchemaEvolution(session, snapshot,
-                    DatasetSchemaEvolutionOperation.RENAME_COLUMN,
-                    List.of(from, to), new byte[0]);
-            return;
-        }
-        var current = LanceSnapshotResolver.requireExactEmptyDefinition(
-                store.get().load(selected.catalog(), selected.tenantId(), selected.table()), selected);
+        var current = unpublished(session, table);
         var next = LanceSchemaEvolutionPlan.rename(current, from, to);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }

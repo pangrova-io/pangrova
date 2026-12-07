@@ -21,12 +21,10 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
-import org.pangrova.worker.maintenance.WorkerCompactionStage;
+import org.pangrova.connector.paimon.PaimonWorkerCompactionResources;
 import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
 import javax.sql.DataSource;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
@@ -59,40 +57,11 @@ final class PaimonRetainedCompactionStageProbe {
             var issued = issuer.issue(page);
             var expected = CompactionStageCodec.decodeTask(issued.request());
             var request = issued.request();
-            var resources = new WorkerCompactionStage.QualifiedResources() {
-                @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work work) {
-                    return request.equals(selected) && expected.equals(work);
-                }
-                @Override public WorkerCompactionStage.Lease open(TaskRequest selected, CompactionStageCodec.Work work) {
-                    try {
-                        var reservationOwner = authority.openStage(recorded, selected);
-                        var worker = PaimonRetainedCompactionSession.open(authority, recorded, location, stores,
-                                physical, () -> {});
-                        return new WorkerCompactionStage.Lease() {
-                            private final PaimonCompactionAuthority.StageReservations owner = reservationOwner;
-                            @Override public void requireActive() { owner.requireActive(); }
-                            @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
-                                try {
-                                    var actual = worker.nextPage(page.cursor(), active);
-                                    return worker.stage(actual, attempt, owner, drafts, drafts.resolve("spill"),
-                                            16_000_000, 128_000_000L, active).receipt();
-                                } catch (IOException failure) {
-                                    throw new UncheckedIOException(failure);
-                                }
-                            }
-                            @Override public void close() {
-                                try {
-                                    worker.close();
-                                } catch (IOException failure) {
-                                    throw new UncheckedIOException(failure);
-                                }
-                            }
-                        };
-                    } catch (IOException failure) {
-                        throw new UncheckedIOException(failure);
-                    }
-                }
-            };
+            var originalDeployment = recorded.admission().declaration();
+            var resources = new PaimonWorkerCompactionResources(originalDeployment,
+                    recorded.admission().key().tenant(), originalDeployment.properties(), authority, drafts,
+                    16_000_000, 128_000_000L, ignored -> stores.get());
+            assertThat(resources.supports(request, expected)).isTrue();
             CompactionStage.Receipt receipt;
             byte[] compactDrain;
             TaskReport report;

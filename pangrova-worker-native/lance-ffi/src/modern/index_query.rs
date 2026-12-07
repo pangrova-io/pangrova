@@ -4,7 +4,8 @@
 use super::*;
 
 use datafusion_common::ScalarValue;
-use lance::{dataset::builder::DatasetBuilder, index::DatasetIndexInternalExt, session::Session, Dataset};
+use arrow_array::UInt64Array;
+use lance::{dataset::{builder::DatasetBuilder, TakeBuilder}, index::DatasetIndexInternalExt, session::Session, Dataset};
 use lance_index::{metrics::NoOpMetricsCollector, scalar::{SargableQuery, SearchResult}};
 use lance_file::reader::FileReaderOptions;
 
@@ -20,11 +21,25 @@ pub(crate) struct IndexedRowAddresses {
     pub(crate) manifest_sha256: [u8; 32],
     pub(crate) segment_uuid: uuid::Uuid,
     addresses: Vec<u64>,
+    scope: AcceptedScalarQuery,
+    decoded_budget: usize,
 }
 
 pub(crate) struct IndexedRowAddressPage<'a> {
     pub(crate) total_matches: usize,
     pub(crate) addresses: &'a [u64],
+    pub(crate) next_offset: Option<usize>,
+}
+
+/// Actual projected native rows with the same selected immutable address
+/// ordering. The Arrow batch includes the official physical row-address
+/// column, verified against its sealed result selection.
+pub(crate) struct IndexedRowBatchPage {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) segment_uuid: uuid::Uuid,
+    pub(crate) total_matches: usize,
+    pub(crate) batch: RecordBatch,
     pub(crate) next_offset: Option<usize>,
 }
 
@@ -47,11 +62,88 @@ impl IndexedRowAddresses {
             next_offset: (end < self.addresses.len()).then_some(end),
         })
     }
+
+    /// Read a bounded fixed-width logical projection of this same query's
+    /// actual sealed addresses. Keep one SDK/store owner and aggregate I/O
+    /// budget across all result pages; do not re-open the source or execute
+    /// the search again when the consumer advances its cursor.
+    pub(crate) async fn read_page(
+        &self,
+        manifest_sha256: [u8; 32],
+        offset: usize,
+        page_size: usize,
+        columns: &[&str],
+    ) -> Result<IndexedRowBatchPage> {
+        if page_size == 0 || page_size > MAX_INDEX_PAGE_SEGMENTS
+            || columns.is_empty() || columns.len() > MAX_FIELDS
+            || columns.contains(&lance_core::ROW_ADDR)
+        {
+            return Err(invalid("Invalid bounded index result projection"));
+        }
+        let projection = select_schema(self.scope.dataset.manifest(), columns)?;
+        let logical_schema = Schema::from(&projection);
+        if logical_schema.fields().iter().any(|field| field.data_type() != &DataType::Int64) {
+            return Err(invalid("Selected index result projection requires admitted fixed-width fields"));
+        }
+        // One signed Int64 per projected field plus the physical uint64
+        // address, with a conservative byte allowance for validity masks.
+        let row_bytes = (columns.len() + 1) * (std::mem::size_of::<i64>() + 1);
+        let admitted_rows = page_size.min(self.decoded_budget / row_bytes);
+        if admitted_rows == 0 {
+            return Err(invalid("Selected index result exceeds its decoded byte budget"));
+        }
+        let page = self.page(manifest_sha256, offset, admitted_rows)?;
+        self.scope.manifest_object.verify().await?;
+        let mut fields = logical_schema.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(Field::new(lance_core::ROW_ADDR, DataType::UInt64, false)));
+        let output_schema = Arc::new(Schema::new_with_metadata(fields, logical_schema.metadata().clone()));
+        let batch = if page.addresses.is_empty() {
+            RecordBatch::new_empty(output_schema)
+        } else {
+            let batch = TakeBuilder::try_new_from_ids(
+                Arc::new(self.scope.dataset.clone()),
+                page.addresses.to_vec(),
+                projection.into(),
+            )?.with_row_address(true).execute().await?;
+            let actual = batch.column_by_name(lance_core::ROW_ADDR)
+                .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid("SDK index result lacks its physical address identity"))?;
+            if batch.num_rows() != page.addresses.len()
+                || actual.null_count() != 0
+                || actual.values().as_ref() != page.addresses
+                || batch.num_columns() != output_schema.fields().len()
+            {
+                return Err(invalid("SDK index result differs from the exact accepted address page"));
+            }
+            // Preserve exact requested logical ordering and field metadata,
+            // while validating the SDK returned each typed field.
+            let arrays = output_schema.fields().iter().map(|field| {
+                batch.column_by_name(field.name())
+                    .filter(|column| column.data_type() == field.data_type())
+                    .cloned()
+                    .ok_or_else(|| invalid("SDK index result differs from its typed projection"))
+            }).collect::<Result<Vec<_>>>()?;
+            RecordBatch::try_new(output_schema, arrays)?
+        };
+        if batch.get_array_memory_size() > self.decoded_budget {
+            return Err(invalid("SDK index result exceeds its decoded byte budget"));
+        }
+        Ok(IndexedRowBatchPage {
+            version: self.version,
+            manifest_sha256,
+            segment_uuid: self.segment_uuid,
+            total_matches: page.total_matches,
+            batch,
+            next_offset: page.next_offset,
+        })
+    }
+
 }
 
 struct AcceptedScalarQuery {
     dataset: Dataset,
     owner: Arc<ExactReadOnlyStore>,
+    manifest_object: ExactObject,
     index_paths: Vec<Path>,
     field_name: String,
     segment_name: String,
@@ -198,6 +290,7 @@ impl SnapshotReadSession {
         Ok(AcceptedScalarQuery {
             dataset,
             owner,
+            manifest_object: self.manifest_object.clone(),
             index_paths,
             field_name: field.name.clone(),
             segment_name: segment.name.clone(),
@@ -295,6 +388,8 @@ impl SnapshotReadSession {
             manifest_sha256,
             segment_uuid: scope.segment_uuid,
             addresses,
+            scope,
+            decoded_budget: self.decoded_budget,
         })
     }
 }

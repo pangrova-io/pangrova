@@ -251,6 +251,15 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
     }
 
     @Override
+    public Optional<TableMaintenanceRun> findRun(UUID runId) {
+        try (Connection conn = dataSource.getConnection()) {
+            return findRun(conn, runId);
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to read original maintenance run " + runId, failure);
+        }
+    }
+
+    @Override
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(LATEST_OPERATION_RUN)) {

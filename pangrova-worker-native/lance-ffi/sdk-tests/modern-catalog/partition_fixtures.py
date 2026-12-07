@@ -107,24 +107,25 @@ def generate(root: Path) -> None:
     indexed = lance.write_dataset(pa.table({
         "key": pa.array([*range(512), 42, 42], type=pa.int64()),
         "category": pa.array(["a", "b"] * 257),
+        "payload": pa.array(range(1000, 1514), type=pa.int64()),
     }), directory, data_storage_version="2.2", enable_stable_row_ids=False,
         max_rows_per_file=256)
     before = snapshot_entry(root, "no-indices", indexed, directory,
-                            ["key", "category"], include_lineage=False, include_rows=False)
+                            ["key", "category", "payload"], include_lineage=False, include_rows=False)
     # Independent official bounded flat scanner oracle on the original
     # index-free snapshot. Index creation only adds metadata and payload;
     # the exact original physical data addresses remain unchanged.
     index_match_rows = indexed.scanner(
-        columns=["key"], filter="key IN (42, 123, 456)", with_row_address=True,
+        columns=["key", "payload"], filter="key IN (42, 123, 456)", with_row_address=True,
         batch_size=64).to_table().to_pylist()
     assert sorted(row["key"] for row in index_match_rows) == [42, 42, 42, 123, 456]
     indexed.create_scalar_index("key", "BTREE")
     first = snapshot_entry(root, "one-index", indexed, directory,
-                           ["key", "category"], include_lineage=False, include_rows=False)
+                           ["key", "category", "payload"], include_lineage=False, include_rows=False)
     first["index_match_rows"] = index_match_rows
     indexed.create_scalar_index("category", "BITMAP")
     second = snapshot_entry(root, "two-indices", indexed, directory,
-                            ["key", "category"], include_lineage=False, include_rows=False)
+                            ["key", "category", "payload"], include_lineage=False, include_rows=False)
     assert before["version"] < first["version"] < second["version"]
     (root / "index-inventory-fixtures.json").write_text(
         json.dumps([before, first, second], indent=2) + "\n")

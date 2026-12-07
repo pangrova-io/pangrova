@@ -9,7 +9,6 @@ import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -29,6 +28,8 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
     private final ExecutionAnchor anchor;
     private final AdmissionSelector selector;
     private final int maxActionsPerVisit;
+    private long lastPage = -1;
+    private int nextActionOffset;
 
     /** Binds the caller-owned run context and bounded visit policy to the existing dispatcher. */
     public WorkerCompactionStageExecutor(WorkerCompactionStageDispatcher dispatcher,
@@ -53,7 +54,7 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
     }
 
     @Override
-    public Optional<List<CompactionStage.Receipt>> stageOrReplayAvailable(
+    public synchronized Optional<List<CompactionStage.Receipt>> stageOrReplayAvailable(
             CompactionPageAuthority.Issued issued, Runnable requireAuthority) {
         requireRun(issued.page().cursor().plan());
         requireAuthority.run();
@@ -64,17 +65,31 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
             return true;
         };
         long pageOrdinal = issued.page().cursor().ordinal();
-        var receipts = new ArrayList<CompactionStage.Receipt>(issued.attempts().size());
-        for (var attempt : issued.attempts()) {
+        int count = issued.attempts().size();
+        if (count == 0) return Optional.of(List.of());
+        if (lastPage != pageOrdinal) {
+            lastPage = pageOrdinal;
+            nextActionOffset = 0;
+        }
+        var receipts = new CompactionStage.Receipt[count];
+        int filled = 0;
+        for (int i = 0; i < count; i++) {
+            int index = (nextActionOffset + i) % count;
+            var attempt = issued.attempts().get(index);
             var work = new CompactionStageCodec.Work(catalog, schema, table, pageOrdinal, attempt);
             var receipt = dispatcher.advanceOwned(work, anchor,
                     () -> permit.getAsBoolean() ? selector.select(work) : Optional.empty(),
                     permit, requireAuthority);
-            receipt.ifPresent(receipts::add);
+            if (receipt.isPresent()) {
+                receipts[index] = receipt.orElseThrow();
+                filled++;
+            }
         }
+        // A permanently unavailable early group must not monopolize every bounded visit.
+        // Only action order rotates; the output retains the original canonical group order.
+        nextActionOffset = (nextActionOffset + Math.min(maxActionsPerVisit, count)) % count;
         requireAuthority.run();
-        // All ready from durable stage and drain evidence, or the whole exact page remains pending.
-        return receipts.size() == issued.attempts().size() ? Optional.of(List.copyOf(receipts)) : Optional.empty();
+        return filled == count ? Optional.of(List.of(receipts)) : Optional.empty();
     }
 
     /** Invoked only for a group without original journal issuance, within the action budget. */

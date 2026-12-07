@@ -10,6 +10,7 @@ import org.pangrova.protocol.source.SourceWinnerChecksums;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
@@ -34,15 +35,19 @@ import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.PrepareDistributedWriteResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
-import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
-import org.pangrova.connector.api.metadata.DatasetSchemaEvolutionOperation;
 import org.pangrova.protocol.v2.SchemaEvolutionOperation;
+import org.pangrova.protocol.v2.LanceMutationIntent;
+import org.pangrova.protocol.v2.LanceMutationSource;
+import org.pangrova.protocol.v2.LanceRenameField;
+import org.pangrova.protocol.v2.LanceDropField;
+import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.WriteOutputBinding;
@@ -85,7 +90,6 @@ import org.slf4j.LoggerFactory;
 /** Catalog-owner metadata control implemented by authenticated Native Worker RPC. */
 public final class WorkerNativeDatasetControl implements NativeDatasetControlPlane, NativeDatasetReadReceiptPort {
     private static final Logger LOG = LoggerFactory.getLogger(WorkerNativeDatasetControl.class);
-    private static final int MAX_BATCH_SELECTION_SIZE = 4096;
 
     /** Late-bound process services, unavailable until query ownership and discovery have started. */
     public record Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
@@ -418,94 +422,87 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         throw new IllegalStateException("SDK object registration exceeds its admitted page bound");
     }
 
-    @Override
-    public PreparedRowDeletion prepareRowDelete(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            List<Long> stableRowIds) {
-        if (!security(session).getTenantId().equals(snapshot.tenant())) {
-            throw new SecurityException("Row deletion tenant differs from snapshot authority");
-        }
-        if (stableRowIds.isEmpty() || stableRowIds.size() > MAX_BATCH_SELECTION_SIZE) {
-            throw new IllegalArgumentException("Row deletion requires a bounded non-empty selection");
-        }
-        long deadline = deadline();
-        var binding = catalogBinding();
-        var request = org.pangrova.protocol.v2.PrepareRowDeleteRequest.newBuilder()
-                .setCatalog(binding).setSecurity(security(session))
+    /** Private mutation request construction. A caller must durably issue the exact request
+     * and reserve its candidate before sending it; this is not a SQL mutation or an SDK call. */
+    PrepareRowDeleteRequest rowDeleteRequest(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            LanceMutationIntent intent, List<Long> stableRowIds) {
+        var preparation = mutationPreparation(session, snapshot, intent);
+        var request = PrepareRowDeleteRequest.newBuilder()
+                .setCatalog(preparation.source().getAcceptedSnapshot().getCatalog())
+                .setSecurity(preparation.security()).setSource(preparation.source())
                 .setDatasetUri(snapshot.datasetUri()).setVersion(snapshot.version())
-                .setManifestSha256(Checksum.newBuilder()
-                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                        .setDigest(ByteString.copyFrom(snapshot.schemaSha256())))
-                .addAllStableRowIds(stableRowIds)
-                .setDeadlineEpochMs(deadline).build();
-        try {
-            var response = client.call(endpoint(),
-                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE, request), deadline);
-            var result = response.getPayload()
-                    .unpack(org.pangrova.protocol.v2.PrepareRowDeleteResult.class);
-            if (!result.getSdkJoined()) {
-                throw new IllegalStateException("Row deletion SDK future did not complete");
-            }
-            var manifestDigest = result.getManifestSha256();
-            requireSha256(manifestDigest);
-            return new PreparedRowDeletion(
-                    result.getTransactionBytes().toByteArray(),
-                    manifestDigest.getDigest().toByteArray(),
-                    result.getNewVersion());
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Row deletion response is malformed", malformed);
-        }
+                .setManifestSha256(preparation.source().getAcceptedSnapshot().getManifestSha256())
+                .setExecutionId(preparation.executionId()).setExecutionOwner(preparation.owner())
+                .setControlEpoch(preparation.epoch()).setDeadlineEpochMs(preparation.deadline())
+                .addAllStableRowIds(stableRowIds).build();
+        NativeDatasetMutationCodec.requireRequest(request);
+        return request;
     }
 
-    @Override
-    public PreparedSchemaEvolution prepareSchemaEvolution(ConnectorSession session,
-            AcceptedSourceSnapshot snapshot, DatasetSchemaEvolutionOperation operation,
-            List<String> columnNames, byte[] newFieldSchema) {
-        if (!security(session).getTenantId().equals(snapshot.tenant())) {
-            throw new SecurityException("Schema evolution tenant differs from snapshot authority");
+    /** Field identity originates in a catalog-owned exact schema evolution intent. */
+    PrepareSchemaEvolutionRequest schemaEvolutionRequest(ConnectorSession session, SourceSchemaEvolutionIntent change,
+            LanceMutationIntent intent) {
+        var snapshot = change.base().reference();
+        var preparation = mutationPreparation(session, snapshot, intent);
+        if (!change.executionId().equals(preparation.executionId())) {
+            throw new IllegalArgumentException("Schema mutation belongs to another execution");
         }
-        if (columnNames.isEmpty() || columnNames.size() > MAX_BATCH_SELECTION_SIZE) {
-            throw new IllegalArgumentException(
-                    "Schema evolution requires a bounded non-empty column selection");
-        }
-        var protoOperation = toProtoSchemaEvolutionOperation(operation);
-        long deadline = deadline();
-        var binding = catalogBinding();
-        var request = PrepareSchemaEvolutionRequest.newBuilder()
-                .setCatalog(binding).setSecurity(security(session))
+        var builder = PrepareSchemaEvolutionRequest.newBuilder()
+                .setCatalog(preparation.source().getAcceptedSnapshot().getCatalog())
+                .setSecurity(preparation.security()).setSource(preparation.source())
                 .setDatasetUri(snapshot.datasetUri()).setVersion(snapshot.version())
-                .setManifestSha256(Checksum.newBuilder()
-                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                        .setDigest(ByteString.copyFrom(snapshot.schemaSha256())))
-                .setOperation(protoOperation)
-                .addAllColumnNames(columnNames)
-                .setNewFieldSchema(ByteString.copyFrom(newFieldSchema))
-                .setDeadlineEpochMs(deadline).build();
-        try {
-            var response = client.call(endpoint(),
-                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION, request),
-                    deadline);
-            var result = response.getPayload().unpack(PrepareSchemaEvolutionResult.class);
-            if (!result.getSdkJoined()) {
-                throw new IllegalStateException("Schema evolution SDK future did not complete");
-            }
-            var manifestDigest = result.getManifestSha256();
-            requireSha256(manifestDigest);
-            return new PreparedSchemaEvolution(
-                    result.getTransactionBytes().toByteArray(),
-                    manifestDigest.getDigest().toByteArray(),
-                    result.getNewVersion());
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Schema evolution response is malformed", malformed);
+                .setManifestSha256(preparation.source().getAcceptedSnapshot().getManifestSha256())
+                .setExecutionId(preparation.executionId()).setExecutionOwner(preparation.owner())
+                .setControlEpoch(preparation.epoch()).setDeadlineEpochMs(preparation.deadline());
+        if (change.change() instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
+            builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
+                    .addAllColumnNames(List.of(rename.sourceName(), rename.targetName()))
+                    .setRenameField(LanceRenameField.newBuilder().setFieldId(rename.fieldId())
+                            .setSourceName(rename.sourceName()).setTargetName(rename.targetName()));
+        } else if (change.change() instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
+            builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN)
+                    .addColumnNames(drop.sourceName()).setDropField(LanceDropField.newBuilder()
+                            .setFieldId(drop.fieldId()).setSourceName(drop.sourceName()));
+        } else {
+            throw new IllegalArgumentException("Unsupported typed schema evolution");
         }
+        var request = builder.build();
+        NativeDatasetMutationCodec.requireRequest(request);
+        return request;
     }
 
-    private static SchemaEvolutionOperation toProtoSchemaEvolutionOperation(
-            DatasetSchemaEvolutionOperation operation) {
-        return switch (operation) {
-            case DROP_COLUMN -> SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN;
-            case RENAME_COLUMN -> SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN;
-            case ADD_NULL_COLUMN -> SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN;
-        };
+    private record MutationPreparation(LanceMutationSource source, SecurityContext security, String executionId,
+            ExecutionOwnerIdentity owner, long epoch, long deadline) {}
+
+    private MutationPreparation mutationPreparation(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            LanceMutationIntent intent) {
+        var principal = security(session);
+        if (!principal.getTenantId().equals(snapshot.tenant())) {
+            throw new SecurityException("Mutation tenant differs from its accepted source");
+        }
+        var authority = session.getQueryAuthority().orElseThrow(() ->
+                new IllegalStateException("Mutation needs its actual admitted query owner"));
+        if (authority.isClosed()) {
+            throw new IllegalStateException("Mutation query owner has closed admission");
+        }
+        var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Mutation requires durable ownership");
+        try (var ignored = authority.enterOperation()) {
+            var anchor = fencer.currentAnchor(authority.queryId());
+            requireOwner(fencer, anchor, authority.queryId());
+            var source = NativeDatasetMutationCodec.bind(snapshot, catalogBinding(),
+                    readReceiptAuthority.orElseThrow(() ->
+                            new IllegalStateException("Original source receipt authority is not available")), intent);
+            long epoch = dependencies.controlEpoch().getAsLong();
+            long deadline = Math.min(deadline(), anchor.expiresAt().toEpochMilli());
+            if (epoch <= 0 || deadline <= System.currentTimeMillis()) {
+                throw new IllegalArgumentException("Invalid mutation control epoch/deadline");
+            }
+            requireOwner(fencer, anchor, authority.queryId());
+            return new MutationPreparation(source, principal, authority.queryId(),
+                    ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                            .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken())
+                            .build(), epoch, deadline);
+        }
     }
 
     private static UnaryOperator<SourceObjectPage> sourceReceiptAdmission(SourcePublicationReservation reservation,

@@ -69,6 +69,11 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     }
 
     @Override
+    public Optional<TableMaintenanceRun> findRun(UUID runId) {
+        return Optional.ofNullable(runs.get(runId));
+    }
+
+    @Override
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return runs.values().stream().filter(run -> run.tableId().equals(tableId) && run.operation() == operation)
                 .max(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));

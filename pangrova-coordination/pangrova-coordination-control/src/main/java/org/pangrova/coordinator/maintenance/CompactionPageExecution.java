@@ -130,6 +130,14 @@ public final class CompactionPageExecution {
      */
     public VisitProgress advanceAvailableBatch(CompactionPlanPage.Cursor requested, int pageLimit,
             Duration elapsedLimit, Runnable requireAuthority) {
+        return advanceAvailableBatch(requested, pageLimit, elapsedLimit, requireAuthority, ignored -> {});
+    }
+
+    /** Observes each exact durable settlement without retaining the complete page chain in memory. */
+    public VisitProgress advanceAvailableBatch(CompactionPlanPage.Cursor requested, int pageLimit,
+            Duration elapsedLimit, Runnable requireAuthority,
+            java.util.function.Consumer<CompactionPageAuthority.State> onSettled) {
+        Objects.requireNonNull(onSettled, "settlement observer");
         if (pageLimit <= 0 || pageLimit > MAX_PAGES_PER_BATCH) {
             throw new IllegalArgumentException("Compaction batch must request between 1 and "
                     + MAX_PAGES_PER_BATCH + " pages");
@@ -148,6 +156,7 @@ public final class CompactionPageExecution {
                 return new VisitProgress(next, completed, statistics, true);
             }
             var state = settled.orElseThrow();
+            onSettled.accept(state);
             statistics = accumulateStatistics(statistics, state);
             next = state.issued().page().next();
             completed++;

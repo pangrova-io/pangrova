@@ -90,7 +90,11 @@ public final class NativeDatasetReadReceiptCodec {
 
     private static SelectedReadReceipts decodeSelection(ScanPartitionDetail partition,
             AcceptedSourceSnapshot snapshot, Optional<List<Required>> required) {
-        var wire = partition.getExactReadReceipts();
+        return decodeSelection(partition.getExactReadReceipts(), snapshot, required);
+    }
+
+    static SelectedReadReceipts decodeSelection(LancePartitionReadReceipts wire,
+            AcceptedSourceSnapshot snapshot, Optional<List<Required>> required) {
         if (!wire.getUnknownFields().asMap().isEmpty() || !wire.hasManifest()
                 || wire.getObjectsCount() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
                 || wire.getCompleteDataObjects() < wire.getObjectsCount()
@@ -177,7 +181,7 @@ public final class NativeDatasetReadReceiptCodec {
         }
     }
 
-    private static LanceReadObjectReceipt encodeObject(String root, ExactReceipt receipt) {
+    static LanceReadObjectReceipt encodeObject(String root, ExactReceipt receipt) {
         String prefix = root + "/";
         if (!receipt.uri().startsWith(prefix)) {
             throw new IllegalArgumentException("Read receipt lies outside its original source root");
@@ -198,7 +202,7 @@ public final class NativeDatasetReadReceiptCodec {
                 ObjectRevisionCodec.decode(receipt.getRevision()), digest(receipt.getContentSha256()));
     }
 
-    private static Checksum checksum(String sha256) {
+    static Checksum checksum(String sha256) {
         return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                 .setDigest(ByteString.copyFrom(HEX.parseHex(sha256))).build();
     }

@@ -3,6 +3,7 @@ package org.pangrova.worker.maintenance;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.task.WorkerTerminalTaskReports;
@@ -40,17 +41,21 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     private static final long CLOSE_TIMEOUT_MS = 30_000;
     private static final int MAX_ERROR_LENGTH = 4096;
 
-    private final WorkerCompactionStage.QualifiedResources resources;
+    private final List<CompactionWorkerResources> providers;
     private final ThreadPoolExecutor executor;
     private final int maxSessions;
     private final ConcurrentHashMap<Long, Session> sessions = new ConcurrentHashMap<>();
     private final AtomicLong nextHandle = new AtomicLong();
     private boolean closed;
 
-    public WorkerCompactionTaskBackend(WorkerCompactionStage.QualifiedResources resources,
+    public WorkerCompactionTaskBackend(CompactionWorkerResources resources, int maxConcurrent, int queueCapacity) {
+        this(List.of(resources), maxConcurrent, queueCapacity);
+    }
+
+    public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
             int maxConcurrent, int queueCapacity) {
-        this.resources = Objects.requireNonNull(resources, "qualified compaction resources");
-        if (maxConcurrent <= 0 || queueCapacity <= 0) {
+        this.providers = List.copyOf(Objects.requireNonNull(providers, "qualified compaction providers"));
+        if (this.providers.isEmpty() || maxConcurrent <= 0 || queueCapacity <= 0) {
             throw new IllegalArgumentException("Compaction execution requires bounded positive concurrency and queue");
         }
         this.maxSessions = Math.addExact(maxConcurrent, queueCapacity);
@@ -69,16 +74,31 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     @Override public boolean supportsRequest(TaskRequest request) {
         if (!supports(request.getTaskKind())) return false;
         CanonicalTaskRequests.validateForAdmission(request);
-        return resources.supports(request, CompactionStageCodec.decodeTask(request));
+        return select(request, CompactionStageCodec.decodeTask(request)).isPresent();
     }
 
     @Override public synchronized long create(TaskRequest request) {
-        if (closed || sessions.size() >= maxSessions || !supportsRequest(request)) {
+        if (closed || sessions.size() >= maxSessions || !supports(request.getTaskKind())) {
             throw new IllegalStateException("No qualified bounded compaction stage owner is available");
         }
+        CanonicalTaskRequests.validateForAdmission(request);
+        var work = CompactionStageCodec.decodeTask(request);
+        var resources = select(request, work).orElseThrow(
+                () -> new IllegalStateException("No qualified compaction stage owner is available"));
         long handle = nextHandle.incrementAndGet();
-        sessions.put(handle, new Session(request, CompactionStageCodec.decodeTask(request)));
+        sessions.put(handle, new Session(request, work, resources));
         return handle;
+    }
+
+    /** Exactly one provider must claim the request; preserve that owner through release. */
+    private Optional<CompactionWorkerResources> select(TaskRequest request, CompactionStageCodec.Work work) {
+        CompactionWorkerResources selected = null;
+        for (var candidate : providers) {
+            if (!candidate.supports(request, work)) continue;
+            if (selected != null) throw new IllegalStateException("Multiple compaction resources own the same request");
+            selected = candidate;
+        }
+        return Optional.ofNullable(selected);
     }
 
     @Override public void start(long handle) { requireSession(handle).start(); }
@@ -149,18 +169,20 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     private final class Session {
         private final TaskRequest request;
         private final CompactionStageCodec.Work work;
+        private final CompactionWorkerResources resources;
         private final CountDownLatch terminal = new CountDownLatch(1);
         private volatile boolean cancelled;
         private boolean started;
         private boolean closingLease;
         private Thread runner;
-        private WorkerCompactionStage.Lease retainedLease;
+        private CompactionWorkerResources.Lease retainedLease;
         private TaskReport pending;
         private volatile TaskReport status;
 
-        private Session(TaskRequest request, CompactionStageCodec.Work work) {
+        private Session(TaskRequest request, CompactionStageCodec.Work work, CompactionWorkerResources resources) {
             this.request = request;
             this.work = work;
+            this.resources = resources;
         }
 
         private synchronized void start() {
@@ -200,7 +222,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
                 if (status != null) return;
                 runner = Thread.currentThread();
             }
-            WorkerCompactionStage.Lease opened = null;
+            CompactionWorkerResources.Lease opened = null;
             TaskReport candidate;
             try {
                 requireActive();
@@ -230,13 +252,13 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             return true;
         }
 
-        private synchronized WorkerCompactionStage.Lease claimLeaseClose() {
+        private synchronized CompactionWorkerResources.Lease claimLeaseClose() {
             if (publishIfJoined() || runner != null || pending == null || closingLease) return null;
             closingLease = true;
             return retainedLease;
         }
 
-        private void closeLease(WorkerCompactionStage.Lease lease) {
+        private void closeLease(CompactionWorkerResources.Lease lease) {
             boolean joined = false;
             try {
                 lease.close();

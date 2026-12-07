@@ -95,7 +95,8 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
         var root = owner.publication().root();
         var catalog = work.catalog();
         var plan = work.attempt().plan();
-        if (!plan.run().equals(owner.run()) || !plan.source().equals(PaimonCompactionAuthority.version(owner.publication()))
+        if (!plan.run().equals(owner.run())
+                || !plan.source().equals(PaimonCompactionAuthority.version(owner.publication()))
                 || !plan.table().format().equals("PAIMON")
                 || !plan.table().formatTableUuid().equals(root.tableUuid().toString())
                 || !plan.table().location().equals(root.scope().tableRoot())
@@ -104,7 +105,8 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
                 || !catalog.getCatalogName().equals(deployment.catalog())
                 || !catalog.getCatalogIncarnationId().equals(deployment.incarnation())
                 || catalog.getCatalogRevision() != deployment.revision()
-                || !catalog.getConfigurationFingerprint().equals(CatalogDeploymentFingerprint.checksum(owner.declaration()))
+                || !catalog.getConfigurationFingerprint().equals(
+                        CatalogDeploymentFingerprint.checksum(owner.declaration()))
                 || !request.getSecurity().getTenantId().equals(root.tenant())
                 || !request.getSecurity().getPrincipal().equals(owner.principal())
                 || !work.schemaName().equals(root.schema()) || !work.tableName().equals(root.table())) {
@@ -164,7 +166,8 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
         var owner = recorded.admission();
         return selection.read(owner.key().tenant(), (c, declaration) -> {
             var current = selection.select(c, owner.key(), OptionalLong.empty(), declaration).orElseThrow();
-            JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, owner.key(), owner.principal(), owner.run(), true);
+            JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, owner.key(),
+                    owner.principal(), owner.run(), true);
             if (!current.publication().equals(owner.publication()) || !current.seed().equals(owner.seed())
                     || !current.declaration().equals(owner.declaration())
                     || !JdbcPaimonCompactionAdmissions.reopen(c, owner).equals(recorded)) {
@@ -196,7 +199,8 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
                 check.setLong(5, request.getDeadlineEpochMs());
                 try (var rows = check.executeQuery()) {
                     if (!rows.next() || !Arrays.equals(rows.getBytes(1), request.toByteArray())) {
-                        throw new IllegalStateException("Paimon physical stage differs from its original issued request");
+                        throw new IllegalStateException(
+                                "Paimon physical stage differs from its original issued request");
                     }
                 }
             }

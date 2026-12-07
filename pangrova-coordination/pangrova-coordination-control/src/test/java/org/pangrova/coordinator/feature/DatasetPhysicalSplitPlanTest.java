@@ -147,6 +147,9 @@ class DatasetPhysicalSplitPlanTest {
                 new QualifiedTableName("lake", "db", "records"), Set.of("id"),
                 new QualifiedTableName("lake", "db", "train")));
         var now = Instant.parse("2026-01-01T00:00:00Z");
+        var clock = java.time.Clock.fixed(now, java.time.ZoneOffset.UTC);
+        var readPages = new AtomicInteger();
+        var pointReads = new AtomicInteger();
         var storedHeader = new AtomicReference<DatasetPhysicalManifest.Header>();
         var storedPages = new ArrayList<DatasetPhysicalManifest.Page>();
         var store = new DatasetPhysicalManifest.Store() {
@@ -176,24 +179,63 @@ class DatasetPhysicalSplitPlanTest {
                     Instant instant) {
                 assertThat(requestedKey).isEqualTo(key);
                 assertThat(requestedIntent).isEqualTo(intent);
+                readPages.incrementAndGet();
                 return storedPages.stream().filter(page -> page.planSha256().equals(planSha256)
                         && page.previousMemberId().equals(previousMemberId)).findFirst();
             }
+
+            @Override
+            public Optional<DatasetPhysicalManifest.LocatedPage> pageContaining(
+                    TrainingDatasetLifecycleStore.Key requestedKey, TrainingDatasetLifecycleStore.Intent requestedIntent,
+                    String planSha256, String memberId, Instant instant) {
+                assertThat(requestedKey).isEqualTo(key);
+                assertThat(requestedIntent).isEqualTo(intent);
+                pointReads.incrementAndGet();
+                return storedPages.stream().filter(page -> page.planSha256().equals(planSha256)
+                        && page.members().stream().anyMatch(member -> member.memberId().equals(memberId)))
+                        .map(page -> new DatasetPhysicalManifest.LocatedPage(page,
+                                page.ordinal() == storedPages.size() - 1)).findFirst();
+            }
         };
         var enumerations = new AtomicInteger();
-        var first = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, now, () -> {
+        var files = new ArrayList<DataSplit>();
+        for (int index = 0; index < 257; index++) {
+            files.add(exactFile("member-" + index + ".parquet", "version-" + index));
+        }
+        var original = plan(files);
+        var first = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, () -> {
             enumerations.incrementAndGet();
-            return plan(List.of(exactFile("a.parquet", "v1"), exactFile("b.parquet", "v2")));
+            return original;
         });
-        var reopened = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, now, () -> {
+        var reopened = DatasetPhysicalSplitManifest.openOrSeal(context(), route, store, key, intent, clock, () -> {
             enumerations.incrementAndGet();
             return plan(List.of(exactFile("a.parquet", "v3")));
         });
         assertThat(enumerations.get()).isEqualTo(1);
-        assertThat(reopened.members()).isEqualTo(first.members());
-        assertThat(reopened.sha256()).isEqualTo(first.sha256());
+        assertThat(storedPages).hasSize(2);
+        assertThat(readPages.get()).isZero();
+        assertThat(pointReads.get()).isZero();
+        assertThat(reopened.sha256()).isEqualTo(first.sha256()).isEqualTo(original.sha256());
         var checkpoint = first.begin().orElseThrow();
+        assertThat(readPages.get()).isEqualTo(1);
         assertThat(reopened.resume(checkpoint)).contains(checkpoint);
+        assertThat(pointReads.get()).isEqualTo(1);
+        assertThat(readPages.get()).isEqualTo(1);
+
+        var endOfFirst = new DatasetPhysicalSplitPlan.Checkpoint(reopened.sha256(),
+                storedPages.get(0).lastMemberId(), 99, true);
+        var next = reopened.resume(endOfFirst).orElseThrow();
+        assertThat(next.memberId()).isEqualTo(storedPages.get(1).members().get(0).memberId());
+        assertThat(next.confirmedPosition()).isEqualTo(-1);
+        assertThat(pointReads.get()).isEqualTo(2);
+        assertThat(readPages.get()).isEqualTo(2);
+        assertThat(reopened.requireCheckpoint(next)).isEqualTo(original.requireCheckpoint(next));
+        assertThat(pointReads.get()).isEqualTo(3);
+        assertThat(readPages.get()).isEqualTo(2);
+        assertThat(reopened.resume(new DatasetPhysicalSplitPlan.Checkpoint(
+                next.planSha256(), next.memberId(), 17, true))).isEmpty();
+        assertThat(pointReads.get()).isEqualTo(4);
+        assertThat(readPages.get()).isEqualTo(2);
     }
 
     @Test

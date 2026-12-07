@@ -98,9 +98,13 @@ public final class TaskStatusReceiver {
     private volatile org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry cdcCompletions;
     private volatile CompactionStageReports compactionStageReports;
 
-    /** Internal candidate only; production bootstrap leaves the stage-report route closed. */
-    public void setCompactionStageReports(CompactionStageReports reports) {
-        compactionStageReports = java.util.Objects.requireNonNull(reports);
+    /** Installs the sole explicitly qualified durable compaction report route. */
+    public synchronized void setCompactionStageReports(CompactionStageReports reports) {
+        java.util.Objects.requireNonNull(reports);
+        if (compactionStageReports != null) {
+            throw new IllegalStateException("Compaction stage report owner is already installed");
+        }
+        compactionStageReports = reports;
     }
 
     /** Installs the dedicated CDC terminal-report sink without changing SQL/DML completion. */

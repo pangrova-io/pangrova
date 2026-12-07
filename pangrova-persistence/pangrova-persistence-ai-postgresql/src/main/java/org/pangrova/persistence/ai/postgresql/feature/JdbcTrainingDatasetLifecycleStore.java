@@ -446,6 +446,27 @@ public final class JdbcTrainingDatasetLifecycleStore
         });
     }
 
+    @Override
+    public Optional<DatasetPhysicalManifest.LocatedPage> pageContaining(Key key, Intent intent, String planSha256,
+            String memberId, Instant now) {
+        if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(memberId)) {
+            throw new IllegalArgumentException("Invalid physical Dataset member identity");
+        }
+        return transaction(connection -> {
+            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            var header = requirePhysicalHeader(version,
+                    JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow());
+            if (!planSha256.equals(header.planSha256())) {
+                throw new IllegalStateException("Physical Dataset plan differs from the exact sealed owner");
+            }
+            try {
+                return JdbcDatasetPhysicalManifests.pageContaining(connection, key, planSha256, memberId);
+            } catch (java.io.IOException failure) {
+                throw new IllegalStateException("Cannot decode exact physical Dataset member page", failure);
+            }
+        });
+    }
+
     private static DatasetPhysicalManifest.Header requirePhysicalHeader(
             Version version, DatasetPhysicalManifest.Header header) {
         if (!version.snapshot().orElseThrow().manifestSha256().equals(header.logicalManifestSha256())) {
