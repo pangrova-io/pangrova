@@ -2442,7 +2442,7 @@ artifacts:
       pangrova-persistence-jdbc-support: compile
       pangrova-persistence-query-postgresql: test
       pangrova-persistence-security-postgresql: compile
-      pangrova-protocol: test
+      pangrova-protocol: compile
       pangrova-security-api: compile
       pangrova-security-codec: compile
       pangrova-testing-kit: test
