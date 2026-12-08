@@ -146,6 +146,117 @@ class WorkerCompactionRunHostTest {
         }
     }
 
+    @Test
+    void shutdownDuringAnActiveRetryHandsOriginalAdmissionToRecovery() throws Exception {
+        try (var fixture = new HostFixture()) {
+            var target = target(fixture.history, new AtomicInteger());
+            assertThatThrownBy(() -> fixture.host.execute(target))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("metadata unavailable");
+            var original = fixture.history.findPendingWorkerCompaction(target.table().tableId()).orElseThrow();
+            String executionId = original.runId().toString();
+            String leaseKey = "table-maintenance:" + target.table().tableId();
+            var anchor = fixture.anchors.current(executionId).orElseThrow();
+            var lease = fixture.leases.currentHolder(leaseKey).orElseThrow();
+
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var proceed = new java.util.concurrent.CountDownLatch(1);
+            var checks = new AtomicInteger();
+            var retry = new WorkerCompactionRunHost.Target(target.table(), target.operation(), target.mode(),
+                    target.version(), target.physical(), target.catalog(), target.security(), target.connector(),
+                    () -> {
+                        if (checks.incrementAndGet() != 2) return;
+                        entered.countDown();
+                        try {
+                            if (!proceed.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                                throw new AssertionError("Host close did not finish independently");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException("retry interrupted", interrupted);
+                        }
+                        throw new IllegalStateException("metadata closed during retry");
+                    });
+            var visitor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var pending = visitor.submit(() -> fixture.host.execute(retry));
+                assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                fixture.host.close();
+                proceed.countDown();
+                assertThatThrownBy(() -> pending.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                        .hasRootCauseMessage("metadata closed during retry");
+                assertThat(fixture.history.findPendingWorkerCompaction(target.table().tableId()))
+                        .contains(original);
+                assertThat(fixture.anchors.current(executionId)).isEmpty();
+                assertThat(fixture.anchors.isQueryRetired(executionId)).isFalse();
+                assertThat(fixture.leases.currentHolder(leaseKey))
+                        .hasValueSatisfying(current -> {
+                            assertThat(current.holderId()).isEqualTo(lease.holderId());
+                            assertThat(current.epoch()).isEqualTo(lease.epoch());
+                        });
+                assertThat(anchor.executionId()).isEqualTo(executionId);
+            } finally {
+                proceed.countDown();
+                visitor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void closeDuringPreAdmissionLeavesNoUnadmittedResources() {
+        try (var fixture = new HostFixture()) {
+            var target = target(fixture.history, new AtomicInteger());
+            var checks = new AtomicInteger();
+            var closing = new WorkerCompactionRunHost.Target(target.table(), target.operation(), target.mode(),
+                    target.version(), target.physical(), target.catalog(), target.security(), target.connector(),
+                    () -> {
+                        if (checks.incrementAndGet() == 2) fixture.host.close();
+                    });
+            assertThatThrownBy(() -> fixture.host.execute(closing))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("host is closed");
+            assertThat(fixture.history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
+            assertThat(fixture.leases.currentHolder("table-maintenance:" + target.table().tableId())).isEmpty();
+        }
+    }
+
+    /** Actual in-memory lifecycle authorities; the connector can fail metadata publication deterministically. */
+    private static final class HostFixture implements AutoCloseable {
+        final InMemoryDistributedLease leases = new InMemoryDistributedLease();
+        final InMemoryExecutionAnchorStore anchors = new InMemoryExecutionAnchorStore();
+        final TableControlMaintenanceService history =
+                new TableControlMaintenanceService(new InMemoryTableControlMaintenanceStore());
+        final QueryControlPlaneFixture control = new QueryControlPlaneFixture();
+        final HighAvailabilityCoordinationService coordination = new HighAvailabilityCoordinationService(leases,
+                new HighAvailabilityCoordinationService.CoordinationConfig(5000, 1000), anchors);
+        final InMemoryQueryStateJournal journal = new InMemoryQueryStateJournal();
+        final WorkerCompactionRunHost host;
+
+        HostFixture() {
+            coordination.start("coordinator");
+            var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
+                    control.queries(), control.tracker(), control.workers(), new InMemoryWriteCommitJournal()));
+            var coordinator = new WorkerCompactionCoordinator(unused(TaskDispatcher.class), journal,
+                    unused(RecoveredTaskDrainJournal.class), unused(CompactionWorkerTaskAuthority.class),
+                    new EmptyPageAuthority(), control.tracker(), receiver, unused(WorkerSelector.class),
+                    (worker, security, work) -> { throw new AssertionError("No group needs a Worker"); },
+                    coordination::getCurrentEpoch, Clock.systemUTC());
+            var limits = new WorkerCompactionRunHost.Limits(new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096),
+                    Duration.ofSeconds(30), 2, 2, Duration.ofMillis(100), Duration.ofMillis(1));
+            var authorities = new WorkerCompactionRunHost.Authorities(coordination, leases, history, "coordinator");
+            host = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
+                    Clock.systemUTC(), Duration.ofSeconds(30), 1);
+            var owner = new ControlledTableMaintenance(new CatalogRegistry(memoryTableStores(), null),
+                    history, leases, "coordinator", new OtelExecutionTraceContextFactory());
+            owner.installWorkerCompaction(host);
+        }
+
+        @Override
+        public void close() {
+            try (control; coordination; journal; host) {
+                // Release in reverse ownership order.
+            }
+        }
+    }
+
     private static WorkerCompactionRunHost.Target target(TableControlMaintenanceService history, AtomicInteger calls) {
         var now = Instant.now();
         var table = TableControlRecord.builder().tableId(UUID.randomUUID()).name("cat", "db", "table")

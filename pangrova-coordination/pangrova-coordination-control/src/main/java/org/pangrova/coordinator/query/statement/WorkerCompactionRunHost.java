@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -29,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import javax.annotation.concurrent.GuardedBy;
 
 /**
  * Process-owned, bounded lifetime for actual distributed maintenance. SQL and automated
@@ -36,6 +38,7 @@ import java.util.function.Function;
  * No resource is manufactured from a successful RPC or from an expired lease.
  */
 @Internal
+@ThreadSafe
 public final class WorkerCompactionRunHost implements AutoCloseable {
     private final WorkerCompactionCoordinator coordinator;
     private final HighAvailabilityCoordinationService coordination;
@@ -47,7 +50,9 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     private final CountDownLatch shutdown = new CountDownLatch(1);
     private final Duration leaseTtl;
     private final int maxActiveRuns;
+    @GuardedBy("this")
     private boolean installed;
+    @GuardedBy("this")
     private final Map<UUID, Session> active = new HashMap<>();
 
     /** Host is installed only by an explicitly qualified serving deployment. */
@@ -172,10 +177,13 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 session = new Session(target, limits.orElseThrow(), pending);
                 active.put(target.table().tableId(), session);
             }
+            // Reserve the active session before releasing the host monitor. Retirement cannot
+            // leave another visitor holding a stale session, and shutdown cannot miss this owner.
+            if (!session.tryEnter()) {
+                throw new IllegalStateException("Original Worker compaction already has a live local visitor");
+            }
         }
-        if (!session.lock.tryLock()) {
-            throw new IllegalStateException("Original Worker compaction already has a live local visitor");
-        }
+        RuntimeException primary = null;
         try {
             session.requireTarget(target);
             if (limits.isEmpty()) {
@@ -185,6 +193,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             remove(session);
             return Optional.of(result);
         } catch (RuntimeException failure) {
+            primary = failure;
             // A durable admission may exist even after a lost acknowledgement. Keep the exact
             // original local owner, never create a replacement or mark a different terminal.
             if (session.handedToRecovery || (session.admission != null && session.guard == null)) {
@@ -198,6 +207,25 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 }
             }
             throw failure;
+        } finally {
+            finishVisit(session, primary);
+        }
+    }
+
+    private void finishVisit(Session session, RuntimeException primary) {
+        synchronized (this) {
+            if (!isClosed() || active.get(session.tableId) != session) {
+                // A retired session needs no cleanup; a future close sees the remaining session idle.
+                session.lock.unlock();
+                return;
+            }
+        }
+        try {
+            session.shutdown();
+            remove(session);
+        } catch (RuntimeException cleanup) {
+            if (primary == null) throw cleanup;
+            if (cleanup != primary) primary.addSuppressed(cleanup);
         } finally {
             session.lock.unlock();
         }
@@ -236,6 +264,11 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             this.mayHaveAdmission = pending.isPresent();
         }
 
+        boolean tryEnter() {
+            // Reentrant callbacks must not masquerade as a distinct host visitor.
+            return !lock.isHeldByCurrentThread() && lock.tryLock();
+        }
+
         void requireTarget(Target target) {
             if (!tableId.equals(target.table().tableId()) || !original.operation().equals(target.operation())
                     || !original.mode().equals(target.mode()) || !original.physical().equals(target.physical())
@@ -261,12 +294,14 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                     return outcome;
                 }
             }
+            requireServing();
             if (!deadline.isAfter(clock.instant())) {
                 // A timed-out stage is unresolved, not physically drained.
                 yieldOwnership();
                 throw new IllegalStateException("Original Worker compaction expired and requires recovery");
             }
             installOwnership(target);
+            requireServing();
             var context = recorded(target);
             if (admission == null) {
                 mayHaveAdmission = true;
@@ -335,8 +370,10 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             return new WorkerCompactionCoordinator.RecordedRun(runId, history, leases, lease, coordination,
                     target.catalog(), target.table().schema(), target.table().table(), target.security(),
                     () -> {
+                        requireServing();
                         guard.requireHeld();
                         currentTarget.requireAuthority().run();
+                        requireServing();
                     });
         }
 
@@ -403,9 +440,19 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
         }
 
         private void abandonUnadmitted() {
-            if (anchor != null) coordination.releaseQueryOwnership(runId.toString(), coordinatorId);
             if (guard != null) guard.close();
+            if (anchor != null) coordination.releaseQueryOwnership(runId.toString(), coordinatorId);
             if (lease != null) leases.release(lease.leaseKey(), lease.holderId(), lease.epoch());
+        }
+
+        private void shutdown() {
+            if (handedToRecovery) return;
+            if (!mayHaveAdmission) {
+                abandonUnadmitted();
+                return;
+            }
+            // A possibly admitted run can only be handed back to recovery.
+            yieldOwnership();
         }
 
         private void yieldOwnership() {
@@ -444,16 +491,25 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             shutdown.countDown();
             snapshot = java.util.List.copyOf(active.values());
         }
+        RuntimeException failure = null;
         for (Session session : snapshot) {
-            // Shutdown cannot invent resource exit. Yield exact ownership for the recovery path.
-            // Active bounded visits observe closed before another visit or publication.
-            if (session.lock.tryLock()) {
+            // Active visitors hand off in their finally block. Close never waits for
+            // connector I/O and cannot manufacture a Worker drain from a stopped visitor.
+            if (session.tryEnter()) {
                 try {
-                    session.yieldOwnership();
+                    synchronized (this) {
+                        if (active.get(session.tableId) != session) continue;
+                    }
+                    session.shutdown();
+                    remove(session);
+                } catch (RuntimeException cleanup) {
+                    if (failure == null) failure = cleanup;
+                    else if (cleanup != failure) failure.addSuppressed(cleanup);
                 } finally {
                     session.lock.unlock();
                 }
             }
         }
+        if (failure != null) throw failure;
     }
 }
