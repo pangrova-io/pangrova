@@ -248,6 +248,19 @@ Each publication cycle admits up to 1,000 offsets per partition. The journal
 records only those ranges, and acknowledgement leaves later offsets for
 subsequent cycles.
 
+The source SPI receives an explicit logical byte budget as well as a record
+count. Production Worker and local ingestion derive the buffer components from
+the admitted JVM grant (one eighth of the grant, capped at 16 MiB per
+component). Source delivery counts both key and value bytes. Kafka clamps its
+configured fetch windows and retains unread positions when a poll is split
+into additional complete-record pages. Its fetch limits are advisory for the
+first broker batch; the delivery check is authoritative for the records handed
+to ingestion. Ordered connector mutations continue to stage a complete admitted
+range within the payload budget; append ingestion can stage multiple pages.
+Retained connector commit fragments also have bounded total bytes and count.
+These are logical buffer controls, not a claim that decoder objects, SDK
+buffers or total resident JVM memory equal the raw payload size.
+
 ### 2.4 CDC vs SQL Write: Transaction Orchestration Comparison
 
 The production relational DML path uses Native Workers to produce fragments for

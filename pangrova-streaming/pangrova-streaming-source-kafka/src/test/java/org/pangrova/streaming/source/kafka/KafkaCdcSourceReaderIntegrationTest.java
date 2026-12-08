@@ -2,6 +2,7 @@ package org.pangrova.streaming.source.kafka;
 
 import org.pangrova.streaming.api.enums.CdcInitialPositionOrigin;
 import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcTraversedPosition;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
@@ -187,6 +188,35 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
                 "bootstrap.servers", KAFKA.getBootstrapServers(), "topic", topic,
                 "group.id", groupId, "auto.offset.reset", "earliest"))) {
             return dataReader.exactInventory().orElseThrow();
+        }
+    }
+
+    @Test
+    void realBrokerDeliversLargeRecordsWithinBytePagesWithoutLosingTheTail() throws Exception {
+        var budget = new CdcBufferBudget(96 * 1024L, 128 * 1024L);
+        byte[] payload = "normal-feature-record".repeat(3000).getBytes(StandardCharsets.UTF_8);
+        for (int index = 0; index < 3; index++) {
+            producer.send(new ProducerRecord<>(topic, 0, new byte[]{(byte) index}, payload))
+                    .get(30, TimeUnit.SECONDS);
+        }
+        var partition = new TopicPartitionOffset(topic, 0);
+        try (var bounded = new KafkaCdcSourceFactory().open("bounded-checkpoint", Map.of(
+                "bootstrap.servers", KAFKA.getBootstrapServers(), "topic", topic,
+                "group.id", groupId + "-bounded", "auto.offset.reset", "earliest"), budget)) {
+            bounded.seekToOffsets(Map.of(partition, 0L));
+            var received = new ArrayList<Long>();
+            long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+            while (received.size() < 3 && System.nanoTime() < deadline) {
+                var page = bounded.pollBatch(10, budget.payloadBytes(), Duration.ofSeconds(1));
+                assertThat(page.stream().mapToLong(SourceRecord::payloadBytes).sum()).isLessThanOrEqualTo(
+                        budget.payloadBytes());
+                for (var record : page) {
+                    assertThat(record.value()).isEqualTo(payload);
+                    received.add(record.offset());
+                }
+                bounded.traversedPositions(List.of(partition));
+            }
+            assertThat(received).containsExactly(0L, 1L, 2L);
         }
     }
 

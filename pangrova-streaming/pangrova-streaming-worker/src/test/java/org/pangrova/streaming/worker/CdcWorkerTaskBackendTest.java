@@ -96,6 +96,53 @@ class CdcWorkerTaskBackendTest {
     }
 
     @Test
+    void actualWorkerPropagatesItsByteGrantAndStagesOrdinaryLargeRecordsInSeparatePages() throws Exception {
+        var payload = "sensor-feature".repeat(6000).getBytes(StandardCharsets.UTF_8);
+        var pages = new ArrayList<Integer>();
+        var observedBudget = new java.util.concurrent.atomic.AtomicLong();
+        var source = new CdcSourceReader() {
+            private long next = 10L;
+            @Override public Optional<CdcSourceInventory> exactInventory() {
+                return Optional.of(new CdcSourceInventory("fixture", "fixture-physical-source",
+                        List.of(new CdcSourceInventory.PartitionExtent("orders", 0, 0, 12))));
+            }
+            @Override public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
+                if (next >= 12L) return List.of();
+                return List.of(new SourceRecord("orders", 0, next++, new byte[]{1}, payload, 0));
+            }
+            @Override public List<SourceRecord> pollBatch(int maxRecords, long maxBytes, Duration timeout) {
+                observedBudget.set(maxBytes);
+                return CdcSourceReader.super.pollBatch(maxRecords, maxBytes, timeout);
+            }
+            @Override public void seekToOffsets(Map<TopicPartitionOffset, Long> offsets) {
+                next = offsets.get(new TopicPartitionOffset("orders", 0));
+            }
+            @Override public void commitOffsets(Map<TopicPartitionOffset, Long> offsets) {
+                throw new AssertionError("Worker must not acknowledge offsets");
+            }
+            @Override public void close() { }
+        };
+        var task = request().toBuilder().setResourceGrant(request().getResourceGrant().toBuilder()
+                .setJvmHeapBytes(1_048_576)).build();
+        try (var backend = new CdcWorkerTaskBackend(request -> new Resources(source, envelopes -> {
+            assertThat(envelopes).singleElement().satisfies(envelope ->
+                    assertThat(envelope.after().getString("payload")).hasSize(payload.length));
+            pages.add(envelopes.size());
+            return List.of(new byte[]{1});
+        }), options())) {
+            long handle = backend.create(task);
+            backend.start(handle);
+            awaitFinished(backend, handle);
+            var report = TaskReport.parseFrom(backend.release(handle).orElseThrow());
+            assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);
+            assertThat(report.getExecutionDrainState()).isEqualTo(
+                    ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+            assertThat(observedBudget.get()).isEqualTo(128 * 1024L);
+            assertThat(pages).containsExactly(1, 1);
+        }
+    }
+
+    @Test
     void rejectsSourceOperationOutsideAdmittedWriteScopeBeforeStaging() throws Exception {
         try (var backend = new CdcWorkerTaskBackend(request -> new Resources(reader(), envelopes -> {
             throw new AssertionError("Unauthorized source operation reached the connector sink");
@@ -267,6 +314,8 @@ class CdcWorkerTaskBackendTest {
                         .setQueryOrJobId("query-1").setTaskId("task-1")
                         .setPlanEpoch(1).setFencingToken(7).setControlEpoch(1))
                 .setTaskKind(TaskKind.TASK_KIND_CDC_INGEST)
+                .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
+                        .setGrantId("grant").setCpuSlots(1).setJvmHeapBytes(8L * 1024 * 1024))
                 .setSecurity(SecurityContext.newBuilder()
                         .setTenantId(TENANT).setPrincipal("test-user"))
                 .setCdcIngest(CdcIngestBinding.newBuilder()

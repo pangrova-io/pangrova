@@ -1,6 +1,7 @@
 package org.pangrova.streaming.coordinator;
 
 import org.pangrova.streaming.api.source.CdcSourceReader;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.source.CdcSourceFactory;
 
@@ -45,9 +46,16 @@ public final class CdcSourceRegistry {
     /** Opens an exact task reader from admitted provider properties. */
     public CdcSourceReader open(
             String providerId, String checkpointId, Map<String, String> properties) {
+        return open(providerId, checkpointId, properties, CdcBufferBudget.standard());
+    }
+
+    /** Task execution supplies the exact admitted JVM delivery budget to the provider. */
+    public CdcSourceReader open(String providerId, String checkpointId, Map<String, String> properties,
+            CdcBufferBudget budget) {
+        Objects.requireNonNull(budget, "CDC source buffer budget");
         var provider = require(providerId);
         provider.validate(properties);
-        return Objects.requireNonNull(provider.open(checkpointId, properties),
+        return Objects.requireNonNull(provider.open(checkpointId, properties, budget),
                 "CDC source factory returned no reader");
     }
 

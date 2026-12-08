@@ -22,6 +22,11 @@ public record SourceRecord(
         long timestamp
 ) {
 
+    /** Logical raw key/value bytes handed to the caller (not provider or decoder heap). */
+    public long payloadBytes() {
+        return (key == null ? 0L : key.length) + (value == null ? 0L : value.length);
+    }
+
     public SourceRecord {
         if (topic == null || topic.isBlank()) {
             throw new IllegalArgumentException("topic must not be null or blank");

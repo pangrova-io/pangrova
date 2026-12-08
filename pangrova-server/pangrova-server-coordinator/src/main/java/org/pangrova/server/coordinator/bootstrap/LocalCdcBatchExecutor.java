@@ -70,7 +70,9 @@ final class LocalCdcBatchExecutor {
                     range.getTopic(), range.getPartition(), range.getStartOffset(), range.getEndOffset())).toList();
             var spec = new CdcRangeIngestSpec(stream.streamName(), stream.checkpointId(),
                     admitted.physicalSource().orElseThrow(), ranges,
-                    MAX_RECORDS_PER_POLL, POLL_TIMEOUT, IDLE_TIMEOUT);
+                    MAX_RECORDS_PER_POLL, POLL_TIMEOUT, IDLE_TIMEOUT,
+                    org.pangrova.streaming.api.source.CdcBufferBudget.forJvmHeap(
+                            task.getResourceGrant().getJvmHeapBytes()));
             // Only private files are staged here. Check durable ownership again before recording the intent.
             var ingested = new CdcRangeIngestor(spec, reader, converter, envelopes -> {
                 envelopes.forEach(envelope -> {

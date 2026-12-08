@@ -40,9 +40,9 @@ import java.util.function.LongSupplier;
  */
 @Experimental
 public final class CdcRangeIngestor {
-    private static final long MAX_ORDERED_BATCH_BYTES = 16L * 1024 * 1024;
     private static final long MAX_ORDERED_RANGE_OFFSETS = 10_000;
     private static final int MAX_DECODED_ROWS_PER_BATCH = 10_000;
+    private static final int MAX_RETAINED_FRAGMENT_COUNT = 10_000;
 
     private final CdcRangeIngestSpec spec;
     private final CdcSourceReader reader;
@@ -107,7 +107,8 @@ public final class CdcRangeIngestor {
         while (completed.size() < orderedCursors.size()) {
             requireNotCancelled();
             List<SourceRecord> batch = reader.pollBatch(
-                    spec.maxRecordsPerPoll(), remainingPollTimeout(lastProgress, idleNanos));
+                    spec.maxRecordsPerPoll(), spec.bufferBudget().payloadBytes(),
+                    remainingPollTimeout(lastProgress, idleNanos));
             if (batch == null) {
                 throw new IllegalStateException("CDC source returned a null batch");
             }
@@ -149,7 +150,7 @@ public final class CdcRangeIngestor {
         if (decoded == 0) {
             // A completely traversed range with no rows still requires the owning
             // connector's real typed no-data fragment, not a synthetic success.
-            stage(List.of(), staging.fragments);
+            staging.stage(List.of());
         }
         requireNotCancelled();
         var observed = requireObservedSource();
@@ -292,18 +293,23 @@ public final class CdcRangeIngestor {
         private final boolean ordered;
         private final List<CdcEnvelope> pending = new ArrayList<>();
         private final List<byte[]> fragments = new ArrayList<>();
-        private long orderedBytes;
+        private long pendingPayloadBytes;
+        private long fragmentBytes;
 
         private Staging(boolean ordered) {
             this.ordered = ordered;
         }
 
         private void accept(SourceRecord record, Cursor cursor) {
-            if (ordered && record.value() != null) {
-                orderedBytes += record.value().length;
-                if (orderedBytes > MAX_ORDERED_BATCH_BYTES) {
+            long payload = record.payloadBytes();
+            if (payload > spec.bufferBudget().payloadBytes()) {
+                throw new IllegalArgumentException("CDC record exceeds its admitted staging payload");
+            }
+            if (payload > spec.bufferBudget().payloadBytes() - pendingPayloadBytes) {
+                if (ordered) {
                     throw new IllegalArgumentException("CDC ordered range exceeds its payload limit");
                 }
+                flush();
             }
             CdcDecodedRecord result = Objects.requireNonNull(converter.decode(record),
                     "CDC converter returned a null record").requireSourceRecord(record);
@@ -318,6 +324,7 @@ public final class CdcRangeIngestor {
                 flush();
             }
             pending.addAll(changes);
+            pendingPayloadBytes += payload;
             cursor.observe(result);
         }
 
@@ -330,19 +337,29 @@ public final class CdcRangeIngestor {
         private void flush() {
             if (!pending.isEmpty()) {
                 requireNotCancelled();
-                stage(pending, fragments);
+                stage(pending);
                 pending.clear();
             }
+            pendingPayloadBytes = 0;
         }
-    }
 
-    private void stage(List<CdcEnvelope> envelopes, List<byte[]> fragments) {
-        List<byte[]> actual = writer.writeBatch(List.copyOf(envelopes));
-        if (actual == null || actual.isEmpty()
-                || actual.stream().anyMatch(fragment -> fragment == null || fragment.length == 0)) {
-            throw new IllegalStateException("CDC batch writer returned no typed connector commit fragment");
+        private void stage(List<CdcEnvelope> envelopes) {
+            List<byte[]> actual = writer.writeBatch(List.copyOf(envelopes));
+            if (actual == null || actual.isEmpty()
+                    || actual.stream().anyMatch(fragment -> fragment == null || fragment.length == 0)) {
+                throw new IllegalStateException("CDC batch writer returned no typed connector commit fragment");
+            }
+            if (actual.size() > MAX_RETAINED_FRAGMENT_COUNT - fragments.size()) {
+                throw new IllegalStateException("CDC retained commit fragment count exceeds its task budget");
+            }
+            for (var fragment : actual) {
+                if (fragment.length > spec.bufferBudget().commitMetadataBytes() - fragmentBytes) {
+                    throw new IllegalStateException("CDC retained commit metadata exceeds its task budget");
+                }
+                fragmentBytes += fragment.length;
+                fragments.add(fragment.clone());
+            }
         }
-        actual.forEach(fragment -> fragments.add(fragment.clone()));
     }
 
     private static List<TopicPartitionOffset> remainingPartitions(

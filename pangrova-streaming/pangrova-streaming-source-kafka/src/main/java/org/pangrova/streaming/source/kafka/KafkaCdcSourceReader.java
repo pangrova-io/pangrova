@@ -22,6 +22,7 @@ import org.pangrova.common.exception.SourceUnavailableException;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.source.CdcSourceReader;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.source.CdcInitialPosition;
 import org.pangrova.streaming.api.source.CdcTraversedPosition;
 import org.pangrova.streaming.api.source.SourceRecord;
@@ -57,6 +58,7 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
     private final KafkaSourceInventoryObserver.ConsumerClusterWitness clusterWitness;
     private final String topic;
     private final InitialOffsetPolicy initialPolicy;
+    private final CdcBufferBudget bufferBudget;
     // One pipeline thread owns the consumer, its explicit assignment and the next handed positions.
     private final Map<TopicPartition, Long> explicitPositions = new HashMap<>();
     private boolean explicitAssignment;
@@ -68,17 +70,25 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
      * Kafka itself is never allowed to silently reset a known position.
      */
     KafkaCdcSourceReader(String bootstrapServers, String topic, String groupId, Map<String, String> extraConfig) {
-        this(topic, initialPolicy(extraConfig), openClients(bootstrapServers, topic, groupId, extraConfig));
+        this(bootstrapServers, topic, groupId, extraConfig, CdcBufferBudget.standard());
+    }
+
+    KafkaCdcSourceReader(String bootstrapServers, String topic, String groupId, Map<String, String> extraConfig,
+            CdcBufferBudget budget) {
+        this(topic, initialPolicy(extraConfig), openClients(bootstrapServers, topic, groupId, extraConfig, budget),
+                budget);
     }
 
     /** Deterministic SDK consumer tests; deliberately no physical RPC attestation. */
     KafkaCdcSourceReader(String topic, InitialOffsetPolicy initialPolicy, Consumer<byte[], byte[]> consumer) {
-        this(topic, initialPolicy, new SourceClients(consumer, null, null));
+        this(topic, initialPolicy, new SourceClients(consumer, null, null), CdcBufferBudget.standard());
     }
 
-    private KafkaCdcSourceReader(String topic, InitialOffsetPolicy initialPolicy, SourceClients clients) {
+    private KafkaCdcSourceReader(String topic, InitialOffsetPolicy initialPolicy, SourceClients clients,
+            CdcBufferBudget budget) {
         this.topic = Objects.requireNonNull(topic, "topic");
         this.initialPolicy = Objects.requireNonNull(initialPolicy, "initialPolicy");
+        this.bufferBudget = Objects.requireNonNull(budget, "bufferBudget");
         this.consumer = Objects.requireNonNull(clients.consumer(), "consumer");
         this.admin = clients.admin();
         this.clusterWitness = clients.clusterWitness();
@@ -113,6 +123,11 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
     }
 
     static Properties consumerProperties(String bootstrapServers, String groupId, Map<String, String> extraConfig) {
+        return consumerProperties(bootstrapServers, groupId, extraConfig, CdcBufferBudget.standard());
+    }
+
+    static Properties consumerProperties(String bootstrapServers, String groupId, Map<String, String> extraConfig,
+            CdcBufferBudget budget) {
         Properties props = new Properties();
         if (extraConfig != null) {
             props.putAll(extraConfig);
@@ -127,18 +142,28 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
         // A missing configured physical source must never be silently created.
         props.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false");
+        // Kafka fetch limits are advisory for the first record batch; the delivery window below
+        // also enforces exact handed bytes and restores unread positions.
+        boundFetch(props, ConsumerConfig.FETCH_MAX_BYTES_CONFIG, 50 * 1024 * 1024, budget.payloadBytes());
+        boundFetch(props, ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 1024 * 1024, budget.payloadBytes());
         return props;
     }
 
+    private static void boundFetch(Properties properties, String key, int defaultBytes, long admittedBytes) {
+        int configured = Integer.parseInt(properties.getProperty(key, Integer.toString(defaultBytes)));
+        if (configured <= 0) throw new IllegalArgumentException("Kafka CDC fetch bytes must be positive: " + key);
+        properties.setProperty(key, Long.toString(Math.min(configured, admittedBytes)));
+    }
+
     private static SourceClients openClients(String servers, String topic, String groupId,
-            Map<String, String> extraConfig) {
+            Map<String, String> extraConfig, CdcBufferBudget budget) {
         Consumer<byte[], byte[]> consumer = null;
         Admin admin = null;
         var witness = new KafkaSourceInventoryObserver.ConsumerClusterWitness();
         try {
             // The actual data consumer supplies its own official cluster callback;
             // a second metadata-only consumer cannot prove this reader's identity.
-            consumer = new KafkaConsumer<>(consumerProperties(servers, groupId, extraConfig),
+            consumer = new KafkaConsumer<>(consumerProperties(servers, groupId, extraConfig, budget),
                     new ByteArrayDeserializer(), witness);
             admin = Admin.create(KafkaSourceInventoryObserver.adminProperties(servers,
                     extraConfig == null ? Map.of() : extraConfig));
@@ -331,6 +356,15 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
 
     @Override
     public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
+        return pollBatch(maxRecords, bufferBudget.payloadBytes(), timeout);
+    }
+
+    @Override
+    public List<SourceRecord> pollBatch(int maxRecords, long maxPayloadBytes, Duration timeout) {
+        if (maxRecords <= 0 || maxPayloadBytes <= 0) {
+            throw new IllegalArgumentException("Kafka CDC poll requires positive count and byte bounds");
+        }
+        long admittedBytes = Math.min(maxPayloadBytes, bufferBudget.payloadBytes());
         pendingTraversal = null;
         try {
             PollTraversal acquired = null;
@@ -343,7 +377,7 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
                 throw unavailable("Kafka initial subscription position was not established for topic=" + topic);
             }
             ConsumerRecords<byte[], byte[]> records = consumer.poll(timeout);
-            List<SourceRecord> result = convertRecords(records, maxRecords);
+            List<SourceRecord> result = convertRecords(records, maxRecords, admittedBytes);
             if (result.size() < records.count()) {
                 seekBackTruncatedPartitions(records, result);
             }
@@ -440,9 +474,9 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
     }
 
     /**
-     * Seeks the consumer back for partitions that had records truncated due to maxRecords limit.
+     * Seeks the consumer back for partitions whose fetched records exceed the delivery window.
      *
-     * <p>When poll() returns more records than maxRecords, the consumer's internal position
+     * <p>When poll() returns more records or bytes than admitted, the consumer's internal position
      * has already advanced past all fetched records. Without seeking back, the unconsumed
      * records would be permanently lost. This method computes the first unconsumed offset
      * per partition and seeks the consumer back to that position.</p>
@@ -474,18 +508,24 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
                 topic, consumed.size(), allRecords.count());
     }
 
-    private static List<SourceRecord> convertRecords(ConsumerRecords<byte[], byte[]> records,
-                                                     int maxRecords) {
+    private List<SourceRecord> convertRecords(ConsumerRecords<byte[], byte[]> records,
+            int maxRecords, long admittedBytes) {
         List<SourceRecord> result = new ArrayList<>(Math.min(records.count(), maxRecords));
-        int count = 0;
+        long remaining = admittedBytes;
         for (ConsumerRecord<byte[], byte[]> record : records) {
-            if (count >= maxRecords) {
+            if (result.size() >= maxRecords) break;
+            var next = new SourceRecord(record.topic(), record.partition(), record.offset(),
+                    record.key(), record.value(), record.timestamp());
+            if (next.payloadBytes() > remaining) {
+                if (result.isEmpty()) {
+                    // A failed delivery must not advance an unacknowledged subscription or checkpoint.
+                    seekBackTruncatedPartitions(records, List.of());
+                    throw unavailable("Kafka record exceeds the admitted CDC delivery bytes for topic=" + topic);
+                }
                 break;
             }
-            result.add(new SourceRecord(
-                    record.topic(), record.partition(), record.offset(),
-                    record.key(), record.value(), record.timestamp()));
-            count++;
+            result.add(next);
+            remaining -= next.payloadBytes();
         }
         return result;
     }

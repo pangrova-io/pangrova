@@ -34,7 +34,8 @@ class CdcSourceRegistryTest {
         }
 
         @Override
-        public CdcSourceReader open(String checkpointId, Map<String, String> properties) {
+        public CdcSourceReader open(String checkpointId, Map<String, String> properties,
+                org.pangrova.streaming.api.source.CdcBufferBudget budget) {
             throw new AssertionError("No external reader should be opened by validation");
         }
     }

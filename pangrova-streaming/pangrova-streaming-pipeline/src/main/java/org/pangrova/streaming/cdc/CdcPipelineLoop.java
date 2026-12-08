@@ -245,7 +245,9 @@ public final class CdcPipelineLoop implements Runnable {
         if (pendingBatch.isEmpty()) {
             long started = System.nanoTime();
             try {
-                pendingBatch = List.copyOf(deps.sourceReader().pollBatch(config.batchSize(), config.pollTimeout()));
+                pendingBatch = List.copyOf(deps.sourceReader().pollBatch(config.batchSize(),
+                        org.pangrova.streaming.api.source.CdcBufferBudget.standard().payloadBytes(),
+                        config.pollTimeout()));
             } finally {
                 metrics.recordPollDuration(System.nanoTime() - started);
             }

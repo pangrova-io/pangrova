@@ -3,6 +3,7 @@ package org.pangrova.streaming.source.kafka;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.pangrova.streaming.api.source.CdcSourceReader;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.source.CdcSourceFactory;
 
 import java.util.HashMap;
@@ -34,6 +35,8 @@ public final class KafkaCdcSourceFactory implements CdcSourceFactory {
         validateDeserializer(properties, ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
         requiredIsolation(properties);
         KafkaCdcSourceReader.initialPolicy(properties);
+        // Validate fetch-window values during definition validation, without opening a client.
+        KafkaCdcSourceReader.consumerProperties(properties.get("bootstrap.servers"), "validation", properties);
         if (!"false".equalsIgnoreCase(properties.getOrDefault("enable.auto.commit", "false"))) {
             throw new IllegalArgumentException("Kafka CDC requires enable.auto.commit=false");
         }
@@ -64,10 +67,10 @@ public final class KafkaCdcSourceFactory implements CdcSourceFactory {
     }
 
     @Override
-    public CdcSourceReader open(String checkpointId, Map<String, String> properties) {
+    public CdcSourceReader open(String checkpointId, Map<String, String> properties, CdcBufferBudget budget) {
         var source = sourceConfig(checkpointId, properties);
         return new KafkaCdcSourceReader(
-                source.bootstrapServers(), source.topic(), source.groupId(), source.properties());
+                source.bootstrapServers(), source.topic(), source.groupId(), source.properties(), budget);
     }
 
     private SourceConfig sourceConfig(String checkpointId, Map<String, String> properties) {

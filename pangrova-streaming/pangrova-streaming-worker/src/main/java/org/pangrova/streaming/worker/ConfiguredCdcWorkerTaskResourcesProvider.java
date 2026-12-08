@@ -64,7 +64,8 @@ public final class ConfiguredCdcWorkerTaskResourcesProvider
             var resources = catalogs.resolve(taskId);
             reader = sources.open(binding.getSourceProvider(),
                     binding.getStreamId() + ":" + taskId + ":" + binding.getSourceOwnershipEpoch(),
-                    properties);
+                    properties, org.pangrova.streaming.api.source.CdcBufferBudget.forJvmHeap(
+                            request.getResourceGrant().getJvmHeapBytes()));
             CdcRecordConverter converter = converters.get(binding.getFormatId());
             writer = new BoundCdcPageSinkWriter(
                     resources.pageSinkProvider(), resources.session(), resources.outputHandle());

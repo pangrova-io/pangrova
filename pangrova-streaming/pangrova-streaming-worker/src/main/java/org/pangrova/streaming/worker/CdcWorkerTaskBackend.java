@@ -91,13 +91,13 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
             throw new IllegalArgumentException(
                     "Worker CDC binding differs from its admitted task identity");
         }
-        CdcRangeIngestSpec spec = spec(binding);
+        CdcRangeIngestSpec spec = spec(request, binding);
         long handle = nextHandle.incrementAndGet();
         sessions.put(handle, new Session(request, spec));
         return handle;
     }
 
-    private CdcRangeIngestSpec spec(CdcIngestBinding binding) {
+    private CdcRangeIngestSpec spec(TaskRequest request, CdcIngestBinding binding) {
         List<CdcTaskRange> ranges = new ArrayList<>(binding.getRangesCount());
         for (CdcSourceRange range : binding.getRangesList()) {
             ranges.add(new CdcTaskRange(
@@ -107,7 +107,9 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
         return new CdcRangeIngestSpec(binding.getStreamId(),
                 binding.getSourceOwnershipEpoch(),
                 new CdcSourceIncarnation(binding.getSourceProvider(), binding.getSourceIncarnation()), ranges,
-                options.maxRecordsPerPoll(), options.pollTimeout(), options.idleTimeout());
+                options.maxRecordsPerPoll(), options.pollTimeout(), options.idleTimeout(),
+                org.pangrova.streaming.api.source.CdcBufferBudget.forJvmHeap(
+                        request.getResourceGrant().getJvmHeapBytes()));
     }
 
     @Override
