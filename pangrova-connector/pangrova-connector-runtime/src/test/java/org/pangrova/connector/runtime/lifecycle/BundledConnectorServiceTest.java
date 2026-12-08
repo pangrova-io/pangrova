@@ -60,7 +60,7 @@ class BundledConnectorServiceTest {
         try (var loader = bundledLoader(jar);
                 var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
                 var first = plugins.acquireService("bundled-test", Runnable.class).orElseThrow();
-                var second = plugins.acquireService("bundled-test", Runnable.class).orElseThrow()) {
+                var second = plugins.acquireBundledService("bundled-test", Runnable.class).orElseThrow()) {
             ClassLoader host = Thread.currentThread().getContextClassLoader();
             first.call(service -> {
                 assertThat(service.getClass().getClassLoader()).isSameAs(loader);

@@ -1,6 +1,7 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.common.lifecycle.ResourceCloser;
@@ -33,6 +34,7 @@ public final class ConnectorPluginInventory implements AutoCloseable {
     private ConnectorFactoryRegistry registry;
     // Bundled providers borrow the host loader, but their executable service
     // lifetimes still belong to this role's inventory.
+    @GuardedBy("this")
     private int bundledServices;
 
     private ConnectorPluginInventory(ConnectorFactoryRegistry registry,
@@ -213,7 +215,9 @@ public final class ConnectorPluginInventory implements AutoCloseable {
                 .map(instance -> retainBundledService(service, instance, owner.getClassLoader())));
     }
 
-    private <T> ConnectorServiceLease<T> retainBundledService(Class<T> service, T instance, ClassLoader loader) {
+    // Both admission paths hold this monitor; keep ownership accounting explicit at the mutator.
+    private synchronized <T> ConnectorServiceLease<T> retainBundledService(
+            Class<T> service, T instance, ClassLoader loader) {
         var lease = new ConnectorServiceLease<>(service, instance, loader, this::releaseBundledService);
         bundledServices = Math.incrementExact(bundledServices);
         return lease;
