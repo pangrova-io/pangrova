@@ -1,5 +1,6 @@
 // Real bounded local file and OpenSSL identity component; no provider SDK.
 #include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/PreparedArtifactPayload.h"
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "engine/resource/TaskBudgetFileRanges.h"
 
@@ -538,12 +539,150 @@ void boundedLargeFile(const std::filesystem::path& path) {
   std::cout << "PASS 96 MiB actual local file, 64 KiB scratch, SHA-256=" << hex(identity.sha256)
             << ", peak RSS KiB=" << usage.ru_maxrss << '\n';
 }
+struct PayloadEvidence {
+  uint64_t live = 0;
+  unsigned allocations = 0;
+  unsigned releases = 0;
+  bool retired = false;
+  void* pointer = nullptr;
+};
+
+class PayloadPool final {
+ public:
+  PayloadPool(std::shared_ptr<PayloadEvidence> evidence, uint64_t limit)
+      : evidence_(std::move(evidence)), limit_(limit) {}
+  ~PayloadPool() {
+    if (evidence_->live) std::terminate();
+    evidence_->retired = true;
+  }
+  void* allocate(int64_t bytes) {
+    if (bytes <= 0 || static_cast<uint64_t>(bytes) > limit_ || evidence_->live) throw std::bad_alloc();
+    auto* pointer = ::operator new(static_cast<size_t>(bytes));
+    evidence_->pointer = pointer;
+    evidence_->live = static_cast<uint64_t>(bytes);
+    ++evidence_->allocations;
+    return pointer;
+  }
+  void free(void* pointer, int64_t bytes) {
+    if (pointer != evidence_->pointer || static_cast<uint64_t>(bytes) != evidence_->live) std::terminate();
+    ::operator delete(pointer);
+    evidence_->pointer = nullptr;
+    evidence_->live = 0;
+    ++evidence_->releases;
+  }
+ private:
+  std::shared_ptr<PayloadEvidence> evidence_;
+  uint64_t limit_;
+};
+
+void preparedArtifactOwnership(const std::filesystem::path& path) {
+  constexpr size_t window = 64 * 1024;
+  constexpr uint64_t bytes = kMaximumPreparedArtifactBytes;
+  std::array<char, window> scratch{};
+  for (size_t i = 0; i < scratch.size(); ++i) scratch[i] = static_cast<char>(i % 251);
+  {
+    std::ofstream output(path, std::ios::binary);
+    for (uint64_t offset = 0; offset < bytes; offset += window) output.write(scratch.data(), scratch.size());
+    output.close();
+    require(static_cast<bool>(output), "Cannot create actual prepared artifact fixture");
+  }
+  std::ifstream original(path, std::ios::binary);
+  const auto expected = inspectFileContent(original, scratch);
+  require(expected.size == bytes && hex(expected.sha256) ==
+      "77a0c90e19a4122c3bb62fa54f710f121a215a2123ea7f0b38ec1b1265bcac83",
+      "Prepared original differs from independent SHA-256 golden");
+
+  const auto destination = path.string() + ".published";
+  for (bool transferred : {false, true}) {
+    std::ifstream source(path, std::ios::binary);
+    const auto uri = std::string(transferred ? "s3://" : "oss://") + "fixture-bucket/table/member.bin";
+    const auto draft = ArtifactObjectDraft::inspectReserved(source, uri, expected, scratch, [] {});
+    auto evidence = std::make_shared<PayloadEvidence>();
+    auto pool = std::make_shared<PayloadPool>(evidence, bytes);
+    auto payload = prepareArtifactPayload(source, draft, pool);
+    require(payload->size() == bytes && payload->data() == evidence->pointer &&
+        evidence->live == bytes && evidence->allocations == 1,
+        "Prepared Native payload differs from its one actual task allocation");
+    pool.reset();
+    require(!evidence->retired, "Prepared Native payload lost its original task pool");
+
+    // The source-independent local sink models both joined ownership
+    // modes. It sees the actual retained allocation, not a synthetic receipt.
+    auto consume = [&](const auto& retained) {
+      std::ofstream output(destination, std::ios::binary);
+      for (uint64_t offset = 0; offset < bytes; offset += window) {
+        require(evidence->live == bytes && !evidence->retired, "Joined upload lost its original payload");
+        output.write(retained.data() + offset, window);
+      }
+      output.close();
+      require(static_cast<bool>(output), "Actual prepared artifact sink did not complete");
+    };
+    if (transferred) {
+      auto* handedOff = payload.release();
+      consume(*handedOff);
+      releasePreparedArtifactPayload<PayloadPool>(handedOff);
+    } else {
+      consume(*payload);
+      payload.reset();
+    }
+    require(evidence->retired && evidence->live == 0 && evidence->allocations == evidence->releases,
+        "Prepared Native upload did not release exact original ownership");
+    std::ifstream observed(destination, std::ios::binary);
+    require(inspectFileContent(observed, scratch) == expected, "Prepared local sink differs from original bytes");
+  }
+
+  // An ordinary task with insufficient capacity does not create a new
+  // payload or change the already opened source's position.
+  std::ifstream source(path, std::ios::binary);
+  const auto draft = ArtifactObjectDraft::inspectReserved(source, "oss://fixture-bucket/table/member.bin",
+      expected, scratch, [] {});
+  auto denied = std::make_shared<PayloadEvidence>();
+  auto smallPool = std::make_shared<PayloadPool>(denied, bytes - 1);
+  bool exhausted = false;
+  try { (void)prepareArtifactPayload(source, draft, smallPool); }
+  catch (const std::bad_alloc&) { exhausted = true; }
+  require(exhausted && denied->allocations == 0 && source.tellg() == 0,
+      "Prepared original bypassed its task allocation grant");
+  source.close();
+
+  // An ordinary incomplete source never leaves a live provider payload.
+  std::istringstream shortSource("incomplete");
+  auto incomplete = std::make_shared<PayloadEvidence>();
+  auto incompletePool = std::make_shared<PayloadPool>(incomplete, bytes);
+  require(contentRejected([&] { (void)prepareArtifactPayload(shortSource, draft, incompletePool); }),
+      "Incomplete prepared artifact produced a transport payload");
+  require(incomplete->live == 0 && incomplete->allocations == 1 && incomplete->releases == 1,
+      "Unconfirmed local read failed to release its original task allocation");
+
+  // The same 64 MiB transport limit remains authoritative. A normal
+  // oversized local member is not admitted by this single-PUT component.
+  write(path, "x", std::ios::app);
+  std::ifstream oversized(path, std::ios::binary);
+  const auto oversizedDraft = ArtifactObjectDraft::inspect(oversized, "oss://fixture-bucket/table", "member", scratch);
+  rewindFileContent(oversized);
+  auto oversizedMemory = std::make_shared<PayloadEvidence>();
+  auto oversizedPool = std::make_shared<PayloadPool>(oversizedMemory, bytes + 1);
+  bool rejected = false;
+  try { (void)prepareArtifactPayload(oversized, oversizedDraft, oversizedPool); }
+  catch (const std::runtime_error&) { rejected = true; }
+  require(rejected && oversizedDraft.content().size == bytes + 1 && oversizedMemory->allocations == 0,
+      "Shared preparation widened the qualified single-PUT limit");
+  std::cout << "PASS 64 MiB actual original artifact, SHA-256=" << hex(expected.sha256)
+            << ", one task allocation for each joined borrow and ABI transfer, "
+               "exact release and unchanged limits\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2 && (argc != 3 || std::string_view(argv[2]) != "whole-verification")) return 2;
+  if (argc != 2 && (argc != 3 || (std::string_view(argv[2]) != "whole-verification" &&
+      std::string_view(argv[2]) != "prepared-upload"))) return 2;
   try {
     const std::filesystem::path directory(argv[1]);
+    if (argc == 3 && std::string_view(argv[2]) == "prepared-upload") {
+      preparedArtifactOwnership(directory / "prepared.bin");
+      return 0;
+    }
     wholeFileVerification(directory / "whole.bin");
     if (argc == 3) return 0;
     exactLocalPayload();
@@ -552,6 +691,7 @@ int main(int argc, char** argv) {
     originalOpenedFileSurvivesOrdinaryRotation(directory / "rotated.bin");
     boundedLargeFile(directory / "large.bin");
     finalRangePublicationCheckpoint(directory / "final-range.bin");
+    preparedArtifactOwnership(directory / "prepared.bin");
     std::cout << "PASS source identity, bounded exact copy, clean EOF, normal I/O failure, rotation and returned range\n";
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << '\n';

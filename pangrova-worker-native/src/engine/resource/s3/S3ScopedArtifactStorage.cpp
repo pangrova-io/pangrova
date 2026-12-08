@@ -1,5 +1,5 @@
 #include "engine/resource/s3/S3ScopedArtifactStorage.h"
-#include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/PreparedArtifactPayload.h"
 
 #include <algorithm>
 #include <istream>
@@ -11,19 +11,6 @@
 
 namespace pangrova::resource {
 namespace {
-
-struct PoolPayload {
-  std::shared_ptr<facebook::velox::memory::MemoryPool> pool;
-  void* data = nullptr;
-  int64_t bytes = 0;
-  ~PoolPayload() noexcept {
-    if (data) {
-      try { pool->free(data, bytes); }
-      catch (...) { std::terminate(); }
-    }
-  }
-  static void release(void* owner) noexcept { delete static_cast<PoolPayload*>(owner); }
-};
 
 struct ReturnedBytes {
   PangrovaFsBuffer value{};
@@ -63,20 +50,13 @@ ArtifactObjectRevision S3ScopedArtifactStorage::putPreparedVersion(
   const auto& uri = draft.uri();
   const auto& sha256 = draft.content().sha256;
   const auto size = draft.content().size;
-  // First version uses one conditional PUT with an actual task-owned payload.
-  // Larger outputs must be repartitioned, not written without version proof.
-  constexpr uint64_t kMaximumVersionedPutBytes = 64ULL * 1024 * 1024;
-  if (!pool || size == 0 || size > kMaximumVersionedPutBytes || sha256.size() != 32) {
-    throw std::runtime_error("Scoped artifact PUT exceeds bounded Native payload");
-  }
-  auto owner = std::make_unique<PoolPayload>();
-  owner->pool = pool->shared_from_this();
-  owner->bytes = static_cast<int64_t>(size);
-  owner->data = pool->allocate(owner->bytes);
-  readExactFileBytes(source, {static_cast<char*>(owner->data), static_cast<size_t>(owner->bytes)});
+  // S3 retains its independent Rust checksum validation and single
+  // conditional PUT. Share the exact C++ payload owner with OSS first.
+  using Pool = facebook::velox::memory::MemoryPool;
+  auto owner = prepareArtifactPayload(source, draft, pool ? pool->shared_from_this() : std::shared_ptr<Pool>{});
   ReturnedBytes receipt;
-  const PangrovaFsNativePayload payload{static_cast<uint8_t*>(owner->data),
-      static_cast<size_t>(owner->bytes), owner.get(), &PoolPayload::release};
+  const PangrovaFsNativePayload payload{reinterpret_cast<uint8_t*>(owner->data()),
+      owner->size(), owner.get(), &releasePreparedArtifactPayload<Pool>};
   owner.release(); // FFI owns the exact allocation from entry, including failure.
   if (pangrova_fs_artifact_put_versioned(storage_.get(), uri.c_str(),
           reinterpret_cast<const uint8_t*>(sha256.data()), payload, &receipt.value) != 0 ||

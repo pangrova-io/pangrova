@@ -1,8 +1,10 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
+#include "TestMemoryHelper.h"
 #include "TestTempDirectory.h"
 #include "engine/resource/ArtifactObjectDraft.h"
+#include "engine/resource/PreparedArtifactPayload.h"
 #include "engine/resource/ScopedArtifactStorage.h"
 
 #include <gtest/gtest.h>
@@ -163,6 +165,28 @@ TEST(ArtifactObjectDraftTest, LoadsPreparedPayloadWithOriginalContentIdentity) {
   std::string payload(bytes.size(), '\0');
   readExactFileBytes(source, {payload.data(), payload.size()}, expected);
   EXPECT_EQ(payload, bytes);
+}
+
+TEST(ArtifactObjectDraftTest, SharedPreparedPayloadRetainsActualVeloxPoolThroughProviderOwnership) {
+  auto pool = pangrova::test::testLeafPool("original-prepared-payload");
+  const auto baseline = pool->usedBytes();
+  const std::string bytes(128 * 1024 + 13, 'r');
+  std::array<char, 4096> window{};
+  for (const auto abiTransfer : {false, true}) {
+    std::istringstream source(bytes);
+    const auto draft = ArtifactObjectDraft::inspect(source,
+        abiTransfer ? "s3://warehouse/generation" : "oss://warehouse/generation", "TABULAR_DATA", window);
+    rewindFileContent(source);
+    auto retained = prepareArtifactPayload(source, draft, pool);
+    EXPECT_EQ(std::string_view(retained->data(), retained->size()), bytes);
+    EXPECT_GE(pool->usedBytes(), baseline + static_cast<int64_t>(bytes.size()));
+    if (abiTransfer) {
+      releasePreparedArtifactPayload<facebook::velox::memory::MemoryPool>(retained.release());
+    } else {
+      retained.reset();
+    }
+    EXPECT_EQ(pool->usedBytes(), baseline);
+  }
 }
 
 TEST(ArtifactObjectDraftTest, PreservesLocalAndTrailingSlashContentAddress) {

@@ -25,3 +25,14 @@ joined-call accounting. Run
 This is a local component qualification, not a provider write/commit,
 Native/Velox integration, or cloud performance claim. Unconfirmed physical
 provider objects remain subject to existing authoritative recovery and GC rules.
+
+The shared prepared original artifact writer also consumes the same opened
+64 MiB physical local member using exactly one task-owned payload allocation.
+The fixture verifies the independent SHA-256 golden, writes identical binary
+content to a local sink, and checks both joined C++ borrowing and ABI owner
+transfer/release retain the original pool until consumption completes. An
+insufficient task allocation grant and an ordinary larger member do not
+enter this unchanged single-PUT preparation contract. Run
+`./run.sh prepared-upload` for this component. The actual Native S3/OSS provider
+implementations use this common owner, but the local sink does not qualify
+a real provider, the pinned Rust/C++ SDK, or a streaming multipart upload.

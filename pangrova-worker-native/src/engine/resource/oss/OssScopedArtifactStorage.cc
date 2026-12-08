@@ -1,6 +1,6 @@
 #include "engine/resource/oss/OssScopedArtifactStorage.h"
 #include "engine/resource/oss/OssProviderSession.h"
-#include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/PreparedArtifactPayload.h"
 
 #include <stdexcept>
 #include <utility>
@@ -9,7 +9,6 @@
 namespace pangrova::resource {
 namespace {
 namespace pb = protocol::v2;
-constexpr uint64_t kMaximumVersionedPutBytes = 64ULL * 1024 * 1024;
 
 std::shared_ptr<const OssProviderSession> openSession(const std::string& binding) {
   pb::ObjectStoreExecutionBinding parsed;
@@ -33,23 +32,12 @@ class OssScopedArtifactStorage final : public ScopedArtifactStorage {
 
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool* pool) override {
-    const auto size = draft.content().size;
-    if (!pool || size == 0 || size > kMaximumVersionedPutBytes || draft.content().sha256.size() != 32) {
-      throw std::runtime_error("Scoped OSS artifact PUT exceeds bounded Native payload");
-    }
-    // Borrow and retain the actual task allocation until the provider
-    // completes; no second payload allocation or detached write.
-    auto* data = pool->allocate(static_cast<int64_t>(size));
-    struct PoolGuard {
-      facebook::velox::memory::MemoryPool* pool;
-      void* data;
-      int64_t bytes;
-      ~PoolGuard() { if (data) pool->free(data, bytes); }
-    } guard{pool, data, static_cast<int64_t>(size)};
-    auto body = std::span<char>(static_cast<char*>(data), static_cast<size_t>(size));
-    readExactFileBytes(source, body, draft.content());
-    auto version = session_->putVersioned(draft.uri(), body);
-    return ArtifactObjectRevision(provider(), draft.uri(), std::move(version), size, draft.content().sha256);
+    // The same original task-owned payload is retained until the joined
+    // OSS provider call returns. No second allocation or detached write.
+    using Pool = facebook::velox::memory::MemoryPool;
+    auto owner = prepareArtifactPayload(source, draft, pool ? pool->shared_from_this() : std::shared_ptr<Pool>{});
+    auto version = session_->putVersioned(draft.uri(), {owner->data(), owner->size()});
+    return ArtifactObjectRevision(provider(), draft.uri(), std::move(version), owner->size(), draft.content().sha256);
   }
   const std::shared_ptr<const OssProviderSession> session_;
 };
