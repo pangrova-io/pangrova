@@ -197,6 +197,14 @@ the columnar capability, physical finish and retryable close retain the
 artifact context. Deferred reads of borrowed host authority restore the host
 context. Ordinary Worker discovery still does not admit this private format
 service, and this change does not qualify an isolated Paimon deployment.
+The Coordinator's explicitly installed authoritative Paimon SPI is likewise
+owned by a counted bundled-service lease. The existing invocation scope applies
+to the exact acquired format interface, including checked SDK errors and
+deferred verifier calls. Original append, publication, member, row and
+checkpoint callbacks execute in their captured host context. Shutdown closes
+the service after the query, module and metadata drains and before the role
+inventory; failed drain remains retryable. The host remains responsible for the
+existing durable publication and retention decisions.
 
 Worker's bounded access-ordered catalog cache retires only idle connector owners.
 If an idle retirement returns a retryable runtime failure, a later cache miss

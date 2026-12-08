@@ -167,7 +167,7 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         if (installed.isEmpty() || installed.get() instanceof IsolatedFactory) return Optional.empty();
         var owner = installed.orElseThrow().getClass().getClassLoader();
         return ConnectorServiceLease.withContext(owner, () -> resolveBundledService(provider, service)
-                .map(instance -> retainBundledService(instance, owner)));
+                .map(instance -> retainBundledService(service, instance, owner)));
     }
 
     private <T> Optional<T> resolveBundledService(String provider, Class<T> service) {
@@ -202,18 +202,19 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         if (factory instanceof IsolatedFactory isolated) {
             var installation = isolated.installation();
             return installation.invoke(() -> findService(isolated.delegate().getClass(), service).map(instance -> {
-                var lease = new ConnectorServiceLease<>(instance, installation.loader(), installation::releaseService);
+                var lease = new ConnectorServiceLease<>(service, instance, installation.loader(),
+                        installation::releaseService);
                 installation.retainService();
                 return lease;
             }));
         }
         var owner = factory.getClass();
         return ConnectorServiceLease.withContext(owner.getClassLoader(), () -> findService(owner, service)
-                .map(instance -> retainBundledService(instance, owner.getClassLoader())));
+                .map(instance -> retainBundledService(service, instance, owner.getClassLoader())));
     }
 
-    private <T> ConnectorServiceLease<T> retainBundledService(T instance, ClassLoader loader) {
-        var lease = new ConnectorServiceLease<>(instance, loader, this::releaseBundledService);
+    private <T> ConnectorServiceLease<T> retainBundledService(Class<T> service, T instance, ClassLoader loader) {
+        var lease = new ConnectorServiceLease<>(service, instance, loader, this::releaseBundledService);
         bundledServices = Math.incrementExact(bundledServices);
         return lease;
     }

@@ -154,6 +154,25 @@ class BundledConnectorServiceTest {
     }
 
     @Test
+    void selectedServiceInterfaceCarriesCheckedExceptionsAndJoinedOwnerContext() throws Exception {
+        Path jar = writeJar(root.resolve("scoped-contract.jar"), true);
+        try (var loader = bundledLoader(jar);
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var lease = plugins.acquireBundledService("bundled-test", java.util.concurrent.Callable.class)
+                        .orElseThrow()) {
+            var host = Thread.currentThread().getContextClassLoader();
+            var selected = lease.scopedService();
+            assertThat(lease.scopedService()).isSameAs(selected);
+            assertThatThrownBy(selected::call).isInstanceOf(IOException.class).hasMessage("fixture checked failure");
+            assertThat(selected.call()).isEqualTo("plugin-owned");
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+            lease.close();
+            assertThatThrownBy(selected::call).hasMessageContaining("shutting down or closed");
+            plugins.close();
+        }
+    }
+
+    @Test
     void ordinaryIsolatedConnectorDoesNotInstallPrivateBundledService() throws Exception {
         writeJar(Files.createDirectory(root.resolve("isolated")).resolve("connector.jar"), true);
         try (var plugins = ConnectorPluginInventory.open(getClass().getClassLoader(),
@@ -210,6 +229,7 @@ class BundledConnectorServiceTest {
             writeClass(jar, Factory.class);
             if (service) {
                 writeDeclaration(jar, Runnable.class, Service.class);
+                writeDeclaration(jar, java.util.concurrent.Callable.class, Service.class);
                 writeClass(jar, Service.class);
                 writeClass(jar, Sink.class);
             }
@@ -245,8 +265,23 @@ class BundledConnectorServiceTest {
         }
     }
 
-    public static final class Service implements Runnable, ConnectorPageSinkProvider {
+    public static final class Service implements Runnable, ConnectorPageSinkProvider,
+            java.util.concurrent.Callable<String> {
+        private boolean firstCall = true;
+
         @Override public void run() {}
+
+        @Override public String call() throws IOException {
+            if (Thread.currentThread().getContextClassLoader() != getClass().getClassLoader()) {
+                throw new IllegalStateException("Service missing its original context");
+            }
+            if (firstCall) {
+                firstCall = false;
+                throw new IOException("fixture checked failure");
+            }
+            return "plugin-owned";
+        }
+
         @Override public ConnectorPageSink createPageSink(ConnectorTransactionHandle transaction,
                 ConnectorSession session, ConnectorOutputTableHandle handle) {
             if (Thread.currentThread().getContextClassLoader() != getClass().getClassLoader()) {

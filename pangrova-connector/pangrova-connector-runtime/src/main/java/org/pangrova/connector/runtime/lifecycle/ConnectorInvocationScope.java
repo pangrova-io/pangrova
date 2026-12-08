@@ -83,18 +83,45 @@ final class ConnectorInvocationScope {
     private static final Set<Class<?>> SERVICE_TYPES = Set.copyOf(SERVICES);
 
     private final ClassLoader loader;
+    private final ClassLoader proxyLoader;
+    private final List<Class<?>> services;
+    private final Set<Class<?>> serviceTypes;
     private final Runnable releaseCatalog;
     private final ConnectorCatalogLifetime lifetime = new ConnectorCatalogLifetime();
     private final ReferenceQueue<Object> retired = new ReferenceQueue<>();
     private final Map<IdentityKey, WeakReference<Object>> proxies = new HashMap<>();
 
     ConnectorInvocationScope(ClassLoader loader, Runnable releaseCatalog) {
+        this(loader, releaseCatalog, null);
+    }
+
+    ConnectorInvocationScope(ClassLoader loader, Runnable releaseCatalog, Class<?> contract) {
         this.loader = Objects.requireNonNull(loader, "loader");
         this.releaseCatalog = Objects.requireNonNull(releaseCatalog, "releaseCatalog");
+        // This additional shared interface is exactly the service selected by the host
+        // inventory, not an arbitrary package or implementation class.
+        if (contract != null && contract.isInterface() && !SERVICE_TYPES.contains(contract)) {
+            var interfaces = new ArrayList<>(SERVICES);
+            interfaces.add(contract);
+            services = List.copyOf(interfaces);
+            serviceTypes = Set.copyOf(interfaces);
+        } else {
+            services = SERVICES;
+            serviceTypes = SERVICE_TYPES;
+        }
+        proxyLoader = contract == null || contract.getClassLoader() == null
+                ? Connector.class.getClassLoader() : contract.getClassLoader();
     }
 
     Connector connector(Connector delegate) {
         return (Connector) service(Objects.requireNonNull(delegate, "connector"));
+    }
+
+    <T> T scopedService(Class<T> contract, T delegate) {
+        if (!serviceTypes.contains(contract)) {
+            throw new IllegalArgumentException("Expected one shared service interface");
+        }
+        return contract.cast(service(Objects.requireNonNull(delegate, "service")));
     }
 
     ConnectorPageSinkProvider pageSinkProvider(ConnectorPageSinkProvider delegate) {
@@ -112,7 +139,7 @@ final class ConnectorInvocationScope {
         }
         // One service may provide several distinct published capabilities (e.g. write publication
         // in addition to metadata). A generic metadata-only wrapper would erase those capabilities.
-        var interfaces = SERVICES.stream().filter(type -> type.isInstance(value)).toArray(Class<?>[]::new);
+        var interfaces = services.stream().filter(type -> type.isInstance(value)).toArray(Class<?>[]::new);
         if (interfaces.length == 0) {
             return value;
         }
@@ -126,7 +153,7 @@ final class ConnectorInvocationScope {
         if (existing != null) {
             return existing;
         }
-        Object proxy = Proxy.newProxyInstance(Connector.class.getClassLoader(), interfaces,
+        Object proxy = Proxy.newProxyInstance(proxyLoader, interfaces,
                 new ScopedService(value, ownsResource(value) ? lifetime.own(value) : null));
         proxies.put(key, new WeakReference<>(proxy));
         return proxy;
@@ -162,7 +189,7 @@ final class ConnectorInvocationScope {
             }
             return List.copyOf(procedures);
         }
-        return SERVICE_TYPES.contains(method.getReturnType()) ? service(value) : value;
+        return serviceTypes.contains(method.getReturnType()) ? service(value) : value;
     }
 
     private <T> T invokeDeferred(Supplier<T> call) {

@@ -484,8 +484,10 @@ public final class PaimonAuthoritativeCatalogFactory {
             format.requireSeedOutput(input.intent(), input.seed());
             var authority = jdbc.session(owner);
             var plan = input.plan();
-            format.append(plan, input.seed(), rows, authority, resolved(current(deployment),
-                    plan.root().tenant()), drafts, request -> jdbc.publishPrepared(owner, request));
+            var callbacks = new PaimonHostCallbacks();
+            format.append(plan, input.seed(), callbacks.iterator(rows), callbacks.append(authority),
+                    resolved(current(deployment), plan.root().tenant()), drafts,
+                    callbacks.publication(request -> jdbc.publishPrepared(owner, request)));
             return jdbc.committedPublication(owner, plan);
         }
 
@@ -495,8 +497,10 @@ public final class PaimonAuthoritativeCatalogFactory {
             if (input.replay()) return recoverPrepared(owner, input);
             format.requireSeedOutput(input.intent(), input.seed());
             var plan = input.plan();
-            format.appendIssued(plan, input.seed(), jdbc.session(owner), resolved(current(deployment),
-                    plan.root().tenant()), drafts, request -> jdbc.publishPrepared(owner, request));
+            var callbacks = new PaimonHostCallbacks();
+            format.appendIssued(plan, input.seed(), callbacks.append(jdbc.session(owner)), resolved(current(deployment),
+                    plan.root().tenant()), drafts,
+                    callbacks.publication(request -> jdbc.publishPrepared(owner, request)));
             return jdbc.committedPublication(owner, plan);
         }
 
@@ -512,8 +516,9 @@ public final class PaimonAuthoritativeCatalogFactory {
                 JdbcPaimonCatalogAuthority.AppendInput input) throws Exception {
             format.requireSeedOutput(input.intent(), input.seed());
             var authority = jdbc.session(owner);
-            if (!format.retry(input.plan(), input.originalParent(), authority.preparations(),
-                    request -> jdbc.publishPrepared(owner, request))) {
+            var callbacks = new PaimonHostCallbacks();
+            if (!format.retry(input.plan(), input.originalParent(), callbacks.preparations(authority.preparations()),
+                    callbacks.publication(request -> jdbc.publishPrepared(owner, request)))) {
                 throw new IllegalStateException("Paimon original catalog parent changed");
             }
             return jdbc.committedPublication(owner, input.plan());
@@ -561,8 +566,9 @@ public final class PaimonAuthoritativeCatalogFactory {
         public void read(PaimonRetainedPublication.Reference reference, SnapshotPinOwner owner,
                 Consumer<TypedRow> consumer) throws Exception {
             var input = retainedInput(reference, owner);
-            format.read(input.accepted(), input.members().iterator(), input.resolvedCatalog(),
-                    proof -> retained.validate(proof, owner), consumer);
+            var callbacks = new PaimonHostCallbacks();
+            format.read(input.accepted(), callbacks.iterator(input.members().iterator()), input.resolvedCatalog(),
+                    callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.consumer(consumer));
             requireComplete(input, owner);
         }
 
@@ -580,11 +586,14 @@ public final class PaimonAuthoritativeCatalogFactory {
             Objects.requireNonNull(visitor);
             var input = retainedInput(reference, owner, checkpoint);
             var publication = input.accepted().accepted();
-            var selection = format.inspect(input.accepted(), input.members().iterator(), input.resolvedCatalog(),
-                    input.declaration(), proof -> retained.validate(proof, owner), checkpoint, candidate -> {
+            var callbacks = new PaimonHostCallbacks();
+            var selection = format.inspect(input.accepted(), callbacks.iterator(input.members().iterator()),
+                    input.resolvedCatalog(), input.declaration(),
+                    callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.checkpoint(checkpoint),
+                    callbacks.consumer(candidate -> {
                         checkpoint.run();
                         visitor.accept(retained.requireFile(publication, owner, candidate));
-                    });
+                    }));
             checkpoint.run();
             requireComplete(input, owner);
             checkpoint.run();

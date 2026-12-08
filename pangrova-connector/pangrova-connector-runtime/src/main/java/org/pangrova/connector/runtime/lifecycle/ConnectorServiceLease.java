@@ -10,6 +10,7 @@ import java.util.function.Supplier;
 /** Keeps one artifact-owned plugin service available, including deferred execution and joined resource close. */
 @Internal
 public final class ConnectorServiceLease<S> implements AutoCloseable {
+    private final Class<S> contract;
     private final S service;
     private final ClassLoader owner;
     private final Runnable release;
@@ -19,7 +20,8 @@ public final class ConnectorServiceLease<S> implements AutoCloseable {
     private boolean draining;
     private boolean released;
 
-    ConnectorServiceLease(S service, ClassLoader owner, Runnable release) {
+    ConnectorServiceLease(Class<S> contract, S service, ClassLoader owner, Runnable release) {
+        this.contract = Objects.requireNonNull(contract);
         this.service = Objects.requireNonNull(service);
         this.owner = Objects.requireNonNull(owner);
         this.release = Objects.requireNonNull(release);
@@ -46,9 +48,18 @@ public final class ConnectorServiceLease<S> implements AutoCloseable {
      * returns a provider. Nested sinks remain owned by the lease until physically closed.
      */
     public synchronized ConnectorPageSinkProvider scopePageSinkProvider(ConnectorPageSinkProvider provider) {
+        return invocationScope().pageSinkProvider(provider);
+    }
+
+    /** Exposes exactly the shared service selected by the host inventory, retaining its invocation lifetime. */
+    public synchronized S scopedService() {
+        return invocationScope().scopedService(contract, service);
+    }
+
+    private ConnectorInvocationScope invocationScope() {
         if (closing) throw new IllegalStateException("Connector service lease is closing");
-        if (scope == null) scope = new ConnectorInvocationScope(owner, () -> {});
-        return scope.pageSinkProvider(provider);
+        if (scope == null) scope = new ConnectorInvocationScope(owner, () -> {}, contract);
+        return scope;
     }
 
     static <T> T withContext(ClassLoader owner, Supplier<T> operation) {

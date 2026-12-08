@@ -930,6 +930,17 @@ final class QueryBootstrap {
         return moduleBootstrap == null ? null : moduleBootstrap.getLineageResource();
     }
 
+    record DatasetQualificationServices(
+            org.pangrova.coordinator.feature.TrainingDatasetStatementService statements,
+            org.pangrova.coordinator.feature.TrainingDatasetReadService reads) { }
+
+    /** Package-private embedding seam, not a route or a feature flag. */
+    DatasetQualificationServices datasetQualificationServices() {
+        return new DatasetQualificationServices(java.util.Objects.requireNonNull(
+                queryExecutionBootstrap.trainingDatasetService()),
+                java.util.Objects.requireNonNull(trainingDatasetReads));
+    }
+
     org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
         return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(

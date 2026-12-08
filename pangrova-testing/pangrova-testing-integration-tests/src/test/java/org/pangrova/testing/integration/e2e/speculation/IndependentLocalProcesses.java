@@ -86,6 +86,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean tlsClosed;
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
+    private CoordinatorQualification coordinatorQualification;
+
+    private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory) { }
 
     IndependentLocalProcesses() throws Exception {
         this(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT);
@@ -263,6 +266,38 @@ final class IndependentLocalProcesses implements AutoCloseable {
         physicalDatasetQualification = true;
     }
 
+    /** Dedicated trusted fixture entry only; packaged role jars retain their verified classpath and precedence. */
+    Path enableCoordinatorQualification(Class<?> launcher, String directoryProperty, String directoryName)
+            throws IOException {
+        if (coordinator != null || coordinatorQualification != null
+                || !directoryProperty.startsWith("pangrova.test.") || !directoryName.matches("[a-z-]+")) {
+            throw new IllegalStateException("Configure the test-only qualification before starting Coordinator");
+        }
+        Path directory = Files.createDirectory(workspace.resolve(directoryName));
+        coordinatorQualification = new CoordinatorQualification(launcher, directoryProperty, directory);
+        return directory;
+    }
+
+    Path enableMaterializedDatasetQualification() throws IOException {
+        return enableCoordinatorQualification(
+                org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
+                "pangrova.test.materialized-qualification", "materialized-qualification");
+    }
+
+    org.pangrova.security.api.identity.UserIdentity authenticatedFixtureActor() {
+        try (var directory = new org.pangrova.security.auth.ldap.LdapAuthenticator()) {
+            directory.init(Map.of("ldapUrl", security.hostLdapUrl(), "baseDn", "dc=pangrova,dc=org",
+                    "userDnPattern", "uid={0},dc=pangrova,dc=org"));
+            try (var request = new org.pangrova.security.api.authentication.AuthenticationRequest(
+                    ProcessSecurityAuthority.USER, ProcessSecurityAuthority.PASSWORD.toCharArray(),
+                    null, null, Map.of(), "127.0.0.1")) {
+                var actor = directory.authenticate(request);
+                if (!actor.success()) throw new IllegalStateException("Fixture authentication failed");
+                return java.util.Objects.requireNonNull(actor.userIdentity());
+            }
+        }
+    }
+
     void configureStageStorage(IndependentStageStorage storage) {
         if (coordinator != null || stageStorage != null) {
             throw new IllegalStateException("Configure Stage storage before starting Coordinator");
@@ -306,8 +341,18 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private void launchQueryCoordinator() throws Exception {
-        coordinator = launch("coordinator", artifacts.coordinatorClasspath(),
-                "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain",
+        String classpath = artifacts.coordinatorClasspath();
+        String main = "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain";
+        if (coordinatorQualification != null) {
+            var fixture = coordinatorQualification.launcher();
+            Path fixtureClasses = Path.of(fixture.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (!Files.isDirectory(fixtureClasses)) {
+                throw new IllegalStateException("Expected separate compiled qualification test classes");
+            }
+            classpath += java.io.File.pathSeparator + fixtureClasses;
+            main = fixture.getName();
+        }
+        coordinator = launch("coordinator", classpath, main,
                 coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
@@ -766,6 +811,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
         command.addAll(Arrays.asList(jvmArgs));
         if ("coordinator".equals(name) && physicalDatasetQualification) {
             command.add("-Dpangrova.dataset.physical-qualification.enabled=true");
+        }
+        if ("coordinator".equals(name) && coordinatorQualification != null) {
+            command.add("-D" + coordinatorQualification.directoryProperty() + "=" + coordinatorQualification.directory());
         }
         if (stageStorage != null) {
             command.addAll(stageStorage.jvmOptions());

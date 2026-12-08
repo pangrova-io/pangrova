@@ -74,6 +74,8 @@ public final class CoordinatorBootstrap {
     private MetadataBootstrap metadataBootstrap;
     private PluginConnectorHandleFactory connectorHandleFactory;
     private NativeDatasetControlBootstrap nativeDatasetControl;
+    private org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
+            org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease;
     private java.util.Optional<PaimonAuthoritativeCatalogFactory> paimonCatalogFactory = java.util.Optional.empty();
     private DataSource metadataDataSource;
     private org.pangrova.persistence.coordination.api.membership.CoordinatorRegistry coordinatorRegistry;
@@ -346,7 +348,7 @@ public final class CoordinatorBootstrap {
         CoordinatorShutdownSequence.closeOwnedResources(lifecycle, new CoordinatorShutdownSequence.ShutdownOwners(
                 query, ha, maintenanceLeadership, branchTtlCleanupTask, cdcRuntime,
                 http, moduleBootstrap,
-                nativeDatasetControl, metadataBootstrap, connectorHandleFactory, executionAuthority,
+                nativeDatasetControl, metadataBootstrap, paimonFormatLease, connectorHandleFactory, executionAuthority,
                 metadataDataSource, security, observability, coordinationProvider));
     }
 
@@ -398,9 +400,12 @@ public final class CoordinatorBootstrap {
             connectorHandleFactory = new PluginConnectorHandleFactory(
                     cl, secretResolver, nativeDatasetControl::forCatalog, nativeDatasetControl::sourceForCatalog,
                     config.core().pluginDirectory());
+            paimonFormatLease = connectorHandleFactory.acquireBundledService("paimon",
+                    org.pangrova.protocol.catalog.PaimonCatalogFormat.class).orElse(null);
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,
-                    modelAuthority, connectorHandleFactory.bundledService("paimon",
-                            org.pangrova.protocol.catalog.PaimonCatalogFormat.class), tableStores.control());
+                    modelAuthority, java.util.Optional.ofNullable(paimonFormatLease).map(
+                            org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::scopedService),
+                    tableStores.control());
             jdbc.catalogSeedDirectory().ifPresent(directory ->
                     StartupCatalogs.install(directory, deployments, connectorHandleFactory));
             var cache = jdbc.cache().open(cl);
@@ -644,6 +649,9 @@ public final class CoordinatorBootstrap {
         return dataCatalog.legacyView();
     }
     DataSource metadataDataSource() { return metadataDataSource; }
+    QueryBootstrap.DatasetQualificationServices datasetQualificationServices() {
+        return query.datasetQualificationServices();
+    }
     TransportServerLifecycle getCoordinatorTransportServer() {
         return query != null ? query.coordinatorTransportServer() : null;
     }

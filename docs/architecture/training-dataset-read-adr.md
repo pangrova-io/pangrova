@@ -58,6 +58,17 @@ publication, immutable page planning and ordinary read-lease transitions;
 the fixture's Worker report is not evidence of independently executed Native
 relational operators or Flight delivery.
 
+The independent Native CI qualification now selects
+`IndependentMaterializedDatasetE2ETest`. It uses the verified packaged role
+classpath and a test-only Coordinator launcher, real Iceberg snapshots, the
+ordinary generation workflow, two independent Native Worker processes and the
+real Flight client. It compares the complete result against a retained four-row
+input vector, reopens a bounded ordinal range from the same output digest, and
+observes physical DRAINED receipts including an unconsumed stream close. The
+ordinary public route remains unavailable for the private vector. This is an
+acceptance scenario, not a claim of a successful run on every provider or a
+public materialized-vector capability.
+
 ## What a retained source receipt proves
 
 The logical catalog records the version selectors. A separate physical receipt binds each

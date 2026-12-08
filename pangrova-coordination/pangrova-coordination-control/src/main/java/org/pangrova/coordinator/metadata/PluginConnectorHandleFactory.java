@@ -2,6 +2,7 @@ package org.pangrova.coordinator.metadata;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
@@ -90,6 +91,12 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
     @Internal
     public <T> Optional<T> bundledService(String provider, Class<T> service) {
         return plugins.bundledService(provider, service);
+    }
+
+    /** Owns the installed bundled service until the Coordinator's actual consumers have drained. */
+    @Internal
+    public <T> Optional<ConnectorServiceLease<T>> acquireBundledService(String provider, Class<T> service) {
+        return plugins.acquireBundledService(provider, service);
     }
 
     @Override

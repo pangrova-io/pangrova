@@ -39,6 +39,8 @@ final class CoordinatorShutdownSequence {
             JournaledCdcRuntime cdcRuntime,
             HttpBootstrap http, ModuleIntegrationBootstrap moduleBootstrap,
             NativeDatasetControlBootstrap nativeDatasetControl, MetadataBootstrap metadataBootstrap,
+            org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<
+                    org.pangrova.protocol.catalog.PaimonCatalogFormat> paimonFormatLease,
             PluginConnectorHandleFactory connectorHandleFactory,
             org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority executionAuthority,
             DataSource metadataDataSource, SecurityBootstrap security, ObservabilityBootstrap observability,
@@ -92,6 +94,8 @@ final class CoordinatorShutdownSequence {
         lifecycle.step("modules", present(owners.moduleBootstrap(), CoordinatorShutdownSequence::closeModules));
         lifecycle.step("dataset-control", present(owners.nativeDatasetControl(), NativeDatasetControlBootstrap::close));
         lifecycle.step("metadata", present(owners.metadataBootstrap(), MetadataBootstrap::shutdown));
+        lifecycle.step("paimon-format", present(owners.paimonFormatLease(),
+                org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease::close));
         lifecycle.step("connectors", present(owners.connectorHandleFactory(), PluginConnectorHandleFactory::shutdown));
         lifecycle.step("execution-authority", present(owners.executionAuthority(),
                 org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority::close));
