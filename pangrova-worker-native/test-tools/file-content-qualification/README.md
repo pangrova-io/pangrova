@@ -36,3 +36,11 @@ enter this unchanged single-PUT preparation contract. Run
 `./run.sh prepared-upload` for this component. The actual Native S3/OSS provider
 implementations use this common owner, but the local sink does not qualify
 a real provider, the pinned Rust/C++ SDK, or a streaming multipart upload.
+
+The common sequential payload reader is used by both the existing Native
+single-PUT preparation and local artifact streaming copy. The qualification
+also reads the 96 MiB original in 13 ordered joined windows with one
+8 MiB-minus-17-byte task allocation, writes a separate actual file, and
+verifies exact total bytes, final digest and clean EOF. These are input-side
+streaming guarantees only; no Native multipart provider operation or larger
+public single-PUT limit is qualified.

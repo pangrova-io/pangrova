@@ -167,6 +167,31 @@ TEST(ArtifactObjectDraftTest, LoadsPreparedPayloadWithOriginalContentIdentity) {
   EXPECT_EQ(payload, bytes);
 }
 
+TEST(ArtifactObjectDraftTest, SequentialFilePayloadProvesCompleteContentAndBorrowedBuffer) {
+  const std::string bytes("sequential-physical-payload");
+  std::array<char, 8> scratch{};
+  std::istringstream source(bytes);
+  const auto identity = inspectFileContent(source, scratch);
+  rewindFileContent(source);
+  ExactFilePayloadReader reader(source, identity);
+  std::string consumed;
+  while (reader.remaining() != 0) {
+    auto window = reader.readNext(scratch);
+    EXPECT_EQ(window.data(), scratch.data());
+    EXPECT_LE(window.size(), scratch.size());
+    consumed.append(window);
+  }
+  EXPECT_EQ(consumed, bytes);
+  EXPECT_NO_THROW(reader.finish());
+  EXPECT_THROW(reader.finish(), FileContentError);
+  EXPECT_THROW(reader.readNext(scratch), FileContentError);
+
+  rewindFileContent(source);
+  ExactFilePayloadReader incomplete(source, identity);
+  incomplete.readNext(scratch);
+  EXPECT_THROW(incomplete.finish(), FileContentError);
+}
+
 TEST(ArtifactObjectDraftTest, SharedPreparedPayloadRetainsActualVeloxPoolThroughProviderOwnership) {
   auto pool = pangrova::test::testLeafPool("original-prepared-payload");
   const auto baseline = pool->usedBytes();

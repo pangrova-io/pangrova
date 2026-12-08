@@ -83,6 +83,41 @@ FileContentIdentity FileContentDigest::finish() {
   return {{reinterpret_cast<const char*>(digest.data()), length}, size_};
 }
 
+ExactFilePayloadReader::ExactFilePayloadReader(std::istream& source, const FileContentIdentity& expected)
+    : source_(source), expected_(expected), remaining_(expected.size) {
+  if (expected.sha256.size() != 32) {
+    throw std::invalid_argument("File payload requires an exact content identity");
+  }
+  if (!source_) throw FileContentError("File content source is not readable");
+}
+
+std::string_view ExactFilePayloadReader::readNext(std::span<char> destination) {
+  if (!open_) throw FileContentError("File payload reader is no longer active");
+  checkedWindow(destination);
+  if (remaining_ == 0) return {};
+  const auto count = static_cast<size_t>(std::min<uint64_t>(destination.size(), remaining_));
+  const auto window = destination.first(count);
+  // A failed physical read may consume some bytes; never resume a failed
+  // payload reader from an inferred source position.
+  open_ = false;
+  readExact(source_, window);
+  const std::string_view bytes(window.data(), window.size());
+  digest_.appendExact(bytes, count);
+  remaining_ -= count;
+  open_ = true;
+  return bytes;
+}
+
+void ExactFilePayloadReader::finish() {
+  if (!open_) throw FileContentError("File payload reader is no longer active");
+  open_ = false;
+  if (remaining_ != 0) throw FileContentError("File payload has not been completely consumed");
+  requireCleanEof(source_);
+  if (digest_.finish() != expected_) {
+    throw FileContentError("File content changed after inspection");
+  }
+}
+
 FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scratch,
     const std::function<void()>& checkpoint) {
   const auto window = checkedWindow(scratch);
@@ -134,12 +169,9 @@ void readExactFileBytes(std::istream& source, std::span<char> destination,
   if (expected.sha256.size() != 32 || expected.size != destination.size()) {
     throw std::invalid_argument("Prepared file payload differs from its inspected size");
   }
-  readExactFileBytes(source, destination);
-  FileContentDigest digest;
-  digest.append({destination.data(), destination.size()});
-  if (digest.finish() != expected) {
-    throw FileContentError("Prepared file payload differs from its inspected identity");
-  }
+  ExactFilePayloadReader reader(source, expected);
+  if (!destination.empty()) reader.readNext(destination);
+  reader.finish();
 }
 
 void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,
@@ -148,22 +180,9 @@ void copyExactFileContent(std::istream& source, const FileContentIdentity& expec
   if (!consume || expected.sha256.size() != 32) {
     throw std::invalid_argument("File content copy requires an exact identity and consumer");
   }
-  if (!source) throw FileContentError("File content source is not readable");
-  FileContentDigest digest;
-  uint64_t remaining = expected.size;
-  while (remaining != 0) {
-    const auto count = static_cast<size_t>(std::min<uint64_t>(scratch.size(), remaining));
-    const auto window = scratch.first(count);
-    readExact(source, window);
-    const std::string_view bytes(window.data(), window.size());
-    digest.append(bytes);
-    consume(bytes);
-    remaining -= count;
-  }
-  requireCleanEof(source);
-  if (digest.finish() != expected) {
-    throw FileContentError("File content changed after inspection");
-  }
+  ExactFilePayloadReader reader(source, expected);
+  while (reader.remaining() != 0) consume(reader.readNext(scratch));
+  reader.finish();
 }
 
 void copyExactFileRanges(const FileContentIdentity& expected, std::span<char> scratch,

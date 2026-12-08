@@ -575,6 +575,56 @@ class PayloadPool final {
   uint64_t limit_;
 };
 
+void sequentialPreparedParts(const std::filesystem::path& path) {
+  constexpr uint64_t partBytes = 8 * 1024 * 1024 - 17;
+  std::array<char, 64 * 1024> scratch{};
+  std::ifstream source(path, std::ios::binary);
+  const auto expected = inspectFileContent(source, scratch);
+  require(expected.size == 96 * 1024 * 1024 && hex(expected.sha256) ==
+      "735f41c5fe8dc25aea3d73a9a9c43ad9540cf0b0774c02967def4a4245ae56e9",
+      "Actual stream fixture differs from independent original SHA-256");
+  rewindFileContent(source);
+  auto evidence = std::make_shared<PayloadEvidence>();
+  auto pool = std::make_shared<PayloadPool>(evidence, partBytes);
+  const auto destination = path.string() + ".parts";
+  {
+    RetainedPoolBuffer<PayloadPool> part(pool, partBytes);
+    ExactFilePayloadReader reader(source, expected);
+    std::ofstream output(destination, std::ios::binary);
+    uint64_t parts = 0;
+    uint64_t bytes = 0;
+    while (reader.remaining() != 0) {
+      auto window = reader.readNext({part.data(), part.size()});
+      require(window.data() == part.data() && window.size() <= partBytes &&
+          evidence->allocations == 1 && evidence->live == partBytes,
+          "Sequential payload replaced its bounded original task allocation");
+      output.write(window.data(), window.size());
+      require(static_cast<bool>(output), "Actual sequential file sink failed");
+      bytes += window.size();
+      ++parts;
+    }
+    // EOF and full SHA-256 completion precede the sink's final close.
+    reader.finish();
+    output.close();
+    require(static_cast<bool>(output) && parts == 13 && bytes == expected.size &&
+        evidence->allocations == 1, "Sequential payload did not finish its complete ordered source");
+  }
+  require(evidence->live == 0 && evidence->releases == 1, "Sequential payload did not release its one part");
+  std::ifstream observed(destination, std::ios::binary);
+  require(inspectFileContent(observed, scratch) == expected,
+      "Sequential private sink differs from independent actual original");
+
+  // A normal partial consumer cannot declare successful payload completion.
+  rewindFileContent(source);
+  ExactFilePayloadReader partial(source, expected);
+  partial.readNext(scratch);
+  require(contentRejected([&] { partial.finish(); }), "Incomplete sequential payload finished");
+  require(contentRejected([&] { partial.readNext(scratch); }),
+      "Finished partial payload reader remained active");
+  std::cout << "PASS 96 MiB opened sequential source and actual disk sink, 13 joined windows, "
+               "one task allocation " << partBytes << " bytes, exact final digest and EOF" << '\n';
+}
+
 void preparedArtifactOwnership(const std::filesystem::path& path) {
   constexpr size_t window = 64 * 1024;
   constexpr uint64_t bytes = kMaximumPreparedArtifactBytes;
@@ -690,6 +740,7 @@ int main(int argc, char** argv) {
     changedRealFile(directory / "changed.bin");
     originalOpenedFileSurvivesOrdinaryRotation(directory / "rotated.bin");
     boundedLargeFile(directory / "large.bin");
+    sequentialPreparedParts(directory / "large.bin");
     finalRangePublicationCheckpoint(directory / "final-range.bin");
     preparedArtifactOwnership(directory / "prepared.bin");
     std::cout << "PASS source identity, bounded exact copy, clean EOF, normal I/O failure, rotation and returned range\n";
