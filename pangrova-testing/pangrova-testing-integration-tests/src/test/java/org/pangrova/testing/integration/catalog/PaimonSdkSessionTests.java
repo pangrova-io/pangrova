@@ -459,8 +459,8 @@ final class PaimonSdkSessionTests {
         try {
             var latestVersion = PaimonCompactionAuthority.version(latest.publication()).token();
             var runId = UUID.randomUUID();
-            var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(runId.toString(),
-                    "leader", "coordinator-incarnation", Duration.ofMinutes(5)).orElseThrow();
+            var anchor = new JdbcExecutionAnchorStore(db).tryAcquireQuery(runId.toString(),
+                    "leader", "coordinator-incarnation", Duration.ofMinutes(5), root.tenant()).orElseThrow().anchor();
             var binding = CatalogExecutionBinding.newBuilder().setCatalogName(root.deployment().catalog())
                     .setConnectorProvider("paimon").setCatalogIncarnationId(root.deployment().incarnation())
                     .setCatalogRevision(root.deployment().revision())

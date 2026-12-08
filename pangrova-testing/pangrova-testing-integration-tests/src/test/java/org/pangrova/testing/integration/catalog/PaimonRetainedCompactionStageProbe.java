@@ -7,6 +7,7 @@ import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.coordination.api.lease.LeaseEntry;
+import org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -27,6 +28,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
@@ -38,8 +40,6 @@ import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
-import java.time.Duration;
-import java.sql.SQLException;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
@@ -198,7 +198,8 @@ final class PaimonRetainedCompactionStageProbe {
                 acknowledgement.requireInterruptedAfterRetention();
                 assertThat(authority.published(recorded)).isEmpty();
                 int beforeRecovery = coordinatorOpens.get();
-                recoverPrepared(db, recorded, execution, maintenanceLease);
+                recoverPrepared(db, recorded, execution, maintenanceLease, expected.catalog(),
+                        drafts.resolveSibling("successor"));
                 assertThat(coordinatorOpens).hasValue(beforeRecovery);
                 publication = planner.publish(plan, settlements, () -> {});
                 assertThat(publication.alreadyPublished()).isTrue();
@@ -222,51 +223,34 @@ final class PaimonRetainedCompactionStageProbe {
 
     /** Actual independently issued Worker proof is retained before a different real Coordinator claims recovery. */
     private static void recoverPrepared(DataSource db, PaimonCompactionAuthority.Recorded recorded,
-            ExecutionAnchor originalExecution, LeaseEntry originalMaintenance) throws SQLException {
+            ExecutionAnchor originalExecution, LeaseEntry originalMaintenance, CatalogExecutionBinding binding,
+            Path successorDirectory) throws Exception {
         var admitted = recorded.admission();
         var anchors = new JdbcExecutionAnchorStore(db);
         var leases = new JdbcDistributedLease(db);
-        var duration = Duration.ofMinutes(5);
         assertThat(anchors.yield(originalExecution)).isTrue();
-        var claim = new JdbcExecutionAnchorStore(db).claimExpired("successor", UUID.randomUUID().toString(),
-                duration, 256).stream().filter(a -> a.executionId().equals(originalExecution.executionId()))
-                .findFirst().orElseThrow();
         assertThat(leases.release(originalMaintenance.leaseKey(), originalMaintenance.holderId(),
                 originalMaintenance.epoch())).isTrue();
-        var successor = leases.tryAcquire(originalMaintenance.leaseKey(),
-                "recovery:" + admitted.run().runId(), duration).orElseThrow();
-        try {
-            var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
-                    db, admitted.publication().root().deployment());
-            var grant = new PaimonCompactionAuthority.PublicationRecoveryGrant(claim, successor.holderId(),
-                    successor.epoch());
-            var accepted = authority.recoverPreparedPublication(admitted.key(), admitted.principal(),
-                    admitted.run(), grant, new PaimonSdkCatalogFormat()).orElseThrow();
-            assertThat(authority.published(recorded)).contains(accepted);
-            assertThat(authority.recoverPreparedPublication(admitted.key(), admitted.principal(),
-                    admitted.run(), grant, new PaimonSdkCatalogFormat())).contains(accepted);
-            var retirement = new org.pangrova.persistence.catalog.postgresql.source
-                    .JdbcPaimonCompactionRecoveryRetirement(db);
-            assertThat(retirement.confirm(claim)).isTrue();
-            assertThat(anchors.releaseDrainedQuery(claim, false)).isTrue();
-            assertThat(anchors.isQueryRetired(claim.executionId())).isTrue();
-            try (var c = db.getConnection(); var query = c.prepareStatement("""
-                    SELECT (SELECT count(*) FROM task_state_journal WHERE query_id=?) AS journal_events,
-                           (SELECT count(*) FROM compaction_group_worker_issuances
-                             WHERE run_id=? AND drained_at IS NOT NULL) AS retained_drains
-                    """)) {
-                query.setString(1, claim.executionId());
-                query.setObject(2, admitted.run().runId());
-                try (var rows = query.executeQuery()) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getLong("journal_events")).isZero();
-                    assertThat(rows.getLong("retained_drains")).isPositive();
-                }
+        PaimonPreparedRecoveryProcess.recover(db, successorDirectory, admitted.run().runId(),
+                binding, admitted.key().tenant());
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
+                db, admitted.publication().root().deployment());
+        var accepted = authority.published(recorded).orElseThrow();
+        assertThat(anchors.isQueryRetired(originalExecution.executionId())).isTrue();
+        try (var c = db.getConnection(); var query = c.prepareStatement("""
+                SELECT (SELECT count(*) FROM task_state_journal WHERE query_id=?) AS journal_events,
+                       (SELECT count(*) FROM compaction_group_worker_issuances
+                         WHERE run_id=? AND drained_at IS NOT NULL) AS retained_drains
+                """)) {
+            query.setString(1, originalExecution.executionId());
+            query.setObject(2, admitted.run().runId());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong("journal_events")).isZero();
+                assertThat(rows.getLong("retained_drains")).isPositive();
             }
-            assertThat(authority.published(recorded)).contains(accepted);
-        } finally {
-            leases.release(successor.leaseKey(), successor.holderId(), successor.epoch());
         }
+        assertThat(authority.published(recorded)).contains(accepted);
     }
 
     record NoRewrite(PaimonCompactionAuthority.Recorded recorded, CompactionPlanPage page) {}
