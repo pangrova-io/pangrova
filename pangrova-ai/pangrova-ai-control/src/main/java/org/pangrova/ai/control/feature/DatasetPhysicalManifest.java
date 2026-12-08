@@ -195,8 +195,8 @@ public final class DatasetPhysicalManifest {
                         || !member.split().dataObjectId().equals(split.getDataObjectId())) {
                     throw new IllegalStateException("Physical manifest member differs from its enrolled source");
                 }
-                if (!member.memberId().equals(locator.memberId(version.snapshot().orElseThrow().manifestSha256(),
-                        member.split()))) {
+                if (!Sha256Digests.equalSha256(member.memberId(),
+                        locator.memberId(version.snapshot().orElseThrow().manifestSha256(), member.split()))) {
                     throw new IllegalStateException("Physical manifest member commitment differs");
                 }
                 return locator;
@@ -237,7 +237,8 @@ public final class DatasetPhysicalManifest {
                 throw new IllegalArgumentException("Physical Dataset in-memory verification exceeds its member budget");
             }
             members = new MemberVerifier(version, header.storageScopeSha256());
-            if (!header.logicalManifestSha256().equals(version.snapshot().orElseThrow().manifestSha256())) {
+            if (!Sha256Digests.equalSha256(header.logicalManifestSha256(),
+                    version.snapshot().orElseThrow().manifestSha256())) {
                 throw new IllegalStateException("Physical manifest differs from the published logical Dataset");
             }
             this.hash = PlanIdentity.forVersion(version, normalizedPlanSha256, header.storageScopeSha256())
@@ -247,7 +248,8 @@ public final class DatasetPhysicalManifest {
         /** Verify the exact next bounded descriptor page. */
         public void accept(Page page) {
             try {
-                if (failed || sealed || !header.planSha256().equals(page.planSha256()) || page.ordinal() != pages
+                if (failed || sealed || !Sha256Digests.equalSha256(header.planSha256(), page.planSha256())
+                        || page.ordinal() != pages
                         || !previous.equals(page.previousMemberId())
                         || page.members().size() > header.memberCount() - count) {
                     throw new IllegalStateException("Physical manifest page sequence differs");
@@ -281,7 +283,7 @@ public final class DatasetPhysicalManifest {
         /** Return the complete page count only when the original plan commitment is confirmed. */
         public int finish() {
             if (failed || sealed || count != header.memberCount()
-                    || !header.planSha256().equals(HexFormat.of().formatHex(hash.digest()))) {
+                    || !Sha256Digests.equalSha256(header.planSha256(), HexFormat.of().formatHex(hash.digest()))) {
                 throw new IllegalStateException("Physical manifest complete commitment differs");
             }
             sealed = true;

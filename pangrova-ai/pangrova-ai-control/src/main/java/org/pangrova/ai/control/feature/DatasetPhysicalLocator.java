@@ -166,8 +166,8 @@ public sealed interface DatasetPhysicalLocator {
         if (!accepted.tenant().equals(version.definition().key().id().tenantId())
                 || !accepted.tableId().equals(source.uuid()) || !accepted.datasetUri().equals(source.location())
                 || !Long.toString(publication.version()).equals(source.snapshot())
-                || !publication.schemaSha256().equals(source.schemaFingerprint())
-                || !scopeSha256.equals(accepted.exactRevisionScopeSha256())
+                || !Sha256Digests.equalSha256(publication.schemaSha256(), source.schemaFingerprint())
+                || !Sha256Digests.equalSha256(scopeSha256, accepted.exactRevisionScopeSha256())
                 || !readIdentity.equals(version.snapshot().orElseThrow().sourceReadIdentity())) {
             throw new IllegalArgumentException("Partition locator differs from selected retained publication");
         }

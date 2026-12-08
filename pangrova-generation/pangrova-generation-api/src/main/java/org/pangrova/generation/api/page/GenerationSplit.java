@@ -3,6 +3,7 @@ package org.pangrova.generation.api.page;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.util.Base64;
+import java.util.Locale;
 
 /** Exact canonical DataSplit bytes assigned to one durable artifact work page. */
 public record GenerationSplit(
@@ -13,7 +14,7 @@ public record GenerationSplit(
     public GenerationSplit {
         requireIdentity(dataObjectId, canonicalSplitBase64, splitSha256);
         byte[] bytes = decode(canonicalSplitBase64);
-        if (bytes.length == 0 || !Sha256Digests.sha256Hex(bytes).equalsIgnoreCase(splitSha256)) {
+        if (bytes.length == 0 || !Sha256Digests.matchesSha256(bytes, splitSha256.toLowerCase(Locale.ROOT))) {
             throw new IllegalArgumentException("artifact split is empty or its SHA-256 differs");
         }
     }
