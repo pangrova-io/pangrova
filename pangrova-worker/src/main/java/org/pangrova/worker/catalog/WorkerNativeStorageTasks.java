@@ -77,6 +77,16 @@ public final class WorkerNativeStorageTasks {
                 WorkerStorageRevisionScope.requireSourceSnapshot(output.getLance().getBaseSnapshot(),
                         lease.storageBinding());
             }
+            if (output.getLance().hasOriginalInputTask()) {
+                var issued = org.pangrova.protocol.write.OriginalArrowInputTaskPlan.require(request);
+                var authority = issued.getStorageAuthority();
+                lease.requireDatasetLocation(authority.getRootUri());
+                requireRevisionScope(authority, lease.storageBinding());
+                issued.getObjectUrisList().forEach(uri -> {
+                    lease.requireDatasetLocation(uri);
+                    requireArtifactChild(authority, uri, false);
+                });
+            }
         }
         if (output.hasPhysical() && output.getPhysical().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getPhysical().getAllocationPrefix());

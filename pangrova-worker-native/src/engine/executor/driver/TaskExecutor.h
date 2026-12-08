@@ -84,6 +84,8 @@ struct WriteConfigInfo {
     // Deterministically serialized canonical TaskAttemptId.
     std::vector<uint8_t> task_attempt;
     std::string storage_binding;
+    // A private typed producer host, never an ordinary SDK Dataset sink.
+    std::optional<pangrova::protocol::v2::LanceWriteBinding> original_input;
   };
 
   struct PhysicalFileWriteTarget {

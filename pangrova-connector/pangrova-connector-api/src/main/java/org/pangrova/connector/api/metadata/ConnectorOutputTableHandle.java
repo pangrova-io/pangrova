@@ -58,6 +58,11 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /** Private original input allocation from the connector's frozen media schema, if explicitly issued. */
+    default Optional<NativeOriginalArrowInputAllocation> nativeOriginalArrowInputAllocation() {
+        return Optional.empty();
+    }
+
     /** Exact catalog-accepted base required by a positive Native Dataset write allocation. */
     default Optional<AcceptedSourceSnapshot> acceptedWriteBaseSnapshot() {
         return Optional.empty();

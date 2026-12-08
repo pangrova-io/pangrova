@@ -40,6 +40,12 @@ void drainOutputToLance(OutputQueue* queue, const WriteConfigInfo& config,
 std::optional<std::vector<artifact::TabularRangeFile>> drainOutputToOriginalLanceInput(
     OutputQueue* queue, const WriteProducerOutcomeRef& outcome,
     lance::LanceBlobInputWriter& writer);
+// The private host has already issued every immutable object slot in the
+// actual task journal. Final success publishes the entire original receipt.
+void drainOutputToRetainedLanceInput(OutputQueue* queue, const TaskExecutorConfig& task,
+    const facebook::velox::RowTypePtr& outputType,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    const WorkerLocalSpillPolicy& spillPolicy, const WriteProducerOutcomeRef& outcome);
 void drainOutputToPhysicalWriter(OutputQueue* queue, const TaskExecutorConfig& task,
     const facebook::velox::RowTypePtr& outputType,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,

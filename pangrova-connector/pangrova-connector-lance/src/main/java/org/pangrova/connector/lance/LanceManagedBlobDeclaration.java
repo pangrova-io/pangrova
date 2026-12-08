@@ -6,6 +6,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
+import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 import org.pangrova.types.RowType;
 import org.pangrova.types.enums.PangrovaType;
@@ -52,6 +53,36 @@ final class LanceManagedBlobDeclaration {
             throw new IllegalArgumentException("Managed Blob requires ROW(data VARBINARY, uri VARCHAR)");
         }
         return name;
+    }
+
+    /** Canonical original input accompanies the exact v0 connector allocation, not a caller-selected field. */
+    static void requireInput(LanceTableHandle table, NativeWriteAllocation output,
+            NativeOriginalArrowInputAllocation input) {
+        var allocation = input.output();
+        if (table.version() != 0 || !allocation.datasetUri().equals(output.datasetUri())
+                || allocation.operation() != output.operation() || allocation.readVersion() != output.readVersion()
+                || !allocation.writeId().equals(output.writeId())
+                || !allocation.generation().equals(output.generation())
+                || !allocation.stagingPrefix().equals(output.stagingPrefix())
+                || !allocation.writeColumnNames().equals(output.writeColumnNames())
+                || !MessageDigest.isEqual(allocation.schemaFenceSha256(), output.schemaFenceSha256())) {
+            throw new IllegalArgumentException("Managed Blob original input belongs to another connector allocation");
+        }
+        var selected = column(table);
+        var schema = OriginalArrowInputAllocationCodec.openSchema(input.logicalSchemaIpc());
+        if (!"true".equals(schema.getCustomMetadata().get(MANAGED))
+                || !schema.getFields().stream().map(Field::getName).toList().equals(output.writeColumnNames())) {
+            throw new IllegalArgumentException("Managed Blob original input differs from the declared table shape");
+        }
+        for (var field : schema.getFields()) {
+            if (field.getName().equals(selected)) {
+                if (!logicalBlob(field).equals(field)) {
+                    throw new IllegalArgumentException("Managed Blob original logical field was not frozen");
+                }
+            } else if (BLOB_V2.equals(field.getMetadata().get(EXTENSION))) {
+                throw new IllegalArgumentException("Managed Blob original input has an undeclared logical media field");
+            }
+        }
     }
 
     /**

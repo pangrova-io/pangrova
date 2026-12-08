@@ -1,6 +1,9 @@
 #include "engine/executor/driver/PlanExecutionWriteSinks.h"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <filesystem>
 #include <stdexcept>
 #include <unordered_set>
 #include <arrow/c/bridge.h>
@@ -19,6 +22,9 @@
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceBlobInputWriter.h"
+#include "lance/LanceBlobInputLimits.h"
+#include "lance/LanceBlobInputRetention.h"
+#include "lance/LanceBlobStageTransfer.h"
 #include "lance/LancePhysicalBatchWriter.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/shuffle/ShuffleEgressExecutor.h"
@@ -446,6 +452,114 @@ std::optional<std::vector<artifact::TabularRangeFile>> drainOutputToOriginalLanc
       [&] { result.emplace(writer.finish()); });
   if (!finished) return std::nullopt;
   return result;
+}
+
+void drainOutputToRetainedLanceInput(
+    OutputQueue* queue, const TaskExecutorConfig& task,
+    const facebook::velox::RowTypePtr& outputType,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    const WorkerLocalSpillPolicy& spillPolicy,
+    const WriteProducerOutcomeRef& outcome) {
+  if (!queue || !outcome || !task.write_config.lance_output ||
+      !task.write_config.lance_output->original_input || !pool || !outputType) {
+    throw std::invalid_argument("Original Arrow producer requires its actual private task host");
+  }
+  const auto& admission = *task.write_config.lance_output;
+  const auto& original = *admission.original_input;
+  const auto& input = original.original_input_allocation();
+  const auto& issued = original.original_input_task();
+  if (!spillPolicy.enabled || spillPolicy.directory.empty() ||
+      !std::filesystem::path(spillPolicy.directory).is_absolute() || spillPolicy.max_bytes <= 0 ||
+      task.resource_limit.max_object_store_write_bytes <= 0 ||
+      input.maximum_total_bytes() > static_cast<uint64_t>(spillPolicy.max_bytes) ||
+      input.maximum_total_bytes() > static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes) ||
+      issued.task_attempt().task_id() != task.task_id || admission.storage_binding.empty()) {
+    throw std::invalid_argument("Original Arrow producer exceeds its actual Worker grant");
+  }
+  auto lease = jni::GlobalWriterRegistry::instance().writerForTask(task.task_id);
+  if (!lease) throw std::runtime_error("Original Arrow producer requires its task commit metadata channel");
+  auto [env, detach] = acquireJniEnv();
+  JniDetachGuard guard{jni::globalJavaVM(), detach};
+  write::NativeWriteExecutor channel(env, lease.get());
+  const auto attempt = std::filesystem::path(original.transaction_staging_prefix()).filename().string();
+  if (!attempt.starts_with("attempt-")) throw std::invalid_argument("Original Arrow task has no attempt scope");
+  const auto directory = std::filesystem::path(spillPolicy.directory) / ("lance-original-" + attempt);
+  std::filesystem::create_directories(directory.parent_path());
+  if (!std::filesystem::create_directory(directory)) {
+    throw std::runtime_error("Original Arrow attempt already owns private scratch");
+  }
+  auto cleanup = folly::makeGuard([&] {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    if (error) PANGROVA_LOG_WARN << "original_arrow_scratch_cleanup_failed task_id=" << task.task_id;
+  });
+  const auto stopped = [&] {
+    const auto state = outcome->load(std::memory_order_acquire);
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return state == WriteProducerOutcome::CANCELLED || state == WriteProducerOutcome::FAILED ||
+        (task.deadline_epoch_ms > 0 && now >= task.deadline_epoch_ms);
+  };
+  auto writer = lance::LanceBlobInputWriter::fromAllocation(pool, outputType, input, original,
+      {directory, lance::blob_input::kMaxRows, 64ULL * 1024 * 1024 - 64 * 1024,
+       std::min(static_cast<uint64_t>(spillPolicy.max_bytes),
+                static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes)),
+       lance::blob_input::kMaxInputs, stopped});
+
+  // Whole cohort issuance is already durable before this task runs. The
+  // original attempt-local owner retains each actual provider ACK before
+  // opening another slot, and never retries a START with an unknown result.
+  // An unsuccessful task publishes no partial winner; its original journal
+  // allocation continues to hold all potentially written object slots.
+  std::vector<std::optional<lance::RetainedBlobInputMember>> acknowledgements;
+  std::vector<bool> started;
+  drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
+      [&](const facebook::velox::RowVectorPtr& batch) { writer->writeBatch(batch); },
+      [&] {
+        const auto files = writer->finish();
+        if (files.size() > static_cast<size_t>(issued.object_uris_size())) {
+          throw std::runtime_error("Original Arrow output exceeds its actual issued slots");
+        }
+        std::vector<lance::OriginalBlobInputTarget> targets;
+        targets.reserve(files.size());
+        for (size_t ordinal = 0; ordinal < files.size(); ++ordinal) {
+          targets.push_back({task.task_id + "-original-arrow-" + std::to_string(ordinal),
+              issued.object_uris(static_cast<int>(ordinal))});
+        }
+        acknowledgements.resize(targets.size());
+        started.resize(targets.size(), false);
+        auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3,
+            admission.storage_binding);
+        std::array<char, 64 * 1024> scratch{};
+        const auto requireCurrent = [&] {
+          if (stopped() || outcome->load(std::memory_order_acquire) != WriteProducerOutcome::FINALIZING) {
+            throw std::runtime_error("Original Arrow producer no longer owns its finalization");
+          }
+        };
+        auto retained = lance::retainOriginalBlobInput(files, targets, *storage, pool.get(),
+            input.maximum_rows(), input.maximum_total_bytes(), scratch, requireCurrent,
+            [&](uint32_t ordinal) {
+              if (ordinal >= started.size() || started[ordinal]) {
+                throw std::logic_error("Original Arrow producer slot was already started");
+              }
+              started[ordinal] = true;
+            }, [&](const lance::RetainedBlobInputMember& originalReceipt) {
+              const auto ordinal = originalReceipt.ordinal;
+              if (ordinal >= started.size() || !started[ordinal] || acknowledgements[ordinal]) {
+                throw std::logic_error("Original Arrow producer ACK differs from its issued slot");
+              }
+              acknowledgements[ordinal].emplace(originalReceipt);
+            });
+        if (retained.size() != acknowledgements.size() ||
+            std::any_of(acknowledgements.begin(), acknowledgements.end(), [](const auto& ack) { return !ack; })) {
+          throw std::runtime_error("Original Arrow producer has an incomplete receipt cohort");
+        }
+        const auto fragment = lance::retainedBlobInputFragment(retained, issued);
+        const auto metadata = fragment.SerializeAsString();
+        channel.publishCommitMetadataForTask(task.task_id, std::vector<uint8_t>(metadata.begin(), metadata.end()));
+        PANGROVA_LOG_INFO << "lance_original_arrow_input_complete task_id=" << task.task_id
+                          << " rows=" << fragment.rows_written() << " bytes=" << fragment.input_bytes();
+      });
 }
 
 void drainOutputToPhysicalWriter(

@@ -18,6 +18,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteAllocation;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 
 /** Builds the immutable connector write contract dispatched to Workers. */
 public final class ConnectorWriteBindingFactory {
@@ -36,6 +37,10 @@ public final class ConnectorWriteBindingFactory {
         var serialized = serialize(connectorCatalog.getOutputHandleCodec(), outputHandle);
         var allocation = outputHandle.nativeWriteAllocation();
         var physical = outputHandle.nativePhysicalWriteAllocation();
+        var originalInput = outputHandle.nativeOriginalArrowInputAllocation();
+        if (originalInput.isPresent() && allocation.isEmpty()) {
+            throw new IllegalArgumentException("Original Arrow input requires its exact Dataset allocation");
+        }
         if (allocation.isPresent() && physical.isPresent()) {
             throw new IllegalArgumentException("One output handle cannot own both Dataset and physical sinks");
         }
@@ -43,8 +48,13 @@ public final class ConnectorWriteBindingFactory {
             return physical(catalogBinding(descriptor), serialized, physical.orElseThrow());
         }
         if (allocation.isPresent()) {
-            return lance(catalogBinding(descriptor), serialized, allocation.orElseThrow(),
+            var output = lance(catalogBinding(descriptor), serialized, allocation.orElseThrow(),
                     outputHandle.acceptedWriteBaseSnapshot());
+            if (originalInput.isPresent()) {
+                return output.toBuilder().setLance(output.getLance().toBuilder().setOriginalInputAllocation(
+                        OriginalArrowInputAllocationCodec.encode(originalInput.orElseThrow()))).build();
+            }
+            return output;
         }
         return WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()
                 .setCatalog(catalogBinding(descriptor)).setOutputHandle(serialized)).build();

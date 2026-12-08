@@ -1611,6 +1611,67 @@ TEST(ParseTaskConfigTest, ParsesConnectorOwnedLanceWriteBinding) {
   EXPECT_EQ(decoded.SerializeAsString(), request.attempt().SerializeAsString());
 }
 
+TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope) {
+  auto request = validRequest();
+  request.set_task_kind(proto::TASK_KIND_WRITE);
+  request.mutable_resource_grant()->set_spill_bytes(8192);
+  request.mutable_resource_grant()->set_object_store_write_bytes(8192);
+  auto* write = request.mutable_execution_options()->mutable_write();
+  write->set_target_table("lakehouse.db.vectors");
+  write->set_write_mode("INSERT");
+  write->set_file_format(proto::FILE_FORMAT_LANCE);
+  auto* output = write->mutable_output_binding()->mutable_lance();
+  output->set_dataset_uri("s3://warehouse/db/vectors.lance");
+  output->set_operation(proto::LANCE_WRITE_OPERATION_CREATE);
+  output->mutable_schema_fence_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  output->mutable_schema_fence_sha256()->set_digest(std::string(32, 'f'));
+  output->set_write_id("write-intent-123");
+  output->set_generation("generation-9");
+  addLanceCatalogFence(request);
+  output = write->mutable_output_binding()->mutable_lance();
+  output->mutable_catalog()->set_connector_provider("lance");
+  *request.mutable_worker_local_storage_bindings(0)->mutable_catalog() = output->catalog();
+  auto* input = output->mutable_original_input_allocation();
+  input->set_write_id(output->write_id());
+  input->set_generation(output->generation());
+  *input->mutable_dataset_schema_fence_sha256() = output->schema_fence_sha256();
+  input->add_write_column_names("id");
+  // Parser qualification checks canonical schema identity; the real Arrow
+  // buffer is parsed by the actual writer's frozen-schema admission.
+  input->set_logical_schema_ipc("original metadata-only IPC fixture");
+  input->mutable_logical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  input->mutable_logical_schema_sha256()->set_digest(sha256(input->logical_schema_ipc()));
+  input->set_maximum_rows(8);
+  input->set_maximum_object_bytes(4096);
+  input->set_maximum_total_bytes(8192);
+  input->set_maximum_objects(2);
+  auto* issued = output->mutable_original_input_task();
+  *issued->mutable_task_attempt() = request.attempt();
+  issued->mutable_logical_allocation_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  issued->mutable_logical_allocation_sha256()->set_digest(sha256(input->SerializeAsString()));
+  auto* authority = issued->mutable_storage_authority();
+  *authority->mutable_catalog() = output->catalog();
+  const auto root = output->dataset_uri() + "/" + output->transaction_staging_prefix() + "/original-arrow";
+  authority->set_root_uri(root);
+  authority->set_require_s3_version(true);
+  const std::string prefix = root.substr(std::string("s3://warehouse/").size());
+  std::string framed;
+  for (const auto value : std::array<std::string_view, 11>{"pangrova-object-route-v1",
+      "artifact-generation-v2", "S3", "warehouse", prefix, "https://storage.example.invalid",
+      "test-region", prefix, "true", "", ""}) {
+    const auto length = static_cast<uint32_t>(value.size());
+    for (int shift : {24, 16, 8, 0}) framed.push_back(static_cast<char>((length >> shift) & 0xff));
+    framed.append(value);
+  }
+  authority->set_exact_revision_scope_sha256(sha256(framed));
+  issued->add_object_uris(root + "/segment-0.arrow");
+  issued->add_object_uris(root + "/segment-1.arrow");
+  auto parsed = parseTaskConfig(serializeRaw(request));
+  ASSERT_TRUE(parsed.write_config.lance_output.has_value());
+  ASSERT_TRUE(parsed.write_config.lance_output->original_input.has_value());
+  EXPECT_EQ(parsed.write_config.lance_output->original_input->SerializeAsString(), output->SerializeAsString());
+}
+
 TEST(ParseTaskConfigTest, LanceWriteBindingFailsClosed) {
   auto request = validRequest();
   request.set_task_kind(proto::TASK_KIND_WRITE);

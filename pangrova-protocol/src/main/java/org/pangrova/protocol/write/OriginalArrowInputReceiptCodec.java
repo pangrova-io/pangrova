@@ -1,5 +1,6 @@
 package org.pangrova.protocol.write;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
@@ -8,11 +9,30 @@ import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 
+import java.util.Arrays;
 import java.util.HashSet;
 
 /** The ordered original retained inputs of one already-issued successful producer. */
 public final class OriginalArrowInputReceiptCodec {
+    private static final int MAX_FRAGMENT_BYTES = 4 * 1024 * 1024;
+
     private OriginalArrowInputReceiptCodec() {}
+
+    /** Decode the actual completed producer fragment before any winner election or commit side effect. */
+    public static LanceOriginalArrowInputFragment require(TaskRequest issued, byte[] original) {
+        if (original == null || original.length == 0 || original.length > MAX_FRAGMENT_BYTES) {
+            throw new IllegalArgumentException("Original Arrow producer receipt exceeds its bound");
+        }
+        try {
+            var winner = LanceOriginalArrowInputFragment.parseFrom(original);
+            if (!Arrays.equals(original, winner.toByteArray()) || !winner.getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Original Arrow producer receipt is not canonical");
+            }
+            return require(issued, winner);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Arrow producer receipt", malformed);
+        }
+    }
 
     /** Pure identity join; the durable task and provider authorities still own winner election and retention. */
     public static LanceOriginalArrowInputFragment require(TaskRequest issued, LanceOriginalArrowInputFragment winner) {

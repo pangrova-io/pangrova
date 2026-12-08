@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.task.report;
 
 import org.pangrova.protocol.write.PhysicalFileWriteReceipts;
+import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskReport;
@@ -17,6 +18,13 @@ final class PhysicalWriteTaskReportValidator {
         }
         var request = expected.taskRequest();
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
+        if (output.hasLance() && output.getLance().hasOriginalInputTask()) {
+            if (report.writeResult() == null) {
+                throw new IllegalArgumentException("Finished original Arrow producer is missing its exact receipt");
+            }
+            OriginalArrowInputReceiptCodec.require(request, report.writeResult().commitMetadata());
+            return;
+        }
         if (!output.hasPhysical()) {
             return;
         }

@@ -45,8 +45,8 @@ class OriginalArrowInputTaskPlanTest {
                 new Field("id", FieldType.notNullable(new ArrowType.Int(64, true)), List.of()),
                 new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
                         Map.of("ARROW:extension:name", "lance.blob.v2")), List.of(
-                        new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
-                        new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
+                            new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
+                            new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
                 Map.of("lance.blob.managed", "true"));
         var input = OriginalArrowInputAllocationCodec.encode(
                 OriginalArrowInputAllocationCodec.freeze(owner, schema, 8, 4096, 8192, 2));
@@ -93,5 +93,6 @@ class OriginalArrowInputTaskPlanTest {
                 .setAllocationSha256(ProtocolChecksums.sha256(issued.toByteArray())).addObjects(retained)
                 .setRowsWritten(8).setInputBytes(2048).setIssuedTask(issued).build();
         assertThat(OriginalArrowInputReceiptCodec.require(planned, winner)).isEqualTo(winner);
+        assertThat(OriginalArrowInputReceiptCodec.require(planned, winner.toByteArray())).isEqualTo(winner);
     }
 }

@@ -1,6 +1,8 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.FileFormat;
@@ -33,6 +35,9 @@ final class NativeOutputAllocationValidation {
         var binding = output.getLance();
         validate(binding, handle);
         var allocation = handle.nativeWriteAllocation().orElseThrow();
+        if (handle.nativeOriginalArrowInputAllocation().isPresent()) {
+            OriginalArrowInputTaskPlan.require(request);
+        }
         if (request.getExecutionOptions().getWrite().getFileFormat() != FileFormat.FILE_FORMAT_LANCE
                 || !NativeWriteBinder.attemptPrefix(
                                 allocation.stagingPrefix(), request.getAttempt())
@@ -68,9 +73,14 @@ final class NativeOutputAllocationValidation {
     }
 
     static void validate(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
-        // No private original-input retention host is admitted by the ordinary sink.
-        if (binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask()) {
+        var original = handle.nativeOriginalArrowInputAllocation();
+        if (original.isEmpty() && (binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask())) {
             throw new UnsupportedOperationException("Original Arrow input requires its private retained producer host");
+        }
+        if (original.isPresent() && (!binding.hasOriginalInputAllocation()
+                || !binding.getOriginalInputAllocation()
+                        .equals(OriginalArrowInputAllocationCodec.encode(original.orElseThrow())))) {
+            throw mismatch();
         }
         var allocation =
                 handle.nativeWriteAllocation()

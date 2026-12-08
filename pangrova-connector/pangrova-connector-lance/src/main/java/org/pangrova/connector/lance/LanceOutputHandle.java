@@ -1,16 +1,23 @@
 package org.pangrova.connector.lance;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import java.util.Optional;
 import java.util.OptionalLong;
 
 /** Connector allocation pinned to the table incarnation, tenant, schema and visible version. */
 public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
-        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase)
+        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeOriginalArrowInputAllocation originalInput)
         implements ConnectorOutputTableHandle {
+    public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase) {
+        this(table, allocation, mode, acceptedBase, null);
+    }
     public LanceOutputHandle {
         if (!table.datasetUri().equals(allocation.datasetUri()) || table.version() != allocation.readVersion()
                 || !table.columns().stream().map(LanceColumn::name).toList().equals(allocation.writeColumnNames())
@@ -28,7 +35,20 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
             throw new IllegalArgumentException("Dataset allocation accepted base differs");
         }
         validateMode(allocation, mode);
+        if (originalInput != null) {
+            LanceManagedBlobDeclaration.requireInput(table, allocation, originalInput);
+        }
     }
+    /** Only a private connector allocation already observed through Native may attach this companion. */
+    LanceOutputHandle withOriginalInput(NativeOriginalArrowInputAllocation input) {
+        return new LanceOutputHandle(table, allocation, mode, acceptedBase,
+                java.util.Objects.requireNonNull(input));
+    }
+
+    @Override public Optional<NativeOriginalArrowInputAllocation> nativeOriginalArrowInputAllocation() {
+        return Optional.ofNullable(originalInput);
+    }
+
     @Override public Optional<SchemaTableName> targetTable() { return Optional.of(table.table()); }
     @Override public String writeMode() { return mode; }
     @Override public OptionalLong writeBaseSnapshotId() { return OptionalLong.of(table.version()); }

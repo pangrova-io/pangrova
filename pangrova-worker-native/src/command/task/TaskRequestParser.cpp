@@ -1,6 +1,8 @@
 // Deserializes the canonical v2 TaskRequest into Native executor configuration.
 #include "command/task/TaskRequestParser.h"
 #include "engine/resource/WorkerStorageAuthority.h"
+#include "engine/resource/ExactObjectRoute.h"
+#include "lance/LanceBlobInputLimits.h"
 #include "engine/split/PathUtils.h"
 #include "engine/split/ExactSourceReadGate.h"
 #include "engine/split/ExactSourceIdentity.h"
@@ -1714,8 +1716,9 @@ executor::WriteConfigInfo parseWriteOptions(
         "Lance write requires connector-owned WriteOutputBinding.lance");
   }
   const auto& lance = options.output_binding().lance();
-  if (lance.has_original_input_allocation() || lance.has_original_input_task()) {
-    throw std::invalid_argument("Original Arrow input requires its private retained producer host");
+  const bool originalInput = lance.has_original_input_allocation() || lance.has_original_input_task();
+  if (originalInput && (!lance.has_original_input_allocation() || !lance.has_original_input_task())) {
+    throw std::invalid_argument("Original Arrow input requires its complete private retained task");
   }
   const auto& catalog = lance.catalog();
   const auto& handle = lance.output_handle();
@@ -1845,6 +1848,42 @@ executor::WriteConfigInfo parseWriteOptions(
   if (lance.transaction_staging_prefix() != lance.allocation_staging_prefix() +
           "/attempt-" + hex(sha256(serialized_attempt.data(), serialized_attempt.size()))) {
     throw std::runtime_error("Lance staging prefix does not match the exact task attempt");
+  }
+  if (originalInput) {
+    const auto& input = lance.original_input_allocation();
+    const auto& issued = lance.original_input_task();
+    const auto& authority = issued.storage_authority();
+    const auto inputBytes = input.SerializeAsString();
+    const auto& schema = input.logical_schema_ipc();
+    const auto root = lance.dataset_uri() + "/" + lance.transaction_staging_prefix() + "/original-arrow";
+    if (!create || lance.has_base_snapshot() || issued.task_attempt().SerializeAsString() != serialized_attempt ||
+        !issued.has_storage_authority() || !authority.require_s3_version() ||
+        authority.exact_revision_scope_sha256().size() != 32 || authority.root_uri() != root ||
+        authority.catalog().SerializeAsString() != catalog.SerializeAsString() ||
+        issued.logical_allocation_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256 ||
+        !constantTimeEqual(sha256(inputBytes.data(), inputBytes.size()), issued.logical_allocation_sha256().digest()) ||
+        input.write_id() != lance.write_id() || input.generation() != lance.generation() ||
+        input.dataset_schema_fence_sha256().SerializeAsString() != lance.schema_fence_sha256().SerializeAsString() ||
+        input.write_column_names_size() != lance.write_column_names_size() ||
+        !std::equal(input.write_column_names().begin(), input.write_column_names().end(),
+            lance.write_column_names().begin()) ||
+        input.maximum_rows() == 0 || input.maximum_rows() > pangrova::lance::blob_input::kMaxRows ||
+        input.maximum_objects() == 0 || input.maximum_objects() > pangrova::lance::blob_input::kMaxInputs ||
+        issued.object_uris_size() != static_cast<int>(input.maximum_objects()) ||
+        input.maximum_object_bytes() == 0 || input.maximum_object_bytes() > 64ULL * 1024 * 1024 - 64 * 1024 ||
+        input.maximum_total_bytes() < input.maximum_object_bytes() ||
+        input.maximum_total_bytes() > pangrova::lance::blob_input::kMaxInputBytes ||
+        schema.empty() || schema.size() > pangrova::lance::blob_input::kMaxSchemaBytes ||
+        input.logical_schema_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256 ||
+        !constantTimeEqual(sha256(schema.data(), schema.size()), input.logical_schema_sha256().digest())) {
+      throw std::invalid_argument("Original Arrow producer differs from its exact allocation and task");
+    }
+    for (int ordinal = 0; ordinal < issued.object_uris_size(); ++ordinal) {
+      if (issued.object_uris(ordinal) != root + "/segment-" + std::to_string(ordinal) + ".arrow") {
+        throw std::invalid_argument("Original Arrow producer differs from its issued immutable slots");
+      }
+    }
+    binding.original_input.emplace(lance);
   }
   config.lance_output = std::move(binding);
   return config;
@@ -2134,9 +2173,34 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request) {
       }
       if (config.write_config.lance_output) {
         const auto& binding = options.write().output_binding().lance();
-        config.write_config.lance_output->storage_binding = pangrova::resource::workerLocalStorage(
+        auto& output = *config.write_config.lance_output;
+        output.storage_binding = pangrova::resource::workerLocalStorage(
             request.worker_local_storage_bindings(), binding.catalog(), request.security().tenant_id(),
             binding.dataset_uri());
+        if (output.original_input) {
+          const auto& original = *output.original_input;
+          const auto& input = original.original_input_allocation();
+          const auto& issued = original.original_input_task();
+          const auto& authority = issued.storage_authority();
+          if (request.task_kind() != proto::TASK_KIND_WRITE || config.resource_limit.max_object_store_write_bytes <= 0 ||
+              config.resource_limit.max_spill_bytes <= 0 ||
+              static_cast<uint64_t>(config.resource_limit.max_spill_bytes) < input.maximum_total_bytes() ||
+              static_cast<uint64_t>(config.resource_limit.max_object_store_write_bytes) < input.maximum_total_bytes()) {
+            throw std::invalid_argument("Original Arrow producer requires its local task resource grant");
+          }
+          // The ordinary Java output gate is still closed. An actual private
+          // host must supply its authenticated Worker-local catalog settings.
+          for (const auto& uri : issued.object_uris()) {
+            const auto& local = pangrova::resource::requireWorkerLocalStorage(
+                request.worker_local_storage_bindings(), authority.catalog(), request.security().tenant_id(), uri);
+            constexpr auto provider = proto::ExactObjectRevisionRef::PROVIDER_S3;
+            const auto location = pangrova::resource::requireExactObjectLocation(provider, uri, false);
+            pangrova::resource::requireExactObjectRoute({provider, uri, std::string(location.second),
+                authority.exact_revision_scope_sha256(), authority.catalog().SerializeAsString(), authority.root_uri(),
+                pangrova::resource::ExactObjectRouteProfile::ArtifactGeneration},
+                local, request.security().tenant_id());
+          }
+        }
       }
     }
     if (options.has_shuffle()) {

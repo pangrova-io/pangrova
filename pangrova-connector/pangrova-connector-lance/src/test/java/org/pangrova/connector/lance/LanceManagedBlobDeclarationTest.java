@@ -90,6 +90,14 @@ class LanceManagedBlobDeclarationTest {
                 .containsEntry("ARROW:extension:name", "lance.blob.v2");
         assertThat(logical.getCustomMetadata()).containsEntry("lance.blob.managed", "true");
         assertThat(OriginalArrowInputAllocationCodec.encode(managed).getWriteId()).isEqualTo(output.writeId());
+        var privateOutput = new LanceOutputHandle(stored, output, "INSERT", null).withOriginalInput(managed);
+        var codec = new LanceOutputHandleCodec();
+        var encodedOutput = codec.serialize(privateOutput);
+        var decodedOutput = (LanceOutputHandle) codec.deserialize(codec.codecVersion(), encodedOutput);
+        assertThat(codec.serialize(decodedOutput)).isEqualTo(encodedOutput);
+        assertThat(OriginalArrowInputAllocationCodec.encode(
+                decodedOutput.nativeOriginalArrowInputAllocation().orElseThrow()))
+                .isEqualTo(OriginalArrowInputAllocationCodec.encode(managed));
         assertThat(LanceManagedBlobDeclaration.declared(Map.of())).isFalse();
     }
     private static ConnectorSession session() {
