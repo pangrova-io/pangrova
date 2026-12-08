@@ -264,18 +264,30 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
         "Artifact materialization requires an unencrypted immutable SHA-256 object");
   }
   const std::string expected_digest = object.checksum().digest();
-  const bool versioned = !object.s3_version_id().empty();
-  if (versioned && (storage_binding.empty() || storage_authority.empty() || !task_budget ||
-      !object.opaque_uri().starts_with("s3://") || object.s3_version_id() == "null" ||
-      object.s3_version_id().size() > 1024)) {
+  protocol::v2::ArtifactStorageAuthority authority;
+  if (!storage_authority.empty() && !authority.ParseFromString(storage_authority)) {
+    throw std::invalid_argument("Artifact requires its original storage authority");
+  }
+  const bool oss = resource::isQualifiedOssArtifact(authority);
+  const bool versioned = !object.s3_version_id().empty() || oss;
+  if (versioned && (storage_binding.empty() || storage_authority.empty() || !task_budget)) {
     throw std::invalid_argument("Versioned artifact read requires exact scoped storage authority");
   }
-  if (object.has_exact_revision()) {
-    protocol::v2::ArtifactStorageAuthority authority;
-    if (!authority.ParseFromString(storage_authority)) {
-      throw std::invalid_argument("Typed artifact requires its original storage authority");
+  if (oss) {
+    protocol::v2::ObjectStoreExecutionBinding storage;
+    if (!storage.ParseFromString(storage_binding) || object.size_bytes() > (64ULL << 20)) {
+      throw std::invalid_argument("Qualified OSS artifact requires its exact bounded storage route");
     }
-    resource::requireTypedArtifactRevision(authority, object);
+    resource::requireQualifiedArtifactRevision(authority, object);
+    resource::requireQualifiedOssArtifactRoute(authority, object.opaque_uri(), storage, storage.tenant_id());
+  } else {
+    if (versioned && (!object.opaque_uri().starts_with("s3://") || object.s3_version_id() == "null" ||
+        object.s3_version_id().size() > 1024)) {
+      throw std::invalid_argument("Versioned artifact read requires exact scoped S3 storage authority");
+    }
+    if (object.has_exact_revision()) {
+      resource::requireTypedArtifactRevision(authority, object);
+    }
   }
   // Hold the actual task drain owner through local verification, waiting,
   // bounded backend reads, publication and failure cleanup. The nested range

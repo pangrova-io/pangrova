@@ -1,5 +1,7 @@
 #include "engine/resource/WorkerStorageAuthority.h"
 
+#include "engine/resource/ExactObjectRoute.h"
+
 #include <filesystem>
 #include <stdexcept>
 #include <utility>
@@ -121,15 +123,18 @@ std::string resolveArtifactStorage(
       catalog.catalog_name().empty() || catalog.connector_provider().empty() ||
       catalog.catalog_incarnation_id().empty() || catalog.catalog_revision() == 0 ||
       catalog.configuration_fingerprint().algorithm() != protocol::v2::Checksum::ALGORITHM_SHA256 ||
-      catalog.configuration_fingerprint().digest().size() != 32 ||
-      (authority.require_s3_version() != root.starts_with("s3://")) ||
-      !(root.starts_with("/") || root.starts_with("file:/") || root.starts_with("s3://")
-        || root.starts_with("oss://"))) {
+      catalog.configuration_fingerprint().digest().size() != 32) {
     throw std::invalid_argument("Invalid artifact storage authority");
   }
+  const auto provider = qualifiedArtifactProvider(authority);
   const auto& storage = requireWorkerLocalStorage(bindings, authority.catalog(), tenant, root);
   if (!allow_root || uri != root) validateStorageLocation(root, uri);
   validateStorageLocation(storage, uri);
+  // The ordered writer checks its real attempt child before any provider
+  // write if staging is exactly the root. Reads always have an object child.
+  if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS && uri != root) {
+    requireQualifiedOssArtifactRoute(authority, uri, storage, tenant);
+  }
   return storage.SerializeAsString();
 }
 

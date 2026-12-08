@@ -81,10 +81,16 @@ physical drain receipt and cannot release a retained source or generation.
 Ordered output metadata also has an explicit typed-provider candidate
 contract. An OSS candidate retains its original OSS route/key/version
 receipt through the canonical ordered generation report and durable page
-acceptance. It does not reuse the S3 version field. Existing public
-artifact scope, Worker admission, Dataset binding, Native streaming read
-and physical reclamation are still gated separately. A PostgreSQL receipt
-fixture is not proof of a real OSS SDK write or a qualified OSS Dataset.
+acceptance. It does not reuse the S3 version field. The Native ordered
+writer projects the original scoped provider acknowledgement, and the
+Training Read operator uses the same typed authority and existing scoped
+artifact cache. The cache binds the complete original receipt, generation
+root and catalog scope before exact-version read or reuse. Typed OSS
+artifacts use the existing bounded provider transfer rather than an
+unversioned filesystem read. The public Worker/Coordinator admission,
+Dataset authority construction, actual Native SDK execution and physical
+reclamation remain separate qualification gates. A PostgreSQL receipt
+fixture or local file-range test is not proof of a qualified OSS Dataset.
 
 ## What a retained source receipt proves
 

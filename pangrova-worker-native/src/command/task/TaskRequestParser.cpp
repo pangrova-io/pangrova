@@ -1329,6 +1329,11 @@ void validateArtifactWrite(
        !output.has_storage_authority() || !output.encryption_key_ref().empty())) {
     throw std::runtime_error("Invalid ordered tabular output cohort admission");
   }
+  if (output.has_storage_authority() &&
+      resource::isQualifiedOssArtifact(output.storage_authority()) &&
+      output.tabular_output_cohort() != proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1) {
+    throw std::runtime_error("Qualified OSS artifact output requires an ordered tabular cohort");
+  }
   if (output.has_tabular_output_schema() !=
       (output.tabular_output_cohort() == proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)) {
     throw std::runtime_error("Ordered tabular export requires its exact frozen output schema");

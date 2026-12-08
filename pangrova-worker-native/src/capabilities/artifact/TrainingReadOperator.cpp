@@ -67,12 +67,11 @@ void validate(const protocol::v2::TrainingReadDetail& read,
           read.output_schema().SerializeAsString());
 
   require(!read.has_storage_authority() ||
-      (read.storage_authority().has_catalog() && !context.storage_binding.empty() &&
-       read.storage_authority().require_s3_version() ==
-           read.storage_authority().root_uri().starts_with("s3://") &&
-       (read.storage_authority().exact_revision_scope_sha256().empty() ||
-        (read.storage_authority().require_s3_version() &&
-         read.storage_authority().exact_revision_scope_sha256().size() == 32))));
+      (read.storage_authority().has_catalog() && !context.storage_binding.empty()));
+  const auto provider = read.has_storage_authority()
+      ? resource::qualifiedArtifactProvider(read.storage_authority())
+      : ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
+  const bool oss = provider == ExactObjectRevisionRef::PROVIDER_OSS;
   const auto expected = read.range_stop() - read.range_start();
   uint64_t bytes = 0, rows = 0;
   std::unordered_set<std::string> object_ids, source_ids;
@@ -81,7 +80,17 @@ void validate(const protocol::v2::TrainingReadDetail& read,
   for (int i = 0; i < read.object_ranges_size(); ++i) {
     const auto& range = read.object_ranges(i);
     const auto& object = range.object();
-    resource::requireTypedArtifactRevision(read.storage_authority(), object);
+    resource::requireQualifiedArtifactRevision(read.storage_authority(), object);
+    const bool valid_version = [&] {
+      if (oss) return object.size_bytes() <= (64ULL << 20);
+      if (provider == ExactObjectRevisionRef::PROVIDER_UNSPECIFIED) return object.s3_version_id().empty();
+      return provider == ExactObjectRevisionRef::PROVIDER_S3 &&
+          object.opaque_uri().starts_with("s3://") && !blank(object.s3_version_id()) &&
+          object.size_bytes() <= (64ULL << 20) &&
+          object.s3_version_id() != "null" && object.s3_version_id().size() <= 1024 &&
+          std::none_of(object.s3_version_id().begin(), object.s3_version_id().end(),
+              [](unsigned char value) { return std::iscntrl(value); });
+    }();
     const bool same_source = i > 0 && object.source_object_id() == current_source;
     require(range.has_object() && !unknown(range) && !unknown(object) &&
         !blank(object.object_id()) && object_ids.emplace(object.object_id()).second &&
@@ -94,14 +103,7 @@ void validate(const protocol::v2::TrainingReadDetail& read,
         object.has_checksum() && !unknown(object.checksum()) &&
         object.checksum().algorithm() == Checksum::ALGORITHM_SHA256 &&
         object.checksum().digest().size() == 32 &&
-        (object.s3_version_id().empty() ?
-            (!read.has_storage_authority() || !read.storage_authority().require_s3_version()) :
-            (read.has_storage_authority() && read.storage_authority().require_s3_version() &&
-             object.opaque_uri().starts_with("s3://") && !blank(object.s3_version_id()) &&
-             object.size_bytes() <= (64ULL << 20) &&
-             object.s3_version_id() != "null" && object.s3_version_id().size() <= 1024 &&
-             std::none_of(object.s3_version_id().begin(), object.s3_version_id().end(),
-                 [](unsigned char value) { return std::iscntrl(value); }))) &&
+        valid_version &&
         object.size_bytes() > 0 && object.size_bytes() <= context.max_object_bytes - bytes &&
         range.start_row() <= range.stop_row() && range.stop_row() <= object.row_count() &&
         range.stop_row() - range.start_row() <= expected - rows &&

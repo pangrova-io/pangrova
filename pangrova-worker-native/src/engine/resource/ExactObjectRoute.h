@@ -5,6 +5,7 @@
 #include <string_view>
 #include <utility>
 
+#include "engine/resource/ArtifactObjectRevision.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
 namespace pangrova::resource {
@@ -50,6 +51,17 @@ bool validExactObjectRevisionEnvelope(const protocol::v2::ExactObjectRevisionRef
 void requireTypedArtifactRevision(const protocol::v2::ArtifactStorageAuthority& authority,
     const protocol::v2::ArtifactObject& object);
 
+// Explicit ordered-cohort qualification is separate from the established
+// S3-only projection. These functions retain the original provider observation
+// and check the frozen authority; task admission and SDK linkage remain separate.
+bool isQualifiedOssArtifact(const protocol::v2::ArtifactStorageAuthority& authority);
+protocol::v2::ExactObjectRevisionRef::Provider qualifiedArtifactProvider(
+    const protocol::v2::ArtifactStorageAuthority& authority);
+void requireQualifiedArtifactRevision(const protocol::v2::ArtifactStorageAuthority& authority,
+    const protocol::v2::ArtifactObject& object);
+void projectArtifactOriginalRevision(const protocol::v2::ArtifactStorageAuthority& authority,
+    const ArtifactObjectRevision& original, bool ordered, protocol::v2::ArtifactObject& object);
+
 std::string_view exactObjectProviderName(protocol::v2::ExactObjectRevisionRef::Provider provider);
 
 // Views point into the supplied URI, which must outlive their use.
@@ -57,6 +69,13 @@ std::pair<std::string_view, std::string_view> requireExactObjectLocation(
     protocol::v2::ExactObjectRevisionRef::Provider provider, std::string_view uri, bool root);
 
 ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& original,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
+// Verify the explicit OSS generation scope against the actual resolved storage
+// before opening a provider or accepting a cached original object. URI must
+// name a real child of the frozen generation root.
+ExactObjectRoute requireQualifiedOssArtifactRoute(
+    const protocol::v2::ArtifactStorageAuthority& authority, std::string_view uri,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
 // Private retained member/artifact route. The supplied original catalog and

@@ -114,24 +114,9 @@ void populateObject(protocol::v2::ArtifactObject* output,
   output->set_row_count(rows);
   output->set_ordinal(ordinal);
   output->set_scope(scope);
-  // Keep the existing S3-only wire projection explicit at the actual report
-  // owner. A typed OSS receipt is not permission to publish it on this wire.
   if (const auto* original = stored.revision()) {
-    VELOX_USER_CHECK(original->provider() == resource::ArtifactObjectProvider::S3,
-        "Existing artifact wire receipt requires the original S3 object identity");
-    output->set_s3_version_id(original->version());
-    // Only the already qualified ordered cohort has a durable typed scope.
-    if (binding.tabular_output_cohort() == protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1 &&
-        !binding.storage_authority().exact_revision_scope_sha256().empty()) {
-      auto* typed = output->mutable_exact_revision();
-      typed->set_provider(protocol::v2::ExactObjectRevisionRef::PROVIDER_S3);
-      typed->set_scope_sha256(binding.storage_authority().exact_revision_scope_sha256());
-      const auto location = resource::requireExactObjectLocation(typed->provider(), original->uri(), false);
-      typed->set_object_key(std::string(location.second));
-      typed->set_version_id(original->version());
-      typed->set_size_bytes(original->size());
-      resource::requireTypedArtifactRevision(binding.storage_authority(), *output);
-    }
+    resource::projectArtifactOriginalRevision(binding.storage_authority(), *original,
+        binding.tabular_output_cohort() == protocol::v2::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1, *output);
   } else {
     output->clear_s3_version_id();
   }
@@ -394,9 +379,7 @@ void ArtifactBuildOperator::openExportWriter() {
     VELOX_USER_CHECK(config_.output.has_storage_authority() && !config_.task.storage_binding.empty(),
         "Tabular cohort requires exact scoped Worker storage");
     const auto& authority = config_.output.storage_authority();
-    VELOX_USER_CHECK(authority.exact_revision_scope_sha256().empty() ||
-        (authority.require_s3_version() && authority.exact_revision_scope_sha256().size() == 32),
-        "Tabular cohort revision scope requires qualified S3 write evidence");
+    (void)resource::qualifiedArtifactProvider(authority);
     export_cohort_pool_ = std::make_shared<memory::ColumnarMemoryPool>(
         operatorCtx_->pool()->shared_from_this());
     VELOX_USER_CHECK(config_.output.has_tabular_output_schema(),
@@ -419,9 +402,13 @@ void ArtifactBuildOperator::openExportWriter() {
         std::move(required));
     return;
   }
-  if (config_.output.has_storage_authority() &&
-      config_.output.storage_authority().require_s3_version()) {
-    max_bytes = std::min<uint64_t>(max_bytes, 64ULL << 20);
+  if (config_.output.has_storage_authority()) {
+    const auto provider = resource::qualifiedArtifactProvider(config_.output.storage_authority());
+    VELOX_USER_CHECK(provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS,
+        "Qualified OSS tabular publication requires an ordered cohort");
+    if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_S3) {
+      max_bytes = std::min<uint64_t>(max_bytes, 64ULL << 20);
+    }
   }
   export_writer_ = std::make_unique<artifact::TabularExportWriter>(
       (export_scratch_path_ / "segment.arrow").string(), operatorCtx_->pool(),
@@ -481,14 +468,23 @@ void ArtifactBuildOperator::buildAndPublish() {
     VELOX_USER_CHECK_EQ(output_rows, export_rows_, "Tabular export chunk row count differs");
     VELOX_USER_CHECK(!chunks.empty(), "Tabular export requires complete output");
     auto staging = config_.output.staging_uri();
-    const bool versioned = config_.output.has_storage_authority() &&
-        config_.output.storage_authority().require_s3_version();
+    const auto provider = config_.output.has_storage_authority()
+        ? resource::qualifiedArtifactProvider(config_.output.storage_authority())
+        : protocol::v2::ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
+    const bool versioned = provider != protocol::v2::ExactObjectRevisionRef::PROVIDER_UNSPECIFIED;
     if (versioned || orderedCohort()) {
       VELOX_USER_CHECK(!config_.task.storage_binding.empty(),
           "Scoped TABULAR_EXPORT requires scoped Worker storage");
       if (!staging.ends_with('/')) staging += '/';
       staging += "attempt-" + toHex(sha256(config_.task.page_id + ":" +
           std::to_string(config_.task.fencing_token)));
+    }
+    if (provider == protocol::v2::ExactObjectRevisionRef::PROVIDER_OSS) {
+      protocol::v2::ObjectStoreExecutionBinding storage;
+      VELOX_USER_CHECK(orderedCohort() && storage.ParseFromString(config_.task.storage_binding),
+          "Qualified OSS tabular publication requires exact scoped ordered storage");
+      resource::requireQualifiedOssArtifactRoute(config_.output.storage_authority(),
+          staging, storage, storage.tenant_id());
     }
     protocol::v2::ArtifactWorkReport report;
     report.set_job_id(config_.task.job_id);

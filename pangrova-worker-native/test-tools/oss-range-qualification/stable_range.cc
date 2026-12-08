@@ -4,6 +4,7 @@
 #include "engine/resource/oss/OssProviderSession.h"
 #include "engine/resource/ScopedVersionReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
@@ -133,14 +134,44 @@ int main(int argc, char** argv) {
   }
   if (operation == "artifact-write") {
     const auto task = fixture(endpoint, true, "artifact", "old", 4);
-    auto session = openScopedOssProviderSession(task.worker_local_storage_bindings(0), argv[2]);
     const std::string uri = "oss://fixture-bucket/warehouse/generation/asset.bin";
+    protocolV2::ArtifactStorageAuthority authority;
+    *authority.mutable_catalog() = task.splits(0).catalog();
+    authority.set_root_uri("oss://fixture-bucket/warehouse/generation");
+    authority.set_exact_revision_provider(protocolV2::ExactObjectRevisionRef::PROVIDER_OSS);
+    authority.set_exact_revision_scope_sha256(pangrova::resource::test::oss::framedSha({
+        "pangrova-object-route-v1", "artifact-generation-v2", "OSS", "fixture-bucket",
+        "warehouse/generation", endpoint, "cn-hangzhou", "warehouse/generation", "true", "", ""}));
+    requireQualifiedOssArtifactRoute(authority, uri, task.worker_local_storage_bindings(0), "tenant");
+    auto session = openScopedOssProviderSession(task.worker_local_storage_bindings(0), argv[2]);
     const std::array<char, 4> original{'o', 'l', 'd', '!'}, newer{'n', 'e', 'w', '!'};
     const auto version1 = session->putVersioned(uri, original);
     const auto version2 = session->putVersioned(uri, newer);
     if (version1 != "ack-original" || version2 != "ack-new") return 64;
-    auto first = session->openVersion(uri, version1, original.size());
-    auto second = session->openVersion(uri, version2, newer.size());
+    auto retain = [&](const auto& data, const auto& version) {
+      FileContentDigest digest;
+      digest.append({data.data(), data.size()});
+      const ArtifactObjectRevision stored(ArtifactObjectProvider::OSS, uri, version, data.size(),
+          digest.finish().sha256);
+      protocolV2::ArtifactObject projected;
+      projected.set_opaque_uri(stored.uri());
+      projected.set_size_bytes(stored.size());
+      projected.mutable_checksum()->set_algorithm(protocolV2::Checksum::ALGORITHM_SHA256);
+      projected.mutable_checksum()->set_digest(stored.sha256());
+      projectArtifactOriginalRevision(authority, stored, true, projected);
+      protocolV2::ArtifactObject reopened;
+      if (!reopened.ParseFromString(projected.SerializeAsString()) ||
+          !reopened.s3_version_id().empty() || reopened.exact_revision().version_id() != version) {
+        throw std::runtime_error("Original OSS write acknowledgement was not preserved");
+      }
+      requireQualifiedArtifactRevision(authority, reopened);
+      requireQualifiedOssArtifactRoute(authority, reopened.opaque_uri(),
+          task.worker_local_storage_bindings(0), "tenant");
+      return session->openVersion(reopened.opaque_uri(), reopened.exact_revision().version_id(),
+          reopened.exact_revision().size_bytes());
+    };
+    auto first = retain(original, version1);
+    auto second = retain(newer, version2);
     session.reset();
     if (!AlibabaCloud::OSS::IsSdkInitialized()) return 65;
     std::array<char, 4> observed{};
