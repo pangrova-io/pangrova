@@ -124,8 +124,13 @@ access or provide directory metadata. OSS content-addressed Blob reads use the
 shared bounded response stream with full SHA-256 verification on the final byte;
 a partial close releases the response without claiming complete content verification.
 Ordinary OSS FileSpace transfer uses the separate object-accessor SPI, including
-qualified component tests for explicit
-CNAME addressing. OSS governed FILE publication does not by itself qualify
+qualified component tests for explicit CNAME addressing. Ordinary and
+reservation-addressed multipart operations share acknowledgement validation
+against the provider's original [initiation](https://www.alibabacloud.com/help/en/oss/developer-reference/initiatemultipartupload)
+and [completion](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+responses. Ordinary completion returns metadata after an exact-version HEAD;
+reservation-addressed completion returns its original version before the
+separate readback stage. OSS governed FILE publication does not by itself qualify
 COPY source admission or managed storage; those require their own durable
 authority and transfer contracts.
 

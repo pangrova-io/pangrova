@@ -24,6 +24,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -48,6 +49,72 @@ class OssReservedMultipartHttpTest {
         http.versionedMode = true;
         http.filePlaneMode = true;
         http.versioning = "Enabled";
+    }
+
+    @Test
+    void ordinaryMultipartResumesAcrossProviderInstancesAndReturnsExactCompletedStat() throws Exception {
+        var location = location(Map.of("path-style-access", "true"));
+        String path = "ordinary/large-object.bin";
+        MultipartUpload upload;
+        UploadedPart firstPart;
+        try (var first = provider()) {
+            var accessor = first.accessor(location.profile());
+            upload = accessor.beginMultipart(location, path, "application/octet-stream");
+            var input = new RepeatedInput(PART + 1, (byte) 23);
+            firstPart = accessor.uploadPart(upload, 1, input, PART);
+            assertThat(input.remaining).isOne();
+            assertThat(input.closed).isFalse();
+            assertThat(input.largestRequest).isPositive().isLessThanOrEqualTo(64 * 1024);
+            input.close();
+        }
+
+        String originalVersion = "ordinary-completion-version";
+        String version;
+        try (var second = provider()) {
+            var accessor = second.accessor(location.profile());
+            var restored = new MultipartUpload(upload.uploadId(), location, path);
+            var input = new RepeatedInput(TAIL + 1, (byte) 43);
+            var finalPart = accessor.uploadPart(restored, 2, input, TAIL);
+            assertThat(input.remaining).isOne();
+            assertThat(input.closed).isFalse();
+            assertThat(input.largestRequest).isPositive().isLessThanOrEqualTo(64 * 1024);
+            input.close();
+            http.putVersion = originalVersion;
+            var completed = accessor.completeMultipart(restored, List.of(finalPart, firstPart));
+            assertThat(completed.path()).isEqualTo(path);
+            assertThat(completed.size()).isEqualTo(PART + TAIL);
+            assertThat(completed.immutableVersionId()).isEqualTo(originalVersion);
+            assertThat(http.heads).hasValue(1);
+            assertThat(http.lastHeadVersion).isEqualTo(originalVersion);
+            assertThat(http.multipartInitiations).hasValue(1);
+            assertThat(http.multipartParts).hasValue(2);
+            assertThat(http.multipartCompletions).hasValue(1);
+            assertThat(http.lastCompletedUpload).isEqualTo(upload.uploadId());
+            version = completed.providerVersion();
+        }
+
+        try (var reader = provider()) {
+            var accessor = reader.accessor(location.profile());
+            var expected = Sha256Digests.sha256();
+            byte[] buffer = new byte[512 * 1024];
+            try (var first = new RepeatedInput(PART, (byte) 23); var tail = new RepeatedInput(TAIL, (byte) 43)) {
+                transferDigest(first, expected, buffer, PART);
+                transferDigest(tail, expected, buffer, TAIL);
+            }
+            var observed = Sha256Digests.sha256();
+            long total = 0;
+            try (var input = accessor.openRange(location, path, 0, -1, version)) {
+                for (int count; (count = input.read(buffer)) != -1;) {
+                    assertThat(count).isPositive().isLessThanOrEqualTo(64 * 1024);
+                    observed.update(buffer, 0, count);
+                    total += count;
+                }
+            }
+            assertThat(total).isEqualTo(PART + TAIL);
+            assertThat(observed.digest()).isEqualTo(expected.digest());
+            assertThat(http.gets).hasValue(1);
+            assertThat(http.lastExactGetVersion).isEqualTo(originalVersion);
+        }
     }
 
     @Test
@@ -238,6 +305,7 @@ class OssReservedMultipartHttpTest {
         private long remaining;
         private final byte value;
         private boolean closed;
+        private int largestRequest;
 
         private RepeatedInput(long remaining, byte value) {
             this.remaining = remaining;
@@ -253,6 +321,7 @@ class OssReservedMultipartHttpTest {
         @Override public int read(byte[] buffer, int offset, int length) {
             if (length == 0) return 0;
             if (remaining == 0) return -1;
+            largestRequest = Math.max(largestRequest, length);
             int count = (int) Math.min(remaining, length);
             Arrays.fill(buffer, offset, offset + count, value);
             remaining -= count;
