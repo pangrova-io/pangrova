@@ -15,6 +15,11 @@ import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
+import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
+import org.pangrova.protocol.v2.LanceBlobStageMemberResult;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ErrorClass;
@@ -53,10 +58,50 @@ class LanceBlobStageDispatcherTest {
         var authority = new RecordingAuthority();
         var calls = java.util.Collections.synchronizedList(new ArrayList<RuntimeCommandType>());
         var requests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobStageControlRequest>());
+        var sourceAcks = new java.util.HashMap<Integer, ExactObjectRevision>();
+        var retireAcks = new java.util.concurrent.atomic.AtomicInteger();
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/native-dataset/control", exchange -> {
             try (exchange) {
                 var command = RuntimeCommand.parseFrom(exchange.getRequestBody().readAllBytes());
+                if (LanceBlobStageMemberCodec.isMemberCommand(command.getCommandType())) {
+                    calls.add(command.getCommandType());
+                    var request = command.getPayload().unpack(LanceBlobStageMemberRequest.class);
+                    var target = LanceBlobStageMemberCodec.requireRequest(command.getCommandType(), request);
+                    int ordinal = request.getOrdinal();
+                    var reply = RuntimeCommandResponse.newBuilder();
+                    int status = 200;
+                    if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT) {
+                        assertThat(authority.reopenBlobMember(reservation(), ordinal).state())
+                                .isEqualTo(CatalogWriteObjectState.STARTED);
+                        assertThat(sourceAcks.put(ordinal, target.acknowledged("original-version-" + ordinal))).isNull();
+                        if (ordinal == 0) {
+                            status = 500;
+                            reply.setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
+                                    .setMessage("original provider ACK response unavailable"));
+                        }
+                    }
+                    if (status == 200) {
+                        var receipt = sourceAcks.get(ordinal);
+                        var state = LanceBlobStageMemberResult.State.ACKNOWLEDGED;
+                        if (command.getCommandType()
+                                == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY) {
+                            assertThat(authority.reopenBlobMember(reservation(), ordinal).acknowledged())
+                                    .contains(receipt);
+                            assertThat(ObjectRevisionCodec.decode(request.getAcknowledgedRevision())).isEqualTo(receipt);
+                            state = LanceBlobStageMemberResult.State.VERIFIED;
+                        }
+                        reply.setSuccess(true).setPayload(Any.pack(LanceBlobStageMemberResult.newBuilder()
+                                .setInvocationId(request.getStage().getInvocationId())
+                                .setRequestSha256(request.getStage().getRequestSha256()).setOrdinal(ordinal)
+                                .setState(state).setSha256(request.getMember().getSha256())
+                                .setRevision(ObjectRevisionCodec.encode(receipt)).build()));
+                    }
+                    byte[] memberBytes = reply.build().toByteArray();
+                    exchange.sendResponseHeaders(status, memberBytes.length);
+                    exchange.getResponseBody().write(memberBytes);
+                    return;
+                }
                 var request = command.getPayload().unpack(LanceBlobStageControlRequest.class);
                 LanceBlobStageControlCodec.requireRequest(command.getCommandType(), request);
                 calls.add(command.getCommandType());
@@ -79,7 +124,7 @@ class LanceBlobStageDispatcherTest {
                     response.setSuccess(true).setPayload(Any.pack(LanceBlobStageControlResult.newBuilder()
                             .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
                             .setState(LanceBlobStageControlResult.State.RETIRED).build()));
-                } else if (calls.size() == 4) {
+                } else if (retireAcks.incrementAndGet() == 1) {
                     status = 500;
                     response.setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
                             .setMessage("retirement cache acknowledgement outcome unavailable"));
@@ -121,13 +166,25 @@ class LanceBlobStageDispatcherTest {
             assertThat(requests.get(0).getInvocationId()).isEqualTo(requests.get(1).getInvocationId());
             assertThat(requests.get(0).getRequestSha256()).isEqualTo(requests.get(1).getRequestSha256());
             assertThat(authority.issues).isEqualTo(1);
+            assertThat(dispatcher.transferMembers(reservation, execution, () -> endpoint, () -> {})).isEmpty();
+            assertThat(authority.reopenBlobMember(reservation, 0).state()).isEqualTo(CatalogWriteObjectState.STARTED);
+            assertThat(dispatcher.transferMembers(reservation, execution, () -> endpoint, () -> {})).isPresent();
+            assertThat(authority.memberStarts).isEqualTo(4);
+            assertThat(authority.memberAcks).isEqualTo(4);
+            assertThat(authority.memberVerifications).isEqualTo(4);
+            assertThat(calls.stream().filter(type -> type
+                    == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT).count()).isEqualTo(4);
+            assertThat(calls.stream().filter(type -> type
+                    == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE).count()).isEqualTo(1);
+            assertThat(dispatcher.transferMembers(reservation, execution, () -> endpoint, () -> {})).isPresent();
+            int beforeRetire = calls.size();
             var retired = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
             assertThat(retired.workerAcknowledged()).isFalse();
             assertThat(authority.retirement).isEqualTo(retired.receipt());
             var recovered = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
             assertThat(recovered.receipt()).isEqualTo(retired.receipt());
             assertThat(recovered.workerAcknowledged()).isTrue();
-            assertThat(calls.subList(2, calls.size())).containsExactly(
+            assertThat(calls.subList(beforeRetire, calls.size())).containsExactly(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT);
@@ -172,6 +229,10 @@ class LanceBlobStageDispatcherTest {
         private int observations;
         private byte[] retirement;
         private int retirements;
+        private final java.util.Map<Integer, Progress> members = new java.util.concurrent.ConcurrentHashMap<>();
+        private int memberStarts;
+        private int memberAcks;
+        private int memberVerifications;
 
         @Override public LanceBlobStageInputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
                 LanceBlobStageEvidence.Expected expected) {
@@ -200,25 +261,39 @@ class LanceBlobStageDispatcherTest {
             return Optional.ofNullable(evidence);
         }
         @Override public Progress reopenBlobMember(SourcePublicationReservation reservation, int ordinal) {
-            throw new UnsupportedOperationException();
+            return members.getOrDefault(ordinal, new Progress(ordinal, CatalogWriteObjectState.RESERVED, Optional.empty()));
         }
         @Override public void startBlobMember(SourcePublicationReservation reservation, int ordinal) {
-            throw new UnsupportedOperationException();
+            assertThat(reopenBlobMember(reservation, ordinal).state()).isEqualTo(CatalogWriteObjectState.RESERVED);
+            members.put(ordinal, new Progress(ordinal, CatalogWriteObjectState.STARTED, Optional.empty()));
+            memberStarts++;
         }
         @Override public void acknowledgeBlobMember(SourcePublicationReservation reservation, int ordinal,
-                ExactObjectRevision revision) { throw new UnsupportedOperationException(); }
+                ExactObjectRevision revision) {
+            assertThat(reopenBlobMember(reservation, ordinal).state()).isEqualTo(CatalogWriteObjectState.STARTED);
+            members.put(ordinal, new Progress(ordinal, CatalogWriteObjectState.ACKNOWLEDGED, Optional.of(revision)));
+            memberAcks++;
+        }
         @Override public Optional<ExactObjectRevision> acknowledgedBlobMember(SourcePublicationReservation reservation,
-                int ordinal) { throw new UnsupportedOperationException(); }
+                int ordinal) { return reopenBlobMember(reservation, ordinal).acknowledged(); }
         @Override public LanceBlobStageAuthority.Member confirmBlobMember(SourcePublicationReservation reservation,
-                int ordinal, ExactObjectRevision revision, String digest) { throw new UnsupportedOperationException(); }
+                int ordinal, ExactObjectRevision revision, String digest) {
+            assertThat(reopenBlobMember(reservation, ordinal).acknowledged()).contains(revision);
+            members.put(ordinal, new Progress(ordinal, CatalogWriteObjectState.VERIFIED, Optional.of(revision)));
+            memberVerifications++;
+            return new LanceBlobStageAuthority.Member(ordinal, new CatalogObjectMembership.ExactReceipt(
+                    reservation.base().datasetUri() + "/" + evidence.inventory().getMembers(ordinal).getRelativePath(),
+                    revision, digest));
+        }
         @Override public LanceBlobStageEvidence.StageReceipts verifiedBlobStage(SourcePublicationReservation reservation) {
             var receipts = new ArrayList<CatalogObjectMembership.ExactReceipt>();
             for (int i = 0; i < evidence.inventory().getMembersCount(); i++) {
                 var member = evidence.inventory().getMembers(i);
+                var progress = reopenBlobMember(reservation, i);
+                assertThat(progress.state()).isEqualTo(CatalogWriteObjectState.VERIFIED);
                 receipts.add(new CatalogObjectMembership.ExactReceipt(
                         reservation.base().datasetUri() + "/" + member.getRelativePath(),
-                        evidence.target(i).acknowledged("fixture-version-" + i),
-                        HexFormat.of().formatHex(member.getSha256().toByteArray())));
+                        progress.acknowledged().orElseThrow(), HexFormat.of().formatHex(member.getSha256().toByteArray())));
             }
             return evidence.verifyReceipts(receipts.iterator());
         }

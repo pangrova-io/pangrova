@@ -18,6 +18,8 @@ struct LanceBlobStageInvocation {
   std::string requestSha256;
   std::string tenant;
   std::string catalogIdentity;
+  std::string datasetUri;
+  std::string storageScopeSha256;
   bool operator==(const LanceBlobStageInvocation&) const = default;
 };
 

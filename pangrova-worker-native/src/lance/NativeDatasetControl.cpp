@@ -2,6 +2,8 @@
 
 #include <stdexcept>
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <chrono>
 #include <filesystem>
 #include <string>
@@ -20,6 +22,8 @@
 #include "lance/LanceStorageContext.h"
 #include "lance/LanceBlobStageOwner.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ExactObjectRoute.h"
+#include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceDatasetPublication.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
@@ -249,6 +253,7 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
     const auto type = command.command_type();
     if (request.execution_id().empty() || request.invocation_id().size() != 32 ||
         request.request_sha256().size() != 32 || request.publication_intent_sha256().size() != 32 ||
+        request.dataset_uri().empty() || request.exact_revision_scope_sha256().size() != 32 ||
         request.security().tenant_id().empty() || request.control_epoch() == 0 ||
         !request.has_execution_owner() || request.deadline_epoch_ms() <= static_cast<uint64_t>(now()) ||
         request.has_input() != (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE)) {
@@ -256,7 +261,8 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
     }
     auto& owner = lance::LanceBlobStageOwner::instance();
     const lance::LanceBlobStageInvocation invocation{request.execution_id(), request.invocation_id(),
-        request.request_sha256(), request.security().tenant_id(), request.catalog().SerializeAsString()};
+        request.request_sha256(), request.security().tenant_id(), request.catalog().SerializeAsString(),
+        request.dataset_uri(), request.exact_revision_scope_sha256()};
     proto::LanceBlobStageControlResult result;
     result.set_invocation_id(request.invocation_id());
     result.set_request_sha256(request.request_sha256());
@@ -306,6 +312,105 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
     if (inventory && !result.mutable_inventory()->ParseFromString(*inventory)) {
       throw std::runtime_error("Original Blob stage did not return its sealed inventory");
     }
+    return success(result);
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
+proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
+    const proto::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor) {
+  try {
+    const auto request = unpack<proto::LanceBlobStageMemberRequest>(command);
+    const auto& stage = request.stage();
+    const auto& member = request.member();
+    const auto type = command.command_type();
+    const auto deadline = stage.deadline_epoch_ms();
+    const auto requireCurrent = [deadline] {
+      const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+      if (deadline <= static_cast<uint64_t>(now)) throw std::runtime_error("Original Blob member deadline expired");
+    };
+    requireCurrent();
+    if (stage.execution_id().empty() || stage.invocation_id().size() != 32 || stage.request_sha256().size() != 32 ||
+        stage.publication_intent_sha256().size() != 32 || stage.exact_revision_scope_sha256().size() != 32 ||
+        stage.security().tenant_id().empty() || stage.control_epoch() == 0 || !stage.has_execution_owner() ||
+        stage.has_input() || !stage.retirement_response_sha256().empty() || request.ordinal() >= 258 ||
+        request.inventory_sha256().size() != 32 || member.sha256().size() != 32 || member.size_bytes() == 0 ||
+        member.size_bytes() > lance::detail::kMaxSinglePut || member.role() < 1 || member.role() > 4 ||
+        request.has_acknowledged_revision() != (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY)) {
+      throw std::invalid_argument("Original Blob member requires its authentic sealed ordinal and scope");
+    }
+    lance::detail::requireMemberPath(member.relative_path());
+    const auto& root = stage.dataset_uri();
+    const auto uri = root + "/" + member.relative_path();
+    // The current managed source execution is still qualified for S3. The
+    // provider SPI remains common; OSS must independently qualify its route.
+    constexpr auto provider = proto::ExactObjectRevisionRef::PROVIDER_S3;
+    const auto [bucket, key] = resource::requireExactObjectLocation(provider, uri, false);
+    (void)bucket;
+    const auto& local = resource::requireWorkerLocalStorage(command.worker_local_storage_bindings(),
+        stage.catalog(), stage.security().tenant_id(), uri);
+    const auto catalogBytes = stage.catalog().SerializeAsString();
+    resource::requireExactObjectRoute({provider, uri, key, stage.exact_revision_scope_sha256(), catalogBytes,
+        root, resource::ExactObjectRouteProfile::ManagedSource}, local, stage.security().tenant_id());
+    lance::BlobMemberIntent intent{{}, {}, request.ordinal(), static_cast<uint32_t>(member.role()),
+        member.relative_path(), root, uri, {member.sha256(), member.size_bytes()}};
+    std::copy_n(stage.publication_intent_sha256().begin(), intent.intent.size(), intent.intent.begin());
+    std::copy_n(request.inventory_sha256().begin(), intent.inventory.size(), intent.inventory.begin());
+    const lance::LanceBlobStageInvocation invocation{stage.execution_id(), stage.invocation_id(),
+        stage.request_sha256(), stage.security().tenant_id(), catalogBytes, root, stage.exact_revision_scope_sha256()};
+    proto::LanceBlobStageMemberResult result;
+    result.set_invocation_id(stage.invocation_id());
+    result.set_request_sha256(stage.request_sha256());
+    result.set_ordinal(request.ordinal());
+    std::optional<resource::ArtifactObjectRevision> receipt;
+    std::array<char, 64 * 1024> scratch{};
+    auto& owner = lance::LanceBlobStageOwner::instance();
+    if (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT) {
+      if (!governor) throw std::runtime_error("Original Blob PUT requires initialized Native memory owner");
+      auto pool = governor->veloxMemoryManager()->addLeafPool("original-lance-blob-member");
+      auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, local.SerializeAsString());
+      owner.withStage(invocation, [&](lance::LanceBlobStageTransfer& current) {
+        receipt.emplace(current.upload(intent, *storage, *pool, scratch, requireCurrent));
+      });
+    } else if (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE) {
+      if (owner.observe(invocation)) {
+        owner.withStage(invocation, [&](lance::LanceBlobStageTransfer& current) {
+          const auto previous = current.observeUpload(intent);
+          if (previous) receipt.emplace(*previous);
+        });
+      }
+    } else if (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY) {
+      const auto& original = request.acknowledged_revision();
+      if (!resource::validExactObjectRevisionEnvelope(original) || original.provider() != provider ||
+          original.scope_sha256() != stage.exact_revision_scope_sha256() || original.object_key() != key ||
+          original.size_bytes() != member.size_bytes()) {
+        throw std::invalid_argument("Original Blob readback differs from the durable acknowledged revision");
+      }
+      receipt.emplace(resource::ArtifactObjectProvider::S3, uri, original.version_id(), member.size_bytes(),
+          member.sha256());
+      auto storage = resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, local.SerializeAsString());
+      auto budget = std::make_shared<resource::TaskObjectReadBudget>(member.size_bytes());
+      lance::LanceBlobStageTransfer::verifyUploaded(intent, *storage, *receipt, *budget, scratch, requireCurrent);
+    } else {
+      throw std::invalid_argument("Unsupported original Blob member operation");
+    }
+    if (!receipt) {
+      result.set_state(proto::LanceBlobStageMemberResult::ABSENT);
+      return success(result);
+    }
+    result.set_state(type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY
+        ? proto::LanceBlobStageMemberResult::VERIFIED : proto::LanceBlobStageMemberResult::ACKNOWLEDGED);
+    auto* original = result.mutable_revision();
+    original->set_provider(provider);
+    original->set_scope_sha256(stage.exact_revision_scope_sha256());
+    original->set_object_key(std::string(key));
+    original->set_version_id(receipt->version());
+    original->set_size_bytes(receipt->size());
+    result.set_sha256(receipt->sha256());
     return success(result);
   } catch (const std::invalid_argument& error) {
     return failure(error, true);

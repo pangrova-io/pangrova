@@ -239,7 +239,7 @@ void runStageLifetime() {
   using namespace pangrova::lance;
   pangrova::test::TestTempDirectory directory;
   const auto path = directory.path() / "original-member";
-  const LanceBlobStageInvocation original{"write-1", "invocation-1", "original-sha", "tenant", "catalog"};
+  const LanceBlobStageInvocation original{"write-1", "invocation-1", "original-sha", "tenant", "catalog", "s3://local/fixture", "scope"};
   LanceBlobStageSlot<LocalSealedStage> slot;
   slot.activate();
   int starts = 0;
@@ -256,7 +256,7 @@ void runStageLifetime() {
   require(slot.retire(original) && !std::filesystem::exists(path) && !slot.observe(original),
       "explicit local retirement joins owner before releasing its slot");
   require(!slot.retire(original), "absence is not an additional successful retire receipt");
-  const LanceBlobStageInvocation second{"write-2", "invocation-2", "next-sha", "tenant", "catalog"};
+  const LanceBlobStageInvocation second{"write-2", "invocation-2", "next-sha", "tenant", "catalog", "s3://local/fixture", "scope"};
   slot.prepare(second, [&] {
     ++starts;
     return std::make_unique<LocalSealedStage>(path);
@@ -265,7 +265,7 @@ void runStageLifetime() {
   require(starts == 2 && !std::filesystem::exists(path) && !slot.observe(second),
       "runtime drain retires its remaining stage before shutdown");
   slot.activate();
-  const LanceBlobStageInvocation next{"write-3", "invocation-3", "third-sha", "tenant", "catalog"};
+  const LanceBlobStageInvocation next{"write-3", "invocation-3", "third-sha", "tenant", "catalog", "s3://local/fixture", "scope"};
   slot.prepare(next, [&] {
     ++starts;
     return std::make_unique<LocalSealedStage>(path);

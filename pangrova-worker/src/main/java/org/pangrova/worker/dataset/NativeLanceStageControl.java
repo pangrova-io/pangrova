@@ -4,6 +4,9 @@ import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
+import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
+import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
+import org.pangrova.protocol.v2.LanceBlobStageMemberResult;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
@@ -79,6 +82,7 @@ final class NativeLanceStageControl implements AutoCloseable {
         long granted = 0;
         boolean entered = false;
         try {
+            requireStageScope(request, lease);
             for (var winner : request.getInput().getWinnersList()) {
                 var authority = winner.getIssuedTask().getStorageAuthority();
                 ArtifactStorageAuthorityContract.validate(authority);
@@ -86,6 +90,8 @@ final class NativeLanceStageControl implements AutoCloseable {
                     throw new IllegalArgumentException("Original input differs from its catalog deployment");
                 }
                 lease.requireDatasetLocation(authority.getRootUri());
+                org.pangrova.common.file.StorageObjectScope.contained("s3", request.getDatasetUri(),
+                        authority.getRootUri());
                 WorkerStorageRevisionScope.require(ArtifactStorageAuthorityContract.REVISION_PROFILE,
                         authority.getRootUri(), authority.getExactRevisionScopeSha256(), lease.storageBinding());
                 for (var object : winner.getObjectsList()) lease.requireDatasetLocation(object.getOpaqueUri());
@@ -110,6 +116,77 @@ final class NativeLanceStageControl implements AutoCloseable {
                 }
             }
         }
+    }
+
+    synchronized byte[] executeMember(RuntimeCommand command) throws InvalidProtocolBufferException {
+        var type = command.getCommandType();
+        var request = command.getPayload().unpack(LanceBlobStageMemberRequest.class);
+        LanceBlobStageMemberCodec.requireRequest(type, request);
+        var stage = request.getStage();
+        requireCurrent(stage);
+        if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY) {
+            return verifyMember(command, request);
+        }
+        if (active == null) {
+            if (type != RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE) {
+                throw new IllegalStateException("Original Blob member PUT requires its retained stage owner");
+            }
+            var absent = LanceBlobStageMemberResult.newBuilder().setInvocationId(stage.getInvocationId())
+                    .setRequestSha256(stage.getRequestSha256()).setOrdinal(request.getOrdinal())
+                    .setState(LanceBlobStageMemberResult.State.ABSENT).build();
+            return RuntimeCommandResponse.newBuilder().setSuccess(true).setPayload(Any.pack(absent))
+                    .build().toByteArray();
+        }
+        requireOriginal(active.original(), stage);
+        return callMember(command, request, active.catalog());
+    }
+
+    // Verification is a separate joined read of only the durable exact
+    // provider version. It does not need the live SDK stage after restart.
+    private byte[] verifyMember(RuntimeCommand command, LanceBlobStageMemberRequest request)
+            throws InvalidProtocolBufferException {
+        var stage = request.getStage();
+        if (active != null && active.original().getInvocationId().equals(stage.getInvocationId())) {
+            requireOriginal(active.original(), stage);
+            return callMember(command, request, active.catalog());
+        }
+        if (allocation == null) throw new ControlAdmissionRejectedException();
+        try (var lease = catalogs.leaseControl(stage.getCatalog(), stage.getSecurity(), Optional.empty())) {
+            long requested = request.getMember().getSizeBytes();
+            long granted = allocation.reserve(requested);
+            try {
+                if (granted != requested) throw new ControlAdmissionRejectedException();
+                return callMember(command, request, lease);
+            } finally {
+                if (granted > 0) allocation.unreserve(granted);
+            }
+        }
+    }
+
+    private byte[] callMember(RuntimeCommand command, LanceBlobStageMemberRequest request, CatalogControlLease lease)
+            throws InvalidProtocolBufferException {
+        var stage = request.getStage();
+        requireStageScope(stage, lease);
+        lease.requireDatasetLocation(stage.getDatasetUri() + "/" + request.getMember().getRelativePath());
+        requireCurrent(stage);
+        byte[] response = call(command, lease);
+        if (response.length == 0 || response.length > NativeDatasetControlService.MAX_REQUEST_BYTES) {
+            throw new IllegalStateException("Original Blob member response exceeds its envelope");
+        }
+        var envelope = RuntimeCommandResponse.parseFrom(response);
+        if (envelope.getSuccess()) {
+            LanceBlobStageMemberCodec.requireResult(command.getCommandType(), request,
+                    envelope.getPayload().unpack(LanceBlobStageMemberResult.class));
+        } else if (!envelope.hasError()) {
+            throw new IllegalStateException("Original Blob member result has no outcome");
+        }
+        return response;
+    }
+
+    private static void requireStageScope(LanceBlobStageControlRequest stage, CatalogControlLease lease) {
+        lease.requireDatasetLocation(stage.getDatasetUri());
+        WorkerStorageRevisionScope.requireSource(stage.getDatasetUri(), stage.getExactRevisionScopeSha256(),
+                lease.storageBinding());
     }
 
     private static long resourceGrant(LanceBlobStageControlRequest request) {
@@ -199,6 +276,8 @@ final class NativeLanceStageControl implements AutoCloseable {
                 || !original.getInvocationId().equals(request.getInvocationId())
                 || !original.getRequestSha256().equals(request.getRequestSha256())
                 || !original.getPublicationIntentSha256().equals(request.getPublicationIntentSha256())
+                || !original.getDatasetUri().equals(request.getDatasetUri())
+                || !original.getExactRevisionScopeSha256().equals(request.getExactRevisionScopeSha256())
                 || !original.getCatalog().equals(request.getCatalog())
                 || !original.getSecurity().equals(request.getSecurity())) {
             throw new IllegalArgumentException("Blob stage command differs from its original local owner");

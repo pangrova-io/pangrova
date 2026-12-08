@@ -4923,6 +4923,8 @@ file {
     field { name: "publication_intent_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
     field { name: "input" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInputRequest" json_name: "input" }
     field { name: "retirement_response_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "retirementResponseSha256" }
+    field { name: "dataset_uri" number: 12 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "datasetUri" }
+    field { name: "exact_revision_scope_sha256" number: 13 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
   }
   message_type {
     name: "LanceBlobStageControlResult"
@@ -4937,6 +4939,30 @@ file {
       value { name: "ABSENT" number: 2 }
       value { name: "RETIRED" number: 3 }
       value { name: "ACKNOWLEDGED" number: 4 }
+    }
+  }
+  message_type {
+    name: "LanceBlobStageMemberRequest"
+    field { name: "stage" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageControlRequest" json_name: "stage" }
+    field { name: "ordinal" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "ordinal" }
+    field { name: "member" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory.Member" json_name: "member" }
+    field { name: "inventory_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inventorySha256" }
+    field { name: "acknowledged_revision" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "acknowledgedRevision" }
+  }
+  message_type {
+    name: "LanceBlobStageMemberResult"
+    field { name: "invocation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
+    field { name: "request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "ordinal" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "ordinal" }
+    field { name: "state" number: 4 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBlobStageMemberResult.State" json_name: "state" }
+    field { name: "revision" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef" json_name: "revision" }
+    field { name: "sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "sha256" }
+    enum_type {
+      name: "State"
+      value { name: "UNSPECIFIED" number: 0 }
+      value { name: "ABSENT" number: 1 }
+      value { name: "ACKNOWLEDGED" number: 2 }
+      value { name: "VERIFIED" number: 3 }
     }
   }
   message_type {
@@ -5006,6 +5032,9 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE" number: 32 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL" number: 33 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT" number: 34 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT" number: 35 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE" number: 36 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY" number: 37 }
   }
   enum_type {
     name: "ExecutorCreationState"

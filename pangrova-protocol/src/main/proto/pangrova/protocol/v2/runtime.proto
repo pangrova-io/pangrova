@@ -113,6 +113,9 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL = 33;
   // Coordinator confirms the exact retirement receipt was durably retained.
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT = 34;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT = 35;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE = 36;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY = 37;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -848,6 +851,8 @@ message LanceBlobStageControlRequest {
   bytes publication_intent_sha256 = 9;
   LanceBlobStageInputRequest input = 10;
   bytes retirement_response_sha256 = 11;
+  string dataset_uri = 12;
+  bytes exact_revision_scope_sha256 = 13;
 }
 message LanceBlobStageControlResult {
   enum State {
@@ -861,6 +866,30 @@ message LanceBlobStageControlResult {
   bytes request_sha256 = 2;
   State state = 3;
   LanceBlobStageInventory inventory = 4;
+}
+
+// Member PUT always follows the durable original START. OBSERVE returns only
+// the actual Worker-held acknowledgement; VERIFY opens the retained exact version.
+message LanceBlobStageMemberRequest {
+  LanceBlobStageControlRequest stage = 1;
+  uint32 ordinal = 2;
+  LanceBlobStageInventory.Member member = 3;
+  bytes inventory_sha256 = 4;
+  ExactObjectRevisionRef acknowledged_revision = 5;
+}
+message LanceBlobStageMemberResult {
+  enum State {
+    UNSPECIFIED = 0;
+    ABSENT = 1;
+    ACKNOWLEDGED = 2;
+    VERIFIED = 3;
+  }
+  string invocation_id = 1;
+  bytes request_sha256 = 2;
+  uint32 ordinal = 3;
+  State state = 4;
+  ExactObjectRevisionRef revision = 5;
+  bytes sha256 = 6;
 }
 
 message LanceBlobStageInventory {

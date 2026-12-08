@@ -679,22 +679,28 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     Optional<LanceBlobStageDispatcher.Prepared> prepareOriginalBlobStage(ConnectorSession session,
             SourcePublicationReservation reservation,
             org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected grant) {
-        if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority authority)) {
-            throw new IllegalStateException("Durable managed Blob stage authority is unavailable");
-        }
-        var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Blob stage requires durable ownership");
-        var anchor = fencer.currentAnchor(reservation.executionId());
-        var current = ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
-                .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
-        var execution = new LanceBlobStageDispatcher.Execution(catalogBinding(), security(session), current,
-                dependencies.controlEpoch().getAsLong(), Math.min(deadline(), anchor.expiresAt().toEpochMilli()));
-        return new LanceBlobStageDispatcher(authority, client).prepare(reservation, grant, execution, this::endpoint,
-                () -> requireOwner(fencer, anchor, reservation.executionId()));
+        var context = blobStageDispatch(session, reservation);
+        return context.dispatcher().prepare(reservation, grant, context.execution(), this::endpoint, context.current());
+    }
+
+    /** Native Worker writes and independently verifies every original immutable member before retirement. */
+    Optional<org.pangrova.protocol.catalog.LanceBlobStageEvidence.StageReceipts> transferOriginalBlobMembers(
+            ConnectorSession session, SourcePublicationReservation reservation) {
+        var context = blobStageDispatch(session, reservation);
+        return context.dispatcher().transferMembers(reservation, context.execution(), this::endpoint, context.current());
     }
 
     /** Complete local retirement only after durable exact member readback. Not a snapshot acceptance. */
     Optional<LanceBlobStageDispatcher.Retirement> retireOriginalBlobStage(ConnectorSession session,
             SourcePublicationReservation reservation) {
+        var context = blobStageDispatch(session, reservation);
+        return context.dispatcher().retire(reservation, context.execution(), context.current());
+    }
+
+    private record BlobStageDispatch(LanceBlobStageDispatcher dispatcher, LanceBlobStageDispatcher.Execution execution,
+            Runnable current) {}
+
+    private BlobStageDispatch blobStageDispatch(ConnectorSession session, SourcePublicationReservation reservation) {
         if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority authority)) {
             throw new IllegalStateException("Durable managed Blob stage authority is unavailable");
         }
@@ -704,7 +710,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
         var execution = new LanceBlobStageDispatcher.Execution(catalogBinding(), security(session), current,
                 dependencies.controlEpoch().getAsLong(), Math.min(deadline(), anchor.expiresAt().toEpochMilli()));
-        return new LanceBlobStageDispatcher(authority, client).retire(reservation, execution,
+        return new BlobStageDispatch(new LanceBlobStageDispatcher(authority, client), execution,
                 () -> requireOwner(fencer, anchor, reservation.executionId()));
     }
 

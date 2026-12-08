@@ -42,7 +42,8 @@ public final class LanceBlobStageControlCodec {
                 || request.getSecurity().getTenantId().isBlank() || request.getExecutionId().isBlank()
                 || !request.hasExecutionOwner() || request.getControlEpoch() <= 0 || request.getDeadlineEpochMs() <= 0
                 || !request.getInvocationId().matches("[0-9a-f]{32}") || request.getRequestSha256().size() != 32
-                || request.getPublicationIntentSha256().size() != 32) {
+                || request.getPublicationIntentSha256().size() != 32
+                || request.getDatasetUri().isBlank() || request.getExactRevisionScopeSha256().size() != 32) {
             throw new IllegalArgumentException("Blob stage control requires its original durable invocation");
         }
     }

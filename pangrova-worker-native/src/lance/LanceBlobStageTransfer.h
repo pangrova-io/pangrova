@@ -3,6 +3,7 @@
 
 #include <array>
 #include <memory>
+#include <optional>
 #include <vector>
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "lance_c_ffi.h"
@@ -32,6 +33,7 @@ struct BlobMemberIntent {
   std::string datasetUri;
   std::string originalUri;
   resource::FileContentIdentity content;
+  bool operator==(const BlobMemberIntent&) const = default;
 };
 
 // The host implementing this contract owns the persisted, fenced reservation.
@@ -93,6 +95,15 @@ class LanceBlobStageTransfer final {
   void transfer(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
       facebook::velox::memory::MemoryPool& pool, resource::TaskObjectReadBudget& budget,
       std::span<char> scratch);
+  // Direct Worker provider PUT after the Coordinator's durable original START.
+  // The actual returned version is retained locally before any further I/O;
+  // the separate control-plane ACK must persist it before verification.
+  resource::ArtifactObjectRevision upload(const BlobMemberIntent& original, resource::ScopedArtifactStorage& storage,
+      facebook::velox::memory::MemoryPool& pool, std::span<char> scratch, const std::function<void()>& requireCurrent);
+  std::optional<resource::ArtifactObjectRevision> observeUpload(const BlobMemberIntent& original) const;
+  static void verifyUploaded(const BlobMemberIntent& original, resource::ScopedArtifactStorage& storage,
+      const resource::ArtifactObjectRevision& receipt, resource::TaskObjectReadBudget& budget,
+      std::span<char> scratch, const std::function<void()>& requireCurrent);
   // An already acknowledged PUT can be verified after restart without a
   // stage or a second PUT. Confirmation never publishes the dataset.
   static void verifyRecorded(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
@@ -101,8 +112,14 @@ class LanceBlobStageTransfer final {
   void retire();
 
  private:
+  void requireMemberIntent(const BlobMemberIntent& original) const;
+  struct Upload {
+    std::optional<BlobMemberIntent> original;
+    std::unique_ptr<resource::ArtifactObjectRevision> receipt;
+  };
   LanceCBlobStageInfo info_{};
   std::vector<SealedBlobMember> members_;
+  std::vector<Upload> uploads_;
   std::array<uint8_t, 32> intent_{};
   std::array<uint8_t, 16> transaction_{};
   uint64_t timestampNanos_ = 0;

@@ -28,6 +28,8 @@ class NativeDatasetControl final {
   static protocol::v2::RuntimeCommandResponse readBlob(const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse controlBlobStage(
       const protocol::v2::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor);
+  static protocol::v2::RuntimeCommandResponse controlBlobStageMember(
+      const protocol::v2::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor);
   static protocol::v2::RuntimeCommandResponse drainBlobStage();
 };
 

@@ -283,7 +283,7 @@ void sdkInventoryAndTransfer() {
   LanceBlobStageSlot<LanceBlobStageTransfer> stageSlot;
   stageSlot.activate();
   const LanceBlobStageInvocation invocation{"fixture-create", "fixture-invocation", "fixture-request-sha",
-      "fixture-tenant", catalog.SerializeAsString()};
+      "fixture-tenant", catalog.SerializeAsString(), "s3://local-bucket/retained", "scope"};
   const auto originalInventory = stageSlot.prepare(invocation, [&] {
     return std::make_unique<LanceBlobStageTransfer>(input, options);
   });
@@ -310,6 +310,24 @@ void sdkInventoryAndTransfer() {
   stageSlot.withStage(invocation, [&](LanceBlobStageTransfer& stage) {
     require(report.inventory_sha256().size() == 32 &&
         static_cast<uint32_t>(report.members_size()) == stage.inventory().member_count, "every original member");
+    // The production private PUT/OBSERVE/VERIFY split keeps the true
+    // provider ACK before the independent exact-version readback.
+    const auto direct = stage.member(0);
+    const std::string directRoot = "s3://local-bucket/warehouse/original-private-stage";
+    BlobMemberIntent directIntent{{}, {}, 0, direct.role, direct.relativePath, directRoot,
+        directRoot + "/" + direct.relativePath, direct.content};
+    std::copy_n(report.publication_intent_sha256().begin(), directIntent.intent.size(), directIntent.intent.begin());
+    std::copy_n(report.inventory_sha256().begin(), directIntent.inventory.size(), directIntent.inventory.begin());
+    LocalVersion directStorage(ArtifactObjectProvider::S3);
+    const auto ack = stage.upload(directIntent, directStorage, *pool, scratch, [] {});
+    require(directStorage.writes == 1 && directStorage.reads == 0, "one original provider PUT before verification");
+    const auto reopenedAck = stage.observeUpload(directIntent);
+    require(reopenedAck && reopenedAck->version() == ack.version() && directStorage.writes == 1,
+        "reopen original actual provider ACK without another PUT");
+    auto exactBudget = std::make_shared<TaskObjectReadBudget>(ack.size());
+    LanceBlobStageTransfer::verifyUploaded(directIntent, directStorage, *reopenedAck, *exactBudget, scratch, [] {});
+    require(exactBudget->snapshot().returned_bytes == ack.size() && directStorage.writes == 1,
+        "independent bounded exact-version readback joins original ACK");
     // Use real SDK member shapes and make only the *last* member too large.
     // A transport cannot issue the earlier members of that closure.
     std::vector<SealedBlobMember> oversized;

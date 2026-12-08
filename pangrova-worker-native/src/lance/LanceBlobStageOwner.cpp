@@ -1,6 +1,7 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobStageOwner.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 
 #include <algorithm>
 #include <string_view>
@@ -32,8 +33,12 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
   hash.append(request.SerializeAsString());
   if (original.executionId.empty() || !invocationNonce(original.invocationId) ||
       original.requestSha256 != hash.finish().sha256 || original.tenant.empty() || original.tenant != tenant ||
-      original.catalogIdentity != catalog.SerializeAsString()) {
+      original.catalogIdentity != catalog.SerializeAsString() || original.datasetUri.empty() ||
+      original.storageScopeSha256.size() != 32) {
     throw std::invalid_argument("Managed Blob stage differs from its original V269 invocation");
+  }
+  for (const auto& winner : request.winners()) {
+    resource::validateStorageLocation(original.datasetUri, winner.issued_task().storage_authority().root_uri());
   }
   // This local lease is retained after the synchronous SDK prepare returns;
   // member transfer must still use the durable V269 member reservation.

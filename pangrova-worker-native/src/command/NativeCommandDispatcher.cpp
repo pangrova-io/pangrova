@@ -1101,6 +1101,11 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL:
       resp = NativeDatasetControl::drainBlobStage();
       break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY:
+      resp = NativeDatasetControl::controlBlobStageMember(cmd, globalVeloxMemoryGovernor());
+      break;
     case proto::RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER:
       handleInjectRuntimeFilter(cmd, executor_handle, resp);
       break;

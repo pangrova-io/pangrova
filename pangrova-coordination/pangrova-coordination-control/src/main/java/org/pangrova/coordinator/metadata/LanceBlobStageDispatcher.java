@@ -9,6 +9,11 @@ import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
+import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
+import org.pangrova.protocol.v2.LanceBlobStageMemberResult;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -82,6 +87,74 @@ final class LanceBlobStageDispatcher {
         }
     }
 
+    /** Original one-shot member PUTs, followed by durable ACK and exact-version independent verification. */
+    Optional<LanceBlobStageEvidence.StageReceipts> transferMembers(SourcePublicationReservation reservation,
+            Execution execution, Supplier<URI> verifyWorker, Runnable requireCurrent) {
+        requireCurrent.run();
+        if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
+            throw new IllegalArgumentException("Blob members differ from their original publication tenant");
+        }
+        var issued = authority.reopenBlobStage(reservation).orElseThrow();
+        var evidence = authority.reopenBlobInventory(reservation).orElseThrow();
+        try {
+            for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+                var request = LanceBlobStageMemberRequest.newBuilder().setStage(request(reservation, issued, execution))
+                        .setOrdinal(ordinal).setMember(evidence.inventory().getMembers(ordinal))
+                        .setInventorySha256(evidence.inventory().getInventorySha256()).build();
+                if (!transferMember(reservation, issued, request, execution, verifyWorker, requireCurrent)) {
+                    return Optional.empty();
+                }
+            }
+            return Optional.of(authority.verifiedBlobStage(reservation));
+        } catch (NativeDatasetControlRpcException uncertain) {
+            return Optional.empty();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original Blob member outcome is unconfirmed", malformed);
+        }
+    }
+
+    private boolean transferMember(SourcePublicationReservation reservation, LanceBlobStageAuthority.StageGrant issued,
+            LanceBlobStageMemberRequest request, Execution execution, Supplier<URI> verifyWorker,
+            Runnable requireCurrent) throws InvalidProtocolBufferException {
+        int ordinal = request.getOrdinal();
+        requireCurrent.run();
+        var original = authority.reopenBlobMember(reservation, ordinal);
+        if (original.state() == CatalogWriteObjectState.VERIFIED) return true;
+        if (original.acknowledged().isEmpty()) {
+            boolean first = original.state() == CatalogWriteObjectState.RESERVED;
+            if (first) authority.startBlobMember(reservation, ordinal);
+            // START is committed before the one physical PUT. An uncertain
+            // original version is only observed on its original live Worker.
+            var type = first ? RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT
+                    : RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE;
+            var result = callMember(URI.create(issued.invocation().workerEndpoint()), type, request,
+                    execution.deadline());
+            if (result.getState() == LanceBlobStageMemberResult.State.ABSENT) return false;
+            // No unrelated operation or cancellation checkpoint before this
+            // original actual provider ACK is retained by the durable owner.
+            authority.acknowledgeBlobMember(reservation, ordinal, ObjectRevisionCodec.decode(result.getRevision()));
+        }
+        var receipt = authority.reopenBlobMember(reservation, ordinal).acknowledged().orElseThrow();
+        requireCurrent.run();
+        var verification = request.toBuilder().setAcknowledgedRevision(ObjectRevisionCodec.encode(receipt)).build();
+        var verified = callMember(verifyWorker.get(),
+                RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY,
+                verification, execution.deadline());
+        authority.confirmBlobMember(reservation, ordinal, receipt,
+                HexFormat.of().formatHex(verified.getSha256().toByteArray()));
+        return true;
+    }
+
+    private LanceBlobStageMemberResult callMember(URI endpoint, RuntimeCommandType type,
+            LanceBlobStageMemberRequest request, long deadline) throws InvalidProtocolBufferException {
+        LanceBlobStageMemberCodec.requireRequest(type, request);
+        var response = client.call(endpoint, RuntimeCommand.newBuilder()
+                .setProtocol(CanonicalProtocolIdentity.current()).setCommandType(type).setPayload(Any.pack(request))
+                .build(), deadline);
+        return LanceBlobStageMemberCodec.requireResult(type, request,
+                response.getPayload().unpack(LanceBlobStageMemberResult.class));
+    }
+
     record Retirement(byte[] receipt, boolean workerAcknowledged) {
         Retirement { receipt = receipt.clone(); }
         @Override public byte[] receipt() { return receipt.clone(); }
@@ -147,7 +220,9 @@ final class LanceBlobStageDispatcher {
                 .setExecutionOwner(execution.owner()).setControlEpoch(execution.controlEpoch())
                 .setDeadlineEpochMs(execution.deadline()).setInvocationId(issued.invocation().invocationId())
                 .setRequestSha256(ByteString.copyFrom(issued.invocation().requestSha256()))
-                .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())));
+                .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())))
+                .setDatasetUri(reservation.base().datasetUri()).setExactRevisionScopeSha256(ByteString.copyFrom(
+                        HexFormat.of().parseHex(reservation.exactRevisionScopeSha256())));
     }
 
 }

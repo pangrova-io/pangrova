@@ -45,8 +45,8 @@ std::runtime_error sdkFailure(const char* operation) {
 // allocation: even the provider's large read is served in bounded windows.
 class MemberInput final : public std::streambuf {
  public:
-  MemberInput(const LanceCBlobStage* stage, uint32_t ordinal, uint64_t size, OriginalBlobMember& owner)
-      : stage_(stage), ordinal_(ordinal), size_(size), owner_(owner) {}
+  MemberInput(const LanceCBlobStage* stage, uint32_t ordinal, uint64_t size, std::function<void()> current)
+      : stage_(stage), ordinal_(ordinal), size_(size), current_(std::move(current)) {}
 
  protected:
   std::streamsize xsgetn(char* data, std::streamsize requested) override {
@@ -83,7 +83,7 @@ class MemberInput final : public std::streambuf {
 
  private:
   void read(char* dst, size_t count) {
-    owner_.requireCurrent();
+    current_();
     if (lance_ffi_blob_stage_read(stage_, ordinal_, pos_, reinterpret_cast<uint8_t*>(dst), count) != 0) {
       throw sdkFailure("Reading original managed Blob member");
     }
@@ -91,7 +91,7 @@ class MemberInput final : public std::streambuf {
   const LanceCBlobStage* stage_;
   uint32_t ordinal_;
   uint64_t size_;
-  OriginalBlobMember& owner_;
+  std::function<void()> current_;
   uint64_t pos_ = 0;
 };
 
@@ -209,6 +209,7 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
         {std::string(reinterpret_cast<const char*>(value.sha256), sizeof(value.sha256)), value.size}});
   }
   detail::requireTransferableInventory(members_, info_.total_bytes);
+  uploads_.resize(members_.size());
 }
 
 LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
@@ -423,14 +424,8 @@ void LanceBlobStageTransfer::transfer(OriginalBlobMember& original, resource::Sc
   original.requireCurrent();
   const auto& intent = original.intent();
   checkInputs(intent, storage, scratch);
-  const auto value = member(intent.ordinal);
-  if (intent.intent != intent_ ||
-      !std::equal(intent.inventory.begin(), intent.inventory.end(), info_.inventory_sha256) ||
-      value.role != intent.role || value.relativePath != intent.relativePath ||
-      value.content != intent.content) {
-    throw std::invalid_argument("Original reservation does not describe this sealed SDK member");
-  }
-  MemberInput buffer(stage_.get(), intent.ordinal, value.content.size, original);
+  requireMemberIntent(intent);
+  MemberInput buffer(stage_.get(), intent.ordinal, intent.content.size, [&] { original.requireCurrent(); });
   std::istream input(&buffer);
   auto draft = resource::ArtifactObjectDraft::inspectReserved(input, intent.originalUri, intent.content, scratch,
       [&] { original.requireCurrent(); });
@@ -443,6 +438,59 @@ void LanceBlobStageTransfer::transfer(OriginalBlobMember& original, resource::Sc
     throw std::runtime_error("Host did not retain the original Blob member acknowledgement");
   }
   verify(original, storage, recorded, budget, scratch);
+}
+
+void LanceBlobStageTransfer::requireMemberIntent(const BlobMemberIntent& intent) const {
+  const auto value = member(intent.ordinal);
+  if (intent.intent != intent_ ||
+      !std::equal(intent.inventory.begin(), intent.inventory.end(), info_.inventory_sha256) ||
+      value.role != intent.role || value.relativePath != intent.relativePath ||
+      value.content != intent.content) {
+    throw std::invalid_argument("Original reservation does not describe this sealed SDK member");
+  }
+}
+
+resource::ArtifactObjectRevision LanceBlobStageTransfer::upload(const BlobMemberIntent& original,
+    resource::ScopedArtifactStorage& storage, facebook::velox::memory::MemoryPool& pool,
+    std::span<char> scratch, const std::function<void()>& requireCurrent) {
+  requireCurrent();
+  checkInputs(original, storage, scratch);
+  requireMemberIntent(original);
+  auto& upload = uploads_.at(original.ordinal);
+  if (upload.original) throw std::logic_error("Original Blob member PUT was already entered");
+  upload.original.emplace(original);
+  MemberInput buffer(stage_.get(), original.ordinal, original.content.size, requireCurrent);
+  std::istream input(&buffer);
+  auto draft = resource::ArtifactObjectDraft::inspectReserved(input, original.originalUri, original.content,
+      scratch, requireCurrent);
+  // Allocate the durable-in-process receipt slot before PUT. Guaranteed copy
+  // elision constructs the actual provider result directly in that slot.
+  upload.receipt.reset(new resource::ArtifactObjectRevision(storage.putVersionedFile(input, draft, &pool)));
+  // No cancellation checkpoint, verification read or further provider call
+  // before the original actual ACK can be sent to the durable Coordinator.
+  return *upload.receipt;
+}
+
+std::optional<resource::ArtifactObjectRevision> LanceBlobStageTransfer::observeUpload(
+    const BlobMemberIntent& original) const {
+  requireMemberIntent(original);
+  const auto& upload = uploads_.at(original.ordinal);
+  if (!upload.original) return std::nullopt;
+  if (*upload.original != original) throw std::invalid_argument("Blob member observation differs from original PUT");
+  return upload.receipt ? std::optional<resource::ArtifactObjectRevision>(*upload.receipt) : std::nullopt;
+}
+
+void LanceBlobStageTransfer::verifyUploaded(const BlobMemberIntent& original,
+    resource::ScopedArtifactStorage& storage, const resource::ArtifactObjectRevision& receipt,
+    resource::TaskObjectReadBudget& budget, std::span<char> scratch, const std::function<void()>& requireCurrent) {
+  requireCurrent();
+  checkInputs(original, storage, scratch);
+  if (receipt.provider() != storage.provider() || receipt.uri() != original.originalUri ||
+      receipt.size() != original.content.size || receipt.sha256() != original.content.sha256) {
+    throw std::invalid_argument("Original Blob verification differs from its durable provider revision");
+  }
+  storage.copyVersionedFile(receipt, scratch, budget, [](std::string_view) {}, requireCurrent);
+  requireCurrent();
 }
 
 void LanceBlobStageTransfer::verifyRecorded(OriginalBlobMember& original, resource::ScopedArtifactStorage& storage,
