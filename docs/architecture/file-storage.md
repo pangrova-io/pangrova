@@ -99,6 +99,13 @@ or non-cooperating writers.
 
 <!-- behaviour: storage.canonical-object-key -->
 
+LOCAL, S3 and OSS use the shared ordered multipart manifest, including its checked
+total length, before any completion publication. LOCAL verifies that length and each
+part's content receipt against its forced private candidate before the existing
+atomic publication boundary. Its persisted staging namespace permits an authorized
+ordinary upload to resume through a fresh Worker on the same filesystem using a
+still-live session and renewed grant; this is not a cross-host filesystem claim.
+
 Multipart staging binds the upload id to the exact object key in a durable private
 
 <!-- behaviour: storage.canonical-object-key -->

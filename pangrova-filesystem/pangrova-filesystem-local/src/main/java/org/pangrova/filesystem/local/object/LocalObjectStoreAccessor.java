@@ -31,6 +31,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.MultipartPartManifest;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -188,25 +189,21 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
 
     @Override
     public FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) {
-        if (parts.isEmpty()) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
-                    "Multipart upload has no parts: " + upload.uploadId());
-        }
+        // Use the same ordered, checked-size transfer manifest as the remote providers
+        // before preparing any private publication candidate.
+        var manifest = MultipartPartManifest.of(parts);
         Path target = resolveForWrite(upload.location(), upload.path());
         Path directory = partsDirectory(upload.uploadId());
         boolean completionAttempted = false;
         boolean publicationAttempted = false;
         try (var draft = LocalObjectDraft.create(parentDirectory(target))) {
-            int expected = 1;
-            for (UploadedPart part : parts.stream()
-                    .sorted(Comparator.comparingInt(UploadedPart::partNumber)).toList()) {
-                if (part.partNumber() != expected++) {
-                    throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
-                            "Multipart parts are not contiguous");
-                }
+            for (UploadedPart part : manifest.parts()) {
                 copyPart(upload, directory, draft.output(), part);
             }
             var content = draft.seal();
+            if (content.size() != manifest.sizeBytes()) {
+                throw invalidUpload("Local multipart candidate differs from the acknowledged manifest length");
+            }
             String contentType = Files.probeContentType(target);
             try (var lease = LocalMutationLocks.acquire(mutationLock(target), sessionLock(directory))) {
                 requireActive(upload, directory);

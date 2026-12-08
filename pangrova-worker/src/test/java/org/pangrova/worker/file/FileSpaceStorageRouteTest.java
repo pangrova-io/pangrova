@@ -181,8 +181,13 @@ class FileSpaceStorageRouteTest {
     }
 
     static FileAccessGrant issue(StorageProfile profile, FileSpaceType type, String operation, long now) {
+        return issue(profile, type, operation, now, "oss://test-bucket/files");
+    }
+
+    static FileAccessGrant issue(StorageProfile profile, FileSpaceType type, String operation, long now,
+            String storageLocation) {
         var space = new FileSpace(SPACE_ID, type, "media", "raw", "landing", true,
-                profile.name(), "oss://test-bucket/files", "", false, "", "alice", Instant.EPOCH, Instant.EPOCH);
+                profile.name(), storageLocation, "", false, "", "alice", Instant.EPOCH, Instant.EPOCH);
         FileSpaceLookup spaces = new FileSpaceLookup() {
             @Override public Optional<FileSpace> find(UUID id) {
                 return SPACE_ID.equals(id) ? Optional.of(space) : Optional.empty();

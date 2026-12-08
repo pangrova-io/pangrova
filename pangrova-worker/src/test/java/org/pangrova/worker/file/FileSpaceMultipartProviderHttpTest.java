@@ -46,9 +46,12 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.access.FileAccessGrant;
 import org.pangrova.file.api.enums.FileSpaceType;
+import org.pangrova.file.api.space.FileSpaceLayout;
 import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.local.object.LocalObjectStoreAccessorProvider;
 import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
 import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.api.enums.AuditEventType;
@@ -60,8 +63,8 @@ import org.pangrova.worker.http.endpoint.WorkerExceptionMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Coordinator-issued grants, real Worker HTTP and the pinned OSS SDK; the backend is a local protocol fixture. */
-class FileSpaceOssMultipartHttpTest {
+/** Coordinator-issued grants and real Worker HTTP over LOCAL disk or the pinned OSS SDK and TLS fixture. */
+class FileSpaceMultipartProviderHttpTest {
     private static final int BUFFER_BYTES = 64 * 1024;
     private static final long PART_BYTES = 8L * 1024 * 1024;
     private static final long TAIL_BYTES = 137;
@@ -113,9 +116,9 @@ class FileSpaceOssMultipartHttpTest {
                     .POST(HttpRequest.BodyPublishers.noBody()));
             assertThat(head.statusCode()).as(head.body()).isEqualTo(200);
             assertThat(mapper.readValue(head.body(), FileStat.class)).isEqualTo(completed);
-            verifyDownload(second.url(), read, checksum, directory.resolve("first-download"));
+            verifyDownload(second.url(), read, VERSION, checksum, directory.resolve("first-download"));
             assertThat(oss.lastGetVersion).isEqualTo(VERSION);
-            verifyPartBoundary(first.url(), read);
+            verifyPartBoundary(first.url(), read, VERSION);
 
             // A second ordinary upload is aborted through a different HTTP Worker.
             // Its incomplete parts cannot replace the previous completed content.
@@ -127,10 +130,58 @@ class FileSpaceOssMultipartHttpTest {
             assertThat(oss.aborts).hasValue(1);
             assertThat(oss.absenceProbes).hasValue(1);
             assertThat(oss.sessions).isEmpty();
-            verifyDownload(first.url(), read, checksum, directory.resolve("after-abort-download"));
+            verifyDownload(first.url(), read, VERSION, checksum, directory.resolve("after-abort-download"));
         }
         assertThat(audit.stream().filter(event -> event.eventType() == AuditEventType.FILE_UPLOADED)).hasSize(1);
         assertThat(audit.stream().filter(event -> event.eventType() == AuditEventType.FILE_DOWNLOADED)).hasSize(3);
+    }
+
+    @Test
+    void localMultipartResumesAfterOpeningWorkerStopsAndPublishesOrderedReceipt() throws Exception {
+        var root = Files.createDirectories(directory.resolve("local-objects"));
+        String location = FileSpaceLayout.normalizeLocation(Files.createDirectories(root.resolve("files"))
+                .toUri().toString());
+        var profile = new StorageProfile("local", StorageType.LOCAL, root.toString(), "files", "", "",
+                Map.of(), Map.of());
+        var firstInput = directory.resolve("local-first-source");
+        var tailInput = directory.resolve("local-tail-source");
+        var expected = Sha256Digests.sha256();
+        writePattern(firstInput, PART_BYTES, (byte) 23, expected);
+        writePattern(tailInput, TAIL_BYTES, (byte) 43, expected);
+        String checksum = HexFormat.of().formatHex(expected.digest());
+        var audit = new CopyOnWriteArrayList<AuditEvent>();
+        var now = new AtomicLong(FileSpaceStorageRouteTest.NOW);
+
+        FileSpaceFileResource.MultipartSession session;
+        UploadedPart firstPart;
+        try (var opening = new WorkerEndpoint(new LocalObjectStoreAccessorProvider(), audit, now,
+                FileMultipartSessions.DEFAULT_INTERVAL)) {
+            var grant = FileSpaceStorageRouteTest.issue(profile, FileSpaceType.STAGE, "write", now.get(), location);
+            session = begin(opening.url(), grant);
+            firstPart = part(opening.url(), grant, session.uploadId(), 1, firstInput);
+        }
+        // The independent Worker starts without the old upload map or accessor instance,
+        // but shares the original durable local staging namespace.
+        now.addAndGet(Duration.ofMinutes(1).toMillis());
+        try (var resumed = new WorkerEndpoint(new LocalObjectStoreAccessorProvider(), audit, now,
+                FileMultipartSessions.DEFAULT_INTERVAL)) {
+            var grant = FileSpaceStorageRouteTest.issue(profile, FileSpaceType.STAGE, "write", now.get(), location);
+            var finalPart = part(resumed.url(), grant, session.uploadId(), 2, tailInput);
+            var completed = complete(resumed.url(), grant, session.uploadId(), List.of(finalPart, firstPart));
+            assertThat(completed.path()).isEqualTo("data.bin");
+            assertThat(completed.size()).isEqualTo(PART_BYTES + TAIL_BYTES);
+            assertThat(completed.providerVersion()).isEqualTo(checksum);
+            assertThat(Files.size(root.resolve("files/data.bin"))).isEqualTo(completed.size());
+            try (var staged = Files.list(root.resolve(".pangrova-multipart"))) {
+                assertThat(staged.filter(Files::isDirectory).toList()).isEmpty();
+            }
+            var read = FileSpaceStorageRouteTest.issue(profile, FileSpaceType.STAGE, "read", now.get(), location);
+            verifyDownload(resumed.url(), read, completed.providerVersion(), checksum,
+                    directory.resolve("local-download"));
+            verifyPartBoundary(resumed.url(), read, completed.providerVersion());
+        }
+        assertThat(audit.stream().filter(event -> event.eventType() == AuditEventType.FILE_UPLOADED)).hasSize(1);
+        assertThat(audit.stream().filter(event -> event.eventType() == AuditEventType.FILE_DOWNLOADED)).hasSize(2);
     }
 
     @Test
@@ -226,8 +277,9 @@ class FileSpaceOssMultipartHttpTest {
         return mapper.readValue(response.body(), FileStat.class);
     }
 
-    private void verifyDownload(String base, FileAccessGrant grant, String expected, Path output) throws Exception {
-        var request = HttpRequest.newBuilder(URI.create(base + "/object" + query(grant) + "&version=" + VERSION))
+    private void verifyDownload(String base, FileAccessGrant grant, String version, String expected, Path output)
+            throws Exception {
+        var request = HttpRequest.newBuilder(URI.create(base + "/object" + query(grant) + "&version=" + version))
                 .timeout(Duration.ofSeconds(30)).GET().build();
         var response = CLIENT.send(request, HttpResponse.BodyHandlers.ofFile(output));
         assertThat(response.statusCode()).isEqualTo(200);
@@ -241,10 +293,10 @@ class FileSpaceOssMultipartHttpTest {
         assertThat(HexFormat.of().formatHex(digest.digest())).isEqualTo(expected);
     }
 
-    private static void verifyPartBoundary(String base, FileAccessGrant grant) throws Exception {
+    private static void verifyPartBoundary(String base, FileAccessGrant grant, String version) throws Exception {
         long start = PART_BYTES - 3;
         long end = PART_BYTES + 3;
-        var request = HttpRequest.newBuilder(URI.create(base + "/object" + query(grant) + "&version=" + VERSION))
+        var request = HttpRequest.newBuilder(URI.create(base + "/object" + query(grant) + "&version=" + version))
                 .header("Range", "bytes=" + start + "-" + end).timeout(Duration.ofSeconds(30)).GET().build();
         var response = CLIENT.send(request, HttpResponse.BodyHandlers.ofByteArray());
         assertThat(response.statusCode()).isEqualTo(206);
@@ -289,7 +341,12 @@ class FileSpaceOssMultipartHttpTest {
 
         WorkerEndpoint(OssMultipartBackend oss, List<AuditEvent> audit, AtomicLong now, Duration cleanupInterval)
                 throws Exception {
-            var factory = new ObjectStoreAccessorFactory(List.of(oss.provider()));
+            this(oss.provider(), audit, now, cleanupInterval);
+        }
+
+        WorkerEndpoint(ObjectStoreAccessorProvider provider, List<AuditEvent> audit, AtomicLong now,
+                Duration cleanupInterval) throws Exception {
+            var factory = new ObjectStoreAccessorFactory(List.of(provider));
             resource = new FileSpaceFileResource(factory, FileSpaceStorageRouteTest.SECRET,
                     JsonMapperFactory.create(), now::get, audit::add, new FileReadWatchdog(), cleanupInterval);
             var handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
