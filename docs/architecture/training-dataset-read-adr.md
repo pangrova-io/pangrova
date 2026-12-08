@@ -88,8 +88,16 @@ artifact cache. The cache binds the complete original receipt, generation
 root and catalog scope before exact-version read or reuse. Typed OSS
 artifacts use the existing bounded provider transfer rather than an
 unversioned filesystem read. The private materialized-vector planner
-constructs the explicit OSS authority from the original tenant catalog
-route. Its durable report sink reopens the exact terminal binding before
+binds output storage to the explicit Dataset destination catalog, independently
+of the canonically ordered source vector. The target must have its own current
+tenant-authorized serving deployment; its configured artifact root must be a
+strict child of the target warehouse. Deferred authorization retains target
+ALTER and each compiled source SELECT. The source vector, split enrollment and
+snapshot pins remain bound to the independent source deployments. Existing
+issued authorities can only reopen the exact recorded catalog, not adopt a
+new destination. The ordinary public materialized path keeps its existing
+source-warehouse contract; no new source or public capability is admitted.
+Its durable report sink reopens the exact terminal binding before
 projecting the original receipt; its range plan preserves the same typed
 version through the direct-read carrier. The private Worker owner must be
 installed explicitly in-process and leases only the declared artifact

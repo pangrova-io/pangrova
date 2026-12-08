@@ -28,10 +28,8 @@ import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
-import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -46,8 +44,7 @@ final class RetainedTrainingExportSources {
     record Member(DatasetSourceHold hold, ConnectorSession session, RetainedCatalogDeployment deployment) {}
 
     static Selection plan(String tenant, String principal, AuthorizedRelation relation, List<Member> members,
-            SnapshotGenerationSplitPlanner splitPlanner, CatalogRegistry catalogs, String outputRoot,
-            boolean privateMaterialized) {
+            SnapshotGenerationSplitPlanner splitPlanner) {
         var scans = new LinkedHashMap<String, SplitSourceDescriptor>();
         for (var scan : relation.sources()) {
             if (scans.putIfAbsent(scan.qualifiedName(), scan) != null) {
@@ -92,29 +89,14 @@ final class RetainedTrainingExportSources {
                 Sha256Digests.updateUtf8Frame(digest, identity);
             }
         }
-        var primary = members.get(0);
-        var scan = scans.get(primary.hold().source().id());
-        var storage = TrainingDatasetStorageAuthority.bind(catalogs,
-                new QualifiedTableName(scan.catalogName(), scan.schemaName(), scan.tableName()),
-                primary.session(), outputRoot, privateMaterialized);
-        requireStorageDeployment(storage, primary.deployment());
-        return new Selection(Map.copyOf(splits), Map.copyOf(snapshots), storage,
+        return new Selection(Map.copyOf(splits), Map.copyOf(snapshots),
                 members.size() == 1 ? "" : HexFormat.of().formatHex(digest.digest()));
     }
 
     record Selection(Map<String, List<GenerationSplit>> splits, Map<String, String> snapshots,
-            ArtifactStorageAuthority storageScope, String vectorIdentity) {
-        static Selection single(QualifiedTableName source, String snapshot, List<GenerationSplit> splits,
-                ArtifactStorageAuthority storageScope) {
-            return new Selection(Map.of(source.toString(), splits), Map.of(source.toString(), snapshot),
-                    storageScope, "");
-        }
-    }
-
-    static void requireStorageDeployment(ArtifactStorageAuthority storage,
-            RetainedCatalogDeployment deployment) {
-        if (!deployment.fingerprint().equals(Sha256Digests.sha256Hex(storage.getCatalog().toByteArray()))) {
-            throw invalid("Training Dataset storage scope differs from its admitted source deployment");
+            String vectorIdentity) {
+        static Selection single(QualifiedTableName source, String snapshot, List<GenerationSplit> splits) {
+            return new Selection(Map.of(source.toString(), splits), Map.of(source.toString(), snapshot), "");
         }
     }
 

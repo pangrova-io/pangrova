@@ -34,6 +34,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
@@ -101,11 +102,12 @@ final class DurableTabularExportPlanner {
 
     /** Validate configured storage scope before creating a durable connector hold. */
     void validateTrainingStorage(QualifiedTableName source, ConnectorSession session) {
-        validateTrainingStorage(source, session, false);
+        TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
     }
 
-    void validateTrainingStorage(QualifiedTableName source, ConnectorSession session, boolean privateMaterialized) {
-        TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2", privateMaterialized);
+    void validateMaterializedDestination(String catalog, String tenant) {
+        TrainingDatasetStorageAuthority.bindDeployment(RetainedCatalogDeployment.open(catalogs, catalog, tenant),
+                baseArtifactUri + "/v2", true);
     }
 
     /** Creates or reuses one exact immutable export job. */
@@ -159,11 +161,15 @@ final class DurableTabularExportPlanner {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Tabular export must bind the current authenticated principal, tenant and exact compiled source");
         }
-        var deployment = members.isEmpty() ? null : members.get(0).deployment();
+        // Output ownership is independent of source ordering for private materialized vectors.
+        // The actual target ALTER is part of the immutable deferred authorization scope below.
+        var destination = members.isEmpty() ? null : privateMaterialized
+                ? RetainedCatalogDeployment.open(catalogs, feature.catalog(), feature.tenantId())
+                : members.get(0).deployment();
+        var storageScope = destination == null ? null : TrainingDatasetStorageAuthority.bindDeployment(
+                destination, baseArtifactUri + "/v2", privateMaterialized);
         var sourcePlan = members.isEmpty() ? planFeatureSource(source, sourceSnapshot, connectorSession, compiled)
-                : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner,
-                        catalogs, baseArtifactUri + "/v2", privateMaterialized);
-        var storageScope = sourcePlan.storageScope();
+                : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner);
         var splits = sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
         var allocation = storageScope == null || splits.size() != 1
@@ -191,9 +197,8 @@ final class DurableTabularExportPlanner {
                 sourceSnapshot, identity.stagingUri(), identity.dependencies());
         ArtifactStorageAuthority storage = null;
         if (storageScope != null) {
-            storage = TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession,
-                    identity.stagingUri(), privateMaterialized);
-            RetainedTrainingExportSources.requireStorageDeployment(storage, deployment);
+            storage = TrainingDatasetStorageAuthority.bindDeployment(destination, identity.stagingUri(),
+                    privateMaterialized);
             if (!storage.getCatalog().equals(storageScope.getCatalog())
                     || storage.getRequireS3Version() != storageScope.getRequireS3Version()
                     || storage.getExactRevisionProvider() != storageScope.getExactRevisionProvider()) {
@@ -225,7 +230,7 @@ final class DurableTabularExportPlanner {
         GenerationDispatchSpec dispatch = dispatchSpec(
                 identity, prepared.graph(), requestedBy, authorizationScope);
         CatalogExportRequest request = exportRequest(feature, identity, requestedBy, now);
-        if (deployment != null) deployment.verifyCurrent();
+        if (destination != null) destination.verifyCurrent();
         members.forEach(member -> member.deployment().verifyCurrent());
         return new Prepared(request, job, dispatch, pages, storage);
     }
@@ -234,7 +239,7 @@ final class DurableTabularExportPlanner {
             ConnectorSession session, AuthorizedRelation compiled) {
         sourceSchemaVerifier.verify(source, snapshot, session, compiled);
         return RetainedTrainingExportSources.Selection.single(source, snapshot,
-                splitPlanner.enumerate(source, snapshot, session), null);
+                splitPlanner.enumerate(source, snapshot, session));
     }
 
     static NamedStruct trainingOutputSchema(AuthorizedRelation compiled) {

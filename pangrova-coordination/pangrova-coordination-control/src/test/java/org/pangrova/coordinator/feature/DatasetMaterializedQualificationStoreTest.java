@@ -110,6 +110,15 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         verifyOutput(MigratedPostgres.create(), directory);
     }
 
+    @Test
+    void materializedDestinationOwnsItsExactScopeIndependentlyOfRetainedSourceCatalog() throws Exception {
+        verifyDestination(MigratedPostgres.create());
+    }
+
+    static void verifyDestination(DataSource db) throws Exception {
+        verify(db, UNION, ROOT, false, "training", "oss://warehouse/training");
+    }
+
     static void verify(DataSource db) throws Exception {
         verify(db, QUERY, ROOT, false);
     }
@@ -119,6 +128,11 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
     }
 
     private static void verify(DataSource db, String query, String root, boolean publish) throws Exception {
+        verify(db, query, root, publish, "lake", root);
+    }
+
+    private static void verify(DataSource db, String query, String root, boolean publish,
+            String destination, String destinationRoot) throws Exception {
         var first = selection("a", 42, root);
         var second = selection("b", 17, root);
         var selections = List.of(first, second);
@@ -128,11 +142,21 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         var repository = new PostgresCatalogDeploymentRepository(db);
         repository.saveCatalogDescriptor(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
                 CatalogState.ACTIVE, Map.of("warehouse", root), "", Set.of(TENANT)));
+        if (!destination.equals("lake")) {
+            repository.saveCatalogDescriptor(new CatalogDescriptor(destination, CatalogType.CONNECTOR, "lance",
+                    CatalogState.ACTIVE, Map.of("warehouse", destinationRoot,
+                            "native.storage.oss.endpoint", "https://localhost:9000",
+                            "native.storage.oss.region", "cn-hangzhou",
+                            "native.storage.oss.path-style-access", "true",
+                            "native.storage.oss.tls-enabled", "true",
+                            "native.storage.oss.access-key", "fixture",
+                            "native.storage.oss.secret-key", "fixture"), "", Set.of(TENANT)));
+        }
         var catalogs = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), repository,
                 descriptor -> new LocalCatalog(descriptor, metadata), null, null);
         catalogs.initialize();
         try {
-            verifyPublication(db, catalogs, selections, pins, observed, query, root, publish);
+            verifyPublication(db, catalogs, selections, pins, observed, query, destination, destinationRoot, publish);
         } finally {
             catalogs.shutdown();
         }
@@ -140,9 +164,9 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
 
     private static void verifyPublication(DataSource db, CatalogRegistry catalogs,
             List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins, List<String> observed,
-            String query, String root, boolean publish) throws Exception {
+            String query, String destination, String destinationRoot, boolean publish) throws Exception {
         var relation = relation(selections, query);
-        var name = Identifier.of("lake", "ml", "materialized_qualification");
+        var name = Identifier.of(destination, "ml", "materialized_qualification");
         var snapshots = Map.of("lake.raw.a", "42", "lake.raw.b", "17");
         var statement = new CreateTrainingDatasetStatement(name, 1, false,
                 CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
@@ -150,7 +174,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                         "lineage", List.of("lake.raw.a", "lake.raw.b"), "read_strategy", "MATERIALIZED",
                         "retention_until_epoch_ms", Instant.now().plusSeconds(300).toEpochMilli())));
         var exportDefinition = new DurableTabularExportPlanner.ExportDefinition(TENANT,
-                CatalogExportKind.TRAINING_DATASET, "lake", "ml", "materialized_qualification", 1,
+                CatalogExportKind.TRAINING_DATASET, destination, "ml", "materialized_qualification", 1,
                 "lake.raw.a", "a".repeat(64), "fixture");
         GenerationAuthorityFixtures.provision(db, TENANT, PRINCIPAL,
                 DurableTabularExportPlanner.authorizationScope(exportDefinition, relation));
@@ -159,7 +183,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         var jobs = artifacts.builds(db);
         Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services =
                 lifecycle -> new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), lifecycle, jobs,
-                        access(), (sql, session, selected, metadataOnly) -> {
+                        access(destination), (sql, session, selected, metadataOnly) -> {
                             assertThat(sql).isEqualTo(query);
                             assertThat(selected).isEmpty();
                             assertThat(metadataOnly).isEmpty();
@@ -167,7 +191,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                                     PlanningSnapshotSelectors.tableKey("lake", "raw", "a"), 42L,
                                     PlanningSnapshotSelectors.tableKey("lake", "raw", "b"), 17L));
                             return relation;
-                        }, new SnapshotGenerationSplitPlanner(catalogs), root + "/exports", catalogs,
+                        }, new SnapshotGenerationSplitPlanner(catalogs), destinationRoot + "/exports", catalogs,
                         reference -> { throw new AssertionError("Local fixture requires no credentials"); },
                         Optional.empty());
         var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
@@ -177,7 +201,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         var state = new QueryStateMachine();
         String queryId = "materialized-qualification-owner";
         var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
-        var session = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "ml"),
+        var session = new QuerySession(queryId, Map.of("catalog", destination, "schema", "ml"),
                 new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
                 new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
         try {
@@ -194,6 +218,20 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                     assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
             var export = pending.export().orElseThrow();
             var job = jobs.findJob(TENANT, export.jobId()).orElseThrow();
+            var output = TrainingDatasetStorageAuthority.requireCurrent(catalogs, pending, 2);
+            assertThat(output.getCatalog().getCatalogName()).isEqualTo(destination);
+            assertThat(output.getRootUri()).startsWith(destinationRoot + "/exports/v2/");
+            if (!destination.equals("lake")) {
+                assertThat(output.getExactRevisionProvider()).isEqualTo(
+                        org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS);
+                assertThat(output.getExactRevisionScopeSha256()).isNotEmpty();
+                assertThat(output.getRequireS3Version()).isFalse();
+                assertThat(store.sourceHolds(key)).allSatisfy(member ->
+                        assertThat(member.hold().source().id()).startsWith("lake.raw."));
+                var dispatch = jobs.loadAuthorizedDispatchSpec(TENANT, job.jobId());
+                assertThat(dispatch.authorizationScope().permissions()).anySatisfy(permission ->
+                        assertThat(permission.table().catalog()).isEqualTo(destination));
+            }
             assertThat(job.dependencySet().tabularInputs().orElseThrow().snapshots()).isEqualTo(snapshots);
             assertThat(jobs.loadAuthorizedDispatchSpec(TENANT, job.jobId()).stageGraph().stages().stream()
                     .flatMap(stage -> stage.sourceKeys().stream()).distinct())
@@ -222,11 +260,13 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         }
     }
 
-    private static AccessControl access() {
+    private static AccessControl access(String destination) {
         return AccessControl.class.cast(Proxy.newProxyInstance(AccessControl.class.getClassLoader(),
                 new Class<?>[]{AccessControl.class}, (proxy, method, args) -> {
                     assertThat(method.getName()).isIn("checkCanCreateTable", "checkCanAlterTable",
                             "checkCanSelectFromTable");
+                    assertThat(args[1]).isEqualTo("checkCanSelectFromTable".equals(method.getName())
+                            ? "lake" : destination);
                     return null;
                 }));
     }

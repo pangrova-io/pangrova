@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.enums.CatalogState;
@@ -45,6 +46,19 @@ final class TrainingDatasetStorageAuthority {
                 || (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant))) {
             throw new AccessDeniedException("Training Dataset storage requires an active tenant-authorized catalog");
         }
+        return bindDescriptor(descriptor, generationRoot, privateMaterialized);
+    }
+
+    /** Artifact destination has its own current tenant-authorized serving deployment, not a source scan lease. */
+    static ArtifactStorageAuthority bindDeployment(RetainedCatalogDeployment deployment, String generationRoot,
+            boolean privateMaterialized) {
+        var authority = bindDescriptor(deployment.descriptor(), generationRoot, privateMaterialized);
+        deployment.verifyCurrent();
+        return authority;
+    }
+
+    private static ArtifactStorageAuthority bindDescriptor(CatalogDescriptor descriptor, String generationRoot,
+            boolean privateMaterialized) {
         String warehouse = descriptor.properties().getOrDefault("warehouse", "");
         var root = canonicalRoot(generationRoot, privateMaterialized);
         var allowed = canonicalRoot(warehouse, privateMaterialized);
@@ -83,9 +97,20 @@ final class TrainingDatasetStorageAuthority {
             if (ArtifactStorageAuthorityContract.isOssCandidate(stored)) {
                 ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(stored);
             }
-            var actual = bind(catalogs, TrainingDatasetSourceRetention.name(version.definition().source()),
-                    TrainingDatasetSourceRetention.retainedSession(version), stored.getRootUri(),
-                    version.definition().privateMaterializedVector(memberCount));
+            var definition = version.definition();
+            boolean privateMaterialized = definition.privateMaterializedVector(memberCount);
+            var primary = TrainingDatasetSourceRetention.name(definition.source());
+            var target = definition.key().id();
+            String storageCatalog = stored.getCatalog().getCatalogName();
+            // New private publications are bound to the Dataset destination. Preserve an already
+            // issued source-bound authority only for its original reclamation/replay obligation.
+            String expectedStorageCatalog = privateMaterialized && target.catalogName().equals(storageCatalog)
+                    ? target.catalogName() : primary.catalog();
+            if (!expectedStorageCatalog.equals(storageCatalog)) {
+                throw new IllegalStateException("Dataset artifact destination differs from its frozen owner");
+            }
+            var deployment = RetainedCatalogDeployment.open(catalogs, expectedStorageCatalog, target.tenantId());
+            var actual = bindDeployment(deployment, stored.getRootUri(), privateMaterialized);
             // Historical deployments deliberately did not persist a filesystem scope proof.
             // Never upgrade an old receipt by interpreting the current configuration as newly observed evidence.
             if (stored.getExactRevisionScopeSha256().isEmpty()) {

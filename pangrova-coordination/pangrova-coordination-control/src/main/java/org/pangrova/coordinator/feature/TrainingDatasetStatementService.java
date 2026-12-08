@@ -453,8 +453,12 @@ public final class TrainingDatasetStatementService {
                         mode.metadataQualification())).toList();
         if (version.definition().privateSingletonQualification()) requirePrivateSingleton(contexts);
         if (definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
-            planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector(),
-                    mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION);
+            if (mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION) {
+                var target = version.definition().key().id();
+                planner.validateMaterializedDestination(target.catalogName(), target.tenantId());
+            } else {
+                planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector());
+            }
         }
         var compiled = compileSelected(definition.query(), selectedSession, contexts, mode);
         var output = validator.verifyCompiled(definition, compiled);
