@@ -182,6 +182,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
                         return;
                     }
                     case OTHER -> { }
+                    default -> throw new IllegalStateException("Unknown CDC recovery disposition");
                 }
             }
             var compaction = compactionRecovery;
@@ -198,6 +199,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
                         return;
                     }
                     case OTHER, COLLECT_DRAINS -> { }
+                    default -> throw new IllegalStateException("Unknown compaction recovery disposition");
                 }
             }
             var page = journal.pendingTaskDrains(current.claim(), current.afterRowId());
