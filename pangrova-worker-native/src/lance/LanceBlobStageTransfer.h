@@ -7,6 +7,9 @@
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "lance_c_ffi.h"
 
+namespace arrow { class Schema; class MemoryPool; }
+namespace pangrova::protocol::v2 { class ArtifactObject; class ArtifactStorageAuthority; }
+
 namespace pangrova::lance {
 
 // Bound by the original publisher, never inferred from observing an SDK
@@ -47,6 +50,19 @@ class OriginalBlobMember {
 class LanceBlobStageTransfer final {
  public:
   LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options);
+  // Only the original, already authorized Worker input receipts and logical
+  // Arrow schema are accepted. The caller retains its task owner until the
+  // SDK consumes the entire stream. No remote RPC takes local paths or payload.
+  static std::unique_ptr<LanceBlobStageTransfer> fromRetainedArrowInput(
+      const std::vector<protocol::v2::ArtifactObject>& originals,
+      const protocol::v2::ArtifactStorageAuthority& authority,
+      const std::string& workerStorageBinding,
+      std::shared_ptr<arrow::Schema> logicalSchema,
+      const LanceCBlobStageOptions& options,
+      uint64_t expectedRows, uint64_t maximumInputObjectBytes,
+      std::shared_ptr<arrow::MemoryPool> pool,
+      std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
+      std::function<bool()> stopped);
   const LanceCBlobStageInfo& inventory() const noexcept { return info_; }
   // Canonical cross-process observation of the sealed SDK output. Independent
   // verification and the original issuer are both required before any storage operation.

@@ -30,6 +30,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import javax.annotation.concurrent.GuardedBy;
 
 /**
@@ -214,8 +215,8 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
 
     private void finishVisit(Session session, RuntimeException primary) {
         synchronized (this) {
-            if (!isClosed() || active.get(session.tableId) != session) {
-                // A retired session needs no cleanup; a future close sees the remaining session idle.
+            if ((!isClosed() && !session.expired()) || active.get(session.tableId) != session) {
+                // A retired session needs no cleanup; close or expiry can acquire an idle survivor.
                 session.lock.unlock();
                 return;
             }
@@ -269,6 +270,17 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             return !lock.isHeldByCurrentThread() && lock.tryLock();
         }
 
+        boolean expired() {
+            return !deadline.isAfter(clock.instant());
+        }
+
+        private void requireActiveDeadline() {
+            requireServing();
+            if (expired()) {
+                throw new IllegalStateException("Original Worker compaction reached its admitted deadline");
+            }
+        }
+
         void requireTarget(Target target) {
             if (!tableId.equals(target.table().tableId()) || !original.operation().equals(target.operation())
                     || !original.mode().equals(target.mode()) || !original.physical().equals(target.physical())
@@ -295,7 +307,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 }
             }
             requireServing();
-            if (!deadline.isAfter(clock.instant())) {
+            if (expired()) {
                 // A timed-out stage is unresolved, not physically drained.
                 yieldOwnership();
                 throw new IllegalStateException("Original Worker compaction expired and requires recovery");
@@ -370,10 +382,10 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             return new WorkerCompactionCoordinator.RecordedRun(runId, history, leases, lease, coordination,
                     target.catalog(), target.table().schema(), target.table().table(), target.security(),
                     () -> {
-                        requireServing();
+                        requireActiveDeadline();
                         guard.requireHeld();
                         currentTarget.requireAuthority().run();
-                        requireServing();
+                        requireActiveDeadline();
                     });
         }
 
@@ -388,13 +400,13 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                             limits.workerActionsPerVisit());
                 }
                 while (!execution.readyToPublish()) {
-                    if (isClosed() || !deadline.isAfter(clock.instant())) {
+                    if (isClosed() || expired()) {
                         throw new IllegalStateException("Original Worker compaction reached its admitted deadline");
                     }
                     execution.visit(limits.pagesPerVisit(), limits.visitTimeout(), target.requireAuthority());
                     if (!execution.readyToPublish()) awaitNextVisit(deadline, limits.pollInterval());
                 }
-                if (isClosed() || !deadline.isAfter(clock.instant())) {
+                if (isClosed() || expired()) {
                     throw new IllegalStateException("Compaction host closed or run expired before publication");
                 }
                 var publication = execution.publish(target.requireAuthority());
@@ -408,7 +420,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 try {
                     var confirmed = history.confirmedTerminal(admission);
                     if (confirmed.isPresent()) return confirmedOutcome(confirmed.orElseThrow());
-                    if (isClosed() || !deadline.isAfter(clock.instant())) yieldOwnership();
+                    if (isClosed() || expired()) yieldOwnership();
                 } catch (RuntimeException reconciliationFailure) {
                     if (reconciliationFailure != failure) failure.addSuppressed(reconciliationFailure);
                 }
@@ -484,30 +496,48 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
         }
     }
 
+    /**
+     * Periodic deployment-owned visit to the bounded local run set. A failed caller does
+     * not keep an idle lease alive after its original deadline. The old durable run remains
+     * pending for ordinary recovery; expiry is not physical drain or publication evidence.
+     */
+    public void expireIdleRuns() {
+        if (isClosed()) return;
+        relinquishIdleSessions(Session::expired);
+    }
+
     @Override
     public void close() {
-        java.util.List<Session> snapshot;
         synchronized (this) {
             shutdown.countDown();
+        }
+        relinquishIdleSessions(session -> true);
+    }
+
+    private void relinquishIdleSessions(Predicate<Session> shouldRelinquish) {
+        java.util.List<Session> snapshot;
+        synchronized (this) {
             snapshot = java.util.List.copyOf(active.values());
         }
         RuntimeException failure = null;
         for (Session session : snapshot) {
-            // Active visitors hand off in their finally block. Close never waits for
-            // connector I/O and cannot manufacture a Worker drain from a stopped visitor.
-            if (session.tryEnter()) {
-                try {
-                    synchronized (this) {
-                        if (active.get(session.tableId) != session) continue;
-                    }
-                    session.shutdown();
-                    remove(session);
-                } catch (RuntimeException cleanup) {
-                    if (failure == null) failure = cleanup;
-                    else if (cleanup != failure) failure.addSuppressed(cleanup);
-                } finally {
-                    session.lock.unlock();
+            // A busy visitor hands off in its own finally block; neither close nor expiry
+            // waits for connector I/O or infers physical drain.
+            if (!shouldRelinquish.test(session) || !session.tryEnter()) continue;
+            try {
+                synchronized (this) {
+                    if (active.get(session.tableId) != session) continue;
                 }
+                session.shutdown();
+                remove(session);
+            } catch (RuntimeException cleanup) {
+                if (failure == null) {
+                    failure = cleanup;
+                } else if (cleanup != failure) {
+                    failure.addSuppressed(cleanup);
+                }
+            } finally {
+                session.lock.unlock();
             }
         }
         if (failure != null) throw failure;

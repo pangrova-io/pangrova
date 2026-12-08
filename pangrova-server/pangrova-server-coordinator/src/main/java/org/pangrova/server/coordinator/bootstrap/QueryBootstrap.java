@@ -152,6 +152,7 @@ final class QueryBootstrap {
 
     private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
     private boolean workerCompactionClosed;
+    private java.util.concurrent.ScheduledFuture<?> workerCompactionExpiryPoll;
 
     /**
      * Installs the actual JDBC-backed Worker route only after the deployment has positively
@@ -165,7 +166,7 @@ final class QueryBootstrap {
         if (workerCompactionClosed || workerCompactionHost != null
                 || metadataDataSource == null || coordinationService == null
                 || moduleBootstrap == null || moduleBootstrap.getDistributedLease() == null
-                || taskStatusReceiver == null || queryExecutionBootstrap == null
+                || taskStatusReceiver == null || queryExecutionBootstrap == null || terminalCleanupExecutor == null
                 || !(stateJournal instanceof RecoveredTaskDrainJournal drains)) {
             throw new IllegalStateException("Qualified distributed compaction composition is unavailable");
         }
@@ -185,12 +186,43 @@ final class QueryBootstrap {
                 leaseTtl, maxActiveRuns);
         // Both manual and scheduled execution already share this owner. There is only
         // one publication point, including a query-only role with no scheduled maintenance.
-        moduleBootstrap.installWorkerCompaction(host);
+        long interval = Math.max(1, Math.min(config.workerHealthCheckIntervalMs(), leaseTtl.toMillis() / 3));
+        var expiryInFlight = new java.util.concurrent.atomic.AtomicBoolean();
+        var expiry = schedulerExecutor().scheduleWithFixedDelay(() -> {
+            if (!expiryInFlight.compareAndSet(false, true)) return;
+            try {
+                terminalCleanupExecutor.execute(() -> {
+                    try {
+                        host.expireIdleRuns();
+                    } catch (RuntimeException failure) {
+                        LOG.warn("event=worker_compaction_expiry_reconcile_failed", failure);
+                    } finally {
+                        expiryInFlight.set(false);
+                    }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException rejected) {
+                expiryInFlight.set(false);
+                LOG.warn("event=worker_compaction_expiry_schedule_failed", rejected);
+            }
+        }, interval, interval, java.util.concurrent.TimeUnit.MILLISECONDS);
+        try {
+            moduleBootstrap.installWorkerCompaction(host);
+        } catch (RuntimeException failure) {
+            expiry.cancel(false);
+            try {
+                host.close();
+            } catch (RuntimeException cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
         workerCompactionHost = host;
+        workerCompactionExpiryPoll = expiry;
     }
 
     private synchronized void closeWorkerCompaction() {
         workerCompactionClosed = true;
+        if (workerCompactionExpiryPoll != null) workerCompactionExpiryPoll.cancel(false);
         if (workerCompactionHost != null) workerCompactionHost.close();
     }
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;

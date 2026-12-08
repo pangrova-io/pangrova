@@ -98,6 +98,7 @@ public final class ControlledTableMaintenance {
     private volatile WorkerReclusterDispatcher reclusterDispatcher;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
     private volatile CompactionPageAuthority compactionAuthority;
+
     @FunctionalInterface
     private interface WorkerCompaction {
         Optional<WorkerCompactionRunHost.Outcome> execute(WorkerCompactionRunHost.Target target);

@@ -3,16 +3,21 @@
 // The local provider and owner are recording SPIs, not cloud or catalog evidence.
 #include "lance/LanceBlobStageTransfer.h"
 #include "lance/LanceBlobStageAdmission.h"
+#include "lance/LanceBlobInputReader.h"
+#include "TestTempDirectory.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
+#include <arrow/io/file.h>
+#include <arrow/ipc/writer.h>
 
 #include "pangrova/protocol/v2/runtime.pb.h"
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -129,11 +134,26 @@ void sdkInventoryAndTransfer() {
   const auto schema = arrow::schema({arrow::field("id", arrow::int64(), false), field},
       arrow::key_value_metadata({"lance.blob.managed"}, {"true"}));
   const auto batch = arrow::RecordBatch::Make(schema, 1, {ids, blob});
-  auto reader = checked(arrow::RecordBatchReader::Make({batch}, schema));
+  // Exercise the same verified, ordered retained Arrow reader as the Native
+  // Blob input path. This fixture retains its local original instead of
+  // contacting a versioned provider or proving a Catalog ownership grant.
+  pangrova::test::TestTempDirectory originalInput;
+  auto path = originalInput.path() / "winner.arrow";
+  auto sink = checked(arrow::io::FileOutputStream::Open(path.string()));
+  auto writer = checked(arrow::ipc::MakeStreamWriter(sink, schema));
+  if (!writer->WriteRecordBatch(*batch).ok() || !writer->Close().ok() || !sink->Close().ok()) {
+    throw std::runtime_error("Cannot seal original SDK fixture input");
+  }
+  std::ifstream source(path, std::ios::binary);
+  std::array<char, 64 * 1024> inspection{};
+  auto fact = inspectFileContent(source, inspection);
+  auto arrowPool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
+  auto reader = checked(LanceBlobInputReader::open(
+      {{path.string(), fact.size, fact.sha256, 1, 0, 1}}, schema, 1, fact.size, arrowPool, [] { return false; }));
   ArrowArrayStream input{};
   const auto status = arrow::ExportRecordBatchReader(std::move(reader), &input);
   if (!status.ok()) throw std::runtime_error(status.ToString());
-  auto directory = std::filesystem::temp_directory_path().string();
+  auto directory = originalInput.path().string();
   LanceCBlobStageOptions options{};
   options.spill_directory = directory.c_str();
   std::fill(std::begin(options.intent_sha256), std::end(options.intent_sha256), 0x41);

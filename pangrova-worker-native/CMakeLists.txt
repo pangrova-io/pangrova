@@ -662,9 +662,23 @@ if(PANGROVA_BUILD_TESTS)
     endif()
   endif()
 
+  # The original managed Blob Arrow input is verified before it reaches the SDK.
+  # This standalone test needs Arrow and OpenSSL, not a running Native Worker.
+  add_executable(pangrova_lance_blob_input_reader_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/LanceBlobInputReaderTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputReader.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/capabilities/artifact/VerifiedTabularRangeReader.cpp")
+  target_include_directories(pangrova_lance_blob_input_reader_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/test")
+  target_link_libraries(pangrova_lance_blob_input_reader_test PRIVATE
+    ${PANGROVA_ARROW_TARGET} OpenSSL::Crypto)
+  add_test(NAME LanceBlobInputReaderTest COMMAND pangrova_lance_blob_input_reader_test)
+
   # Local original-name transfer/reopen smoke. No provider or catalog is contacted.
   add_executable(pangrova_lance_original_member_test
     "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/LanceOriginalMemberTest.cpp")
+  target_include_directories(pangrova_lance_original_member_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/test")
   target_link_libraries(pangrova_lance_original_member_test PRIVATE
     pangrova_native_core_objects pangrova_native_lance_objects pangrova_native_deps)
   foreach(_target IN LISTS PANGROVA_OBJECT_TARGETS)

@@ -1,12 +1,18 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobStageTransfer.h"
 #include "lance/LanceBlobStageAdmission.h"
+#include "lance/LanceBlobInputReader.h"
+#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ExactObjectRoute.h"
+#include <arrow/c/bridge.h>
+#include <arrow/c/abi.h>
 
 #include "pangrova/protocol/v2/runtime.pb.h"
 
 #include <algorithm>
 #include <istream>
 #include <streambuf>
+#include <unordered_set>
 
 namespace pangrova::lance {
 namespace {
@@ -120,6 +126,73 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
         {std::string(reinterpret_cast<const char*>(value.sha256), sizeof(value.sha256)), value.size}});
   }
   detail::requireTransferableInventory(members_, info_.total_bytes);
+}
+
+std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromRetainedArrowInput(
+    const std::vector<protocol::v2::ArtifactObject>& originals,
+    const protocol::v2::ArtifactStorageAuthority& authority,
+    const std::string& workerStorageBinding,
+    std::shared_ptr<arrow::Schema> logicalSchema,
+    const LanceCBlobStageOptions& options,
+    uint64_t expectedRows, uint64_t maximumInputObjectBytes,
+    std::shared_ptr<arrow::MemoryPool> pool,
+    std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
+    std::function<bool()> stopped) {
+  constexpr uint64_t kMaxInputBytes = 256ULL * 1024 * 1024;
+  constexpr size_t kMaxInputs = 256;
+  constexpr uint64_t kMaxRows = 4096;
+  if (originals.empty() || originals.size() > kMaxInputs || !logicalSchema || !pool || !readBudget ||
+      !stopped || workerStorageBinding.empty() || maximumInputObjectBytes == 0 ||
+      maximumInputObjectBytes > kMaxInputBytes || expectedRows == 0 || expectedRows > kMaxRows ||
+      options.input_bytes == 0 || options.input_bytes > kMaxInputBytes) {
+    throw std::invalid_argument("Managed Blob requires its original bounded Arrow input and task grant");
+  }
+  // Admit the entire ordered cohort before touching storage. The already
+  // authorized exact object route owns S3/OSS qualification, not this reader.
+  uint64_t rows = 0;
+  uint64_t bytes = 0;
+  std::unordered_set<std::string> identifiers;
+  std::unordered_set<std::string> locations;
+  for (const auto& input : originals) {
+    if (!input.has_exact_revision() || input.object_id().empty() ||
+        !identifiers.insert(input.object_id()).second || !locations.insert(input.opaque_uri()).second ||
+        input.row_count() == 0 || input.row_count() > expectedRows - rows ||
+        input.size_bytes() == 0 || input.size_bytes() > maximumInputObjectBytes - bytes ||
+        input.checksum().algorithm() != protocol::v2::Checksum::ALGORITHM_SHA256 ||
+        input.checksum().digest().size() != 32 || !input.encryption_key_ref().empty()) {
+      throw std::invalid_argument("Managed Blob input exceeds the original immutable cohort");
+    }
+    resource::requireTypedArtifactRevision(authority, input);
+    rows += input.row_count();
+    bytes += input.size_bytes();
+  }
+  if (rows != expectedRows) throw std::invalid_argument("Managed Blob input row closure differs");
+  std::vector<artifact::MaterializedArtifact> leases;
+  std::vector<artifact::TabularRangeFile> files;
+  leases.reserve(originals.size());
+  files.reserve(originals.size());
+  uint64_t remaining = maximumInputObjectBytes;
+  const auto cancelled = [&] { return readBudget->stopped() || stopped(); };
+  const auto originalAuthority = authority.SerializeAsString();
+  for (const auto& input : originals) {
+    auto lease = artifact::ImmutableArtifactCache::instance().materialize(input, remaining, readBudget,
+        workerStorageBinding, originalAuthority, cancelled);
+    files.push_back({lease.local_path, lease.size_bytes, input.checksum().digest(),
+        input.row_count(), 0, input.row_count()});
+    remaining -= input.size_bytes();
+    leases.push_back(std::move(lease));
+  }
+  auto reader = LanceBlobInputReader::open(std::move(files), std::move(logicalSchema),
+      expectedRows, maximumInputObjectBytes, std::move(pool), cancelled);
+  if (!reader.ok()) throw std::runtime_error("Managed Blob input verification failed: " + reader.status().ToString());
+  ArrowArrayStream stream{};
+  auto status = arrow::ExportRecordBatchReader(std::move(*reader), &stream);
+  if (!status.ok()) throw std::runtime_error("Managed Blob Arrow stream export failed: " + status.ToString());
+  struct StreamGuard {
+    ArrowArrayStream& stream;
+    ~StreamGuard() { if (stream.release) stream.release(&stream); }
+  } guard{stream};
+  return std::make_unique<LanceBlobStageTransfer>(stream, options);
 }
 
 std::string LanceBlobStageTransfer::describeSealedInventory() const {

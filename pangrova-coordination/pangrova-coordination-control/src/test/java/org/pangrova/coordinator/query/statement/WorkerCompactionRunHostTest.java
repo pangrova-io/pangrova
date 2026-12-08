@@ -38,12 +38,15 @@ import java.lang.reflect.Proxy;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -218,6 +221,110 @@ class WorkerCompactionRunHostTest {
         }
     }
 
+    @Test
+    void idleExpiredRunIsReturnedToRecoveryAndFreesOnlyItsLocalCapacity() {
+        var clock = new ManualClock();
+        try (var fixture = new HostFixture(clock)) {
+            var original = target(fixture.history, new AtomicInteger());
+            assertThatThrownBy(() -> fixture.host.execute(original))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("metadata unavailable");
+            var run = fixture.history.findPendingWorkerCompaction(original.table().tableId()).orElseThrow();
+            String executionId = run.runId().toString();
+            String leaseKey = "table-maintenance:" + original.table().tableId();
+            var lease = fixture.leases.currentHolder(leaseKey).orElseThrow();
+
+            fixture.host.expireIdleRuns();
+            assertThat(fixture.anchors.current(executionId)).isPresent();
+
+            // No further query visits are required. The deployment's periodic sweep owns this lifecycle.
+            clock.advance(Duration.ofSeconds(31));
+            fixture.host.expireIdleRuns();
+            fixture.host.expireIdleRuns();
+            assertThat(fixture.history.findPendingWorkerCompaction(original.table().tableId())).contains(run);
+            assertThat(fixture.anchors.current(executionId)).isEmpty();
+            assertThat(fixture.anchors.isQueryRetired(executionId)).isFalse();
+            assertThat(fixture.leases.currentHolder(leaseKey))
+                    .hasValueSatisfying(current -> {
+                        assertThat(current.holderId()).isEqualTo(lease.holderId());
+                        assertThat(current.epoch()).isEqualTo(lease.epoch());
+                    });
+
+            // The bounded local host has capacity for another table, not a replacement original run.
+            var other = target(fixture.history, new AtomicInteger(1));
+            assertThat(fixture.host.execute(other)).hasValueSatisfying(outcome ->
+                    assertThat(outcome.run().state()).isEqualTo(MaintenanceRunState.SKIPPED));
+            assertThat(fixture.history.findPendingWorkerCompaction(original.table().tableId())).contains(run);
+        }
+    }
+
+    @Test
+    void activeExpiredVisitorRetainsItsOwnerUntilItActuallyLeaves() throws Exception {
+        var clock = new ManualClock();
+        try (var fixture = new HostFixture(clock)) {
+            var target = target(fixture.history, new AtomicInteger());
+            assertThatThrownBy(() -> fixture.host.execute(target))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("metadata unavailable");
+            var original = fixture.history.findPendingWorkerCompaction(target.table().tableId()).orElseThrow();
+            String executionId = original.runId().toString();
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var proceed = new java.util.concurrent.CountDownLatch(1);
+            var checks = new AtomicInteger();
+            var retry = new WorkerCompactionRunHost.Target(target.table(), target.operation(), target.mode(),
+                    target.version(), target.physical(), target.catalog(), target.security(), target.connector(),
+                    () -> {
+                        if (checks.incrementAndGet() != 2) return;
+                        entered.countDown();
+                        try {
+                            if (!proceed.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                                throw new AssertionError("Expiry sweep did not finish independently");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException("retry interrupted", interrupted);
+                        }
+                        throw new IllegalStateException("metadata unavailable after deadline");
+                    });
+            var visitor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var pending = visitor.submit(() -> fixture.host.execute(retry));
+                assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                clock.advance(Duration.ofSeconds(31));
+                fixture.host.expireIdleRuns();
+                assertThat(fixture.anchors.current(executionId)).isPresent();
+                proceed.countDown();
+                assertThatThrownBy(() -> pending.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                        .hasRootCauseMessage("metadata unavailable after deadline");
+                assertThat(fixture.anchors.current(executionId)).isEmpty();
+                assertThat(fixture.anchors.isQueryRetired(executionId)).isFalse();
+                assertThat(fixture.history.findPendingWorkerCompaction(target.table().tableId()))
+                        .contains(original);
+            } finally {
+                proceed.countDown();
+                visitor.shutdownNow();
+            }
+        }
+    }
+
+    private static final class ManualClock extends Clock {
+        private final AtomicReference<Instant> current = new AtomicReference<>(Instant.now());
+
+        void advance(Duration elapsed) {
+            current.updateAndGet(now -> now.plus(elapsed));
+        }
+
+        @Override
+        public ZoneId getZone() { return ZoneOffset.UTC; }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            if (!ZoneOffset.UTC.equals(zone)) throw new UnsupportedOperationException("UTC test clock");
+            return this;
+        }
+
+        @Override
+        public Instant instant() { return current.get(); }
+    }
+
     /** Actual in-memory lifecycle authorities; the connector can fail metadata publication deterministically. */
     private static final class HostFixture implements AutoCloseable {
         final InMemoryDistributedLease leases = new InMemoryDistributedLease();
@@ -231,6 +338,10 @@ class WorkerCompactionRunHostTest {
         final WorkerCompactionRunHost host;
 
         HostFixture() {
+            this(Clock.systemUTC());
+        }
+
+        HostFixture(Clock clock) {
             coordination.start("coordinator");
             var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
                     control.queries(), control.tracker(), control.workers(), new InMemoryWriteCommitJournal()));
@@ -243,7 +354,7 @@ class WorkerCompactionRunHostTest {
                     Duration.ofSeconds(30), 2, 2, Duration.ofMillis(100), Duration.ofMillis(1));
             var authorities = new WorkerCompactionRunHost.Authorities(coordination, leases, history, "coordinator");
             host = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
-                    Clock.systemUTC(), Duration.ofSeconds(30), 1);
+                    clock, Duration.ofSeconds(30), 1);
             var owner = new ControlledTableMaintenance(new CatalogRegistry(memoryTableStores(), null),
                     history, leases, "coordinator", new OtelExecutionTraceContextFactory());
             owner.installWorkerCompaction(host);
