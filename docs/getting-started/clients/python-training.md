@@ -331,3 +331,8 @@ bytes should be streamed through the authorized FILE chunk reader into a
 bounded external decoder or sink, not accumulated or converted to a giant
 tensor. Model state, optimizer/checkpoint, shuffle and distributed training
 remain the application's responsibility.
+
+For a materialized RGB-D observation index, `examples/python/rgbd_episode.py`
+illustrates a bounded frame read using a fixed Dataset version and exact FILE
+version. The application supplies the original media layout and frame checksum;
+it does not make external media retention implicit or qualify Native deployment.
