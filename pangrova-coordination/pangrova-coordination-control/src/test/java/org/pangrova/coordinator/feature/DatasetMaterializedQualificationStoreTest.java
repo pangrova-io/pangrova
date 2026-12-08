@@ -7,6 +7,7 @@ import org.apache.calcite.schema.impl.AbstractSchema;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.ai.control.enums.CatalogExportKind;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
@@ -77,6 +78,7 @@ import org.pangrova.types.enums.PangrovaType;
 import javax.sql.DataSource;
 import java.lang.reflect.Proxy;
 import java.time.Instant;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -96,41 +98,55 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
     private static final String PRINCIPAL = "dataset-owner";
     private static final String QUERY = "SELECT a.id AS id FROM lake.raw.a a JOIN lake.raw.b b ON a.id=b.id";
     private static final String ROOT = "file:/qualification/warehouse";
+    private static final String UNION = "SELECT id FROM lake.raw.a UNION ALL SELECT id FROM lake.raw.b";
 
     @Test
     void ordinaryRetainedMaterializedCandidateBindsItsCompleteGenerationAndReopens() throws Exception {
         verify(MigratedPostgres.create());
     }
 
+    @Test
+    void publishedCandidateReopensItsBoundedOutputThroughOrdinaryReadPlan(@TempDir Path directory) throws Exception {
+        verifyOutput(MigratedPostgres.create(), directory);
+    }
+
     static void verify(DataSource db) throws Exception {
-        var first = selection("a", 42);
-        var second = selection("b", 17);
+        verify(db, QUERY, ROOT, false);
+    }
+
+    static void verifyOutput(DataSource db, Path directory) throws Exception {
+        verify(db, UNION, directory.toUri().toString().replaceAll("/+$", ""), true);
+    }
+
+    private static void verify(DataSource db, String query, String root, boolean publish) throws Exception {
+        var first = selection("a", 42, root);
+        var second = selection("b", 17, root);
         var selections = List.of(first, second);
         var pins = new HashSet<SnapshotPinOwner>();
         var observed = new ArrayList<String>();
         var metadata = metadata(selections, pins, observed);
         var repository = new PostgresCatalogDeploymentRepository(db);
         repository.saveCatalogDescriptor(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
-                CatalogState.ACTIVE, Map.of("warehouse", ROOT), "", Set.of(TENANT)));
+                CatalogState.ACTIVE, Map.of("warehouse", root), "", Set.of(TENANT)));
         var catalogs = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), repository,
                 descriptor -> new LocalCatalog(descriptor, metadata), null, null);
         catalogs.initialize();
         try {
-            verifyPublication(db, catalogs, selections, pins, observed);
+            verifyPublication(db, catalogs, selections, pins, observed, query, root, publish);
         } finally {
             catalogs.shutdown();
         }
     }
 
     private static void verifyPublication(DataSource db, CatalogRegistry catalogs,
-            List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins, List<String> observed)
-            throws Exception {
-        var relation = relation(selections);
+            List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins, List<String> observed,
+            String query, String root, boolean publish) throws Exception {
+        var relation = relation(selections, query);
         var name = Identifier.of("lake", "ml", "materialized_qualification");
         var snapshots = Map.of("lake.raw.a", "42", "lake.raw.b", "17");
         var statement = new CreateTrainingDatasetStatement(name, 1, false,
                 CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
-                        "source_snapshots", snapshots, "source_query", QUERY, "schema", Map.of("id", "BIGINT"),
+                        "source_snapshots", snapshots, "source_query", query, "schema", Map.of("id", "BIGINT"),
                         "lineage", List.of("lake.raw.a", "lake.raw.b"), "read_strategy", "MATERIALIZED",
                         "retention_until_epoch_ms", Instant.now().plusSeconds(300).toEpochMilli())));
         var exportDefinition = new DurableTabularExportPlanner.ExportDefinition(TENANT,
@@ -144,14 +160,14 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services =
                 lifecycle -> new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), lifecycle, jobs,
                         access(), (sql, session, selected, metadataOnly) -> {
-                            assertThat(sql).isEqualTo(QUERY);
+                            assertThat(sql).isEqualTo(query);
                             assertThat(selected).isEmpty();
                             assertThat(metadataOnly).isEmpty();
                             assertThat(session.sourceSnapshots()).containsExactlyInAnyOrderEntriesOf(Map.of(
                                     PlanningSnapshotSelectors.tableKey("lake", "raw", "a"), 42L,
                                     PlanningSnapshotSelectors.tableKey("lake", "raw", "b"), 17L));
                             return relation;
-                        }, new SnapshotGenerationSplitPlanner(catalogs), ROOT + "/exports", catalogs,
+                        }, new SnapshotGenerationSplitPlanner(catalogs), root + "/exports", catalogs,
                         reference -> { throw new AssertionError("Local fixture requires no credentials"); },
                         Optional.empty());
         var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
@@ -195,6 +211,9 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             assertThatThrownBy(() -> restarted.describeVersion(key, session))
                     .hasMessageContaining("no public description");
             assertThat(reopened.sourceHolds(key)).isEqualTo(store.sourceHolds(key));
+            if (publish) {
+                DatasetMaterializedOutputFixture.verify(db, jobs, reopened, restarted, key, session, job);
+            }
         } finally {
             state.tryTransition(QueryState.CANCELLED);
             tracker.sealQueryIssuance(queryId);
@@ -216,8 +235,8 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
     }
 
-    private static ConnectorReadSelection selection(String table, long snapshot) {
-        var identity = new TableIdentity("ICEBERG", "physical-" + table, ROOT + "/" + table,
+    private static ConnectorReadSelection selection(String table, long snapshot, String root) {
+        var identity = new TableIdentity("ICEBERG", "physical-" + table, root + "/" + table,
                 Sha256Digests.sha256Hex("schema-" + table));
         var declaration = new ConnectorTableMetadata(new SchemaTableName("raw", table), List.of("id"),
                 List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)), Map.of(), Optional.of(identity));
@@ -290,7 +309,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                 var handle = (Handle) table;
                 var split = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
                         "iceberg", "lake.raw." + handle.table(), Long.toString(handle.snapshot()),
-                        "object-" + handle.table(), ROOT + "/" + handle.table() + ".parquet",
+                        "object-" + handle.table(), descriptor.properties().get("warehouse") + "/" + handle.table() + ".parquet",
                         0, 1024, Map.of(), FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                                 .build()));
                 return ConnectorSplitSource.fixed(List.of(new Split(split)));
@@ -301,7 +320,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         @Override public void shutdown() {}
     }
 
-    private static AuthorizedRelation relation(List<ConnectorReadSelection> selected) {
+    private static AuthorizedRelation relation(List<ConnectorReadSelection> selected, String query) {
         var root = CalciteSchema.createRootSchema(false);
         var schema = root.plus().add("lake", new AbstractSchema()).add("raw", new AbstractSchema());
         var policy = new PolicySnapshot(Optional.empty(), Map.of("id", Optional.empty()));
@@ -324,7 +343,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         }
         var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
         var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
-        var plan = planner.plan(QUERY).toPlannedQuery();
+        var plan = planner.plan(query).toPlannedQuery();
         return new AuthorizedRelation(plan.serializeValidated(compiler), sources, plan.columnNames(),
                 plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(), plan.isSplitIndependent(), schemas,
                 policies, plan.serializeAuthorizedStageGraph(compiler, 1));

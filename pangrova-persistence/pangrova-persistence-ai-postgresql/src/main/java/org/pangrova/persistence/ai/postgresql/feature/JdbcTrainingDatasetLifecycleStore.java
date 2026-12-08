@@ -809,6 +809,11 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public ReadLease prepareMaterializedQualificationRead(ReadRequest request, Intent intent, Instant now) {
+        return reads.prepareMaterializedQualification(request, intent, now);
+    }
+
+    @Override
     public boolean reconcileSnapshotRead(ReadRequest request, Instant now) {
         return reads.reconcileSnapshot(request, now);
     }

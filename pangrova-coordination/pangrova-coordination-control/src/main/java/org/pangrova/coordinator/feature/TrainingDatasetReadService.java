@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.coordinator.feature.TrainingDatasetStatementService.MaterializedReadAdmission;
+
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
@@ -198,15 +200,33 @@ public final class TrainingDatasetReadService {
 
     /** Stateless page discovery reauthorizes the exact retained manifest on every request. */
     public NextPage nextPage(Range range, QuerySession caller) {
+        return nextPage(range, caller, MaterializedReadAdmission.ORDINARY);
+    }
+
+    /** Private output-page discovery for an actually completed, internally admitted retained vector. */
+    public NextPage nextMaterializedQualificationPage(Range range, QuerySession caller) {
+        return nextPage(range, caller, MaterializedReadAdmission.QUALIFICATION);
+    }
+
+    private NextPage nextPage(Range range, QuerySession caller, MaterializedReadAdmission admission) {
         var publication = statements.publishedPage(range.key(caller.tenantId()), caller, range.manifestSha256(),
                 range.start(), range.stop(), TrainingDatasetReadPlan.MAX_PAGE_OBJECT_BYTES,
-                TrainingDatasetReadPlan.MAX_PAGE_OBJECTS);
+                TrainingDatasetReadPlan.MAX_PAGE_OBJECTS, admission);
         var page = TrainingDatasetReadPlan.nextPage(publication, range.start(), range.stop(), range.columns());
         return new NextPage(range, page.stop(), page.fullObjectBytes(), page.objectCount());
     }
 
     /** Reauthorizes and admits one complete bounded page under an exact execution and read lease. */
     public CompletionStage<OpenedRange> open(Range range, QuerySession caller) {
+        return open(range, caller, MaterializedReadAdmission.ORDINARY);
+    }
+
+    /** Internal qualification executes the same actual Native output reader and physical drain lifecycle. */
+    public CompletionStage<OpenedRange> openMaterializedQualificationRange(Range range, QuerySession caller) {
+        return open(range, caller, MaterializedReadAdmission.QUALIFICATION);
+    }
+
+    private CompletionStage<OpenedRange> open(Range range, QuerySession caller, MaterializedReadAdmission admission) {
         String readId = UUID.randomUUID().toString();
         // The label is diagnostic only; no client SQL enters this internal dispatch.
         var submission = submitRead.submit(readId, "TRAINING DATASET RANGE", caller.withQueryId(readId),
@@ -215,7 +235,7 @@ public final class TrainingDatasetReadService {
                         throw new org.pangrova.security.api.exception.AuthorizationDeniedException(
                                 "Training read tenant changed during query admission");
                     }
-                    return dispatch(range, state, session);
+                    return dispatch(range, state, session, admission);
                 });
         return submission.thenApply(result -> {
             if (!readId.equals(result.queryId()) || result.resultDisposition() != ResultDisposition.STREAM
@@ -558,11 +578,12 @@ public final class TrainingDatasetReadService {
         });
     }
 
-    private CompletionStage<QueryDispatchOutcome> dispatch(Range range, QueryStateMachine state, QuerySession session) {
+    private CompletionStage<QueryDispatchOutcome> dispatch(Range range, QueryStateMachine state,
+            QuerySession session, MaterializedReadAdmission admission) {
         String readId = session.queryId();
         var operation = enterReadOperation.apply(readId);
         try {
-            return dispatchOwned(range, state, session).whenComplete((result, failure) ->
+            return dispatchOwned(range, state, session, admission).whenComplete((result, failure) ->
                     ResourceCloser.closeAll(failure, operation::close));
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, operation::close);
@@ -571,7 +592,7 @@ public final class TrainingDatasetReadService {
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchOwned(
-            Range range, QueryStateMachine state, QuerySession session) {
+            Range range, QueryStateMachine state, QuerySession session, MaterializedReadAdmission admission) {
         var anchor = state.journalGrant();
         if (anchor == null || !state.hasJournalOwnership() || !anchor.executionId().equals(session.queryId())) {
             throw new IllegalStateException("Training read requires an admitted durable execution owner");
@@ -579,7 +600,7 @@ public final class TrainingDatasetReadService {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var publication = statements.publishedPage(range.key(session.tenantId()), session, range.manifestSha256(),
                 range.start(), range.stop(), TrainingDatasetReadPlan.MAX_PAGE_OBJECT_BYTES,
-                TrainingDatasetReadPlan.MAX_PAGE_OBJECTS);
+                TrainingDatasetReadPlan.MAX_PAGE_OBJECTS, admission);
         var plan = TrainingDatasetReadPlan.create(publication, session.queryId(),
                 range.start(), range.stop(), range.columns());
         var selector = workerPlacement.get().bindStagePlacement(session.tenantId());
@@ -634,8 +655,10 @@ public final class TrainingDatasetReadService {
                 if (pendingRead.drained || state.isTerminal()) {
                     throw new IllegalStateException("Training read was sealed before its lease");
                 }
-                var prepared = lifecycle.prepareRead(
-                        leaseRequest, publication.version().intent().orElseThrow(), clock.instant());
+                var intent = publication.version().intent().orElseThrow();
+                var prepared = admission == MaterializedReadAdmission.QUALIFICATION
+                        ? lifecycle.prepareMaterializedQualificationRead(leaseRequest, intent, clock.instant())
+                        : lifecycle.prepareRead(leaseRequest, intent, clock.instant());
                 if (prepared.state() != TrainingDatasetReadState.PREPARING || !prepared.request().equals(leaseRequest)
                         || !prepared.generation().equals(publication.manifest().generation())) {
                     throw new IllegalStateException("Training read preparation differs from exact issued authority");

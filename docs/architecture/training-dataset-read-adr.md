@@ -45,6 +45,19 @@ Lance declaration or a specialized Paimon snapshot metadata path does not
 authorize materialization. Actual independent Native completion and ordered
 Flight serving must qualify separately before these public gates can move.
 
+The completed candidate's ordered output can now enter the same Native
+materialized range reader through an internal, process-selected admission
+mode. Page planning reopens the exact generation manifest, validates the
+complete retained input vector, current storage authority and bounded object
+ranges, then builds the normal TrainingReadDetail leaf. V290 introduces an explicit private materialized-data lease purpose. It reuses
+the ordinary data-reader state transitions, Worker resource grant, result
+acknowledgement and physical drain lifecycle; public multi-source leases and
+metadata-only qualification leases remain distinct and unchanged. SQL/REST/Python public routes cannot select that internal mode.
+A real PostgreSQL and Arrow IPC component fixture exercises generic output
+publication, immutable page planning and ordinary read-lease transitions;
+the fixture's Worker report is not evidence of independently executed Native
+relational operators or Flight delivery.
+
 ## What a retained source receipt proves
 
 The logical catalog records the version selectors. A separate physical receipt binds each

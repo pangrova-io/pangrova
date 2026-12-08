@@ -536,12 +536,23 @@ public final class TrainingDatasetStatementService {
 
     /** Inspect every enrolled logical source only after all current SELECT and target ALTER checks succeed. */
     public VersionDescription describeVersion(Key key, QuerySession session) {
+        return describeVersion(key, session, MaterializedReadAdmission.ORDINARY);
+    }
+
+    /** Internal process-selected mode; no caller metadata or public route can select qualification. */
+    enum MaterializedReadAdmission { ORDINARY, QUALIFICATION }
+
+    private VersionDescription describeVersion(Key key, QuerySession session, MaterializedReadAdmission admission) {
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
         var members = authorizeSource(version, candidate, session);
         authorizeTarget(key, session);
-        if (version.definition().privateMaterializedVector(members.size())) {
+        boolean qualifiedCandidate = version.definition().privateMaterializedVector(members.size());
+        if (admission == MaterializedReadAdmission.ORDINARY && qualifiedCandidate) {
             throw invalid("Private materialized Dataset qualification has no public description or read route");
+        }
+        if (admission == MaterializedReadAdmission.QUALIFICATION && !qualifiedCandidate) {
+            throw invalid("Materialized qualification read requires its exact retained candidate");
         }
         if (version.export().isPresent()
                 && (version.state() == TrainingDatasetState.PUBLISHING
@@ -660,7 +671,14 @@ public final class TrainingDatasetStatementService {
     /** Reads only the bounded verified range; current owner, storage and source authority are not cached. */
     public PublishedPage publishedPage(Key key, QuerySession session, String manifestSha256,
             long start, long stop, long maxBytes, int maxObjects) {
-        var description = describeVersion(key, session);
+        return publishedPage(key, session, manifestSha256, start, stop, maxBytes, maxObjects,
+                MaterializedReadAdmission.ORDINARY);
+    }
+
+    /** Reuses the published object/index authority without granting a public materialized-vector capability. */
+    PublishedPage publishedPage(Key key, QuerySession session, String manifestSha256,
+            long start, long stop, long maxBytes, int maxObjects, MaterializedReadAdmission admission) {
+        var description = describeVersion(key, session, admission);
         Version version = description.version();
         if (version.definition().strategy() != TrainingDatasetReadStrategy.MATERIALIZED
                 || version.state() != TrainingDatasetState.PUBLISHED

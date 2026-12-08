@@ -561,9 +561,14 @@ public interface TrainingDatasetLifecycleStore {
     /** Authorizes and acquires the exact live version, serialized against retirement. */
     ReadLease prepareRead(ReadRequest request, Intent intent, Instant now);
 
+    /** Internal data qualification of an already-published, retained materialized source vector. */
+    default ReadLease prepareMaterializedQualificationRead(ReadRequest request, Intent intent, Instant now) {
+        throw new UnsupportedOperationException("Materialized qualification is not supported by this store");
+    }
+
     Optional<ReadLease> findRead(String tenantId, String readId);
 
-    /** Internal bounded lookup of admitted public read leases; no new read or drain authority. */
+    /** Internal bounded lookup of admitted data read leases; no new read or drain authority. */
     int MAX_READ_LOOKUPS = 256;
 
     record ReadIdentity(String tenantId, String readId) {
