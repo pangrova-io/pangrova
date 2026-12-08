@@ -250,7 +250,7 @@ final class LanceBlobStageDispatcher {
                 .candidate(authority.verifiedBlobStage(reservation));
         var selection = LanceBlobCandidateCodec.selection(candidate, issued.expected(), proof.orElseThrow());
         var request = LanceBlobCandidateObserveRequest.newBuilder().setStage(request(reservation, issued, execution))
-                .setSelection(selection).build();
+                .setSelection(selection.wireSelection()).build();
         LanceBlobCandidateCodec.requireRequest(request);
         requireCurrent.run();
         try {

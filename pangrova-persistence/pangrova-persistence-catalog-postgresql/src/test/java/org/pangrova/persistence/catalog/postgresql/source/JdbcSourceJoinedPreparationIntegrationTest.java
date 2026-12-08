@@ -293,7 +293,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var selection = LanceBlobCandidateCodec.selection(candidate, grant.expected(), retirement);
         var inventory = candidate.inventory();
         var actual = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
-                .setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())
+                .setSelectionSha256(ProtocolChecksums.sha256(selection.wireSelection().toByteArray()).getDigest())
                 .setInventorySha256(inventory.getInventorySha256())
                 .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
                 .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())

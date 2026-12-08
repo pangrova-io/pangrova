@@ -1,11 +1,11 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
-import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
@@ -59,6 +59,12 @@ public interface LanceBlobStageAuthority {
                 throw new IllegalArgumentException("Invalid original Blob candidate observer");
             }
         }
+
+        public long rows() { return observation.getRows(); }
+
+        public byte[] selectionSha256() { return observation.getSelectionSha256().toByteArray(); }
+
+        public byte[] observationSha256() { return Sha256Digests.sha256().digest(observation.toByteArray()); }
     }
 
     /** Reopens the exact elected, versioned input cohort for canonical stage dispatch. */
@@ -100,7 +106,7 @@ public interface LanceBlobStageAuthority {
     Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation);
     /** Preserve one actual joined observation of the exact retired original cohort. */
     ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, String observerEndpoint, LanceBlobCandidateSelection selection,
+            SourcePrepareInvocation invocation, String observerEndpoint, LanceBlobCandidateCodec.OriginalSelection selection,
             byte[] originalObservation);
 
     /** Reopen original candidate evidence without rerunning a completed SDK observation. */

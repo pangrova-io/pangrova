@@ -10,6 +10,8 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
 
 import java.nio.charset.StandardCharsets;
@@ -116,6 +118,53 @@ class LanceBlobStageEvidenceTest {
             assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
                     .isInstanceOf(IllegalArgumentException.class);
         }
+    }
+
+    @Test
+    void catalogProjectionPreservesTheOriginalMemberIdentityAndOrder() {
+        var evidence = verify(original());
+        var candidate = evidence.candidate(evidence.verifyReceipts(receipts(evidence).iterator()));
+        assertThat(candidate.version()).isEqualTo(evidence.inventory().getVersion());
+        assertThat(evidence.memberCount()).isEqualTo(evidence.inventory().getMembersCount());
+        for (int i = 0; i < evidence.memberCount(); i++) {
+            var original = evidence.inventory().getMembers(i);
+            var member = evidence.member(i);
+            assertThat(member).isEqualTo(candidate.members().get(i));
+            assertThat(member.role()).isEqualTo(original.getRole().name());
+            assertThat(member.relativePath()).isEqualTo(original.getRelativePath());
+            assertThat(member.sizeBytes()).isEqualTo(original.getSizeBytes());
+            assertThat(member.sha256()).isEqualTo(HexFormat.of().formatHex(original.getSha256().toByteArray()));
+        }
+    }
+
+    @Test
+    void catalogSelectionPreservesTheOriginalWireBytesAndJoinedObservation() {
+        var evidence = verify(original());
+        var candidate = evidence.candidate(evidence.verifyReceipts(receipts(evidence).iterator()));
+        byte[] retirement = new byte[] {7, 8};
+        var selection = LanceBlobCandidateCodec.selection(candidate, GRANT, retirement);
+        var expectedWire = LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
+                .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
+                .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(GRANT.metadataBytes())
+                .setRetirementResponseSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(retirement))).build();
+        assertThat(selection.wireSelection().toByteArray()).isEqualTo(expectedWire.toByteArray());
+        assertThat(selection).isEqualTo(LanceBlobCandidateCodec.selection(candidate, GRANT, retirement));
+        assertThat(selection).isNotEqualTo(LanceBlobCandidateCodec.selection(candidate, GRANT, new byte[] {9}));
+
+        var original = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
+                .setSelectionSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(expectedWire.toByteArray())))
+                .setInventorySha256(candidate.inventory().getInventorySha256())
+                .setPhysicalSchemaSha256(candidate.inventory().getPhysicalSchemaSha256())
+                .setSemanticSchemaSha256(candidate.inventory().getSemanticSchemaSha256())
+                .setRows(candidate.inventory().getRows()).setMediaRowsSha256(bytes(ID)).build();
+        var observed = LanceBlobCandidateCodec.observeOriginal(candidate, "https://worker.invalid", selection,
+                original.toByteArray());
+        assertThat(observed.rows()).isEqualTo(original.getRows());
+        assertThat(observed.selectionSha256()).isEqualTo(original.getSelectionSha256().toByteArray());
+        assertThat(observed.observationSha256()).isEqualTo(Sha256Digests.sha256().digest(original.toByteArray()));
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.observeOriginal(candidate, "https://worker.invalid",
+                LanceBlobCandidateCodec.selection(candidate, GRANT, new byte[] {9}), original.toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {

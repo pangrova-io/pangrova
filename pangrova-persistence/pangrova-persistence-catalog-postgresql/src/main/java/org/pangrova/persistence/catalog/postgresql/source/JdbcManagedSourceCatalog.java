@@ -1122,7 +1122,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public LanceBlobStageAuthority.ObservedCandidate observeBlobCandidate(
             SourcePublicationReservation reservation, SourcePrepareInvocation invocation, String observerEndpoint,
-            org.pangrova.protocol.v2.LanceBlobCandidateSelection selection, byte[] originalObservation) {
+            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection selection, byte[] originalObservation) {
         return blobStageTransaction(reservation, c -> {
             if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
                 throw new IllegalStateException("Blob candidate observation requires PREPARING");

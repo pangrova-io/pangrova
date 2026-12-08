@@ -15,7 +15,7 @@ import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
-import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
@@ -369,7 +369,7 @@ class LanceBlobStageDispatcherTest {
             return Optional.ofNullable(retirement).map(byte[]::clone);
         }
         @Override public ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
-                SourcePrepareInvocation invocation, String endpoint, LanceBlobCandidateSelection selection,
+                SourcePrepareInvocation invocation, String endpoint, OriginalSelection selection,
                 byte[] originalObservation) {
             assertThat(invocation.invocationId()).isEqualTo(original.invocation().invocationId());
             var candidate = evidence.candidate(verifiedBlobStage(reservation));

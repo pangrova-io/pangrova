@@ -112,17 +112,39 @@ public final class LanceBlobCandidateCodec {
                         .setAcknowledgedRevision(receipt.getRevision()).build());
     }
 
+    /**
+     * The original retired candidate is immutable. Catalog owners compare this projection without
+     * importing generated wire types; only the wire command caller needs the encoded selection.
+     */
+    public static final class OriginalSelection {
+        private final LanceBlobCandidateSelection wire;
+
+        private OriginalSelection(LanceBlobCandidateSelection wire) {
+            this.wire = wire;
+        }
+
+        public LanceBlobCandidateSelection wireSelection() { return wire; }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof OriginalSelection selection && wire.equals(selection.wire);
+        }
+
+        @Override
+        public int hashCode() { return wire.hashCode(); }
+    }
+
     /** Stable selection reconstructed solely from the original durable stage and RETIRE proof. */
-    public static LanceBlobCandidateSelection selection(LanceBlobStageEvidence.Candidate candidate,
+    public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
             LanceBlobStageEvidence.Expected grant, byte[] retirement) {
-        return LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
+        return new OriginalSelection(LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
                 .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
                 .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(grant.metadataBytes())
-                .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest()).build();
+                .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest()).build());
     }
 
     /** Reopen canonical original response bytes, preserving its precise selected candidate. */
-    public static LanceBlobCandidateObserveResult requireOriginalResult(LanceBlobCandidateSelection selection,
+    public static LanceBlobCandidateObserveResult requireOriginalResult(OriginalSelection selection,
             byte[] original) {
         if (original == null || original.length == 0 || original.length > MAX_OBSERVATION_BYTES) {
             throw new IllegalArgumentException("Original Blob candidate observation exceeds its bound");
@@ -132,10 +154,17 @@ public final class LanceBlobCandidateCodec {
             if (!Arrays.equals(original, result.toByteArray()) || !result.getUnknownFields().asMap().isEmpty()) {
                 throw new IllegalArgumentException("Noncanonical original Blob candidate observation");
             }
-            return requireObservation(selection, result);
+            return requireObservation(selection.wireSelection(), result);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original Blob candidate observation", malformed);
         }
+    }
+
+    /** Reopen the original bounded observation as catalog evidence, without exposing response-wire decoding. */
+    public static LanceBlobStageAuthority.ObservedCandidate observeOriginal(LanceBlobStageEvidence.Candidate candidate,
+            String observerEndpoint, OriginalSelection selection, byte[] original) {
+        return new LanceBlobStageAuthority.ObservedCandidate(candidate, observerEndpoint,
+                requireOriginalResult(selection, original));
     }
 
     /** Require the independently joined observation of the original complete candidate. */

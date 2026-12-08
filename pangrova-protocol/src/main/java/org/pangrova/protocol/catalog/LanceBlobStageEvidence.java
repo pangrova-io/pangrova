@@ -49,6 +49,18 @@ public final class LanceBlobStageEvidence {
     public LanceBlobStageInventory inventory() {
         return inventory;
     }
+    /** Exact stored member identity; no generated protocol class is needed by the catalog ledger. */
+    public record MemberSummary(String role, String relativePath, long sizeBytes, String sha256) {
+        private static MemberSummary of(Member member) {
+            return new MemberSummary(member.getRole().name(), member.getRelativePath(),
+                    member.getSizeBytes(), HexFormat.of().formatHex(member.getSha256().toByteArray()));
+        }
+    }
+
+    public int memberCount() { return inventory.getMembersCount(); }
+
+    public MemberSummary member(int ordinal) { return MemberSummary.of(inventory.getMembers(ordinal)); }
+
     public ExactObjectRevision.Target target(int ordinal) {
         return targets.get(ordinal);
     }
@@ -118,6 +130,12 @@ public final class LanceBlobStageEvidence {
             String membershipSha256) {
         public Candidate {
             dataAndMedia = List.copyOf(dataAndMedia);
+        }
+
+        public long version() { return inventory.getVersion(); }
+
+        public List<MemberSummary> members() {
+            return inventory.getMembersList().stream().map(MemberSummary::of).toList();
         }
     }
 

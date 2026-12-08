@@ -10,10 +10,9 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObservedCandidate;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
-import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.Progress;
 import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
-import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -24,7 +23,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -36,7 +34,7 @@ final class JdbcLanceBlobStages {
             byte[] observation, byte[] selectionSha256, String observerEndpoint) {}
 
     private record CandidateSelection(LanceBlobStageEvidence.Candidate candidate,
-            LanceBlobCandidateSelection selection) {}
+            OriginalSelection selection) {}
 
     private record Slot(int ordinal, ExactObjectRevision.Target target, String uri, String sha256,
             CatalogWriteObjectState state, Optional<ExactObjectRevision> revision) {
@@ -125,7 +123,7 @@ final class JdbcLanceBlobStages {
                 UPDATE managed_lance_blob_stages SET inventory_bytes=?,member_count=? WHERE fingerprint=?
                 """)) {
             update.setBytes(1, response);
-            update.setInt(2, evidence.inventory().getMembersCount());
+            update.setInt(2, evidence.memberCount());
             update.setString(3, reservation.fingerprint());
             if (update.executeUpdate() != 1) throw new IllegalStateException("Blob stage reservation lost");
         }
@@ -155,7 +153,7 @@ final class JdbcLanceBlobStages {
         var invocation = stage.issued().invocation();
         LanceBlobStageRetirement.verify(invocation, stage.retirement());
         JdbcSourcePreparationInvocations.requireJoinedResponse(c, invocation,
-                ProtocolChecksums.sha256(stage.retirement()).getDigest().toByteArray());
+                Sha256Digests.sha256().digest(stage.retirement()));
         return Optional.of(stage.retirement().clone());
     }
 
@@ -182,7 +180,7 @@ final class JdbcLanceBlobStages {
             if (update.executeUpdate() != 1) throw new IllegalStateException("Original Blob retirement lost its owner");
         }
         JdbcSourcePreparationInvocations.acknowledge(c, reservation, invocation,
-                ProtocolChecksums.sha256(response).getDigest().toByteArray());
+                Sha256Digests.sha256().digest(response));
         return response.clone();
     }
 
@@ -197,7 +195,7 @@ final class JdbcLanceBlobStages {
     }
 
     static ObservedCandidate observeCandidate(Connection c, SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, String endpoint, LanceBlobCandidateSelection selection,
+            SourcePrepareInvocation invocation, String endpoint, OriginalSelection selection,
             byte[] originalResponse) throws SQLException {
         var stage = read(c, reservation).orElseThrow();
         requireInvocation(stage.issued().invocation(), invocation);
@@ -205,8 +203,8 @@ final class JdbcLanceBlobStages {
         if (!retained.selection().equals(selection)) {
             throw new IllegalArgumentException("Blob candidate differs from original durable retired selection");
         }
-        var observed = LanceBlobCandidateCodec.requireOriginalResult(retained.selection(), originalResponse);
-        var receipt = new ObservedCandidate(retained.candidate(), endpoint, observed);
+        var receipt = LanceBlobCandidateCodec.observeOriginal(retained.candidate(), endpoint,
+                retained.selection(), originalResponse);
         if (stage.observation() != null) {
             if (!Arrays.equals(stage.observation(), originalResponse)) {
                 throw new IllegalArgumentException("Blob candidate differs from original joined observation");
@@ -219,7 +217,7 @@ final class JdbcLanceBlobStages {
                     AND candidate_observation_bytes IS NULL
                 """)) {
             update.setBytes(1, originalResponse);
-            update.setBytes(2, observed.getSelectionSha256().toByteArray());
+            update.setBytes(2, receipt.selectionSha256());
             update.setString(3, endpoint);
             update.setString(4, reservation.fingerprint());
             if (update.executeUpdate() != 1) {
@@ -239,11 +237,12 @@ final class JdbcLanceBlobStages {
     }
 
     private static ObservedCandidate reopenCandidate(Stage stage, CandidateSelection retained) {
-        var result = LanceBlobCandidateCodec.requireOriginalResult(retained.selection(), stage.observation());
-        if (!MessageDigest.isEqual(stage.selectionSha256(), result.getSelectionSha256().toByteArray())) {
+        var original = LanceBlobCandidateCodec.observeOriginal(retained.candidate(), stage.observerEndpoint(),
+                retained.selection(), stage.observation());
+        if (!MessageDigest.isEqual(stage.selectionSha256(), original.selectionSha256())) {
             throw new IllegalStateException("Stored Blob observation selection digest differs");
         }
-        return new ObservedCandidate(retained.candidate(), stage.observerEndpoint(), result);
+        return original;
     }
 
     private static void reserveMembers(Connection c, SourcePublicationReservation reservation,
@@ -252,18 +251,18 @@ final class JdbcLanceBlobStages {
                 INSERT INTO managed_lance_blob_stage_members(fingerprint,ordinal,role,relative_path,
                     provider,scope_sha256,object_key,bytes,sha256) VALUES(?,?,?,?,?,?,?,?,?)
                 """)) {
-            for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
-                var member = evidence.inventory().getMembers(ordinal);
+            for (int ordinal = 0; ordinal < evidence.memberCount(); ordinal++) {
+                var member = evidence.member(ordinal);
                 var target = evidence.target(ordinal);
                 insert.setString(1, reservation.fingerprint());
                 insert.setInt(2, ordinal);
-                insert.setString(3, member.getRole().name());
-                insert.setString(4, member.getRelativePath());
+                insert.setString(3, member.role());
+                insert.setString(4, member.relativePath());
                 insert.setString(5, target.provider().name());
                 insert.setString(6, target.scopeSha256());
                 insert.setString(7, target.objectKey());
                 insert.setLong(8, target.sizeBytes());
-                insert.setString(9, HexFormat.of().formatHex(member.getSha256().toByteArray()));
+                insert.setString(9, member.sha256());
                 insert.addBatch();
             }
             insert.executeBatch();
@@ -316,13 +315,13 @@ final class JdbcLanceBlobStages {
     static LanceBlobStageEvidence.StageReceipts verified(Connection c, SourcePublicationReservation reservation)
             throws SQLException {
         var evidence = inventory(c, reservation).orElseThrow();
-        var receipts = new ArrayList<ExactReceipt>(evidence.inventory().getMembersCount());
+        var receipts = new ArrayList<ExactReceipt>(evidence.memberCount());
         try (var query = c.prepareStatement("""
                 SELECT * FROM managed_lance_blob_stage_members WHERE fingerprint=? ORDER BY ordinal FOR UPDATE
                 """)) {
             query.setString(1, reservation.fingerprint());
             try (var rows = query.executeQuery()) {
-                for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+                for (int ordinal = 0; ordinal < evidence.memberCount(); ordinal++) {
                     if (!rows.next()) {
                         throw new IllegalStateException("Blob stage requires every original verified member");
                     }
@@ -355,11 +354,11 @@ final class JdbcLanceBlobStages {
     private static Slot decodeSlot(ResultSet row, SourcePublicationReservation reservation,
             LanceBlobStageEvidence evidence, int ordinal) throws SQLException {
         var target = evidence.target(ordinal);
-        var member = evidence.inventory().getMembers(ordinal);
-        var digest = HexFormat.of().formatHex(member.getSha256().toByteArray());
+        var member = evidence.member(ordinal);
+        var digest = member.sha256();
         if (row.getInt("ordinal") != ordinal
-                || !member.getRole().name().equals(row.getString("role"))
-                || !member.getRelativePath().equals(row.getString("relative_path"))
+                || !member.role().equals(row.getString("role"))
+                || !member.relativePath().equals(row.getString("relative_path"))
                 || !target.provider().name().equals(row.getString("provider"))
                 || !target.scopeSha256().equals(row.getString("scope_sha256"))
                 || !target.objectKey().equals(row.getString("object_key"))
@@ -367,7 +366,7 @@ final class JdbcLanceBlobStages {
                 || !Sha256Digests.equalSha256(digest, row.getString("sha256"))) {
             throw new IllegalStateException("Blob member reservation differs from original inventory");
         }
-        return new Slot(ordinal, target, reservation.base().datasetUri() + "/" + member.getRelativePath(), digest,
+        return new Slot(ordinal, target, reservation.base().datasetUri() + "/" + member.relativePath(), digest,
                 CatalogWriteObjectState.valueOf(row.getString("state")),
                 Optional.ofNullable(row.getString("version_id")).map(target::acknowledged));
     }
