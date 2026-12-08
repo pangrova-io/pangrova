@@ -513,6 +513,85 @@ class WorkerCompactionStageDispatcherTest {
     }
 
     @Test
+    void groupObservationBudgetReusesDrainedReceiptsAndReopensFromDurableEvidence() {
+        var f = new Fixture();
+        var request = f.request.taskRequest();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        f.drained = true;
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
+        f.adapter.retainStageReport(request, f.original.workerId(), 1, f.now.toEpochMilli(),
+                CompactionStageCodec.stageReport(request, receipt).toByteArray());
+        var plan = f.work.attempt().plan();
+        var attempts = new ArrayList<CompactionStage.Attempt>();
+        attempts.add(f.work.attempt());
+        for (int i = 1; i <= 3; i++) {
+            var group = new CompactionPlan.Group(i, f.work.attempt().group().scope(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex("input-" + i), "inventory-" + i,
+                    1, 10, 4096);
+            var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
+            attempts.add(attempt);
+            f.unissuedAttempts.add(attempt.attemptId());
+        }
+        var issued = new CompactionPageAuthority.Issued(
+                new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
+                        attempts.stream().map(CompactionStage.Attempt::group).toList(), Optional.empty()), attempts);
+        var selected = new ArrayList<Long>();
+        WorkerCompactionStageExecutor.AdmissionSelector selector = work -> {
+            selected.add(work.attempt().group().ordinal());
+            return Optional.empty();
+        };
+        var executor = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.anchor, selector, 2);
+        f.originalReads.clear();
+        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(List.of(1L), selected);
+        assertEquals(List.of(attempts.get(0).attemptId(), attempts.get(1).attemptId()),
+                f.originalReads.stream().distinct().toList());
+        int originalEvidenceReads = f.stageEvidenceReads;
+        assertTrue(originalEvidenceReads > 0);
+
+        f.originalReads.clear();
+        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(List.of(1L, 2L, 3L), selected);
+        assertEquals(List.of(attempts.get(2).attemptId(), attempts.get(3).attemptId()),
+                f.originalReads.stream().distinct().toList());
+        assertEquals(originalEvidenceReads, f.stageEvidenceReads);
+
+        f.originalReads.clear();
+        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(List.of(1L, 2L, 3L, 1L, 2L), selected);
+        assertEquals(List.of(attempts.get(1).attemptId(), attempts.get(2).attemptId()),
+                f.originalReads.stream().distinct().toList());
+        assertEquals(originalEvidenceReads, f.stageEvidenceReads);
+
+        // Restart reads the exact original again; local cache is not durable authority.
+        var reopened = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.anchor, selector, 2);
+        f.originalReads.clear();
+        assertEquals(Optional.empty(), reopened.stageOrReplayAvailable(issued, () -> {}));
+        assertEquals(List.of(attempts.get(0).attemptId(), attempts.get(1).attemptId()),
+                f.originalReads.stream().distinct().toList());
+        assertTrue(f.stageEvidenceReads > originalEvidenceReads);
+
+        // Remaining ordinary stage output/drain facts become available out of order.
+        // The scheduler's final receipts must retain canonical group order.
+        var thirdReceipt = f.retainFinishedGroup(attempts.get(3));
+        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
+        var secondReceipt = f.retainFinishedGroup(attempts.get(2));
+        var firstReceipt = f.retainFinishedGroup(attempts.get(1));
+        var result = executor.stageOrReplayAvailable(issued, () -> {});
+        if (result.isEmpty()) result = executor.stageOrReplayAvailable(issued, () -> {});
+        assertEquals(Optional.of(List.of(receipt, firstReceipt, secondReceipt, thirdReceipt)), result);
+        assertEquals(result.orElseThrow(), issued.page().verifyStaged(attempts, result.orElseThrow()));
+    }
+
+    @Test
     void trackedStageOutputAndPhysicalDrainUseSeparateOrdinaryReportPublication() {
         var f = new Fixture();
         var request = f.request.taskRequest();
@@ -580,12 +659,19 @@ class WorkerCompactionStageDispatcherTest {
         @Override
         public Optional<StageEvidence> stageEvidence(UUID runId, long pageOrdinal, long groupOrdinal,
                 UUID groupAttemptId) {
+            stageEvidenceReads++;
+            if (retainedStages.containsKey(groupAttemptId)) {
+                return Optional.of(retainedStages.get(groupAttemptId));
+            }
             return Optional.ofNullable(stageOutput).map(output ->
                     new StageEvidence(request.taskRequest().toByteArray(),
                             output.reportAuthority().compactionOutput()));
         }
 
         private final List<String> calls = new ArrayList<>();
+        private final List<UUID> originalReads = new ArrayList<>();
+        private int stageEvidenceReads;
+        private final java.util.Map<UUID, StageEvidence> retainedStages = new java.util.HashMap<>();
         private final CompactionStageCodec.Work work = work();
         private final Instant now = Instant.now();
         private final ExecutionAnchor anchor = new ExecutionAnchor(work.attempt().plan().run().runId().toString(),
@@ -618,7 +704,8 @@ class WorkerCompactionStageDispatcherTest {
                         assertEquals(attempt.getTaskId(), args[1]);
                         assertEquals(attempt.getExecutionOwner().getOwnerIncarnation(), args[2]);
                         assertEquals(attempt.getExecutionOwner().getFencingToken(), args[3]);
-                        assertEquals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(attempt.toByteArray()), args[4]);
+                        assertEquals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                                attempt.toByteArray()), args[4]);
                         org.pangrova.protocol.task.CanonicalExecutionDrainReports.decode((byte[]) args[5], attempt);
                         calls.add("local-retain");
                         if (!holdDrain) drained = true;
@@ -659,6 +746,11 @@ class WorkerCompactionStageDispatcherTest {
 
         @Override
         public Optional<Original> original(UUID runId, long pageOrdinal, long groupOrdinal, UUID attemptId) {
+            originalReads.add(attemptId);
+            if (retainedStages.containsKey(attemptId)) {
+                // Represents the already compacted durable journal association in this fixture.
+                return Optional.of(new Original(0, Optional.empty(), true, true));
+            }
             if (anyUnissued || unissuedAttempts.contains(attemptId)) return Optional.empty();
             assertEquals(work.attempt().attemptId(), attemptId);
             return Optional.ofNullable(original).map(event -> new Original(17, Optional.of(event), bound, drained));
@@ -700,6 +792,25 @@ class WorkerCompactionStageDispatcherTest {
                     .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
             return CompletableFuture.completedFuture(SchedulerCancelResult.drained(
                     CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report)));
+        }
+
+        private CompactionStage.Receipt retainFinishedGroup(CompactionStage.Attempt group) {
+            var groupWork = new CompactionStageCodec.Work(work.catalog(), work.schemaName(), work.tableName(),
+                    work.pageOrdinal(), group);
+            var originalRequest = request.taskRequest();
+            var groupRequest = originalRequest.toBuilder()
+                    .setAttempt(originalRequest.getAttempt().toBuilder()
+                            .setTaskId(CompactionWorkerTaskAuthority.taskId(group.attemptId())))
+                    .setCompactionStage(CompactionStageCodec.encode(groupWork)).build();
+            var output = new CompactionStage.Receipt(group.identity(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex("output-" + group.group().ordinal()),
+                    "output-" + group.group().ordinal(), 1, 10);
+            var report = CompactionStageCodec.stageReport(groupRequest, output);
+            retainedStages.put(group.attemptId(), new StageEvidence(groupRequest.toByteArray(),
+                    new TaskStateEvent.CompactionOutput(group.attemptId(), output.outputInventorySha256(),
+                            output.receiptReference(), output.outputFiles(), output.outputBytes(),
+                            report.toByteArray())));
+            return output;
         }
 
         private ExecutionAnchor successor() {

@@ -80,6 +80,14 @@ different from the ordinary cluster HTTP credential. A restarted Worker is not
 automatically granted its predecessor's identity. Requalify the deployment with
 its new incarnation before further dispatch.
 
+The run's `workerActionsPerVisit` bounds actual pending-group observations as well
+as their possible Worker transport operations. This budget spans all pages in
+the visit. Pending groups rotate in canonical page order; receipts already
+observed with durable drain evidence are retained only for the current page.
+The page's original durable authority separately verifies every drain and
+receipt before settlement. A restarted visitor reopens that authority rather
+than depending on the in-memory cursor or inventing replacement work.
+
 The Worker uses the `worker.compaction.stage.*` settings and the dedicated HTTPS
 control origin. The configured budget must fit every selected Worker's actual
 stage resource capacity; the Coordinator still requires the Worker's independent

@@ -9,10 +9,10 @@ import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.function.BooleanSupplier;
 
 /**
  * Bounded visit to one already issued page of actual Worker stage attempts.
@@ -28,8 +28,7 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
     private final ExecutionAnchor anchor;
     private final AdmissionSelector selector;
     private final int maxActionsPerVisit;
-    private long lastPage = -1;
-    private int nextActionOffset;
+    private PageProgress current;
 
     /** Binds the caller-owned run context and bounded visit policy to the existing dispatcher. */
     public WorkerCompactionStageExecutor(WorkerCompactionStageDispatcher dispatcher,
@@ -69,34 +68,54 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
             CompactionPageAuthority.Issued issued, Runnable requireAuthority, VisitBudget budget) {
         requireRun(issued.page().cursor().plan());
         requireAuthority.run();
-        int allowance = Math.min(budget.remaining, issued.attempts().size());
-        BooleanSupplier permit = budget::take;
-        long pageOrdinal = issued.page().cursor().ordinal();
-        int count = issued.attempts().size();
-        if (count == 0) return Optional.of(List.of());
-        if (lastPage != pageOrdinal) {
-            lastPage = pageOrdinal;
-            nextActionOffset = 0;
+        if (current == null || !current.issued.page().cursor().equals(issued.page().cursor())) {
+            current = new PageProgress(issued);
+        } else if (!current.issued.equals(issued)) {
+            throw new IllegalStateException("Compaction pending page differs from its original issuance");
         }
-        var receipts = new CompactionStage.Receipt[count];
-        int filled = 0;
-        for (int i = 0; i < count; i++) {
-            int index = (nextActionOffset + i) % count;
+
+        // A visit checks each pending group at most once. Observations and possible
+        // transport operations consume the same visit budget, including across pages.
+        int allowance = Math.min(budget.remaining, current.pending.size());
+        for (int i = 0; i < allowance; i++) {
+            requireAuthority.run();
+            if (!budget.take()) break;
+            int index = current.pending.getFirst();
             var attempt = issued.attempts().get(index);
-            var work = new CompactionStageCodec.Work(catalog, schema, table, pageOrdinal, attempt);
+            var work = new CompactionStageCodec.Work(catalog, schema, table,
+                    issued.page().cursor().ordinal(), attempt);
+            var action = new VisitBudget(1);
             var receipt = dispatcher.advanceOwned(work, anchor,
-                    () -> permit.getAsBoolean() ? selector.select(work) : Optional.empty(),
-                    permit, requireAuthority);
+                    () -> action.take() ? selector.select(work) : Optional.empty(),
+                    action::take, requireAuthority);
+            // Rotate only after the ordinary visit returns. Keep the original pending
+            // index if the authority/transport call throws before producing evidence.
+            current.pending.removeFirst();
             if (receipt.isPresent()) {
-                receipts[index] = receipt.orElseThrow();
-                filled++;
+                current.receipts[index] = receipt.orElseThrow();
+            } else {
+                current.pending.addLast(index);
             }
         }
-        // A permanently unavailable early group must not monopolize every bounded visit.
-        // Only action order rotates; the output retains the original canonical group order.
-        nextActionOffset = (nextActionOffset + allowance) % count;
         requireAuthority.run();
-        return filled == count ? Optional.of(List.of(receipts)) : Optional.empty();
+        // These receipts were observed alongside durable drain facts. They avoid
+        // repeated journal reads within this one page but are not settlement proof.
+        // The page authority independently verifies the exact receipts and ALL drains.
+        return current.pending.isEmpty() ? Optional.of(List.of(current.receipts)) : Optional.empty();
+    }
+
+    private static final class PageProgress {
+        private final CompactionPageAuthority.Issued issued;
+        private final CompactionStage.Receipt[] receipts;
+        private final ArrayDeque<Integer> pending = new ArrayDeque<>();
+
+        PageProgress(CompactionPageAuthority.Issued issued) {
+            this.issued = issued;
+            receipts = new CompactionStage.Receipt[issued.attempts().size()];
+            for (int i = 0; i < receipts.length; i++) {
+                pending.addLast(i);
+            }
+        }
     }
 
     private static final class VisitBudget {
