@@ -63,6 +63,7 @@ public final class LanceOriginalInputCohort {
 
         public PhysicalWriteIssuance inventory() { return inventory; }
 
+        /** Confirms the exact original canonical Worker issuance and its durable owner. */
         public boolean matchesOriginalSeal(byte[] bytes, String ownerId, String ownerIncarnation, long token) {
             try {
                 var seal = TaskAdmissionSealRequest.parseFrom(bytes);

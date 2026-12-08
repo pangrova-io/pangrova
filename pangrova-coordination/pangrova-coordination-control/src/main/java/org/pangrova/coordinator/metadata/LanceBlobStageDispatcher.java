@@ -190,7 +190,8 @@ final class LanceBlobStageDispatcher {
                 response.getPayload().unpack(LanceBlobStageMemberResult.class));
     }
 
-    record Retirement(byte[] receipt, LanceBlobRetirementProgress progress, LanceBlobStageEvidence.Candidate candidate) {
+    record Retirement(byte[] receipt, LanceBlobRetirementProgress progress,
+            LanceBlobStageEvidence.Candidate candidate) {
         Retirement { receipt = receipt.clone(); }
         @Override public byte[] receipt() { return receipt.clone(); }
     }

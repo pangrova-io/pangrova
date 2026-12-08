@@ -105,8 +105,8 @@ public interface LanceBlobStageAuthority {
     Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation);
     /** Preserve one actual joined observation of the exact retired original cohort. */
     ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
-            SourcePrepareInvocation invocation, String observerEndpoint, LanceBlobCandidateCodec.OriginalSelection selection,
-            byte[] originalObservation);
+            SourcePrepareInvocation invocation, String observerEndpoint,
+            LanceBlobCandidateCodec.OriginalSelection selection, byte[] originalObservation);
 
     /** Reopen original candidate evidence without rerunning a completed SDK observation. */
     Optional<ObservedCandidate> reopenBlobCandidate(SourcePublicationReservation reservation);
