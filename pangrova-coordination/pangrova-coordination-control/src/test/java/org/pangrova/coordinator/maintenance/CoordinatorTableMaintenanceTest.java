@@ -199,6 +199,39 @@ class CoordinatorTableMaintenanceTest {
     }
 
     @Test
+    void recentMixedHistoryDoesNotResetRetentionCooldown() {
+        var record = managed("orders");
+        String name = record.qualifiedName();
+        var expired = policies.beginRun(record, MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                "MANUAL", "v1", "alice");
+        var vacuum = policies.beginRun(record, MaintenanceOperation.VACUUM, "MANUAL", "v1", "alice");
+        policies.finishRun(expired, MaintenanceRunState.SUCCEEDED, "v1", Map.of());
+        policies.finishRun(vacuum, MaintenanceRunState.SUCCEEDED, "v1", Map.of());
+        // More than a whole former global-history window, all newer than retention.
+        for (int index = 0; index < 125; index++) {
+            clock.advance(Duration.ofSeconds(1));
+            var compaction = policies.beginRun(record, MaintenanceOperation.OPTIMIZE,
+                    "MANUAL", "v1", "alice");
+            policies.finishRun(compaction, MaintenanceRunState.SKIPPED, "v1", Map.of());
+        }
+        var status = spi.getMaintenanceStatus(name);
+        assertThat(status.lastCompactionAttemptTime()).isEqualTo(NOW.plusSeconds(125));
+        assertThat(status.lastSnapshotExpireAttemptTime()).isEqualTo(NOW);
+        assertThat(status.lastOrphanCleanupAttemptTime()).isEqualTo(NOW);
+        assertThat(spi.isScheduledMaintenanceDue(name)).isFalse();
+        assertThat(spi.runScheduledMaintenanceAsync(name).join()).isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
+        assertThat(metadata.procedures()).isEmpty();
+
+        // At the actual policy boundary, only the due retention action is issued.
+        metadata.maintenanceOperations = Set.of("REMOVE_ORPHAN_FILES");
+        clock.advance(Duration.ofHours(6).minusSeconds(125));
+        assertThat(spi.isScheduledMaintenanceDue(name)).isTrue();
+        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+                .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
+        assertThat(metadata.procedures()).containsExactly("remove_orphan_files");
+    }
+
+    @Test
     void uncontrolledTableIsInvisibleToTheScheduler() {
         assertThat(spi.isScheduledMaintenanceDue("test_cat.default.orders")).isFalse();
 

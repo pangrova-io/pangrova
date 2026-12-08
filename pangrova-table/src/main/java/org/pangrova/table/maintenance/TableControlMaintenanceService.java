@@ -18,6 +18,8 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -269,6 +271,34 @@ public final class TableControlMaintenanceService {
 
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return store.findLatestRun(tableId, operation);
+    }
+
+    /**
+     * Gets terminal attempt times for requested actions, including their procedure aliases.
+     * Each requested action returns at most one actual durable completion instant.
+     */
+    public Map<MaintenanceOperation, Instant> latestTerminalAttempts(UUID tableId,
+            Set<MaintenanceOperation> requested) {
+        if (requested.isEmpty()) return Map.of();
+        var actions = EnumSet.noneOf(MaintenanceOperation.class);
+        requested.forEach(operation -> actions.add(operation.canonicalAction()));
+        var exact = EnumSet.noneOf(MaintenanceOperation.class);
+        for (var operation : MaintenanceOperation.values()) {
+            if (actions.contains(operation.canonicalAction())) exact.add(operation);
+        }
+        var times = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+        store.latestTerminalAttempts(tableId, exact).forEach((operation, finishedAt) ->
+                times.merge(operation.canonicalAction(), finishedAt, TableControlMaintenanceService::newer));
+        var results = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+        for (var operation : requested) {
+            var finishedAt = times.get(operation.canonicalAction());
+            if (finishedAt != null) results.put(operation, finishedAt);
+        }
+        return Map.copyOf(results);
+    }
+
+    private static Instant newer(Instant first, Instant second) {
+        return first.isAfter(second) ? first : second;
     }
 
     public List<TableMaintenanceRun> listRuns(UUID tableId, int limit) {

@@ -9,6 +9,7 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
+import org.pangrova.table.maintenance.TableControlMaintenanceService;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
@@ -135,6 +136,61 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
         assertThat(store.listRuns(firstTable, 10)).hasSize(1);
         assertThat(store.listRuns(secondTable, 10)).hasSize(1);
         assertThat(store.listRuns(UUID.randomUUID(), 10)).isEmpty();
+    }
+
+    @Test
+    void latestTerminalAttemptsUseExactCompletedActionRatherThanRecentMixedHistory() {
+        verifyTerminalAttempts(dataSource);
+    }
+
+    static void verifyTerminalAttempts(DataSource db) {
+        var store = new JdbcTableControlMaintenanceStore(db);
+        var table = record(UUID.randomUUID(), "mixed");
+        var other = record(UUID.randomUUID(), "other");
+        // Older start, newer actual completion. Cooldown follows completion rather than admission.
+        var expiry = complete(store, table, MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                NOW, NOW.plusSeconds(500), MaintenanceRunState.SUCCEEDED);
+        complete(store, table, MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                NOW.plusSeconds(1), NOW.plusSeconds(2), MaintenanceRunState.FAILED);
+        var vacuum = complete(store, table, MaintenanceOperation.VACUUM,
+                NOW, NOW.plusSeconds(3), MaintenanceRunState.SKIPPED);
+        for (int index = 4; index < 140; index++) {
+            complete(store, table, MaintenanceOperation.OPTIMIZE,
+                    NOW.plusSeconds(index), NOW.plusSeconds(index + 1), MaintenanceRunState.SUCCEEDED);
+        }
+        var compact = complete(store, table, MaintenanceOperation.COMPACT,
+                NOW.plusSeconds(140), NOW.plusSeconds(144), MaintenanceRunState.SUCCEEDED);
+        store.createRun(TableMaintenanceRun.running(table, MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                "MANUAL", "v1", "alice", NOW.plusSeconds(700)));
+        complete(store, other, MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                NOW.plusSeconds(700), NOW.plusSeconds(701), MaintenanceRunState.SUCCEEDED);
+
+        var reader = new JdbcTableControlMaintenanceStore(db);
+        assertThat(reader.listRuns(table.tableId(), 100)).doesNotContain(expiry, vacuum);
+        assertThat(reader.latestTerminalAttempts(table.tableId(), Set.of(MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                MaintenanceOperation.COMPACT, MaintenanceOperation.VACUUM, MaintenanceOperation.REWRITE_MANIFESTS)))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(MaintenanceOperation.EXPIRE_SNAPSHOTS, expiry.finishedAt(),
+                        MaintenanceOperation.COMPACT, compact.finishedAt(),
+                        MaintenanceOperation.VACUUM, vacuum.finishedAt()));
+        var service = new TableControlMaintenanceService(reader);
+        assertThat(service.latestTerminalAttempts(table.tableId(), Set.of(MaintenanceOperation.COMPACT,
+                MaintenanceOperation.OPTIMIZE, MaintenanceOperation.REMOVE_ORPHAN_FILES,
+                MaintenanceOperation.EXPIRE_SNAPSHOTS)))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(
+                        MaintenanceOperation.COMPACT, compact.finishedAt(),
+                        MaintenanceOperation.OPTIMIZE, compact.finishedAt(),
+                        MaintenanceOperation.REMOVE_ORPHAN_FILES, vacuum.finishedAt(),
+                        MaintenanceOperation.EXPIRE_SNAPSHOTS, expiry.finishedAt()));
+        assertThat(reader.latestTerminalAttempts(table.tableId(), Set.of())).isEmpty();
+        assertThat(reader.latestTerminalAttempts(UUID.randomUUID(), Set.of(MaintenanceOperation.COMPACT))).isEmpty();
+    }
+
+    private static TableMaintenanceRun complete(JdbcTableControlMaintenanceStore store, TableControlRecord table,
+            MaintenanceOperation operation, Instant started, Instant finished, MaintenanceRunState state) {
+        var running = TableMaintenanceRun.running(table, operation, "MANUAL", "v1", "alice", started);
+        store.createRun(running);
+        var terminal = running.finished(state, "v1", Map.of(), finished);
+        return store.applyTerminalTransition(new MaintenanceRunTransition(running, terminal)).run();
     }
 
     @Test

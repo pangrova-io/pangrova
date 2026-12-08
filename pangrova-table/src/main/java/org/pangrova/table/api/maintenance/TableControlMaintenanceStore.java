@@ -3,6 +3,7 @@ package org.pangrova.table.api.maintenance;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -70,6 +71,13 @@ public interface TableControlMaintenanceStore {
     }
 
     Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation);
+
+    /**
+     * Finds the newest actual terminal completion time independently per requested
+     * operation. Running attempts and other operation histories cannot hide it.
+     * Missing entries mean no terminal attempt for that exact operation.
+     */
+    Map<MaintenanceOperation, Instant> latestTerminalAttempts(UUID tableId, Set<MaintenanceOperation> operations);
 
     List<TableMaintenanceRun> listRuns(UUID tableId, int limit);
 }

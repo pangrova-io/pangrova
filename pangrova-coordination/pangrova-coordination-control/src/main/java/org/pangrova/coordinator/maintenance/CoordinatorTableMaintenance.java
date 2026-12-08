@@ -7,7 +7,6 @@ import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.table.api.enums.MaintenanceOperation;
-import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.enums.TableControlState;
@@ -60,7 +59,6 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
     private static final Logger LOG =
             LoggerFactory.getLogger(CoordinatorTableMaintenance.class);
     private static final String SYSTEM_ACTOR = "system:maintenance";
-    private static final int RUN_HISTORY_LIMIT = 100;
     private static final List<MaintenanceOperation> SCHEDULED_OPERATIONS = List.of(
             MaintenanceOperation.COMPACT, MaintenanceOperation.EXPIRE_SNAPSHOTS,
             MaintenanceOperation.REMOVE_ORPHAN_FILES);
@@ -130,12 +128,12 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
         OptionalLong dataSize = nonNegativeMetric(statistics.dataSize());
         // Scan work units can be splits/fragments instead of physical files.
         // The connector has not reported the remaining maintenance metrics.
-        UUID tableId = record.orElseThrow().tableId();
+        var attempts = policies.latestTerminalAttempts(record.orElseThrow().tableId(), Set.copyOf(SCHEDULED_OPERATIONS));
         return new MaintenanceStatus(tableName, unknown, unknown,
                 dataSize, unknown, unknown, unknown, unknown,
-                lastAttempt(tableId, MaintenanceOperation.COMPACT).orElse(null),
-                lastAttempt(tableId, MaintenanceOperation.REMOVE_ORPHAN_FILES).orElse(null),
-                lastAttempt(tableId, MaintenanceOperation.EXPIRE_SNAPSHOTS).orElse(null));
+                attempts.get(MaintenanceOperation.COMPACT),
+                attempts.get(MaintenanceOperation.REMOVE_ORPHAN_FILES),
+                attempts.get(MaintenanceOperation.EXPIRE_SNAPSHOTS));
     }
 
     @Override
@@ -147,9 +145,20 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
 
     private Set<MaintenanceOperation> dueOperations(TableControlRecord record) {
         var policy = policies.policyFor(record);
-        var due = EnumSet.noneOf(MaintenanceOperation.class);
+        var allowed = EnumSet.noneOf(MaintenanceOperation.class);
         for (var operation : SCHEDULED_OPERATIONS) {
-            if (policy.allows(operation) && due(record, operation, intervalFor(operation))) due.add(operation);
+            if (policy.allows(operation)) allowed.add(operation);
+        }
+        if (allowed.isEmpty()) return allowed;
+        var attempts = policies.latestTerminalAttempts(record.tableId(), allowed);
+        var due = EnumSet.noneOf(MaintenanceOperation.class);
+        var now = clock.instant();
+        for (var operation : allowed) {
+            var lastTerminal = attempts.get(operation);
+            if ((operation.isCompaction() && policies.findPendingWorkerCompaction(record.tableId()).isPresent())
+                    || lastTerminal == null || !now.isBefore(lastTerminal.plus(intervalFor(operation)))) {
+                due.add(operation);
+            }
         }
         return due;
     }
@@ -262,37 +271,6 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                     ref, failure.getMessage());
             return Optional.empty();
         }
-    }
-
-    private boolean due(TableControlRecord record, MaintenanceOperation operation,
-            Duration interval) {
-        if (operation.isCompaction() && policies.findPendingWorkerCompaction(record.tableId()).isPresent()) {
-            return true;
-        }
-        return lastAttempt(record.tableId(), operation)
-                .map(finishedAt -> !clock.instant().isBefore(finishedAt.plus(interval)))
-                .orElse(true);
-    }
-
-    private Optional<Instant> lastAttempt(UUID tableId, MaintenanceOperation operation) {
-        return policies.listRuns(tableId, RUN_HISTORY_LIMIT).stream()
-                .filter(run -> run.state() != MaintenanceRunState.RUNNING)
-                .filter(run -> sameAction(run.operation(), operation))
-                .map(TableMaintenanceRun::finishedAt)
-                .findFirst();
-    }
-
-    private static boolean sameAction(MaintenanceOperation left, MaintenanceOperation right) {
-        if (left == right) {
-            return true;
-        }
-        if (right.isCompaction()) {
-            return left.isCompaction();
-        }
-        if (right.isOrphanCleanup()) {
-            return left.isOrphanCleanup();
-        }
-        return false;
     }
 
     private Duration intervalFor(MaintenanceOperation operation) {

@@ -10,7 +10,9 @@ import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.common.concurrency.ThreadSafe;
 
+import java.time.Instant;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.Set;
 import java.util.List;
@@ -108,6 +110,21 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return runs.values().stream().filter(run -> run.tableId().equals(tableId) && run.operation() == operation)
                 .max(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));
+    }
+
+    @Override
+    public Map<MaintenanceOperation, Instant> latestTerminalAttempts(UUID tableId,
+            Set<MaintenanceOperation> operations) {
+        if (operations.isEmpty()) return Map.of();
+        var completed = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+        for (var run : runs.values()) {
+            if (run.tableId().equals(tableId) && operations.contains(run.operation())
+                    && run.state() != MaintenanceRunState.RUNNING) {
+                completed.merge(run.operation(), run.finishedAt(),
+                        (first, second) -> first.isAfter(second) ? first : second);
+            }
+        }
+        return Map.copyOf(completed);
     }
 
     @Override

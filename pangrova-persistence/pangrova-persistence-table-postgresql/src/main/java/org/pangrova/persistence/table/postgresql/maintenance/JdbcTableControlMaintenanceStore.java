@@ -20,8 +20,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -93,6 +95,19 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
                    details, actor, started_at, finished_at
             FROM table_control_maintenance_run WHERE table_id=? AND operation=?
             ORDER BY started_at DESC, run_id DESC LIMIT 1
+            """;
+
+    // A bounded exact-operation index seek for each requested enum member. Do not
+    // scan an arbitrary recent global history page or deserialize full run details.
+    private static final String LATEST_TERMINAL_ATTEMPTS = """
+            SELECT requested.operation,latest.finished_at
+            FROM unnest(?::varchar[]) AS requested(operation)
+            CROSS JOIN LATERAL (
+                SELECT finished_at FROM table_control_maintenance_run
+                WHERE table_id=? AND operation=requested.operation
+                  AND state<>'RUNNING' AND finished_at IS NOT NULL
+                ORDER BY finished_at DESC,run_id DESC LIMIT 1
+            ) latest
             """;
 
     private static final String PENDING_WORKER_COMPACTION = """
@@ -472,6 +487,34 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             }
         } catch (SQLException e) {
             throw new TableControlException("Failed to load latest maintenance run for tableId=" + tableId, e);
+        }
+    }
+
+    @Override
+    public Map<MaintenanceOperation, Instant> latestTerminalAttempts(UUID tableId,
+            Set<MaintenanceOperation> operations) {
+        if (operations.isEmpty()) return Map.of();
+        var names = operations.stream().map(MaintenanceOperation::name).toArray(String[]::new);
+        try (Connection conn = dataSource.getConnection();
+                var query = conn.prepareStatement(LATEST_TERMINAL_ATTEMPTS)) {
+            var requested = conn.createArrayOf("varchar", names);
+            try {
+                query.setArray(1, requested);
+                query.setObject(2, tableId);
+                var completed = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) {
+                        completed.put(MaintenanceOperation.valueOf(rows.getString("operation")),
+                                JdbcOperations.getInstant(rows, "finished_at"));
+                    }
+                }
+                return Map.copyOf(completed);
+            } finally {
+                requested.free();
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to read terminal maintenance attempts for tableId=" + tableId,
+                    failure);
         }
     }
 
