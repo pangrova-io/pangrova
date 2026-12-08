@@ -121,6 +121,9 @@ public final class LanceMetadata implements ConnectorMetadata {
         String tenant = LanceSessionIdentity.tenant(session);
         return store.get().list(catalog, tenant, schemaName);
     }
+    /** Managed source heads are resolved by the exact catalog, tenant, schema and table key. */
+    @Override public boolean supportsExactTableNameLookup() { return true; }
+
     @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
         String tenant = LanceSessionIdentity.tenant(session);
         return store.get().load(catalog, tenant, tableName);

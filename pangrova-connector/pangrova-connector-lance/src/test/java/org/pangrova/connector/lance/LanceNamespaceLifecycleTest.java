@@ -12,6 +12,7 @@ import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
 import org.pangrova.connector.api.exception.SchemaNotEmptyException;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistration;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -81,6 +82,12 @@ class LanceNamespaceLifecycleTest {
         store.create(head);
         assertThatThrownBy(() -> metadata.dropSchema(session, "Exact")).isInstanceOf(SchemaNotEmptyException.class);
         assertThat(metadata.getTableHandle(session, head.table())).isEqualTo(head);
+        var otherSpelling = new LanceTableHandle(deployment.catalog(), "tenant-a", new SchemaTableName("Exact", "Managed"),
+                "managed-case-id", managed.resolve("other.lance").toString(), List.of(column), Map.of(),
+                new byte[32], 0, 1, 0);
+        store.create(otherSpelling);
+        verifyExactLookup(deployment, managed, authority, session, head, otherSpelling);
+        store.drop(otherSpelling);
         store.drop(head);
         verifyExternalObjects(authority, metadata, session, external);
         var reopened = metadata(deployment, managed, new LanceCatalogStore(authority(source, deployment)));
@@ -90,6 +97,31 @@ class LanceNamespaceLifecycleTest {
         reopened.createSchema(session, "Exact", Map.of());
         assertThat(reopened.schemaProperties(session, "Exact")).isEmpty();
         reopened.dropSchema(session, "Exact");
+    }
+
+    private static void verifyExactLookup(SourceCatalogDeployment deployment, Path managed,
+            JdbcManagedSourceCatalog authority, ConnectorSession session,
+            LanceTableHandle first, LanceTableHandle second) {
+        var operations = new java.util.ArrayList<String>();
+        // Count the metadata authority methods while still executing real PostgreSQL point lookups.
+        var observed = (ManagedSourceCatalog) java.lang.reflect.Proxy.newProxyInstance(
+                ManagedSourceCatalog.class.getClassLoader(), new Class<?>[]{ManagedSourceCatalog.class},
+                (proxy, method, arguments) -> {
+                    if (Set.of("load", "listTables", "listSchemas").contains(method.getName())) {
+                        operations.add(method.getName());
+                    }
+                    try {
+                        return method.invoke(authority, arguments);
+                    } catch (java.lang.reflect.InvocationTargetException invocation) {
+                        throw invocation.getCause();
+                    }
+                });
+        var lookup = metadata(deployment, managed, new LanceCatalogStore(observed, 1));
+        assertThat(lookup.supportsExactTableNameLookup()).isTrue();
+        assertThat(lookup.discoverRead(session, first.table()).handle()).isEqualTo(first);
+        assertThat(lookup.discoverRead(session, second.table()).handle()).isEqualTo(second);
+        assertThat(lookup.discoverRead(session, new SchemaTableName("Exact", "MANAGED"))).isNull();
+        assertThat(operations).containsExactly("load", "load", "load");
     }
 
     private static void verifyAtomicCreate(LanceMetadata metadata, ConnectorSession session) throws Exception {
