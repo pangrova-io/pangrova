@@ -85,7 +85,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 18u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 19u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {
@@ -313,6 +313,18 @@ int32_t lance_ffi_plan_partition_read(const LanceCStorage* storage,
  */
 int32_t lance_ffi_schema_fingerprint(
     const struct ArrowSchema* schema_ptr,
+    uint8_t* out_sha256,
+    size_t out_len);
+
+/**
+ * Private managed Blob schema observation. Borrows the ordinary Native input,
+ * transfers the official logical Arrow schema into an empty output slot, and
+ * returns its separate exact target manifest shape digest.
+ */
+int32_t lance_ffi_managed_blob_input_schema(
+    const struct ArrowSchema* input,
+    const char* column,
+    struct ArrowSchema* out_logical,
     uint8_t* out_sha256,
     size_t out_len);
 

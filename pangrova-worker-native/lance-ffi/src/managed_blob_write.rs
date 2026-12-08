@@ -70,6 +70,55 @@ fn managed_schema(schema: &Schema) -> Result<usize> {
     blob.ok_or_else(|| invalid("Managed Blob CREATE requires its logical media field"))
 }
 
+/// Observe the released SDK's expected manifest shape before a private
+/// write is allocated. The SQL ROW input is not the Blob target schema:
+/// its Binary offsets must become the official LargeBinary logical field.
+pub(crate) fn managed_blob_input_schema(input: &Schema, column: &str)
+    -> Result<(Schema, [u8; 32])> {
+    crate::blob_contract::require_managed_dataset_schema(input).map_err(invalid)?;
+    let official = &*lance_core::datatypes::BLOB_V2_LOGICAL_MINIMAL_FIELDS;
+    let mut found = false;
+    let mut fields = Vec::with_capacity(input.fields().len());
+    for field in input.fields() {
+        if field.name() != column {
+            fields.push(field.clone());
+            continue;
+        }
+        let DataType::Struct(children) = field.data_type() else {
+            return Err(invalid("Managed Blob input column requires a SQL ROW"));
+        };
+        if found || children.len() != official.len()
+            || children[0].name() != official[0].name()
+            || !matches!(children[0].data_type(), DataType::Binary | DataType::LargeBinary)
+            || children[1].name() != official[1].name()
+            || children[1].data_type() != official[1].data_type()
+            || !children[0].is_nullable() || !children[1].is_nullable()
+        {
+            return Err(invalid("Managed Blob input differs from the official whole-object column"));
+        }
+        let logical_children: arrow_schema::Fields = official.iter().zip(children.iter())
+            .map(|(target, source)| Arc::new(target.as_ref().clone().with_metadata(source.metadata().clone())))
+            .collect();
+        let mut metadata = field.metadata().clone();
+        metadata.insert("ARROW:extension:name".into(), "lance.blob.v2".into());
+        fields.push(Arc::new(arrow_schema::Field::new(field.name(), DataType::Struct(logical_children),
+            field.is_nullable()).with_metadata(metadata)));
+        found = true;
+    }
+    if !found { return Err(invalid("Managed Blob target column is absent")); }
+    let mut metadata = input.metadata().clone();
+    metadata.insert(MANAGED_BLOBS_META_KEY.to_owned(), "true".to_owned());
+    let logical = Schema::new_with_metadata(fields, metadata);
+    managed_schema(&logical)?;
+    // The official writer preserves an already logical Blob layout (v15
+    // write_fragments/prepared_to_logical_blob_schema). Use its actual SDK
+    // schema conversion for the immutable target digest, not a Java field hash.
+    let sdk = lance_core::datatypes::Schema::try_from(&logical)?;
+    let target = Schema::from(&sdk);
+    let digest = crate::physical_file::physical_shape_digest(&target)?;
+    Ok((logical, digest))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MediaFact { size: u64, digest: [u8; 32] }
 struct InputFacts { rows: Vec<Option<MediaFact>>, bytes: usize, complete: bool }
@@ -590,6 +639,33 @@ pub(crate) mod tests {
             Arc::new(Int64Array::from(vec![0, 1, 2, 3])), Arc::new(blob),
         ]).unwrap();
         Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
+    #[test]
+    fn actual_sdk_target_schema_matches_explicit_logical_input_observation() {
+        let ordinary = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("payload", DataType::Struct(vec![
+                Field::new("data", DataType::Binary, true),
+                Field::new("uri", DataType::Utf8, true),
+            ].into()), true),
+        ]);
+        let (logical, target) = managed_blob_input_schema(&ordinary, "payload").unwrap();
+        let ordinary_digest = crate::physical_file::physical_shape_digest(&ordinary).unwrap();
+        assert_ne!(target, ordinary_digest);
+        assert_eq!(logical.field(1).metadata().get("ARROW:extension:name").unwrap(), "lance.blob.v2");
+        let source = ordinary_media(false);
+        // The ordinary media fixture has an explicit inline threshold, which
+        // changes semantic metadata but not this physical target shape.
+        assert_eq!(source.schema().field(1).data_type(), logical.field(1).data_type());
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap();
+        runtime.block_on(async {
+            let prepared = prepare_managed_blob_create(&std::env::temp_dir(), source,
+                16 * 1024 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024,
+                &"8".repeat(64), Uuid::new_v4(), 123_456).await.unwrap();
+            assert_eq!(prepared.physical_schema_sha256, target);
+        });
     }
 
     #[test]

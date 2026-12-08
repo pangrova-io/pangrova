@@ -4408,12 +4408,14 @@ file {
     field { name: "column_types" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LogicalType" json_name: "columnTypes" }
     field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "include_input_arrow_schema" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeInputArrowSchema" }
+    field { name: "managed_blob_column" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "managedBlobColumn" }
   }
   message_type {
     name: "DatasetSchemaFingerprintResult"
     field { name: "physical_schema_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalSchemaSha256" }
     field { name: "input_arrow_schema_ipc" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inputArrowSchemaIpc" }
     field { name: "input_arrow_schema_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "inputArrowSchemaSha256" }
+    field { name: "managed_blob_target_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "managedBlobTargetSchemaSha256" }
   }
   message_type {
     name: "DistributedWriteFragment"

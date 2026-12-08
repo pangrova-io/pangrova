@@ -16,6 +16,7 @@
 #include <arrow/buffer.h>
 #include <arrow/memory_pool.h>
 #include <arrow/type.h>
+#include <arrow/util/key_value_metadata.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/ipc/writer.h>
@@ -263,6 +264,42 @@ TEST_F(NativeDatasetControlTest, SchemaMetadataObservationRetainsTheSameNativePh
   ASSERT_EQ(observed.schema()->num_fields(), request.schema().struct_().types_size());
   EXPECT_EQ(observed.schema()->field(0)->name(), request.schema().names(0));
   EXPECT_EQ(observed.schema()->field(0)->type()->id(), arrow::Type::INT64);
+}
+
+TEST_F(NativeDatasetControlTest, ManagedBlobInputObservationSeparatesOfficialTargetFromSqlRow) {
+  auto request = schemaRequest();
+  request.mutable_schema()->add_names("payload");
+  request.mutable_schema()->add_names("data");
+  request.mutable_schema()->add_names("uri");
+  auto* field = request.mutable_schema()->mutable_struct_()->add_types();
+  auto* row = field->mutable_struct_();
+  row->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+  row->add_types()->mutable_binary()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+  row->add_types()->mutable_string()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+  auto* logical = request.add_column_types();
+  logical->set_canonical_sql("ROW(data VARBINARY, uri VARCHAR)");
+  *logical->mutable_substrait_type() = *field;
+  auto baseline = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(baseline.success()) << baseline.error().message();
+  proto::DatasetSchemaFingerprintResult ordinary;
+  ASSERT_TRUE(baseline.payload().UnpackTo(&ordinary));
+  request.set_include_input_arrow_schema(true);
+  request.set_managed_blob_column("payload");
+  auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(response.success()) << response.error().message();
+  proto::DatasetSchemaFingerprintResult result;
+  ASSERT_TRUE(response.payload().UnpackTo(&result));
+  EXPECT_EQ(result.physical_schema_sha256().SerializeAsString(),
+            ordinary.physical_schema_sha256().SerializeAsString());
+  EXPECT_EQ(result.managed_blob_target_schema_sha256().digest().size(), 32);
+  EXPECT_NE(result.physical_schema_sha256().digest(), result.managed_blob_target_schema_sha256().digest());
+  auto schema = pangrova::lance::LanceBlobInputSchema::fromAllocation(result.input_arrow_schema_ipc(),
+      result.input_arrow_schema_sha256().digest(), arrow::default_memory_pool());
+  auto payload = schema.schema()->GetFieldByName("payload");
+  ASSERT_TRUE(payload);
+  ASSERT_TRUE(payload->metadata());
+  EXPECT_EQ(payload->metadata()->Get("ARROW:extension:name").ValueOrDie(), "lance.blob.v2");
+  EXPECT_EQ(payload->type()->field(0)->type()->id(), arrow::Type::LARGE_BINARY);
 }
 
 TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalArrowFingerprint) {

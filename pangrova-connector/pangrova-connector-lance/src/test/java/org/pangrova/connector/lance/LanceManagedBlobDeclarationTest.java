@@ -81,21 +81,36 @@ class LanceManagedBlobDeclarationTest {
                 new Field("payload", FieldType.nullable(new ArrowType.Struct()), List.of(
                         new Field("data", FieldType.nullable(new ArrowType.Binary()), List.of()),
                         new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of()))));
-        var ordinary = OriginalArrowInputAllocationCodec.freeze(output, new Schema(ordinaryFields),
+        var officialLogical = new Schema(List.of(ordinaryFields.get(0),
+                new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
+                        Map.of("ARROW:extension:name", "lance.blob.v2")), List.of(
+                            new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
+                            new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
+                Map.of("lance.blob.managed", "true"));
+        // The recording port is a schema response fixture; the official SDK
+        // comparison runs in the Native Rust/C++ qualification tests.
+        var logicalMetadata = OriginalArrowInputAllocationCodec.freeze(output, officialLogical,
                 1, 8192, 16384, 2);
-        var observed = new NativeDatasetInputSchema(table.schemaFence(), ordinary.logicalSchemaIpc());
+        var observed = new NativeDatasetInputSchema(table.schemaFence(), logicalMetadata.logicalSchemaIpc());
+        var created = new java.util.concurrent.atomic.AtomicReference<
+                org.pangrova.connector.api.metadata.SourceTableState>();
         var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(
                 ManagedSourceCatalog.class.getClassLoader(), new Class<?>[] {ManagedSourceCatalog.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "deployment" -> new SourceCatalogDeployment("lance", "incarnation", 1);
                     case "load" -> Optional.of(durableState);
+                    case "create" -> {
+                        created.set((org.pangrova.connector.api.metadata.SourceTableState) arguments[0]);
+                        yield null;
+                    }
                     default -> throw new AssertionError("Unexpected metadata operation " + method.getName());
                 });
         var nativePort = (NativeDatasetControlPlane) Proxy.newProxyInstance(
                 NativeDatasetControlPlane.class.getClassLoader(), new Class<?>[] {NativeDatasetControlPlane.class},
                 (proxy, method, arguments) -> {
-                    assertThat(method.getName()).isEqualTo("inputSchema");
+                    assertThat(method.getName()).isEqualTo("managedBlobInputSchema");
                     assertThat(arguments[1]).isEqualTo(columns.stream().map(LanceColumn::metadata).toList());
+                    assertThat(arguments[2]).isEqualTo("payload");
                     return observed;
                 });
         var metadata = new LanceMetadata("lance", "s3://warehouse",
@@ -122,6 +137,16 @@ class LanceManagedBlobDeclarationTest {
                 decodedOutput.nativeOriginalArrowInputAllocation().orElseThrow()))
                 .isEqualTo(OriginalArrowInputAllocationCodec.encode(managed));
         requireOriginalCommit(decodedOutput);
+        var privateCreated = metadata.createPrivateBlobDefinition(session(),
+                new ConnectorTableMetadata(table.table(), List.of("id", "payload"),
+                        columns.stream().map(LanceColumn::metadata).toList(), properties),
+                1, 8192, 16384, 2);
+        assertThat(created.get().tableId()).isEqualTo(privateCreated.table().tableId());
+        assertThat(privateCreated.nativeOriginalArrowInputAllocation()).isPresent();
+        assertThat(privateCreated.table().schemaFence()).isEqualTo(observed.physicalSchemaSha256());
+        assertThat(OriginalArrowInputAllocationCodec.openSchema(
+                privateCreated.nativeOriginalArrowInputAllocation().orElseThrow().logicalSchemaIpc()))
+                .isEqualTo(officialLogical);
         assertThat(LanceManagedBlobDeclaration.declared(Map.of())).isFalse();
     }
 

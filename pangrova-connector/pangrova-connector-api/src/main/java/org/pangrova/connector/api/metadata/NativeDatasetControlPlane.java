@@ -30,6 +30,13 @@ public interface NativeDatasetControlPlane {
         throw new UnsupportedOperationException("Native input schema observation is not available");
     }
 
+    /** Private explicit format metadata observation. The physical fence belongs to the
+     * target manifest shape, while the returned logical schema is the producer input. */
+    default NativeDatasetInputSchema managedBlobInputSchema(ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns, String declaredColumn) {
+        throw new UnsupportedOperationException("Managed Blob input schema observation is unavailable");
+    }
+
     /** Enumerates bounded physical partitions from one immutable dataset manifest, without rows. */
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize);

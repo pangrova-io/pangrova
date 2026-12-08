@@ -3,11 +3,12 @@
 use std::{ffi::c_char, path::Path, ptr, slice};
 
 use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
+use arrow_schema::ffi::FFI_ArrowSchema;
 use uuid::Uuid;
 
 use crate::{
     managed_blob_lease::{LanceCBlobStage, TRANSFER_WINDOW},
-    managed_blob_write::prepare_managed_blob_create,
+    managed_blob_write::{prepare_managed_blob_create, managed_blob_input_schema},
     modern_read_ffi::{ffi, runtime},
     write_identity::{hex_digest, parse_required_string},
 };
@@ -42,6 +43,29 @@ pub struct LanceCBlobStageMember {
     role: u32,
     size: u64,
     sha256: [u8; 32],
+}
+
+/// Borrow the ordinary Native input schema; transfer one official logical
+/// input schema and its exact target manifest digest on success only.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_managed_blob_input_schema(
+    input: *const FFI_ArrowSchema, column: *const c_char,
+    out_logical: *mut FFI_ArrowSchema, out_sha256: *mut u8, out_len: usize,
+) -> i32 {
+    ffi(-1, || {
+        if input.is_null() || out_logical.is_null() || out_sha256.is_null() || out_len != 32 {
+            return Err("Managed Blob schema observation requires complete output slots".into());
+        }
+        let column = parse_required_string(column, "managed_blob_column", 1024)?;
+        let ordinary = arrow_schema::Schema::try_from(unsafe { &*input }).map_err(|e| e.to_string())?;
+        let (logical, digest) = managed_blob_input_schema(&ordinary, &column).map_err(|e| e.to_string())?;
+        let exported = FFI_ArrowSchema::try_from(&logical).map_err(|e| e.to_string())?;
+        unsafe {
+            out_logical.write(exported);
+            ptr::copy_nonoverlapping(digest.as_ptr(), out_sha256, digest.len());
+        }
+        Ok(0)
+    })
 }
 
 #[no_mangle]

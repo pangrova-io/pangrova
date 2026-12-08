@@ -91,9 +91,18 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     result.mutable_physical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     result.mutable_physical_schema_sha256()->set_digest(fingerprint.data(), fingerprint.size());
     if (request.include_input_arrow_schema()) {
-      // Fingerprint has already been computed from this same Native schema.
-      // Return only its metadata, using the normal Arrow IPC writer.
-      auto imported = arrow::ImportSchema(&schema.schema);
+      SchemaGuard logical;
+      ArrowSchema* selected = &schema.schema;
+      if (!request.managed_blob_column().empty()) {
+        const auto target = lance::LanceDatasetPublication::managedBlobInputSchema(
+            schema.schema, request.managed_blob_column(), logical.schema);
+        result.mutable_managed_blob_target_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+        result.mutable_managed_blob_target_schema_sha256()->set_digest(target.data(), target.size());
+        selected = &logical.schema;
+      }
+      // Ordinary input remains unchanged. The explicit Blob path supplies the
+      // actual official logical schema used by the bounded producer.
+      auto imported = arrow::ImportSchema(selected);
       if (!imported.ok()) throw std::invalid_argument(imported.status().ToString());
       auto arrowPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
       auto sink = arrow::io::BufferOutputStream::Create(1024, arrowPool.get());

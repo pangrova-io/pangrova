@@ -4,7 +4,8 @@ import org.pangrova.common.api.annotation.Experimental;
 
 import java.util.Objects;
 
-/** Native-observed ordinary input schema, accompanying the existing immutable physical fingerprint. */
+/** Native-observed input schema and its immutable target physical fingerprint.
+ * Ordinary inputs retain their existing physical shape; explicit managed media may transform it. */
 @Experimental
 public record NativeDatasetInputSchema(byte[] physicalSchemaSha256, byte[] arrowSchemaIpc) {
     private static final int MAX_SCHEMA_BYTES = 16 * 1024 * 1024;

@@ -60,6 +60,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     public static final int MAX_REQUEST_BYTES = 16 * 1024 * 1024;
     private static final int MAX_OBJECT_PAGES = 4096;
     private static final int MAX_FRAGMENTS = 4096;
+    private static final int MAX_MANAGED_BLOB_COLUMN_LENGTH = 1024;
     private static final int MAX_SCHEMA_NAMES = 4096;
     private final TaskManager tasks;
     private final WorkerCatalogRuntime catalogs;
@@ -532,6 +533,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         != request.getSchema().getStruct().getTypesCount()) {
             throw new IllegalArgumentException(
                     "Schema fingerprint requires bounded ordered column types");
+        }
+        if (!request.getManagedBlobColumn().isEmpty()
+                && (!request.getIncludeInputArrowSchema()
+                    || request.getManagedBlobColumn().length() > MAX_MANAGED_BLOB_COLUMN_LENGTH
+                    || request.getManagedBlobColumn().indexOf(0) >= 0)) {
+            throw new IllegalArgumentException("Managed Blob schema requires its declared logical input observation");
         }
         requireCatalog(request.getCatalog());
         return new Intent(

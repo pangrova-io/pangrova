@@ -14,7 +14,7 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 17 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 19 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -22,9 +22,11 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-implements the complete declared C ABI 18 surface; `build-lance-ffi.sh` seals that
-archive and re-verifies the archive, header and canonical protocol inputs, and the
-provenance gate rejects any archive whose exported symbols differ from the header.
+declares C ABI 19, adding the private managed Blob target-schema observation to
+the existing ABI surface. `build-lance-ffi.sh` seals the archive and re-verifies
+the archive, header and canonical protocol inputs; the provenance gate rejects
+an archive whose exported symbols differ from the header. The private additional
+schema entry requires the same-revision Native qualification before public use.
 
 The former owned 0.20 SDK path is retired: its vendored SDK tree, owned
 `object_store` patch, writer-drain patch and the private `lance_modern_*` read ABI
@@ -263,7 +265,7 @@ below records the acceptance requirements that governed that migration.
 | Managed manifest authority | `CommitHandler` now returns `ManifestLocation` with opaque ETag/identity, receives the transaction during commit, and exposes version-exists, detached/list-since and predecessor APIs. Override every authority-sensitive path; never fall back to SDK latest/list/delete discovery, and keep catalog CAS as the sole publication authority. |
 | Filesystem SPI | `object_store` 0.14.2 has u64 ranges/sizes, `ObjectStoreExt`, `delete_stream`, static listing streams and typed copy/rename options. Use one scoped provider-neutral implementation and its exact revision receipts, not another S3/OSS client in format logic. Preserve frozen accepted manifest and immutable transaction protections. |
 | Physical file and writer | Reader/writer modules move from `v2` to the public version-dispatching APIs. File reader async decode/metadata-index paths and writer `FileWriteSummary` must retain exact range, projection, memory limits, row counts and receipt identity. Modern writer drain/abort behavior must be qualified against the original append/abort/recovery contract before retiring the owned patches. |
-| Native and persistence | Preserve the current C ABI 18 symbols and C Data release ownership through ordinary legacy reads/writes; any additive interface receives explicit version negotiation; preserve V1 accepted snapshot digests, manifest naming, transaction bytes/replay and source incarnations. Compare exact same-SHA Rust → C++ → JNI → SQL qualification before upgrading dependencies. |
+| Native and persistence | Preserve the established C ABI symbols and C Data release ownership through ordinary legacy reads/writes; any additive interface receives explicit version negotiation; preserve V1 accepted snapshot digests, manifest naming, transaction bytes/replay and source incarnations. Compare exact same-SHA Rust → C++ → JNI → SQL qualification before upgrading dependencies. |
 | Modern format enablement | Add versioned semantic Blob v2 schema identity, descriptor-to-object range resolution through the SPI, stable-row ID/physical address separation, exact owned revision inventory and retention evidence. Roll out read compatibility before writes; no external-object deletion or legacy GC inference. |
 
 #### Native OSS adapter cutover
@@ -292,7 +294,7 @@ hatch. The default OpenDAL adapter is not the shared Pangrova transport.
 
 | Cutover batch | Existing boundary and acceptance |
 |---|---|
-| 1. Dependency and legacy ABI | Completed: the production crate resolves the official 15.0.0 cohort, the owned SDK lock and its patches are removed, and `lance-ffi-provenance.py` verifies the official resolution and the complete ABI 18 symbol surface of the sealed archive. |
+| 1. Dependency and legacy ABI | Completed: the production crate resolves the official 15.0.0 cohort, the owned SDK lock and its patches are removed, and `lance-ffi-provenance.py` verifies the official resolution and the complete declared ABI symbol surface of the sealed archive. |
 | 2. Exact read-only adapter | Replace the default registry calls in `storage.rs` consumers, `managed.rs`, `physical.rs`, `physical_write.rs`, `preparation.rs` and `lib.rs`; keep read and write capability selection separate. Carry catalog/tenant, route scope, accepted membership, physical relative key, opaque provider version and size into the same scoped Native filesystem SPI. Extend `ScopedObjectVersionReader`/`StorageReadLease` for the general accepted-object route; reuse the existing Rust S3 exact reader and private C++ OSS 1.10.1 V4 transport. Any required Rust-to-C++ call surface is joined, bounded and versioned, with host ownership through all callbacks; no nested Rust runtime re-entry for S3, second OSS transport, or detached task past drain. |
 | 3. Complete accepted membership | `FrozenManifestStore` presently freezes only manifest bytes; ordinary data requests and `list` still delegate to the physical store. Use the actual V191 `SourceExactClosureAuthority` and `CatalogObjectMembership` seal, plus authorized exact transaction and other format dependencies. Reuse the modern accepted-object and file fixtures. Every SDK stat, range, multi-range and authorized base lookup must select the receipt, including implicit metadata/dictionary/Blob/row-lineage carriers. Bound metadata/receipt pages and range coalescing, charge actual bytes once, preserve task deadline and cancellation, use cached keys only with original immutable route/version and snapshot authority. No `latest`, unqualified listing, copy or deletion fallback; a missing member fails the qualification. |
 | 4. Original write receipts | Current `AtomicCommitStore` and `CatalogCommitHandler` require provider conditional create; `preparation.rs::candidate_reference` observes current-key metadata. These paths are not OSS-compatible. Reserve unique never-reused physical keys within the existing fenced attempt/publication authority, capture the original provider response for every new data, transaction, manifest and other owned object, and independently verify exact version/size/SHA-256. Preserve the original joined producer ACK and V191 closure enrollment instead of filling the legacy `s3_version_id` from a HEAD; qualify the existing durable write reservation/receipt authority extension before adding any new persistence. The catalog remains the only head CAS; no SDK publication or rebase against provider latest. Prefer the same reservation-addressed write contract for new exact S3 and OSS cohorts, preserving the legacy S3 conditional cohort separately. Start with bounded single-object writes before qualifying durable multipart ownership. |
@@ -801,7 +803,7 @@ release qualification.
 
 ### Private Native read contract qualification
 
-The production Native connector uses C ABI 18. Its exact S3 readers validate Iceberg and Paimon
+The Native connector requires the exact C ABI version declared by its build (19). Its exact S3 readers validate Iceberg and Paimon
 files against their respective publication profiles and retained table roots. Existing
 reader and writer function signatures are preserved. The Arrow C Data batch output and forward-only
 progress state are shared across both SDK cohorts. A source or export failure

@@ -216,6 +216,35 @@ public final class LanceMetadata implements ConnectorMetadata {
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedDeclaration(metadata);
+        List<LanceColumn> columns = createColumns(metadata);
+        byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns());
+        String tableId = UUID.randomUUID().toString();
+        var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
+                warehouse + "/" + tableId + ".lance", columns, metadata.properties(), fence, 0, 1, 0);
+        store.get().create(table);
+        return allocate(table, NativeWriteOperation.CREATE, "INSERT");
+    }
+    /** Private deployment fixture and future qualified producer entry; not a public DDL route. */
+    LanceOutputHandle createPrivateBlobDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
+            long rows, long objectBytes, long totalBytes, int objects) {
+        String tenant = LanceSessionIdentity.tenant(session);
+        requireManagedLocation(metadata);
+        List<LanceColumn> columns = createColumns(metadata);
+        String declared = LanceManagedBlobDeclaration.column(metadata.properties(), columns);
+        var observed = nativeControl().managedBlobInputSchema(session, metadata.typedColumns(), declared);
+        String tableId = UUID.randomUUID().toString();
+        var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
+                warehouse + "/" + tableId + ".lance", columns, metadata.properties(),
+                observed.physicalSchemaSha256(), 0, 1, 0);
+        var output = newOutput(table, NativeWriteOperation.CREATE, "INSERT");
+        var frozen = LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
+        var original = output.withOriginalInput(frozen);
+        // Validate both original declaration and exact input before persisting the definition.
+        store.get().create(table);
+        return original;
+    }
+
+    private static List<LanceColumn> createColumns(ConnectorTableMetadata metadata) {
         if (metadata.typedColumns().isEmpty() || metadata.columns().size() != metadata.typedColumns().size()) {
             throw new IllegalArgumentException("Lance CREATE requires exact ordered typed columns");
         }
@@ -226,19 +255,19 @@ public final class LanceMetadata implements ConnectorMetadata {
         }
         columns.forEach(LanceColumn::requireManagedWriteSupported);
         LanceFileDeclaration.requireExact(columns, metadata.properties());
-        byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns());
-        String tableId = UUID.randomUUID().toString();
-        var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
-                warehouse + "/" + tableId + ".lance", columns, metadata.properties(), fence, 0, 1, 0);
-        store.get().create(table);
-        return allocate(table, NativeWriteOperation.CREATE, "INSERT");
+        return columns;
     }
+
     /** CREATE allocates a fresh managed dataset, never attaches existing files. */
     private static void requireManagedDeclaration(ConnectorTableMetadata metadata) {
         if (LanceManagedBlobDeclaration.declared(metadata.properties())) {
             throw new UnsupportedOperationException(
                     "Managed Blob CREATE requires the qualified original-input and source-publication host");
         }
+        requireManagedLocation(metadata);
+    }
+
+    private static void requireManagedLocation(ConnectorTableMetadata metadata) {
         for (String property : metadata.properties().keySet()) {
             if ("location".equalsIgnoreCase(property) || "external".equalsIgnoreCase(property)) {
                 throw new IllegalArgumentException(
@@ -501,9 +530,9 @@ public final class LanceMetadata implements ConnectorMetadata {
         var table = requireTable(session, output.table());
         var current = store.get().load(table.catalog(), table.tenantId(), table.table());
         LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
-        LanceManagedBlobDeclaration.column(current);
-        var observed = nativeControl().inputSchema(session,
-                current.columns().stream().map(LanceColumn::metadata).toList());
+        var declared = LanceManagedBlobDeclaration.column(current);
+        var observed = nativeControl().managedBlobInputSchema(session,
+                current.columns().stream().map(LanceColumn::metadata).toList(), declared);
         return LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
     }
 
@@ -518,6 +547,10 @@ public final class LanceMetadata implements ConnectorMetadata {
             var current = store.get().load(table.catalog(), table.tenantId(), table.table());
             LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
         }
+        return newOutput(table, operation, mode);
+    }
+
+    private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode) {
         String writeId = UUID.randomUUID().toString();
         return new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),

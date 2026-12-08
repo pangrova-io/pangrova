@@ -253,12 +253,18 @@ message DatasetSchemaFingerprintRequest {
   uint64 deadline_epoch_ms = 5;
   // Return the same actual Native input Arrow schema, without row payload.
   bool include_input_arrow_schema = 6;
+  // Private format-owned declaration; returns official logical Blob input
+  // metadata and its separate immutable target manifest schema fence.
+  string managed_blob_column = 7;
 }
 
 message DatasetSchemaFingerprintResult {
   Checksum physical_schema_sha256 = 1;
   bytes input_arrow_schema_ipc = 2;
   Checksum input_arrow_schema_sha256 = 3;
+  // Only the explicit managed Blob schema observation can establish this
+  // target digest. The ordinary Native input fingerprint above is unchanged.
+  Checksum managed_blob_target_schema_sha256 = 4;
 }
 
 // Each winner is exact task-attempt evidence, not a row payload. sha256 covers

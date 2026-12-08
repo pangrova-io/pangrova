@@ -3,7 +3,6 @@ package org.pangrova.connector.lance;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
-import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
@@ -37,13 +36,16 @@ final class LanceManagedBlobDeclaration {
     }
 
     static String column(LanceTableHandle table) {
-        var options = table.properties();
+        return column(table.properties(), table.columns());
+    }
+
+    static String column(Map<String, String> options, List<LanceColumn> columns) {
         if (!"true".equals(options.get(MANAGED)) || options.keySet().stream()
                 .anyMatch(key -> key.startsWith("lance.blob.") && !Set.of(MANAGED, COLUMN).contains(key))) {
             throw new IllegalArgumentException("Private managed Blob requires its exact table storage declaration");
         }
         var name = options.get(COLUMN);
-        var selected = table.columns().stream().filter(field -> field.name().equals(name)).findFirst()
+        var selected = columns.stream().filter(field -> field.name().equals(name)).findFirst()
                 .orElseThrow(() -> new IllegalArgumentException("Managed Blob declaration requires its exact column"));
         if (!(selected.metadata().parameterizedType() instanceof RowType row)
                 || row.fields().size() != 2 || !"data".equals(row.fields().get(0).name())
@@ -85,28 +87,18 @@ final class LanceManagedBlobDeclaration {
         }
     }
 
-    /**
-     * Use the existing Native schema observation for every ordinary column.
-     * Only the declared whole-object Blob field receives the official metadata
-     * and LargeBinary representation at this format-owned boundary.
-     */
+    /** Freeze only the explicit Native official SDK Blob input and target manifest observation.
+     * A normal Native SQL ROW fingerprint is not the target physical fence. */
     static NativeOriginalArrowInputAllocation allocate(LanceOutputHandle output,
             NativeDatasetInputSchema observed, long rows, long objectBytes, long totalBytes, int objects) {
         if (!MessageDigest.isEqual(output.table().schemaFence(), observed.physicalSchemaSha256())) {
-            throw new IllegalArgumentException("Managed Blob Native input differs from its durable table fence");
+            throw new IllegalArgumentException("Managed Blob target schema differs from its durable table fence");
         }
-        var selected = column(output.table());
-        var physical = OriginalArrowInputAllocationCodec.openSchema(observed.arrowSchemaIpc());
-        if (!physical.getFields().stream().map(Field::getName).toList()
-                .equals(output.allocation().writeColumnNames())) {
-            throw new IllegalArgumentException("Managed Blob column order differs from its durable table");
-        }
-        var columns = physical.getFields().stream().map(field ->
-                field.getName().equals(selected) ? logicalBlob(field) : field).toList();
-        var metadata = new LinkedHashMap<>(physical.getCustomMetadata());
-        putMetadata(metadata, MANAGED, "true");
-        return OriginalArrowInputAllocationCodec.freeze(output.allocation(), new Schema(columns, metadata),
-                rows, objectBytes, totalBytes, objects);
+        var logical = OriginalArrowInputAllocationCodec.openSchema(observed.arrowSchemaIpc());
+        var allocated = OriginalArrowInputAllocationCodec.freeze(
+                output.allocation(), logical, rows, objectBytes, totalBytes, objects);
+        requireInput(output.table(), output.allocation(), allocated);
+        return allocated;
     }
 
     private static Field logicalBlob(Field field) {
