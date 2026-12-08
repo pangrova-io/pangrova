@@ -1,40 +1,37 @@
 package org.pangrova.observability.sdk.metrics.runtime;
 
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.observability.metrics.MetricsScope;
+import org.pangrova.observability.api.metrics.MetricAttributes;
 import org.pangrova.observability.api.metrics.MetricsProvider;
+import org.pangrova.observability.metrics.MetricsScope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.Objects;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
-/**
- * Bridges NativeMetricsPuller to MetricsProvider by registering observable gauges
- * and periodically pulling native stats into volatile fields read at collection time.
- *
- * <p>Concurrency strategy: all mutable state uses volatile fields for visibility.
- * The stopped flag ensures safe shutdown. Gauge suppliers read volatile fields
- * without synchronization.</p>
- */
+/** Publishes Native measurements and freshness from one immutable observation, retaining its own gauges only. */
 @ThreadSafe
 public final class NativeMetricsPublisher {
-
     private static final Logger LOG = LoggerFactory.getLogger(NativeMetricsPublisher.class);
+    private static final String PREFIX = "pangrova.native.";
 
     private final NativeMetricsPuller puller;
     private final MetricsScope metrics;
-
     private volatile boolean stopped;
-    private volatile long memoryUsedBytes;
-    private volatile long operatorRowsProcessed;
-    private volatile long ioBytesRead;
-    private volatile double cacheHitRatio;
+    private boolean started;
 
     /** Registers owned gauges using the borrowed puller and metrics provider. */
     public NativeMetricsPublisher(NativeMetricsPuller puller, MetricsProvider metricsProvider) {
-        this.puller = puller;
+        this.puller = Objects.requireNonNull(puller);
         this.metrics = new MetricsScope(metricsProvider);
         try {
-            registerGauges(metrics);
+            registerGauges();
         } catch (RuntimeException | Error failure) {
             try {
                 metrics.close();
@@ -45,86 +42,75 @@ public final class NativeMetricsPublisher {
         }
     }
 
-    private void registerGauges(MetricsProvider metricsProvider) {
-        metricsProvider.createGauge(
-                "pangrova.native.memory_used_bytes",
-                "Native engine memory usage in bytes", "bytes",
-                () -> (double) memoryUsedBytes);
-        metricsProvider.createGauge(
-                "pangrova.native.operator_rows_processed",
-                "Total rows processed by native operators", "rows",
-                () -> (double) operatorRowsProcessed);
-        metricsProvider.createGauge(
-                "pangrova.native.io_bytes_read",
-                "Total I/O bytes read by native engine", "bytes",
-                () -> (double) ioBytesRead);
-        metricsProvider.createGauge(
-                "pangrova.native.cache_hit_ratio",
-                "Native engine cache hit ratio", "ratio",
-                () -> cacheHitRatio);
+    private void registerGauges() {
+        registerLong("memory_used_bytes", "Native engine current memory usage in bytes", "bytes",
+                NativeMetricsSample::memoryUsedBytes);
+        registerLong("operator_rows_processed", "Total rows processed by native operators", "rows",
+                NativeMetricsSample::operatorRowsProcessed);
+        registerLong("io_bytes_read", "Total I/O bytes read by native engine", "bytes",
+                NativeMetricsSample::ioBytesRead);
+        metrics.createObservedGauge(PREFIX + "cache_hit_ratio", "Native engine cache hit ratio", "ratio",
+                MetricAttributes.empty(), () -> puller.lastSample().map(NativeMetricsSample::cacheHitRatio)
+                        .orElse(OptionalDouble.empty()));
+        registerLong("peak_memory_used_bytes", "Native engine peak memory usage in bytes", "bytes",
+                NativeMetricsSample::peakMemoryUsedBytes);
+        registerLong("spill_bytes", "Native engine spill bytes", "bytes", NativeMetricsSample::spillBytes);
+        metrics.createGauge(PREFIX + "sample_available", "Most recent Native measurement is available and fresh",
+                "1", () -> puller.isAvailable() ? 1.0 : 0.0);
+        metrics.createGauge(PREFIX + "sample_stale", "No Native measurement within the freshness threshold",
+                "1", () -> puller.isStale() ? 1.0 : 0.0);
+        metrics.createGauge(PREFIX + "consecutive_failures", "Consecutive unsuccessful Native measurement pulls",
+                "1", () -> (double) puller.getConsecutiveFailures());
+        metrics.createObservedGauge(PREFIX + "sample_age_seconds", "Age of the last real Native measurement",
+                "s", MetricAttributes.empty(), puller::sampleAgeSeconds);
+        metrics.createObservedGauge(PREFIX + "last_success_epoch_seconds", "Time of last successful Native measurement",
+                "s", MetricAttributes.empty(), () -> asSeconds(puller.lastSuccessEpochMillis()));
     }
 
-    /**
-     * Pulls native stats and updates gauge values.
-     * Safe to call from a scheduled executor — never throws.
-     */
-    public void pullAndPublish() {
-        if (stopped) {
-            return;
-        }
+    private void registerLong(String name, String description, String unit,
+            Function<NativeMetricsSample, OptionalLong> field) {
+        metrics.createObservedGauge(PREFIX + name, description, unit, MetricAttributes.empty(),
+                () -> asDouble(puller.lastSample().map(field).orElse(OptionalLong.empty())));
+    }
+
+    private static OptionalDouble asDouble(OptionalLong value) {
+        return value.isPresent() ? OptionalDouble.of(value.getAsLong()) : OptionalDouble.empty();
+    }
+
+    private static OptionalDouble asSeconds(OptionalLong millis) {
+        return millis.isPresent() ? OptionalDouble.of(millis.getAsLong() / 1000.0) : OptionalDouble.empty();
+    }
+
+    /** Start an adaptive self-rescheduling loop, borrowing the Worker-owned executor. */
+    public synchronized void start(ScheduledExecutorService executor) {
+        if (started || stopped) throw new IllegalStateException("Native metrics publisher cannot be started twice");
+        Objects.requireNonNull(executor);
+        started = true;
+        scheduleNext(executor, 0);
+    }
+
+    private void scheduleNext(ScheduledExecutorService executor, long delayMillis) {
+        if (stopped || executor.isShutdown()) return;
         try {
-            byte[] stats = puller.pull();
-            updateFromStats(stats);
-        } catch (Exception e) {
-            LOG.warn("Failed to pull and publish native metrics: {}", e.getMessage());
+            executor.schedule(() -> {
+                pullAndPublish();
+                scheduleNext(executor, puller.getNextPullDelayMs());
+            }, delayMillis, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException failure) {
+            // Owner shutdown can race with a completed pull; never replenish a drained scheduler.
+            if (!stopped && !executor.isShutdown()) throw failure;
         }
     }
 
-    /**
-     * Stops the publisher, unregistering its gauges and resetting local values.
-     * After stop(), pullAndPublish() becomes a no-op.
-     * Safe to call multiple times.
-     */
+    /** Pull one observation immediately; gauge suppliers read the newly published snapshot without blocking. */
+    public void pullAndPublish() {
+        if (!stopped) puller.pull();
+    }
+
+    /** Stops this publisher, unregistering its gauges without closing the borrowed provider or executor. */
     public void stop() {
         stopped = true;
         metrics.close();
-        resetValues();
         LOG.info("NativeMetricsPublisher stopped");
     }
-
-
-    private void updateFromStats(byte[] stats) {
-        if (stats == null || stats.length == 0) {
-            resetValues();
-            return;
-        }
-        NativeMetricsPayload payload = NativeMetricsPayload.decode(stats);
-        memoryUsedBytes = payload.getLong("memoryUsedBytes");
-        operatorRowsProcessed = payload.getLong("operatorRowsProcessed");
-        ioBytesRead = payload.getLong("ioBytesRead");
-        cacheHitRatio = payload.getDouble("cacheHitRatio");
-
-        if (LOG.isDebugEnabled()) {
-            LOG.debug("event=native_metrics_decoded schemaVersion={} memoryUsedBytes={} "
-                            + "operatorRowsProcessed={} ioBytesRead={} cacheHitRatio={}",
-                    payload.schemaVersion(), memoryUsedBytes,
-                    operatorRowsProcessed, ioBytesRead, cacheHitRatio);
-        }
-    }
-
-    private void resetValues() {
-        memoryUsedBytes = 0;
-        operatorRowsProcessed = 0;
-        ioBytesRead = 0;
-        cacheHitRatio = 0;
-    }
-
-    @org.pangrova.common.VisibleForTesting
-    public long getMemoryUsedBytes() { return memoryUsedBytes; }
-    @org.pangrova.common.VisibleForTesting
-    public long getOperatorRowsProcessed() { return operatorRowsProcessed; }
-    @org.pangrova.common.VisibleForTesting
-    public long getIoBytesRead() { return ioBytesRead; }
-    @org.pangrova.common.VisibleForTesting
-    public double getCacheHitRatio() { return cacheHitRatio; }
 }

@@ -6,22 +6,24 @@ import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPuller;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
+import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsSample;
+import org.pangrova.worker.jni.NativeMetricsSource;
 import org.pangrova.observability.noop.NoOpMetricsProvider;
 import org.pangrova.testing.testkit.constants.TestObservability;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.metrics.ObservableDoubleGauge;
+import org.pangrova.observability.api.metrics.MetricAttributes;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
@@ -51,26 +53,27 @@ class NativeMetricsCollectionTest {
     @Test
     void nativeAvailableCreatesAndSchedulesPuller() throws Exception {
         AtomicInteger pullCount = new AtomicInteger(0);
-        byte[] stats = buildStats(512L, 100L, 256L, 0.9);
-        NativeMetricsPuller puller = new NativeMetricsPuller(timeoutMs -> {
+        NativeMetricsSample stats = buildStats(512L, 100L, 256L, 0.9);
+        NativeMetricsPuller puller = new NativeMetricsPuller(() -> {
             pullCount.incrementAndGet();
             return stats;
-        });
+        }, 50L);
         NativeMetricsPublisher publisher = new NativeMetricsPublisher(puller, TestObservability.METRICS);
 
         ScheduledExecutorService executor = Executors.newSingleThreadScheduledExecutor(
                 r -> new Thread(r, "test-native-metrics"));
         try {
-            executor.scheduleAtFixedRate(publisher::pullAndPublish, 0, 50, TimeUnit.MILLISECONDS);
+            publisher.start(executor);
             org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(2))
                     .untilAsserted(() -> {
                         assertThat(pullCount.get()).isGreaterThanOrEqualTo(2);
-                        assertThat(publisher.getMemoryUsedBytes()).isEqualTo(512L);
+                        assertThat(puller.lastSample().orElseThrow().memoryUsedBytes()).hasValue(512L);
                     });
             assertThat(pullCount.get()).isGreaterThanOrEqualTo(2);
-            assertThat(publisher.getMemoryUsedBytes()).isEqualTo(512L);
+            assertThat(puller.lastSample().orElseThrow().memoryUsedBytes()).hasValue(512L);
         } finally {
             executor.shutdownNow();
+            publisher.stop();
         }
     }
 
@@ -86,18 +89,19 @@ class NativeMetricsCollectionTest {
 
     @Test
     void metricsPublishedViaGaugeSuppliers() {
-        byte[] stats = buildStats(2048L, 999L, 4096L, 0.75);
+        NativeMetricsSample stats = buildStats(2048L, 999L, 4096L, 0.75);
         GaugeCapturingMetricsProvider capturing = new GaugeCapturingMetricsProvider();
-        NativeMetricsPuller puller = new NativeMetricsPuller(timeoutMs -> stats);
+        NativeMetricsPuller puller = new NativeMetricsPuller(() -> stats);
         NativeMetricsPublisher publisher = new NativeMetricsPublisher(puller, capturing);
 
         publisher.pullAndPublish();
 
-        assertThat(capturing.suppliers).hasSize(4);
-        assertThat(capturing.suppliers.get(0).get()).isEqualTo(2048.0);
-        assertThat(capturing.suppliers.get(1).get()).isEqualTo(999.0);
-        assertThat(capturing.suppliers.get(2).get()).isEqualTo(4096.0);
-        assertThat(capturing.suppliers.get(3).get()).isEqualTo(0.75);
+        assertThat(capturing.suppliers).hasSize(8);
+        assertThat(capturing.suppliers.get(0).get()).hasValue(2048.0);
+        assertThat(capturing.suppliers.get(1).get()).hasValue(999.0);
+        assertThat(capturing.suppliers.get(2).get()).hasValue(4096.0);
+        assertThat(capturing.suppliers.get(3).get()).hasValue(0.75);
+        publisher.stop();
     }
 
     @Test
@@ -116,6 +120,12 @@ class NativeMetricsCollectionTest {
         try {
             bootstrap.start();
             assertThat(bootstrap.isStarted()).isTrue();
+            var actual = NativeMetricsSource.capture();
+            assertThat(actual.memoryUsedBytes()).isPresent();
+            assertThat(actual.peakMemoryUsedBytes()).isPresent();
+            assertThat(actual.spillBytes()).isPresent();
+            assertThat(actual.operatorRowsProcessed()).isEmpty();
+            assertThat(actual.ioBytesRead()).isEmpty();
         } finally {
             bootstrap.shutdown();
         }
@@ -124,13 +134,9 @@ class NativeMetricsCollectionTest {
 
     // -- Helpers --
 
-    private static byte[] buildStats(long memory, long rows, long ioBytes, double cacheHit) {
-        ByteBuffer buf = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN);
-        buf.putLong(memory);
-        buf.putLong(rows);
-        buf.putLong(ioBytes);
-        buf.putLong(Double.doubleToLongBits(cacheHit));
-        return buf.array();
+    private static NativeMetricsSample buildStats(long memory, long rows, long ioBytes, double cacheHit) {
+        return new NativeMetricsSample(OptionalLong.of(memory), OptionalLong.of(rows), OptionalLong.of(ioBytes),
+                OptionalDouble.of(cacheHit), OptionalLong.of(memory), OptionalLong.of(0));
     }
 
     /**
@@ -138,13 +144,14 @@ class NativeMetricsCollectionTest {
      */
     private static final class GaugeCapturingMetricsProvider extends NoOpMetricsProvider {
 
-        final List<Supplier<Double>> suppliers = new ArrayList<>();
+        final List<Supplier<OptionalDouble>> suppliers = new ArrayList<>();
 
         @Override
-        public ObservableDoubleGauge createGauge(
-                String name, String description, String unit, Supplier<Double> supplier) {
+        public ObservableDoubleGauge createObservedGauge(
+                String name, String description, String unit, MetricAttributes attributes,
+                Supplier<OptionalDouble> supplier) {
             suppliers.add(supplier);
-            return super.createGauge(name, description, unit, supplier);
+            return super.createObservedGauge(name, description, unit, attributes, supplier);
         }
     }
 }

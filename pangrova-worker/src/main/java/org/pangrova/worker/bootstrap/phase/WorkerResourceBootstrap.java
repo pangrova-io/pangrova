@@ -3,7 +3,6 @@ package org.pangrova.worker.bootstrap.phase;
 import org.pangrova.worker.resource.memory.ShuffleServiceMemoryLease;
 
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPuller;
@@ -22,8 +21,7 @@ import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerResourceShutdown;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerShutdownSequence;
-import org.pangrova.worker.jni.NativeRuntime;
-import org.pangrova.worker.jni.NativeCommandBuilder;
+import org.pangrova.worker.jni.NativeMetricsSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -102,18 +100,13 @@ public final class WorkerResourceBootstrap {
             return;
         }
         NativeMetricsPuller puller = new NativeMetricsPuller(
-                timeoutMs -> {
-                    byte[] cmd = NativeCommandBuilder.getMetrics();
-                    byte[] resp = NativeRuntime.nativeCommand(0, cmd);
-                    return NativeCommandBuilder.extractResultPayload(resp);
-                });
+                NativeMetricsSource::capture, NATIVE_METRICS_INTERVAL_MS);
         NativeMetricsPublisher publisher = new NativeMetricsPublisher(puller, observability.metricsProvider());
         refs.setNativeMetricsPublisher(publisher);
         ScheduledExecutorService executor = ManagedExecutorFactory.newSingleThreadScheduledExecutor(
                 "worker-native-metrics");
         refs.setMetricsExecutor(executor);
-        executor.scheduleAtFixedRate(
-                publisher::pullAndPublish, 0, NATIVE_METRICS_INTERVAL_MS, TimeUnit.MILLISECONDS);
+        publisher.start(executor);
         LOG.info("event=phase_started phase=native_metrics intervalMs={}", NATIVE_METRICS_INTERVAL_MS);
     }
 
