@@ -155,7 +155,7 @@ final class LanceBlobStageDispatcher {
                 response.getPayload().unpack(LanceBlobStageMemberResult.class));
     }
 
-    record Retirement(byte[] receipt, boolean workerAcknowledged) {
+    record Retirement(byte[] receipt, boolean workerAcknowledged, LanceBlobStageEvidence.Candidate candidate) {
         Retirement { receipt = receipt.clone(); }
         @Override public byte[] receipt() { return receipt.clone(); }
     }
@@ -168,7 +168,8 @@ final class LanceBlobStageDispatcher {
             throw new IllegalArgumentException("Blob retirement differs from its original publication tenant");
         }
         var issued = authority.reopenBlobStage(reservation).orElseThrow();
-        authority.verifiedBlobStage(reservation);
+        var retained = authority.verifiedBlobStage(reservation);
+        var candidate = authority.reopenBlobInventory(reservation).orElseThrow().candidate(retained);
         var original = authority.reopenBlobRetirement(reservation);
         byte[] proof;
         try {
@@ -197,9 +198,9 @@ final class LanceBlobStageDispatcher {
             requireCurrent.run();
             call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                     request, execution.deadline());
-            return Optional.of(new Retirement(proof, true));
+            return Optional.of(new Retirement(proof, true, candidate));
         } catch (NativeDatasetControlRpcException | InvalidProtocolBufferException uncertain) {
-            return Optional.of(new Retirement(proof, false));
+            return Optional.of(new Retirement(proof, false, candidate));
         }
     }
 

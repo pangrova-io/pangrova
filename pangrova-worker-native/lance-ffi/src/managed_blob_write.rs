@@ -18,7 +18,7 @@ use lance_table::{
     format::{pb, DataStorageFormat, Manifest, ManifestBuildConfig, RowIdMeta},
     io::{commit::{write_manifest_file_to_path, RenameCommitHandler}, manifest::read_manifest},
     rowids::read_row_ids,
-    transaction::{validate_operation, Operation, TransactionBuilder},
+    transaction::{validate_operation, Operation, Transaction, TransactionBuilder},
 };
 use object_store::{path::Path, ObjectStoreExt};
 use prost::Message;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     blob_descriptor::BlobPlacement, control_metadata::observe,
-    exact_object::ExactObject,
+    exact_object::{ExactObject, ExactReadOnlyStore},
     managed_blob_stage_store::{ManagedBlobStageProvider, ManagedBlobStageStore, STAGE_URI},
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession},
     semantic_schema_v3::SemanticSchemaIdentityV3,
@@ -71,7 +71,7 @@ fn managed_schema(schema: &Schema) -> Result<usize> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct MediaFact { size: u64, digest: [u8; 32] }
+pub(crate) struct MediaFact { size: u64, digest: [u8; 32] }
 struct InputFacts { rows: Vec<Option<MediaFact>>, bytes: usize, complete: bool }
 
 /// Existing RecordBatchReader contract, bounded per batch and aggregate
@@ -302,13 +302,6 @@ pub(crate) async fn prepare_managed_blob_create(
     {
         return Err(invalid("Managed Blob closed manifest differs from original metadata bytes"));
     }
-    let reopened = read_manifest(&metadata_store, &manifest_path, Some(manifest_object.size())).await?;
-    if reopened.schema.fields != manifest.schema.fields || reopened.schema.metadata != manifest.schema.metadata
-        || reopened.fragments != manifest.fragments || reopened.version != manifest.version
-        || reopened.tag != manifest.tag || reopened.transaction_file != manifest.transaction_file {
-        return Err(invalid("Official managed Blob metadata reopen differs from prepared candidate"));
-    }
-
     // Reopen actual data/Blob output members through exact private stage
     // observations, then independently derive SDK-selected closure from
     // the candidate manifest and every bounded physical Blob descriptor.
@@ -326,86 +319,212 @@ pub(crate) async fn prepare_managed_blob_create(
         receipts.insert((None, path.clone()), exact.clone());
         objects.insert(relative, exact);
     }
-    // Bootstrap through the same retained path as an unknown reader: the
-    // frozen manifest alone, with no carriers, payloads or supplied V3. One
-    // probe suffices for the whole schema. Every descriptor/payload is still
-    // checked separately below, without N additional manifest downloads.
-    let first = reopened.fragments.first().ok_or_else(|| invalid("Missing managed Blob fragment"))?;
+    // The external transaction is a separate exact object, not a replacement
+    // for the SDK's embedded transaction. Reopen it through the same
+    // immutable-object observer used by an independently retained candidate.
+    let transaction_sha256 = Sha256::digest(&transaction_bytes).into();
+    let transaction_relative_path = format!("_transactions/{transaction_file}");
+    let transaction_path = stage.root().clone().join("_transactions").join(transaction_file.as_str());
+    let transaction_store = Arc::new(crate::physical_stage::BoundedStore::private_metadata(
+        transaction_path.clone(), transaction_bytes.len() as u64));
+    transaction_store.put(&transaction_path, transaction_bytes.clone().into()).await?;
+    let transaction_stat = observe(transaction_store.as_ref(), &transaction_path, None).await?;
+    let transaction_object = ExactObject::new(transaction_store, transaction_stat, metadata_budget as usize)?;
+    let semantic_schema_sha256 = semantic.digest();
+    let original = ManagedBlobCandidateExpectation {
+        intent: intent_id, transaction_id, timestamp_nanos, rows: expected.len() as u64,
+        manifest_sha256, transaction_sha256, physical_schema_sha256, semantic_schema_sha256,
+        blob_field_id, metadata_budget,
+    };
+    let actual = observe_managed_blob_candidate(stage.root(), manifest_object,
+        transaction_object, receipts, &original).await?;
+    if actual.media != expected {
+        return Err(invalid("Managed Blob actual payload or null/empty semantics differ from original input"));
+    }
+    let reopened = actual.manifest;
+    if reopened.schema.fields != manifest.schema.fields || reopened.schema.metadata != manifest.schema.metadata
+        || reopened.fragments != manifest.fragments || reopened.version != manifest.version
+        || reopened.tag != manifest.tag || reopened.transaction_file != manifest.transaction_file {
+        return Err(invalid("Official managed Blob metadata reopen differs from prepared candidate"));
+    }
+    Ok(PreparedManagedBlob {
+        manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
+        blob_field_id: blob_field,
+        transaction_relative_path, transaction_bytes,
+        transaction_sha256, members, objects, stage,
+    })
+}
+
+/// The immutable facts of one original sealed V269 CREATE. These are not
+/// accepted catalog membership or an authority to write any provider object.
+pub(crate) struct ManagedBlobCandidateExpectation<'a> {
+    pub(crate) intent: &'a str,
+    pub(crate) transaction_id: Uuid,
+    pub(crate) timestamp_nanos: u128,
+    pub(crate) rows: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) transaction_sha256: [u8; 32],
+    pub(crate) physical_schema_sha256: [u8; 32],
+    pub(crate) semantic_schema_sha256: [u8; 32],
+    pub(crate) blob_field_id: i32,
+    pub(crate) metadata_budget: u64,
+}
+
+pub(crate) struct ObservedManagedBlobCandidate {
+    pub(crate) manifest: Manifest,
+    /// Actual bytes per stable row (including an explicit null witness).
+    pub(crate) media: Vec<Option<MediaFact>>,
+}
+
+/// Independent official SDK read of a complete exact candidate. This owner
+/// neither uses the original live SDK stage nor rebuilds its transaction.
+/// The caller supplies already admitted immutable provider object receipts.
+pub(crate) async fn observe_managed_blob_candidate(
+    root: &Path, manifest_object: ExactObject, transaction_object: ExactObject,
+    receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
+) -> Result<ObservedManagedBlobCandidate> {
+    let metadata_budget = original.metadata_budget;
+    if original.rows == 0 || original.rows > MAX_ROWS as u64
+        || original.blob_field_id < 0 || original.transaction_id.is_nil()
+        || original.timestamp_nanos == 0 || metadata_budget < CHUNK as u64
+        || metadata_budget > 8 * 1024 * 1024 || receipts.is_empty() || receipts.len() > 256
+        || manifest_object.size().checked_add(transaction_object.size())
+            .is_none_or(|size| size > metadata_budget)
+    {
+        return Err(invalid("Managed Blob candidate exceeds its original observation grant"));
+    }
+    let expected_path = root.clone().join("_pangrova").join("prepared").join(format!("{}.manifest", original.intent));
+    let transaction_file = format!("0-{}.txn", original.transaction_id.hyphenated());
+    if manifest_object.location() != &expected_path
+        || transaction_object.location() != &root.clone().join("_transactions").join(transaction_file.as_str())
+        || digest_object(&manifest_object).await? != original.manifest_sha256
+        || transaction_object.size() == 0 {
+        return Err(invalid("Managed Blob candidate metadata differs from its exact original objects"));
+    }
+    let mut transaction_bytes = Vec::new();
+    transaction_bytes.try_reserve_exact(transaction_object.size() as usize)
+        .map_err(|_| invalid("Managed Blob transaction observation allocation"))?;
+    let mut transaction_chunks = transaction_object.stream_range(0..transaction_object.size(), CHUNK).await?;
+    while let Some(bytes) = transaction_chunks.try_next().await? {
+        if transaction_bytes.len().checked_add(bytes.len()).is_none_or(|size| size as u64 > transaction_object.size()) {
+            return Err(invalid("Managed Blob observed transaction length differs"));
+        }
+        transaction_bytes.extend_from_slice(&bytes);
+    }
+    if transaction_bytes.len() as u64 != transaction_object.size()
+        || <[u8; 32]>::from(Sha256::digest(&transaction_bytes)) != original.transaction_sha256 {
+        return Err(invalid("Managed Blob observed transaction digest differs"));
+    }
+    let sidecar = pb::Transaction::decode(transaction_bytes.as_slice())
+        .map_err(|error| invalid(error.to_string()))?;
+    let transaction = Transaction::try_from(sidecar.clone())?;
+    let sdk = scoped_lance_store(Arc::new(ExactReadOnlyStore::new(manifest_object.clone(), metadata_budget)));
+    let actual = read_manifest(&sdk, manifest_object.location(), Some(manifest_object.size())).await?;
+    let position = actual.transaction_section.filter(|position| (*position as u64) < manifest_object.size())
+        .ok_or_else(|| invalid("Managed Blob candidate lacks its original embedded SDK transaction"))?;
+    let reader = sdk.open_with_size(manifest_object.location(), manifest_object.size() as usize).await?;
+    let embedded: pb::Transaction = lance_io::utils::read_message(reader.as_ref(), position).await?;
+    let Operation::Overwrite { fragments, schema, .. } = &transaction.operation else {
+        return Err(invalid("Managed Blob original CREATE is not its official overwrite transaction"));
+    };
+    if embedded != sidecar || transaction.read_version != 0
+        || transaction.uuid != original.transaction_id.hyphenated().to_string()
+        || transaction.tag.as_deref() != Some(original.intent)
+        || actual.version != 1 || actual.timestamp_nanos != original.timestamp_nanos
+        || actual.tag.as_deref() != Some(original.intent)
+        || actual.transaction_file.as_deref() != Some(transaction_file.as_str())
+        || !actual.has_managed_blobs() || !actual.uses_stable_row_ids()
+        || !actual.uses_non_reusable_field_ids() || actual.next_row_id != original.rows
+        || !actual.base_paths.is_empty() || actual.index_section.is_some()
+        || actual.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
+        || actual.schema.fields != schema.fields || actual.schema.metadata != schema.metadata
+        || actual.fragments.len() != fragments.len()
+        || !actual.fragments.iter().zip(fragments).enumerate().all(|(index, (part, staged))| {
+            part.id == index as u64 && part.files == staged.files && part.physical_rows == staged.physical_rows
+                && part.row_id_meta.is_some() && part.created_at_version_meta.is_some()
+                && part.last_updated_at_version_meta.is_some() && part.deletion_file.is_none()
+        }) {
+        return Err(invalid("Managed Blob observed manifest and transaction differ from original CREATE"));
+    }
+    let actual_schema = Schema::from(&actual.schema);
+    if crate::physical_file::physical_shape_digest(&actual_schema)? != original.physical_schema_sha256
+        || !SemanticSchemaIdentityV3::from_digest(original.semantic_schema_sha256).matches(&actual_schema)
+        || !actual.schema.fields.iter().any(|field| field.id == original.blob_field_id && field.is_blob_v2()) {
+        return Err(invalid("Managed Blob observed schema differs from original physical/semantic identity"));
+    }
+    let first = actual.fragments.first().ok_or_else(|| invalid("Missing managed Blob fragment"))?;
     let rows = first.physical_rows.ok_or_else(|| invalid("Missing managed Blob first fragment row bound"))?;
     let (observed, needs) = SnapshotReadSession::observe_blob_manifest(
         SnapshotReadInput {
-            membership: ReadMembership::CatalogV1 { id: intent_id.to_owned(), schema_sha256: physical_schema_sha256 },
-            version: reopened.version, manifest_sha256, manifest: manifest_object.clone(),
-            dataset_root: stage.root().clone(), bases: HashMap::new(), objects: HashMap::new(),
-        }, first.id, rows as u64, blob_field, metadata_budget,
+            membership: ReadMembership::CatalogV1 { id: original.intent.to_owned(),
+                schema_sha256: original.physical_schema_sha256 },
+            version: actual.version, manifest_sha256: original.manifest_sha256, manifest: manifest_object.clone(),
+            dataset_root: root.clone(), bases: HashMap::new(), objects: HashMap::new(),
+        }, first.id, rows as u64, original.blob_field_id, metadata_budget,
     ).await?;
-    if observed != semantic || needs.iter().any(|need| {
-        closed.get(&need.path).is_none_or(|actual| need.expected_bytes.is_some_and(|bytes| bytes != *actual))
+    if observed.digest() != original.semantic_schema_sha256 || needs.iter().any(|need| {
+        receipts.get(&(None, need.path.clone())).is_none_or(|object|
+            need.expected_bytes.is_some_and(|bytes| bytes != object.size()))
     }) {
-        return Err(invalid("Managed Blob readback differs from its original SDK operation and closed member facts"));
+        return Err(invalid("Managed Blob observed descriptor dependencies differ from retained receipts"));
     }
-    let semantic_schema_sha256 = observed.digest();
+    let closure = receipts.keys().map(|(base, path)| {
+        if base.is_some() { return Err(invalid("Unexpected foreign managed Blob receipt")); }
+        Ok(path.clone())
+    }).collect::<Result<HashSet<_>>>()?;
     let accepted = SnapshotReadSession::open(SnapshotReadInput {
         membership: ReadMembership::CatalogV3 {
-            id: intent_id.to_owned(), schema_identity: SemanticSchemaIdentityV3::from_digest(semantic_schema_sha256),
+            id: original.intent.to_owned(), schema_identity: observed,
         },
-        version: reopened.version, manifest_sha256, manifest: manifest_object,
-        dataset_root: stage.root().clone(), bases: HashMap::new(), objects: receipts,
-    }, MAX_ROWS as u64, metadata_budget, MAX_BATCH_BYTES).await?;
+        version: actual.version, manifest_sha256: original.manifest_sha256, manifest: manifest_object,
+        dataset_root: root.clone(), bases: HashMap::new(), objects: receipts,
+    }, original.rows, metadata_budget, MAX_BATCH_BYTES).await?;
     let mut selected = HashSet::new();
     let mut seen = HashSet::new();
-    for fragment in reopened.fragments.iter() {
+    let mut media = vec![None; original.rows as usize];
+    for fragment in actual.fragments.iter() {
         for file in &fragment.files {
             if file.base_id.is_some() { return Err(invalid("Unexpected foreign managed Blob data carrier")); }
             let path = Path::parse(&file.path)?;
             if path.as_ref().is_empty() || path.as_ref() != file.path {
                 return Err(invalid("Managed Blob file path is not canonical"));
             }
-            selected.insert(Path::from_iter(stage.root().clone().join("data").parts().chain(path.parts())));
+            selected.insert(Path::from_iter(root.clone().join("data").parts().chain(path.parts())));
         }
         let count = fragment.physical_rows.ok_or_else(|| invalid("Missing managed Blob physical row count"))?;
         let Some(RowIdMeta::Inline(ids)) = fragment.row_id_meta.as_ref() else {
-            return Err(invalid("Initial bounded managed Blob candidate requires inline stable row assignment"));
+            return Err(invalid("Observed initial managed Blob candidate requires inline stable row assignment"));
         };
         let sequence = read_row_ids(ids)?;
-        if sequence.len() != count as u64 { return Err(invalid("Managed Blob stable row assignment differs")); }
+        if sequence.len() != count as u64 || count as u64 > original.rows {
+            return Err(invalid("Managed Blob stable row assignment differs"));
+        }
         for offset in 0..count {
             let id = sequence.get(offset).ok_or_else(|| invalid("Missing managed Blob stable row ID"))?;
-            let index = usize::try_from(id).map_err(|_| invalid("Managed Blob stable row ID exceeds input"))?;
-            let fact = expected.get(index).ok_or_else(|| invalid("Managed Blob stable row ID exceeds input"))?;
-            if !seen.insert(id) { return Err(invalid("Managed Blob stable row ID repeats")); }
-            let prepared = accepted.prepare_blob_at(manifest_sha256, fragment.id, offset as u32, id, blob_field).await?;
-            match (fact, prepared) {
-                (None, None) => (),
-                (Some(fact), Some(prepared)) => {
-                    let required = prepared.requirement();
-                    if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed)
-                        || required.base_id.is_some() || required.length != fact.size {
-                        return Err(invalid("Managed Blob actual descriptor differs from original input"));
-                    }
-                    selected.insert(required.object_path.clone());
-                    let blob = prepared.open().await?;
-                    let mut cursor = blob.cursor(0..blob.size(), CHUNK).await?;
-                    let mut digest = Sha256::new();
-                    while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
-                    if <[u8; 32]>::from(digest.finalize()) != fact.digest {
-                        return Err(invalid("Managed Blob actual payload differs from original logical input"));
-                    }
+            if id >= original.rows || !seen.insert(id) {
+                return Err(invalid("Managed Blob stable row ID differs from initial row domain"));
+            }
+            let prepared = accepted.prepare_blob_at(original.manifest_sha256,
+                fragment.id, offset as u32, id, original.blob_field_id).await?;
+            if let Some(prepared) = prepared {
+                let required = prepared.requirement();
+                if !matches!(required.placement, BlobPlacement::Inline | BlobPlacement::Managed)
+                    || required.base_id.is_some() {
+                    return Err(invalid("Observed managed Blob actual descriptor differs from qualified CREATE"));
                 }
-                _ => return Err(invalid("Managed Blob actual null/empty semantics differ")),
+                selected.insert(required.object_path.clone());
+                let blob = prepared.open().await?;
+                let mut cursor = blob.cursor(0..blob.size(), CHUNK).await?;
+                let mut digest = Sha256::new();
+                while let Some(bytes) = cursor.next().await? { digest.update(bytes); }
+                media[id as usize] = Some(MediaFact { size: blob.size(), digest: digest.finalize().into() });
             }
         }
     }
-    if seen.len() != expected.len() || selected != closed.keys().cloned().collect::<HashSet<_>>() {
-        return Err(invalid("Official managed Blob dependency closure differs from closed SDK stage"));
+    if seen.len() as u64 != original.rows || selected != closure {
+        return Err(invalid("Official managed Blob dependency closure differs from exact retained members"));
     }
-    let transaction_sha256 = Sha256::digest(&transaction_bytes).into();
-    Ok(PreparedManagedBlob {
-        manifest: reopened, manifest_bytes, manifest_sha256, physical_schema_sha256, semantic_schema_sha256,
-        blob_field_id: blob_field,
-        transaction_relative_path: format!("_transactions/{transaction_file}"), transaction_bytes,
-        transaction_sha256, members, objects, stage,
-    })
+    Ok(ObservedManagedBlobCandidate { manifest: actual, media })
 }
 
 #[cfg(test)]
@@ -486,4 +605,64 @@ pub(crate) mod tests {
             }
         });
     }
+
+    #[test]
+    fn actual_sdk_reopens_complete_candidate_after_original_stage_retirement() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap();
+        runtime.block_on(async {
+            let intent = "a".repeat(64);
+            let transaction_id = Uuid::new_v4();
+            let prepared = prepare_managed_blob_create(&std::env::temp_dir(), ordinary_media(true),
+                16 * 1024 * 1024, 32 * 1024 * 1024, 8 * 1024 * 1024,
+                &intent, transaction_id, 123_789).await.unwrap();
+            let original = ManagedBlobCandidateExpectation {
+                intent: &intent, transaction_id, timestamp_nanos: 123_789, rows: 4,
+                manifest_sha256: prepared.manifest_sha256, transaction_sha256: prepared.transaction_sha256,
+                physical_schema_sha256: prepared.physical_schema_sha256,
+                semantic_schema_sha256: prepared.semantic_schema_sha256, blob_field_id: prepared.blob_field_id,
+                metadata_budget: 8 * 1024 * 1024,
+            };
+            // Copy ordinary members into a distinct object owner and relative
+            // root, then independently re-open its exact receipts. No original
+            // live SDK stage handle is needed by the candidate observer.
+            let destination = Arc::new(object_store::memory::InMemory::new());
+            let root = Path::parse("separate-retained-root").unwrap();
+            let manifest_path = root.clone().join("_pangrova").join("prepared").join(format!("{intent}.manifest"));
+            let transaction_path = Path::parse(format!("{root}/{}", prepared.transaction_relative_path)).unwrap();
+            destination.put(&manifest_path, prepared.manifest_bytes.clone().into()).await.unwrap();
+            destination.put(&transaction_path, prepared.transaction_bytes.clone().into()).await.unwrap();
+            let mut objects = HashMap::new();
+            for member in &prepared.members {
+                let mut output = Vec::new();
+                while (output.len() as u64) < member.bytes {
+                    let remaining = member.bytes - output.len() as u64;
+                    let bytes = prepared.read_member_range(&member.relative_path, output.len() as u64,
+                        remaining.min(CHUNK as u64) as usize).await.unwrap();
+                    output.extend_from_slice(&bytes);
+                }
+                let path = Path::parse(format!("{root}/{}", member.relative_path)).unwrap();
+                destination.put(&path, output.into()).await.unwrap();
+                let stat = observe(destination.as_ref(), &path, None).await.unwrap();
+                let exact = ExactObject::new(destination.clone(), stat, 4 * 1024 * 1024).unwrap();
+                assert_eq!(digest_object(&exact).await.unwrap(), member.sha256);
+                objects.insert((None, path), exact);
+            }
+            let manifest_stat = observe(destination.as_ref(), &manifest_path, None).await.unwrap();
+            let transaction_stat = observe(destination.as_ref(), &transaction_path, None).await.unwrap();
+            let manifest = ExactObject::new(destination.clone(), manifest_stat, 4 * 1024 * 1024).unwrap();
+            let transaction = ExactObject::new(destination, transaction_stat, 4 * 1024 * 1024).unwrap();
+            prepared.retire_stage().unwrap();
+            drop(prepared);
+            let observed = observe_managed_blob_candidate(&root, manifest, transaction, objects, &original)
+                .await.unwrap();
+            assert_eq!(observed.manifest.next_row_id, 4);
+            assert_eq!(observed.media, vec![None,
+                Some(MediaFact { size: 0, digest: Sha256::digest(b"").into() }),
+                Some(MediaFact { size: 3, digest: Sha256::digest(b"abc").into() }),
+                Some(MediaFact { size: 2 * 1024 * 1024, digest: Sha256::digest(vec![7; 2 * 1024 * 1024]).into() }),
+            ]);
+        });
+    }
+
 }

@@ -184,6 +184,16 @@ class LanceBlobStageDispatcherTest {
             var recovered = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
             assertThat(recovered.receipt()).isEqualTo(retired.receipt());
             assertThat(recovered.workerAcknowledged()).isTrue();
+            assertThat(recovered.candidate()).isEqualTo(retired.candidate());
+            assertThat(recovered.candidate().inventory()).isEqualTo(inventory());
+            assertThat(recovered.candidate().manifest().getRelativePath()).isEqualTo(MANIFEST);
+            assertThat(recovered.candidate().transaction().getRelativePath())
+                    .isEqualTo("_transactions/0-" + TX + ".txn");
+            assertThat(recovered.candidate().dataAndMedia()).extracting(receipt -> receipt.getRelativePath())
+                    .containsExactly("_blobs/media", "data/part.lance");
+            assertThat(recovered.candidate().manifest().getRevision())
+                    .isEqualTo(ObjectRevisionCodec.encode(
+                            authority.reopenBlobMember(reservation, 1).acknowledged().orElseThrow()));
             assertThat(calls.subList(beforeRetire, calls.size())).containsExactly(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,

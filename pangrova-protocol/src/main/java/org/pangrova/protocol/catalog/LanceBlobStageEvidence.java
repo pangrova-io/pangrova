@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
 
 import java.net.URI;
@@ -91,8 +92,12 @@ public final class LanceBlobStageEvidence {
                 throw new IllegalArgumentException("Durable receipt differs from the original staged member");
             }
             switch (member.getRole()) {
-                case MANIFEST -> manifest = receipt;
-                case TRANSACTION -> transaction = receipt;
+                case MANIFEST -> {
+                    manifest = receipt;
+                }
+                case TRANSACTION -> {
+                    transaction = receipt;
+                }
                 case DATA, MEDIA -> {
                     selected.add(new Required(uri, target.sizeBytes()));
                     dataAndMedia.add(receipt);
@@ -105,6 +110,47 @@ public final class LanceBlobStageEvidence {
         }
         var membership = CatalogObjectMembership.verifyExact(scope, selected.iterator(), dataAndMedia.iterator());
         return new StageReceipts(manifest, transaction, dataAndMedia, membership);
+    }
+
+    /** Original versioned inputs to an independent SDK candidate observation, not accepted read authority. */
+    public record Candidate(LanceBlobStageInventory inventory, LanceReadObjectReceipt manifest,
+            LanceReadObjectReceipt transaction, List<LanceReadObjectReceipt> dataAndMedia,
+            String membershipSha256) {
+        public Candidate {
+            dataAndMedia = List.copyOf(dataAndMedia);
+        }
+    }
+
+    /** Reopen the original ordinal receipts as the format's bounded exact-object read contract. */
+    public Candidate candidate(StageReceipts retained) {
+        var data = retained.dataAndMedia().iterator();
+        var ordered = new ArrayList<ExactReceipt>(targets.size());
+        for (var member : inventory.getMembersList()) {
+            switch (member.getRole()) {
+                case MANIFEST -> ordered.add(retained.manifest());
+                case TRANSACTION -> ordered.add(retained.transaction());
+                case DATA, MEDIA -> {
+                    if (!data.hasNext()) {
+                        throw new IllegalArgumentException("Missing retained candidate data receipt");
+                    }
+                    ordered.add(data.next());
+                }
+                default -> throw new IllegalStateException("Unverified staged candidate role");
+            }
+        }
+        if (data.hasNext()) {
+            throw new IllegalArgumentException("Unexpected retained candidate data receipt");
+        }
+        var original = verifyReceipts(ordered.iterator());
+        if (!original.membership().digest(scope).equals(retained.membership().digest(scope))) {
+            throw new IllegalArgumentException("Retained candidate membership differs from its original receipts");
+        }
+        var root = scope.tableRoot();
+        return new Candidate(inventory, NativeDatasetReadReceiptCodec.encodeObject(root, original.manifest()),
+                NativeDatasetReadReceiptCodec.encodeObject(root, original.transaction()),
+                original.dataAndMedia().stream()
+                        .map(receipt -> NativeDatasetReadReceiptCodec.encodeObject(root, receipt)).toList(),
+                original.membership().digest(scope));
     }
 
     /** Immutable identity and bounds of the actual Native invocation; never derived from its response. */
@@ -191,7 +237,9 @@ public final class LanceBlobStageEvidence {
                     data++;
                     stage += size;
                 }
-                case MEDIA -> stage += size;
+                case MEDIA -> {
+                    stage += size;
+                }
                 default -> throw new IllegalArgumentException("Unknown SDK member role");
             }
             digest.update(ByteBuffer.allocate(8).putInt(member.getRoleValue()).putInt(bytes.size()).array());
