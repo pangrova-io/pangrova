@@ -592,7 +592,7 @@ class WorkerCompactionStageDispatcherTest {
     }
 
     @Test
-    void trackedStageOutputAndPhysicalDrainUseSeparateOrdinaryReportPublication() {
+    void trackedStageOutputAndPhysicalDrainUseSeparateOrdinaryReportPublication() throws Exception {
         var f = new Fixture();
         var request = f.request.taskRequest();
         var attempt = request.getAttempt();
@@ -608,7 +608,12 @@ class WorkerCompactionStageDispatcherTest {
         f.tracker.registerTaskRequest(attempt.getTaskId(), f.request);
         f.tracker.assignWorker(attempt.getTaskId(), f.original.workerId());
         f.tracker.markScheduled(attempt.getQueryOrJobId(), attempt.getTaskId());
-        var receiver = new org.pangrova.coordinator.query.task.CompactionStageReports(f.tracker, f.adapter);
+        var progress = new ArrayList<String>();
+        var wakeup = new CompactionRunWakeup();
+        var receiver = new org.pangrova.coordinator.query.task.CompactionStageReports(f.tracker, f.adapter, id -> {
+            progress.add(id);
+            wakeup.signal();
+        });
         var validator = new org.pangrova.coordinator.query.task.report.CanonicalTaskReportValidator();
         var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "e".repeat(64), "output", 1, 10);
         var output = CompactionStageCodec.stageReport(request, receipt);
@@ -616,6 +621,8 @@ class WorkerCompactionStageDispatcherTest {
                 f.original.workerId(), "FINISHED", null, null, null, 1, f.now.toEpochMilli(), output.toByteArray());
         assertTrue(receiver.accept(f.request, stage, validator.validate(stage, f.request)));
         assertTrue(f.tracker.acknowledgesReportPublication(stage));
+        assertEquals(List.of(attempt.getQueryOrJobId()), progress);
+        assertEquals(CompactionRunWakeup.Result.SIGNALLED, wakeup.await(0));
         assertEquals(Optional.of(receipt), f.adapter.recoverStageReceipt(f.work));
         assertTrue(f.tracker.executionDrainReceipt(attempt.getTaskId()).isEmpty());
         assertEquals("SCHEDULED", f.tracker.getTaskState(attempt.getQueryOrJobId(), attempt.getTaskId()).name());
@@ -640,6 +647,8 @@ class WorkerCompactionStageDispatcherTest {
         assertTrue(receiver.accept(f.request, drain, validator.validate(drain, f.request)));
         assertEquals(List.of(physical), observed);
         assertTrue(f.tracker.acknowledgesReportPublication(drain));
+        assertEquals(List.of(attempt.getQueryOrJobId(), attempt.getQueryOrJobId()), progress);
+        assertEquals(CompactionRunWakeup.Result.SIGNALLED, wakeup.await(0));
         assertEquals(Optional.of(physical), f.tracker.executionDrainReceipt(attempt.getTaskId()));
         assertTrue(f.tracker.isRetiredDrainedAttempt(attempt.getQueryOrJobId(), attempt.getTaskId(), drain.attempt()));
         assertTrue(f.tracker.getTaskRequest(attempt.getTaskId()) == null);

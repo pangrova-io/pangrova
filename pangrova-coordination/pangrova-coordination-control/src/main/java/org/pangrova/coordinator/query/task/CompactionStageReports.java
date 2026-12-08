@@ -13,6 +13,7 @@ import org.pangrova.protocol.v2.TaskReport;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /**
  * Internal stage callback, installed only after qualified Worker admission/report delivery.
@@ -22,11 +23,14 @@ import java.util.Optional;
 public final class CompactionStageReports {
     private final CoordinatorTaskTracker tracker;
     private final WorkerCompactionStageDispatcher dispatcher;
+    private final Consumer<String> progress;
 
     /** Uses the shared tracker and exact original stage dispatcher. */
-    public CompactionStageReports(CoordinatorTaskTracker tracker, WorkerCompactionStageDispatcher dispatcher) {
+    public CompactionStageReports(CoordinatorTaskTracker tracker, WorkerCompactionStageDispatcher dispatcher,
+            Consumer<String> progress) {
         this.tracker = Objects.requireNonNull(tracker);
         this.dispatcher = Objects.requireNonNull(dispatcher);
+        this.progress = Objects.requireNonNull(progress);
     }
 
     /** Accepts one previously validated and sequence-owned ordinary report. */
@@ -52,6 +56,7 @@ public final class CompactionStageReports {
             return false;
         }
         boolean retire = false;
+        boolean advanced = false;
         try (var publication = tracker.enterReportPublication(expected, report, false)) {
             if (!publication.publicationCompleted()) {
                 if (stage) {
@@ -68,6 +73,7 @@ public final class CompactionStageReports {
                 // Check settlement while the report still owns its publication lease.
                 retire = !stage && dispatcher.hasCompletedStage(request);
                 publication.accepted();
+                advanced = true;
             } else if (!stage) {
                 retire = dispatcher.hasCompletedStage(request);
             }
@@ -78,6 +84,9 @@ public final class CompactionStageReports {
             tracker.signalTaskTerminal(queryId, taskId);
             if (retire) tracker.unregisterRecordedDrainedTask(taskId);
         }
+        // Only after durable publication and its actual callback lease have exited.
+        // The host may wake early, but must re-read the exact page authority.
+        if (advanced) progress.accept(queryId);
         return true;
     }
 }

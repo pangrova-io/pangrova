@@ -35,7 +35,7 @@ import java.util.function.LongSupplier;
 public final class WorkerCompactionCoordinator {
     private final WorkerCompactionStageDispatcher stages;
     private final TaskStatusReceiver receiver;
-    private final CompactionStageReports reportRoute;
+    private final CoordinatorTaskTracker tracker;
     private final TaskDispatcher transport;
     private final CompactionPageAuthority pages;
     private final WorkerSelector workers;
@@ -57,12 +57,12 @@ public final class WorkerCompactionCoordinator {
         this.clock = Objects.requireNonNull(clock);
         stages = new WorkerCompactionStageDispatcher(transport, journal, recovered, authority, tracker);
         receiver = Objects.requireNonNull(reports);
-        reportRoute = new CompactionStageReports(tracker, stages);
+        this.tracker = Objects.requireNonNull(tracker);
     }
 
     /** Called only when the shared SQL/scheduler owner installs its qualified host. */
-    void installReportRoute() {
-        receiver.setCompactionStageReports(reportRoute);
+    void installReportRoute(java.util.function.Consumer<String> progress) {
+        receiver.setCompactionStageReports(new CompactionStageReports(tracker, stages, progress));
     }
 
     /**

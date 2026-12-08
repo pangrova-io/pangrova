@@ -59,6 +59,8 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     private boolean installed;
     @GuardedBy("this")
     private final Map<UUID, Session> active = new HashMap<>();
+    @GuardedBy("this")
+    private final Map<String, Session> activeByExecution = new HashMap<>();
 
     /** Host is installed only by an explicitly qualified serving deployment. */
     public WorkerCompactionRunHost(WorkerCompactionCoordinator coordinator, Authorities authorities,
@@ -81,7 +83,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     /** Registers the sole report route before this host can acquire a run or dispatch work. */
     synchronized void install() {
         if (isClosed() || installed) throw new IllegalStateException("Compaction host cannot be installed");
-        coordinator.installReportRoute();
+        coordinator.installReportRoute(this::signalProgress);
         installed = true;
     }
 
@@ -218,6 +220,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 }
                 session = new Session(target, limits.orElseThrow(), pending);
                 active.put(target.table().tableId(), session);
+                activeByExecution.put(session.runId.toString(), session);
             }
             // Reserve the active session before releasing the host monitor. Retirement cannot
             // leave another visitor holding a stale session, and shutdown cannot miss this owner.
@@ -287,6 +290,17 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
 
     private synchronized void remove(Session session) {
         active.remove(session.tableId, session);
+        activeByExecution.remove(session.runId.toString(), session);
+        session.progress.close();
+    }
+
+    // Notifications retain no history or task inventory; a report for a retired run has no waiter.
+    private void signalProgress(String executionId) {
+        Session session;
+        synchronized (this) {
+            session = activeByExecution.get(executionId);
+        }
+        if (session != null) session.progress.signal();
     }
 
     private final class Session {
@@ -295,6 +309,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
         private final Target original;
         private final Limits limits;
         private final ReentrantLock lock = new ReentrantLock();
+        private final CompactionRunWakeup progress = new CompactionRunWakeup();
         private final Instant deadline;
         private LeaseEntry lease;
         private MaintenanceLeaseGuard guard;
@@ -456,8 +471,9 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                     if (isClosed() || expired()) {
                         throw new IllegalStateException("Original Worker compaction reached its admitted deadline");
                     }
-                    execution.visit(limits.pagesPerVisit(), limits.visitTimeout(), target.requireAuthority());
-                    if (!execution.readyToPublish()) awaitNextVisit(deadline, limits.pollInterval());
+                    var visited = execution.visit(limits.pagesPerVisit(), limits.visitTimeout(),
+                            target.requireAuthority());
+                    if (visited.pending()) awaitNextVisit(progress, deadline, limits.pollInterval());
                 }
                 if (isClosed() || expired()) {
                     throw new IllegalStateException("Compaction host closed or run expired before publication");
@@ -532,13 +548,13 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
         return shutdown.getCount() == 0;
     }
 
-    /** A bounded visit waits on its own deadline or host shutdown, never on another executor. */
-    void awaitNextVisit(Instant deadline, Duration interval) {
+    /** A pending visit waits for a real report hint, its bounded poll fallback or shutdown. */
+    private void awaitNextVisit(CompactionRunWakeup progress, Instant deadline, Duration interval) {
         Duration remaining = Duration.between(clock.instant(), deadline);
         if (remaining.isNegative() || remaining.isZero()) return;
         Duration wait = remaining.compareTo(interval) < 0 ? remaining : interval;
         try {
-            if (shutdown.await(wait.toMillis(), TimeUnit.MILLISECONDS)) {
+            if (progress.await(wait.toMillis()) == CompactionRunWakeup.Result.CLOSED || isClosed()) {
                 throw new IllegalStateException("Compaction host closed during a pending visit");
             }
         } catch (InterruptedException interrupted) {
@@ -565,6 +581,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
 
     private synchronized void sealAdmission() {
         shutdown.countDown();
+        active.values().forEach(session -> session.progress.close());
     }
 
     @Override
