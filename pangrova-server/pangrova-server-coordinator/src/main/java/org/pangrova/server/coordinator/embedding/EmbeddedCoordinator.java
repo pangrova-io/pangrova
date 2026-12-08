@@ -2,12 +2,9 @@ package org.pangrova.server.coordinator.embedding;
 
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.PangrovaConfiguration;
-import org.pangrova.config.constants.CoordinatorOptions;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 import org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain;
-
-import java.nio.file.Path;
 
 /**
  * Public entry point for running a Coordinator inside another JVM process.
@@ -30,8 +27,7 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     public static EmbeddedCoordinator start(PangrovaConfiguration configuration) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
-        var directory = Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY));
-        return start(config, new CoordinatorBootstrap(config, directory));
+        return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config));
     }
 
     /**
@@ -43,9 +39,7 @@ public final class EmbeddedCoordinator implements AutoCloseable {
             org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeployment deployment) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
-        var directory = Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY));
-        return start(config, new CoordinatorBootstrap(config, directory,
-                java.util.Objects.requireNonNull(deployment, "qualified compaction deployment")));
+        return start(config, PangrovaCoordinatorMain.qualifiedBootstrap(configuration, config, deployment));
     }
 
     /** Starts a coordinator from an already-built bootstrap configuration. */

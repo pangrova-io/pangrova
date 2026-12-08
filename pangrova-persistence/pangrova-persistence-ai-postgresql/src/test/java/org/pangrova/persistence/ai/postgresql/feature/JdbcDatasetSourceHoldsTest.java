@@ -473,12 +473,57 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         }
         assertThat(store.physicalManifests().find(key, intent, NOW)).isEmpty();
         var clock = java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC);
+        var preparation = JdbcTrainingDatasetLifecycleStore.transaction(db, connection ->
+                JdbcDatasetPhysicalManifestSeal.prepare(connection,
+                        JdbcTrainingDatasetLifecycleStore.require(connection, key, true), claim, progress, clock));
+        assertThat(preparation.alreadyPublished()).isFalse();
+        assertThatThrownBy(() -> store.physicalManifests().seal(key, intent, preparation.header(),
+                visitor -> { throw new AssertionError("Prepared root must not invoke legacy page input"); }, NOW))
+                .hasMessageContaining("active page preparation");
+        assertThatThrownBy(() -> JdbcTrainingDatasetLifecycleStore.transaction(db, connection -> {
+            JdbcDatasetPhysicalManifestSeal.publish(connection, claim, progress, preparation.header(), clock);
+            return null;
+        })).hasMessageContaining("prepared member count");
+        boolean pageWritten = JdbcTrainingDatasetLifecycleStore.transaction(db, connection ->
+                JdbcDatasetPhysicalManifestSeal.writeNextPage(connection, claim, progress, preparation.header(),
+                        clock));
+        assertThat(pageWritten).isTrue();
+        try (var connection = db.getConnection();
+                var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT p.ordinal,m.publication_state FROM dataset_physical_split_pages p
+                        JOIN dataset_physical_split_manifests m USING
+                            (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getInt(1)).isZero();
+            assertThat(rows.getString(2)).isEqualTo("PREPARING");
+        }
+        // The page committed independently but is not available to any reader before root CAS.
+        assertThat(store.physicalManifests().find(key, intent, NOW)).isEmpty();
+        try (var connection = db.getConnection()) {
+            assertThat(JdbcDatasetPhysicalManifests.page(connection, key,
+                    preparation.header().planSha256(), "")).isEmpty();
+            assertThat(JdbcDatasetPhysicalManifests.pageContaining(connection, key,
+                    preparation.header().planSha256(), member.memberId())).isEmpty();
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
         assertThatThrownBy(() -> store.physicalManifests().sealMembers(
                 key, intent, scope, visitor -> visitor.accept(member), clock))
                 .hasMessageContaining("already active");
         assertThat(store.reclaimExpiredPhysicalManifestIntakes(1, NOW)).isZero();
         assertThat(store.reclaimExpiredPhysicalManifestIntakes(1, resumedAt)).isOne();
         assertEmptyPhysicalIntake(db);
+        try (var connection = db.getConnection();
+                var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT (SELECT count(*) FROM dataset_physical_split_manifests)
+                             + (SELECT count(*) FROM dataset_physical_split_pages)
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isZero();
+        }
 
         // Starting a new build after expiry is independent of cleanup by the previous process.
         var replacement = JdbcTrainingDatasetLifecycleStore.transaction(db, connection ->

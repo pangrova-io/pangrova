@@ -240,6 +240,13 @@ public final class CoordinatorOptions {
             .withDescription("Installed worker placement strategy used to rank eligible workers")
             .build();
 
+    public static final ConfigOption<String> COMPACTION_DEPLOYMENT_PROVIDER = ConfigOptions.key(
+            "coordinator.compaction.deployment-provider")
+            .stringType()
+            .defaultValue("disabled")
+            .withDescription("Explicit installed provider for qualified distributed compaction deployment")
+            .build();
+
     public static final ConfigOption<Duration> QUERY_TIMEOUT = ConfigOptions.key("coordinator.query.timeout")
             .durationType()
             .defaultValue(Duration.ofMinutes(5))

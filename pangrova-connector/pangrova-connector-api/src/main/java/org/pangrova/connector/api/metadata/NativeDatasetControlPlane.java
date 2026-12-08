@@ -21,6 +21,15 @@ public interface NativeDatasetControlPlane {
      */
     byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns);
 
+    /**
+     * Private schema-only observation of the same Native input used by the physical fingerprint.
+     * The caller must retain its exact table declaration. This grants no managed-media write.
+     */
+    default NativeDatasetInputSchema inputSchema(ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns) {
+        throw new UnsupportedOperationException("Native input schema observation is not available");
+    }
+
     /** Enumerates bounded physical partitions from one immutable dataset manifest, without rows. */
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize);

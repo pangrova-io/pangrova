@@ -47,8 +47,7 @@ public final class PangrovaCoordinatorMain {
             CoordinatorBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionInternalAuth(config);
             logSecurityPosture(pangrovaConfig);
-            CoordinatorBootstrap bootstrap = new CoordinatorBootstrap(config,
-                    Path.of(pangrovaConfig.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)));
+            CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
             bootstrap.start();
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());
@@ -62,6 +61,26 @@ public final class PangrovaCoordinatorMain {
             LOG.error("event=coordinator_startup_failed error={}", e.getMessage(), e);
             System.exit(1);
         }
+    }
+
+    /** Shared normal CLI/embedded role configuration path; opens no resources. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap configuredBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config) {
+        var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
+        return new CoordinatorBootstrap(config,
+                Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
+                deployment.orElse(null));
+    }
+
+    /** Explicit trusted embedding is exclusive of a configured named deployment. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap qualifiedBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, CoordinatorCompactionDeployment deployment) {
+        CoordinatorCompactionDeployments.requireUnconfigured(configuration);
+        return new CoordinatorBootstrap(config,
+                Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
+                java.util.Objects.requireNonNull(deployment, "qualified compaction deployment"));
     }
 
     static void validateProductionInternalAuth(CoordinatorBootstrapConfig config) {

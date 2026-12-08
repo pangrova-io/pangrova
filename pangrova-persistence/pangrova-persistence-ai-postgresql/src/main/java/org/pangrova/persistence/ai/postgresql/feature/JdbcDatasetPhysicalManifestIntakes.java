@@ -116,6 +116,27 @@ final class JdbcDatasetPhysicalManifestIntakes {
         require(connection, claim, expected, true, now);
     }
 
+    record PageProgress(int pages, int members, String previousMemberId) {}
+
+    /** Durable exact cursor for the next independently committed physical locator page. */
+    static PageProgress pageProgress(Connection connection, Claim claim) throws SQLException {
+        try (var select = connection.prepareStatement("""
+                SELECT prepared_page_count,prepared_member_count,prepared_last_member_id
+                FROM dataset_physical_manifest_intakes WHERE build_id=?
+                """)) {
+            select.setString(1, claim.buildId());
+            try (var row = select.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Physical Dataset intake lost its prepared pages");
+                return new PageProgress(row.getInt(1), row.getInt(2), row.getString(3));
+            }
+        }
+    }
+
+    /** Renew only the already locked exact build; source ownership is independently revalidated. */
+    static void renewFrozen(Connection connection, Claim claim, Progress progress, Instant now) throws SQLException {
+        update(connection, claim, progress, true, now);
+    }
+
     /** Lock the build row, in owner-then-build order. The reaper only needs the build lock. */
     private static void require(Connection connection, Claim claim, Progress expected, boolean frozen, Instant now)
             throws SQLException {

@@ -5,11 +5,10 @@ import java.util.Objects;
 import java.util.OptionalLong;
 
 /**
- * Verified-safe context passed to each {@link PhysicalGcExecutor}.
+ * Scheduling-cycle metadata passed to each {@link PhysicalGcExecutor}.
  *
- * <p>The coordinator builds this context only after the leader gate passes and
- * the referential-integrity fence confirms that no active query or pin
- * references the candidates. Executors may delete unconditionally.</p>
+ * <p>The fields identify the coordinated pass. Actual eligibility remains
+ * owned by each resource domain.</p>
  *
  * @param cutoff       only items strictly older than this instant are eligible
  * @param leaderEpoch  durable fencing epoch of the current maintenance leader

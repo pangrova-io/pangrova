@@ -36,12 +36,18 @@ public final class WorkerCompactionRuntimeBootstrap {
         if (credential.equals(config.getString(WorkerOptions.INTERNAL_AUTH_SECRET))) {
             throw new IllegalStateException("Compaction peer credential must be independently provisioned");
         }
-        var stageControl = new PaimonStageControlClient(settings.origin(), credential);
-        var resources = catalogs.compactionResources(PaimonCatalogFormat.class,
-                (declaration, tenant) -> stageControl.access(declaration),
-                settings.directory(), settings.fileLimit(), settings.spoolLimit());
-        // WorkerBootstrap owns backend draining; the catalog/plugin inventory closes only after it joins.
-        bootstrap.installCompactionResources(List.of(resources), settings.concurrent(), settings.queue());
+        var stageControl = new PaimonStageControlClient(settings.origin(), credential, settings.concurrent());
+        try {
+            var resources = catalogs.compactionResources(PaimonCatalogFormat.class,
+                    (declaration, tenant) -> stageControl.access(declaration),
+                    settings.directory(), settings.fileLimit(), settings.spoolLimit());
+            // The HTTP owner joins after stage leases and before the shared catalog inventory closes.
+            bootstrap.installCompactionResources(List.of(resources), settings.concurrent(), settings.queue(),
+                    stageControl::close);
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, stageControl::close);
+            throw failure;
+        }
     }
 
     static Optional<Settings> read(PangrovaConfiguration config) {

@@ -138,7 +138,11 @@ class WorkerCompactionStageTest {
                 };
             }
         };
-        try (var backend = new WorkerCompactionTaskBackend(resources, 1, 1)) {
+        var deploymentCloses = new java.util.concurrent.atomic.AtomicInteger();
+        try (var backend = new WorkerCompactionTaskBackend(java.util.List.of(resources), 1, 1, () -> {
+            assertThat(closed.get()).isTrue();
+            deploymentCloses.incrementAndGet();
+        })) {
             assertThat(backend.supportsRequest(request)).isTrue();
             long handle = backend.create(request);
             backend.start(handle);
@@ -146,6 +150,7 @@ class WorkerCompactionStageTest {
             // A caller timeout cannot retire a stage while its physical lease still fails to close.
             assertThat(backend.awaitFinished(handle, 120)).isFalse();
             assertThat(backend.isFinished(handle)).isFalse();
+            assertThat(deploymentCloses).hasValue(0);
             org.assertj.core.api.Assertions.assertThatThrownBy(() -> backend.release(handle))
                     .hasMessageContaining("not actually closed");
             allowClose.set(true);
@@ -166,6 +171,29 @@ class WorkerCompactionStageTest {
         } finally {
             allowClose.set(true);
         }
+        assertThat(deploymentCloses).hasValue(1);
+    }
+
+    @Test
+    void deploymentTransportCloseRetainsItsOwnerUntilActualJoinSucceeds() {
+        var closes = new java.util.concurrent.atomic.AtomicInteger();
+        var resource = new CompactionWorkerResources() {
+            @Override public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
+                return false;
+            }
+            @Override public CompactionWorkerResources.Lease open(TaskRequest request, CompactionStageCodec.Work work) {
+                throw new AssertionError("No stage is required");
+            }
+        };
+        try (var backend = new WorkerCompactionTaskBackend(java.util.List.of(resource), 1, 1, () -> {
+            if (closes.incrementAndGet() == 1) throw new IllegalStateException("Transport not joined");
+        })) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(backend::close)
+                    .hasMessageContaining("Transport not joined");
+            backend.close();
+            backend.close();
+        }
+        assertThat(closes).hasValue(2);
     }
 
     @Test

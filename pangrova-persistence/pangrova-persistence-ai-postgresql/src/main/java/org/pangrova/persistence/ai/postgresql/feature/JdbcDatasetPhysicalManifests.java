@@ -22,7 +22,7 @@ final class JdbcDatasetPhysicalManifests {
             SELECT p.*, (p.ordinal=m.page_count-1) AS final_page
             FROM dataset_physical_split_pages p JOIN dataset_physical_split_manifests m
             USING (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
-            """ + WHERE_KEY;
+            """ + WHERE_KEY + " AND m.publication_state='SEALED'";
 
     private JdbcDatasetPhysicalManifests() {}
 
@@ -30,6 +30,14 @@ final class JdbcDatasetPhysicalManifests {
             DatasetPhysicalManifest.Header header, DatasetPhysicalManifest.Pages source, Instant now)
             throws SQLException {
         var key = version.definition().key();
+        // The bounded pre-materialized path is not an owner of a concurrent durable preparation.
+        try (var statement = connection.prepareStatement(
+                "SELECT 1 FROM dataset_physical_split_manifests" + WHERE_KEY + " AND publication_state='PREPARING'")) {
+            bindKey(statement, key, 1);
+            try (var rows = statement.executeQuery()) {
+                if (rows.next()) throw new IllegalStateException("Physical Dataset has an active page preparation");
+            }
+        }
         var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
         var verification = new DatasetPhysicalManifest.Verification(header, version, logical.normalizedPlanSha256());
         var existing = find(connection, key);
@@ -83,9 +91,46 @@ final class JdbcDatasetPhysicalManifests {
         }
     }
 
+    /** Insert an invisible root owned by one frozen intake. No physical readers acquire it. */
+    static void prepareHeader(Connection connection, JdbcDatasetPhysicalManifestIntakes.Claim claim,
+            DatasetPhysicalManifest.Header header) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO dataset_physical_split_manifests(tenant_id,catalog_name,schema_name,dataset_name,
+                    version,plan_sha256,logical_manifest_sha256,storage_scope_sha256,
+                    member_count,page_count,publication_state,intake_build_id)
+                VALUES(?,?,?,?,?,?,?,?,?,0,'PREPARING',?)
+                """)) {
+            int i = bindKey(statement, claim.key(), 1);
+            statement.setString(i++, header.planSha256());
+            statement.setString(i++, header.logicalManifestSha256());
+            statement.setString(i++, header.storageScopeSha256());
+            statement.setInt(i++, header.memberCount());
+            statement.setString(i, claim.buildId());
+            statement.executeUpdate();
+        }
+    }
+
+    /** A single CAS becomes visible; the SQL guard checks complete committed range progress. */
+    static void publishPrepared(Connection connection, JdbcDatasetPhysicalManifestIntakes.Claim claim,
+            DatasetPhysicalManifest.Header header, int pages, Instant now) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                UPDATE dataset_physical_split_manifests
+                SET page_count=?,sealed_at=?,publication_state='SEALED',intake_build_id=NULL
+                """ + WHERE_KEY + " AND publication_state='PREPARING' AND intake_build_id=? AND plan_sha256=?")) {
+            statement.setInt(1, pages);
+            setInstant(statement, 2, now);
+            int i = bindKey(statement, claim.key(), 3);
+            statement.setString(i++, claim.buildId());
+            statement.setString(i, header.planSha256());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Physical Dataset manifest lost its prepared root");
+            }
+        }
+    }
+
     static Optional<DatasetPhysicalManifest.Header> find(Connection connection, Key key) throws SQLException {
         try (var statement = connection.prepareStatement(
-                "SELECT * FROM dataset_physical_split_manifests" + WHERE_KEY)) {
+                "SELECT * FROM dataset_physical_split_manifests" + WHERE_KEY + " AND publication_state='SEALED'")) {
             bindKey(statement, key, 1);
             try (var rows = statement.executeQuery()) {
                 return rows.next() ? Optional.of(new DatasetPhysicalManifest.Header(rows.getString("plan_sha256"),

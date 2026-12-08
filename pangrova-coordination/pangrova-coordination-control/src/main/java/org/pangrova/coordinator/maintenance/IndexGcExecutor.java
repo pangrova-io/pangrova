@@ -10,7 +10,7 @@ import java.util.Objects;
  * {@link PhysicalGcExecutor} SPI.
  *
  * <p>Delegates to the index GC's internal runGc() method and extracts the
- * orphan count as the collected total. The index GC already implements
+ * distinct orphan mapping and fully purged index counts. The index GC already implements
  * exact physical GC with referential integrity checks via generation fencing
  * and lifecycle locks.</p>
  */
@@ -33,8 +33,8 @@ public final class IndexGcExecutor implements PhysicalGcExecutor {
     }
 
     @Override
-    public int collectExact(ExactGcContext context) {
+    public Result collectExact(ExactGcContext context) {
         GcResult result = delegate.runGc();
-        return result.orphanedCount() + result.purgedCount();
+        return new Result(result.orphanedCount(), result.purgedCount(), 0);
     }
 }

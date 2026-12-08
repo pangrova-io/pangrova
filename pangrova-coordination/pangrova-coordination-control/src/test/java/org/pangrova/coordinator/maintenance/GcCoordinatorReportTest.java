@@ -1,85 +1,131 @@
 package org.pangrova.coordinator.maintenance;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainObservation;
+import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainStatus;
+import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.GcDomain;
+import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * Unit tests for GC coordinator report and settings.
- */
 class GcCoordinatorReportTest {
 
     @Test
     void totalReclaimedSumsAllDomains() {
         var now = Instant.now();
-        var report = new GcCoordinatorReport(3, 2, 5, 1, 7, 4, now, now.plusSeconds(10));
+        var report = new GcCoordinatorReport(Map.of(
+                GcDomain.INDEX, completed(3, 2, 0),
+                GcDomain.MATERIALIZATION, completed(5, 0, 1),
+                GcDomain.FILE, completed(7, 0, 0),
+                GcDomain.SNAPSHOT, completed(4, 0, 0)), now, now.plusSeconds(10));
         assertEquals(21, report.totalReclaimed());
+        assertEquals(3, report.indexOrphaned());
+        assertEquals(2, report.indexPurged());
+        assertEquals(1, report.materializationFailed());
     }
 
     @Test
     void isEmptyTrueWhenNoWorkAndNoFailures() {
         var now = Instant.now();
-        var report = new GcCoordinatorReport(0, 0, 0, 0, 0, 0, now, now);
-        assertTrue(report.isEmpty());
+        assertTrue(new GcCoordinatorReport(emptyObservations(), now, now).isEmpty());
     }
 
     @Test
     void isEmptyFalseWhenWorkDone() {
         var now = Instant.now();
-        var report = new GcCoordinatorReport(1, 0, 0, 0, 0, 0, now, now);
-        assertFalse(report.isEmpty());
+        var observations = emptyObservations();
+        observations.put(GcDomain.INDEX, completed(1, 0, 0));
+        assertFalse(new GcCoordinatorReport(observations, now, now).isEmpty());
     }
 
     @Test
-    void isEmptyFalseWhenFailures() {
+    void isEmptyFalseWhenResourceCollectionFailed() {
         var now = Instant.now();
-        var report = new GcCoordinatorReport(0, 0, 0, 1, 0, 0, now, now);
-        assertFalse(report.isEmpty());
+        var observations = emptyObservations();
+        observations.put(GcDomain.MATERIALIZATION, completed(0, 0, 1));
+        assertFalse(new GcCoordinatorReport(observations, now, now).isEmpty());
+    }
+
+    @Test
+    void isEmptyFalseWhenAnyDomainPassFailed() {
+        var now = Instant.now();
+        for (GcDomain domain : GcDomain.values()) {
+            var observations = emptyObservations();
+            observations.put(domain, DomainObservation.withoutResult(DomainStatus.FAILED));
+            var report = new GcCoordinatorReport(observations, now, now);
+            assertFalse(report.isEmpty());
+            assertTrue(report.observations().get(domain).result().isEmpty());
+        }
+    }
+
+    @Test
+    void totalReclaimedDoesNotOverflowAtIntLimit() {
+        var now = Instant.now();
+        var observations = emptyObservations();
+        observations.put(GcDomain.INDEX, completed(Integer.MAX_VALUE, Integer.MAX_VALUE, 0));
+        var report = new GcCoordinatorReport(observations, now, now);
+        assertEquals(2L * Integer.MAX_VALUE, report.totalReclaimed());
     }
 
     @Test
     void durationComputesCorrectly() {
         var start = Instant.now();
         var end = start.plusSeconds(30);
-        var report = new GcCoordinatorReport(0, 0, 0, 0, 0, 0, start, end);
+        var report = new GcCoordinatorReport(emptyObservations(), start, end);
         assertEquals(Duration.ofSeconds(30), report.duration());
     }
 
     @Test
-    void skippedReportIsEmpty() {
-        var now = Instant.now();
-        var report = GcCoordinatorReport.skipped(now);
-        assertTrue(report.isEmpty());
-        assertEquals(Duration.ZERO, report.duration());
-    }
-
-    @Test
     void negativeCountersRejected() {
-        var now = Instant.now();
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(-1, 0, 0, 0, 0, 0, now, now));
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(0, -1, 0, 0, 0, 0, now, now));
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(0, 0, -1, 0, 0, 0, now, now));
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(0, 0, 0, -1, 0, 0, now, now));
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(0, 0, 0, 0, -1, 0, now, now));
-        assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(0, 0, 0, 0, 0, -1, now, now));
+        assertThrows(IllegalArgumentException.class, () -> new Result(-1, 0, 0));
+        assertThrows(IllegalArgumentException.class, () -> new Result(0, -1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new Result(0, 0, -1));
     }
 
     @Test
     void nullTimestampsRejected() {
+        assertThrows(NullPointerException.class, () ->
+                new GcCoordinatorReport(emptyObservations(), null, Instant.now()));
+        assertThrows(NullPointerException.class, () ->
+                new GcCoordinatorReport(emptyObservations(), Instant.now(), null));
+    }
+
+    @Test
+    void reportRejectsMissingDomainsAndIllegalCounters() {
+        var now = Instant.now();
+        var observations = emptyObservations();
+        observations.remove(GcDomain.FILE);
+        assertThrows(IllegalArgumentException.class, () -> new GcCoordinatorReport(observations, now, now));
+        observations.put(GcDomain.FILE, completed(1, 1, 0));
+        assertThrows(IllegalArgumentException.class, () -> new GcCoordinatorReport(observations, now, now));
+    }
+
+    @Test
+    void completedStateRequiresKnownCounts() {
         assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(0, 0, 0, 0, 0, 0, null, Instant.now()));
+                DomainObservation.withoutResult(DomainStatus.COMPLETED));
         assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorReport(0, 0, 0, 0, 0, 0, Instant.now(), null));
+                new DomainObservation(DomainStatus.NOT_RUN, Optional.of(new Result(0, 0, 0))));
+    }
+
+    @Test
+    void observationsAreImmutable() {
+        var now = Instant.now();
+        var observations = emptyObservations();
+        var report = new GcCoordinatorReport(observations, now, now);
+        observations.clear();
+        assertEquals(GcDomain.values().length, report.observations().size());
+        assertThrows(UnsupportedOperationException.class, () -> report.observations().clear());
     }
 
     @Test
@@ -92,8 +138,7 @@ class GcCoordinatorReportTest {
     @Test
     void settingsRejectsNegativeRetention() {
         assertThrows(IllegalArgumentException.class, () ->
-                new GcCoordinatorSettings(Duration.ofSeconds(-1),
-                        List.of(PhysicalGcExecutor.GcDomain.INDEX)));
+                new GcCoordinatorSettings(Duration.ofSeconds(-1), List.of(GcDomain.INDEX)));
     }
 
     @Test
@@ -103,10 +148,15 @@ class GcCoordinatorReportTest {
     }
 
     @Test
+    void settingsRejectsDuplicateDomains() {
+        assertThrows(IllegalArgumentException.class, () ->
+                new GcCoordinatorSettings(Duration.ofHours(1), List.of(GcDomain.INDEX, GcDomain.INDEX)));
+    }
+
+    @Test
     void settingsDomainPriorityIsImmutable() {
         var settings = GcCoordinatorSettings.defaults();
-        assertThrows(UnsupportedOperationException.class, () ->
-                settings.domainPriority().add(PhysicalGcExecutor.GcDomain.INDEX));
+        assertThrows(UnsupportedOperationException.class, () -> settings.domainPriority().add(GcDomain.INDEX));
     }
 
     @Test
@@ -122,5 +172,15 @@ class GcCoordinatorReportTest {
         var ctx = new ExactGcContext(Instant.now(), java.util.OptionalLong.of(42), "gc-123");
         assertEquals("gc-123", ctx.cycleId());
         assertEquals(42, ctx.leaderEpoch().orElseThrow());
+    }
+
+    private static DomainObservation completed(int collected, int purged, int failed) {
+        return DomainObservation.completed(new Result(collected, purged, failed));
+    }
+
+    private static Map<GcDomain, DomainObservation> emptyObservations() {
+        var observations = new EnumMap<GcDomain, DomainObservation>(GcDomain.class);
+        for (GcDomain domain : GcDomain.values()) observations.put(domain, completed(0, 0, 0));
+        return observations;
     }
 }

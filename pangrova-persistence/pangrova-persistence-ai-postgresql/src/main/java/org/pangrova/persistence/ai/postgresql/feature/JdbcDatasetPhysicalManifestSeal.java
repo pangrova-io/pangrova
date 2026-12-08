@@ -15,15 +15,17 @@ import java.util.HexFormat;
 import java.util.List;
 
 /**
- * Publish the complete frozen intake in one lifecycle transaction. Each descriptor segment was
- * staged independently; only the existing immutable V253 page/header seal becomes readable.
+ * Builds exact pages from the durable frozen member inventory. The root commitment, each page,
+ * and final visibility CAS own independent transactions; only the V253 SEALED header is readable.
  */
 final class JdbcDatasetPhysicalManifestSeal {
     private static final int DIGEST_FETCH = 256;
 
     private JdbcDatasetPhysicalManifestSeal() {}
 
-    static DatasetPhysicalManifest.Header seal(Connection connection, Version version,
+    record Preparation(DatasetPhysicalManifest.Header header, boolean alreadyPublished) {}
+
+    static Preparation prepare(Connection connection, Version version,
             JdbcDatasetPhysicalManifestIntakes.Claim claim, JdbcDatasetPhysicalManifestIntakes.Progress progress,
             Clock clock) throws SQLException {
         String storageScopeSha256 = claim.storageScopeSha256();
@@ -40,18 +42,26 @@ final class JdbcDatasetPhysicalManifestSeal {
                 throw new IllegalStateException("Physical Dataset manifest differs from its existing immutable seal");
             }
             // Same row lock serializes first publication; a concurrent opener reuses the seal.
-            return header;
+            return new Preparation(header, true);
         }
         var header = new DatasetPhysicalManifest.Header(
                 digest(connection, identity, claim.buildId(), progress), identity.logicalManifestSha256(),
                 identity.storageScopeSha256(), progress.members());
-        int pages = writePages(connection, version, header, claim.buildId());
-        var sealedAt = clock.instant();
-        if (!version.definition().retentionUntil().isAfter(sealedAt)) {
-            throw new IllegalStateException("Physical Dataset retention expired during manifest preparation");
+        JdbcDatasetPhysicalManifests.prepareHeader(connection, claim, header);
+        JdbcDatasetPhysicalManifestIntakes.renewFrozen(connection, claim, progress, clock.instant());
+        return new Preparation(header, false);
+    }
+
+    static void publish(Connection connection, JdbcDatasetPhysicalManifestIntakes.Claim claim,
+            JdbcDatasetPhysicalManifestIntakes.Progress progress, DatasetPhysicalManifest.Header header, Clock clock)
+            throws SQLException {
+        var now = clock.instant();
+        JdbcDatasetPhysicalManifestIntakes.requireFrozen(connection, claim, progress, now);
+        var pages = JdbcDatasetPhysicalManifestIntakes.pageProgress(connection, claim);
+        if (pages.members() != header.memberCount()) {
+            throw new IllegalStateException("Physical Dataset prepared member count differs from its seal");
         }
-        JdbcDatasetPhysicalManifests.insertHeader(connection, key, header, pages, sealedAt);
-        return header;
+        JdbcDatasetPhysicalManifests.publishPrepared(connection, claim, header, pages.pages(), now);
     }
 
     /** The complete seal hash uses the original version and ordered member IDs, not descriptor heap state. */
@@ -85,12 +95,14 @@ final class JdbcDatasetPhysicalManifestSeal {
      * The payload query is bounded by the page's exact member count and retained bytes, independently
      * of aggregate manifest size and descriptor-size skew. The exact frozen intake is locked.
      */
-    private static int writePages(Connection connection, Version version, DatasetPhysicalManifest.Header header,
-            String buildId) throws SQLException {
-        var key = version.definition().key();
-        int ordinal = 0;
-        int count = 0;
-        String previous = "";
+    static boolean writeNextPage(Connection connection, JdbcDatasetPhysicalManifestIntakes.Claim claim,
+            JdbcDatasetPhysicalManifestIntakes.Progress progress, DatasetPhysicalManifest.Header header, Clock clock)
+            throws SQLException {
+        JdbcDatasetPhysicalManifestIntakes.requireFrozen(connection, claim, progress, clock.instant());
+        var prepared = JdbcDatasetPhysicalManifestIntakes.pageProgress(connection, claim);
+        if (prepared.members() == header.memberCount()) return false;
+
+        String previous = prepared.previousMemberId();
         try (var keys = connection.prepareStatement("""
                 SELECT member_id,retained_bytes
                 FROM dataset_physical_manifest_intake_members
@@ -101,31 +113,23 @@ final class JdbcDatasetPhysicalManifestSeal {
                 FROM dataset_physical_manifest_intake_members
                 WHERE build_id=? AND member_id>? AND member_id<=? ORDER BY member_id LIMIT ?
                 """)) {
-            keys.setString(1, buildId);
+            keys.setString(1, claim.buildId());
             keys.setInt(3, DatasetPhysicalManifest.MAX_PAGE_MEMBERS);
-            payload.setString(1, buildId);
-            while (true) {
-                var bounds = nextWindow(keys, previous);
-                if (bounds.memberCount() == 0) break;
-                if (bounds.memberCount() > header.memberCount() - count) {
-                    throw new IllegalStateException("Physical Dataset page count exceeds its staged seal");
-                }
-                var members = readWindow(payload, previous, bounds);
-                var page = DatasetPhysicalManifest.Page.of(header.planSha256(), ordinal, previous, members);
-                try {
-                    JdbcDatasetPhysicalManifests.insertPage(connection, key, page);
-                } catch (IOException failure) {
-                    throw new IllegalStateException("Cannot persist staged physical Dataset page", failure);
-                }
-                previous = page.lastMemberId();
-                ordinal++;
-                count += bounds.memberCount();
+            payload.setString(1, claim.buildId());
+            var bounds = nextWindow(keys, previous);
+            if (bounds.memberCount() <= 0 || bounds.memberCount() > header.memberCount() - prepared.members()) {
+                throw new IllegalStateException("Physical Dataset page count differs from its staged seal");
+            }
+            var members = readWindow(payload, previous, bounds);
+            var page = DatasetPhysicalManifest.Page.of(header.planSha256(), prepared.pages(), previous, members);
+            try {
+                JdbcDatasetPhysicalManifests.insertPage(connection, claim.key(), page);
+            } catch (IOException failure) {
+                throw new IllegalStateException("Cannot persist staged physical Dataset page", failure);
             }
         }
-        if (count != header.memberCount()) {
-            throw new IllegalStateException("Physical Dataset page member count differs from its staged seal");
-        }
-        return ordinal;
+        JdbcDatasetPhysicalManifestIntakes.renewFrozen(connection, claim, progress, clock.instant());
+        return true;
     }
 
     private static DatasetPhysicalPageWindow.Bounds nextWindow(PreparedStatement keys, String previous)

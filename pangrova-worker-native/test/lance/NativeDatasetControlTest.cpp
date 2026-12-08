@@ -14,6 +14,8 @@
 #include <unordered_set>
 
 #include <arrow/buffer.h>
+#include <arrow/memory_pool.h>
+#include <arrow/type.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/ipc/writer.h>
@@ -24,6 +26,7 @@
 #include "google/protobuf/unknown_field_set.h"
 #include "command/NativeCommandDispatcher.h"
 #include "lance/LanceBatchReader.h"
+#include "lance/LanceBlobInputSchema.h"
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceTestDataset.h"
 #include "lance_c_ffi.h"
@@ -236,6 +239,30 @@ TEST_F(NativeDatasetControlTest, ExactPgIssuanceRunsOnItsListeningSdkActorBefore
   EXPECT_EQ(rows, (std::vector<int64_t>{0, 1}));
   preparation_actor_.reset();
   EXPECT_FALSE(std::filesystem::exists(endpoint));
+}
+
+TEST_F(NativeDatasetControlTest, SchemaMetadataObservationRetainsTheSameNativePhysicalFence) {
+  auto request = schemaRequest();
+  auto ordinary = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(ordinary.success()) << ordinary.error().message();
+  proto::DatasetSchemaFingerprintResult baseline;
+  ASSERT_TRUE(ordinary.payload().UnpackTo(&baseline));
+  EXPECT_TRUE(baseline.input_arrow_schema_ipc().empty());
+
+  request.set_include_input_arrow_schema(true);
+  auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(response.success()) << response.error().message();
+  proto::DatasetSchemaFingerprintResult result;
+  ASSERT_TRUE(response.payload().UnpackTo(&result));
+  EXPECT_EQ(result.physical_schema_sha256().SerializeAsString(),
+            baseline.physical_schema_sha256().SerializeAsString());
+  EXPECT_EQ(result.input_arrow_schema_sha256().algorithm(), proto::Checksum::ALGORITHM_SHA256);
+  EXPECT_EQ(result.input_arrow_schema_sha256().digest(), digest(result.input_arrow_schema_ipc()));
+  auto observed = pangrova::lance::LanceBlobInputSchema::fromAllocation(result.input_arrow_schema_ipc(),
+      result.input_arrow_schema_sha256().digest(), arrow::default_memory_pool());
+  ASSERT_EQ(observed.schema()->num_fields(), request.schema().struct_().types_size());
+  EXPECT_EQ(observed.schema()->field(0)->name(), request.schema().names(0));
+  EXPECT_EQ(observed.schema()->field(0)->type()->id(), arrow::Type::INT64);
 }
 
 TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalArrowFingerprint) {

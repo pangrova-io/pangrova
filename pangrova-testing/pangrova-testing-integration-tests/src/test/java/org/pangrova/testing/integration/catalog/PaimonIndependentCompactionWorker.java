@@ -291,7 +291,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var resources = new ResourceManager(new MemoryArbitrator(NODE_BYTES, 0, new TenantResourceTracker()),
                     new ThreadBudgetTracker(8, 4, 2), new SpillManager());
             var incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));
-            var backend = new WorkerCompactionTaskBackend(resolved, 1, 1);
+            var backend = new WorkerCompactionTaskBackend(List.of(resolved), 1, 1, stages::close);
             var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), List.of(backend));
             var reporter = new RemoteTaskStatusReporter("https://localhost:" + args[1],
                     new NoOpTracingProvider(), new NoOpMetricsProvider(), secret);

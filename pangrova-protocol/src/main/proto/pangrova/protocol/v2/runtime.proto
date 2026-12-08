@@ -240,9 +240,15 @@ message DatasetSchemaFingerprintRequest {
   substrait.NamedStruct schema = 3;
   repeated LogicalType column_types = 4;
   uint64 deadline_epoch_ms = 5;
+  // Return the same actual Native input Arrow schema, without row payload.
+  bool include_input_arrow_schema = 6;
 }
 
-message DatasetSchemaFingerprintResult { Checksum physical_schema_sha256 = 1; }
+message DatasetSchemaFingerprintResult {
+  Checksum physical_schema_sha256 = 1;
+  bytes input_arrow_schema_ipc = 2;
+  Checksum input_arrow_schema_sha256 = 3;
+}
 
 // Each winner is exact task-attempt evidence, not a row payload. sha256 covers
 // commit_metadata; the Native sink validates its own typed metadata contract.

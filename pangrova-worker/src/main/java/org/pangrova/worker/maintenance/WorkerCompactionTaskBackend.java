@@ -45,6 +45,8 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     private final List<CompactionWorkerResources> providers;
     private final ThreadPoolExecutor executor;
     private final int maxSessions;
+    private final Runnable closeDeployment;
+    private boolean deploymentClosed;
     private final ConcurrentHashMap<Long, Session> sessions = new ConcurrentHashMap<>();
     private final AtomicLong nextHandle = new AtomicLong();
     private boolean closed;
@@ -56,6 +58,13 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
     /** Creates bounded execution across the installed qualified resource providers. */
     public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
             int maxConcurrent, int queueCapacity) {
+        this(providers, maxConcurrent, queueCapacity, () -> {});
+    }
+
+    /** Resources borrowed by the provider (for example the stage client) outlive every physical stage. */
+    public WorkerCompactionTaskBackend(java.util.Collection<? extends CompactionWorkerResources> providers,
+            int maxConcurrent, int queueCapacity, Runnable closeDeployment) {
+        this.closeDeployment = Objects.requireNonNull(closeDeployment, "compaction deployment close");
         this.providers = List.copyOf(Objects.requireNonNull(providers, "qualified compaction providers"));
         if (this.providers.isEmpty() || maxConcurrent <= 0 || queueCapacity <= 0) {
             throw new IllegalArgumentException("Compaction execution requires bounded positive concurrency and queue");
@@ -152,6 +161,10 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         ExecutorDrain.shutdownAndAwait(executor,
                 Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())));
         sessions.clear();
+        if (!deploymentClosed) {
+            closeDeployment.run();
+            deploymentClosed = true;
+        }
     }
 
     private Session requireSession(long handle) {

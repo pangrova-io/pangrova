@@ -467,25 +467,50 @@ public final class JdbcTrainingDatasetLifecycleStore
                 JdbcDatasetPhysicalManifestIntakes.freeze(connection, claim, progress, clock.instant());
                 return null;
             });
-            return transaction(connection -> {
+            var preparation = transaction(connection -> {
                 var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
-                var header = JdbcDatasetPhysicalManifestSeal.seal(connection, version, claim, progress, clock);
-                requireUnexpired(version, clock.instant());
-                authorize(connection, key, intent);
-                JdbcDatasetPhysicalManifestIntakes.discard(connection, claim);
-                return header;
+                return JdbcDatasetPhysicalManifestSeal.prepare(connection, version, claim, progress, clock);
             });
-        } catch (RuntimeException | Error failure) {
-            try {
+            var header = preparation.header();
+            if (!preparation.alreadyPublished()) {
+                while (transaction(connection -> {
+                    requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
+                    return JdbcDatasetPhysicalManifestSeal.writeNextPage(connection, claim, progress, header, clock);
+                })) {
+                    // Each iteration committed one independently bounded descriptor page.
+                }
                 transaction(connection -> {
-                    JdbcDatasetPhysicalManifestIntakes.discard(connection, claim);
+                    var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
+                    JdbcDatasetPhysicalManifestSeal.publish(connection, claim, progress, header, clock);
+                    requireUnexpired(version, clock.instant());
+                    authorize(connection, key, intent);
                     return null;
                 });
+            }
+            // A visible root no longer references this intake. Deleting the staged member inventory
+            // is intentionally outside its visibility transaction; expiry maintenance can retry cleanup.
+            try {
+                discardPhysicalIntake(claim);
+            } catch (RuntimeException cleanup) {
+                org.slf4j.LoggerFactory.getLogger(JdbcTrainingDatasetLifecycleStore.class).warn(
+                        "event=dataset_physical_intake_cleanup_deferred buildId={}", claim.buildId(), cleanup);
+            }
+            return header;
+        } catch (RuntimeException | Error failure) {
+            try {
+                discardPhysicalIntake(claim);
             } catch (RuntimeException | Error cleanup) {
                 failure.addSuppressed(cleanup);
             }
             throw failure;
         }
+    }
+
+    private void discardPhysicalIntake(JdbcDatasetPhysicalManifestIntakes.Claim claim) {
+        transaction(connection -> {
+            JdbcDatasetPhysicalManifestIntakes.discard(connection, claim);
+            return null;
+        });
     }
 
     private Version requireSamePhysicalOwner(Connection connection, Key key, Intent intent, Version selected,

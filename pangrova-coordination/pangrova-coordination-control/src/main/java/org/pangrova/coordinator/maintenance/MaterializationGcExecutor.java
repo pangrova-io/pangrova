@@ -11,7 +11,7 @@ import java.util.Objects;
  * {@link PhysicalGcExecutor} SPI.
  *
  * <p>Delegates to the materialization GC's runOnce() method and extracts the
- * collected count. The materialization GC already implements exact physical GC
+ * collected and failed counts. The materialization GC already implements exact physical GC
  * via the two-phase ledger pattern with crash-safe retry.</p>
  */
 public final class MaterializationGcExecutor implements PhysicalGcExecutor {
@@ -36,8 +36,8 @@ public final class MaterializationGcExecutor implements PhysicalGcExecutor {
     }
 
     @Override
-    public int collectExact(ExactGcContext context) {
+    public Result collectExact(ExactGcContext context) {
         GcReport report = delegate.runOnce(policy);
-        return report.collected();
+        return new Result(report.collected(), 0, report.failed());
     }
 }

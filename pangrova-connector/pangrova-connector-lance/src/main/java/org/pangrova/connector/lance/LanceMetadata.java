@@ -224,6 +224,10 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
     /** CREATE allocates a fresh managed dataset, never attaches existing files. */
     private static void requireManagedDeclaration(ConnectorTableMetadata metadata) {
+        if (LanceManagedBlobDeclaration.declared(metadata.properties())) {
+            throw new UnsupportedOperationException(
+                    "Managed Blob CREATE requires the qualified original-input and source-publication host");
+        }
         for (String property : metadata.properties().keySet()) {
             if ("location".equalsIgnoreCase(property) || "external".equalsIgnoreCase(property)) {
                 throw new IllegalArgumentException(
@@ -479,8 +483,25 @@ public final class LanceMetadata implements ConnectorMetadata {
         return snapshots.catalogDefinition(session, selector);
     }
 
+    /** Private producer metadata route. Does not qualify public CREATE or source publication. */
+    org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation originalBlobInputAllocation(
+            ConnectorSession session, LanceOutputHandle output, long rows, long objectBytes,
+            long totalBytes, int objects) {
+        var table = requireTable(session, output.table());
+        var current = store.get().load(table.catalog(), table.tenantId(), table.table());
+        LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
+        LanceManagedBlobDeclaration.column(current);
+        var observed = nativeControl().inputSchema(session,
+                current.columns().stream().map(LanceColumn::metadata).toList());
+        return LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
+    }
+
     private LanceOutputHandle allocate(LanceTableHandle table,
             NativeWriteOperation operation, String mode) {
+        if (LanceManagedBlobDeclaration.declared(table.properties())) {
+            throw new UnsupportedOperationException(
+                    "Managed Blob requires the qualified original-input and source-publication host");
+        }
         table.columns().forEach(LanceColumn::requireManagedWriteSupported);
         if (table.version() == 0) {
             var current = store.get().load(table.catalog(), table.tenantId(), table.table());

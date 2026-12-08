@@ -236,17 +236,36 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns) {
+        return schemaObservation(session, columns, false).getPhysicalSchemaSha256().getDigest().toByteArray();
+    }
+
+    @Override
+    public org.pangrova.connector.api.metadata.NativeDatasetInputSchema inputSchema(
+            ConnectorSession session, List<ConnectorTableMetadata.Column> columns) {
+        var observed = schemaObservation(session, columns, true);
+        if (observed.getInputArrowSchemaIpc().isEmpty()
+                || !ProtocolChecksums.sha256(observed.getInputArrowSchemaIpc())
+                        .equals(observed.getInputArrowSchemaSha256())) {
+            throw new IllegalArgumentException("Native input Arrow metadata differs from its observation");
+        }
+        return new org.pangrova.connector.api.metadata.NativeDatasetInputSchema(
+                observed.getPhysicalSchemaSha256().getDigest().toByteArray(),
+                observed.getInputArrowSchemaIpc().toByteArray());
+    }
+
+    private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema) {
         var schema = NativeDatasetSchemaCompiler.compile(columns);
         long deadline = deadline();
         var request = DatasetSchemaFingerprintRequest.newBuilder().setCatalog(catalogBinding())
                 .setSecurity(security(session)).setSchema(schema.schema()).addAllColumnTypes(schema.columnTypes())
-                .setDeadlineEpochMs(deadline).build();
+                .setDeadlineEpochMs(deadline).setIncludeInputArrowSchema(includeInputSchema).build();
         var response = client.call(endpoint(),
                 command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request), deadline);
         try {
-            var digest = response.getPayload().unpack(DatasetSchemaFingerprintResult.class).getPhysicalSchemaSha256();
-            requireSha256(digest);
-            return digest.getDigest().toByteArray();
+            var observed = response.getPayload().unpack(DatasetSchemaFingerprintResult.class);
+            requireSha256(observed.getPhysicalSchemaSha256());
+            return observed;
         } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
             throw new IllegalArgumentException("Native storage schema response is malformed", failure);
         }

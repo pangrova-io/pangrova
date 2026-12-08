@@ -2,6 +2,9 @@ package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.common.VisibleForTesting;
+import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainObservation;
+import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainStatus;
+import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.GcDomain;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,18 +21,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * Unified physical garbage-collection coordinator.
  *
  * <p>Single entry point for all GC operations across index files, materialization
- * generations, FILE entries, and snapshots. The coordinator enforces three
- * invariants before any physical delete:</p>
- *
- * <ol>
- *   <li><b>Leader gate</b> — only the maintenance leader runs GC.</li>
- *   <li><b>Mutual exclusion</b> — no two GC cycles run concurrently.</li>
- *   <li><b>Referential integrity</b> — candidates are verified against active
- *       queries and pins before deletion.</li>
- * </ol>
+ * generations, FILE entries, and snapshots. The coordinator controls
+ * scheduling and aggregates per-domain observations. Each domain owns
+ * its resource eligibility and physical deletion rules.</p>
  *
  * <p>Each registered {@link PhysicalGcExecutor} owns one resource domain. The
- * coordinator builds a verified {@link ExactGcContext} and calls each executor
+ * coordinator builds an {@link ExactGcContext} and calls each executor
  * in domain priority order. A failure in one domain does not prevent other
  * domains from running; the coordinator logs and continues.</p>
  */
@@ -77,11 +74,11 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         Instant startedAt = Instant.now();
         if (!leaderElection.tryAcquireOrRenew()) {
             LOG.debug("event=gc_coordinator_skipped reason=not_leader");
-            return GcCoordinatorReport.skipped(startedAt);
+            return new GcCoordinatorReport(initialObservations(), startedAt, startedAt);
         }
         if (!running.compareAndSet(false, true)) {
             LOG.debug("event=gc_coordinator_skipped reason=concurrent_cycle");
-            return GcCoordinatorReport.skipped(startedAt);
+            return new GcCoordinatorReport(initialObservations(), startedAt, startedAt);
         }
         try {
             return runCycle(startedAt);
@@ -96,14 +93,8 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         Instant cutoff = startedAt.minus(settings.retention());
         ExactGcContext context = new ExactGcContext(cutoff, epoch, cycleId);
 
-        int indexOrphaned = 0;
-        int indexPurged = 0;
-        int materializationCollected = 0;
-        int materializationFailed = 0;
-        int filesReclaimed = 0;
-        int snapshotsExpired = 0;
-
-        for (PhysicalGcExecutor.GcDomain domain : settings.domainPriority()) {
+        Map<GcDomain, DomainObservation> observations = initialObservations();
+        for (GcDomain domain : settings.domainPriority()) {
             PhysicalGcExecutor executor = executors.get(domain);
             if (executor == null) {
                 continue;
@@ -113,37 +104,38 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
                 break;
             }
             try {
-                int collected = executor.collectExact(context);
-                switch (domain) {
-                    case INDEX -> indexOrphaned += collected;
-                    case MATERIALIZATION -> materializationCollected += collected;
-                    case FILE -> filesReclaimed += collected;
-                    case SNAPSHOT -> snapshotsExpired += collected;
-                    default -> throw new IllegalStateException("Unknown GC domain: " + domain);
+                var result = executor.collectExact(context);
+                if (domain != GcDomain.INDEX && result.purged() != 0) {
+                    throw new IllegalStateException("Only an index GC can report purged indexes");
                 }
-                if (collected > 0) {
-                    LOG.info("event=gc_domain_completed cycleId={} domain={} collected={}",
-                            cycleId, domain, collected);
+                observations.put(domain, DomainObservation.completed(result));
+                if (result.collected() != 0 || result.purged() != 0 || result.failed() != 0) {
+                    LOG.info("event=gc_domain_completed cycleId={} domain={} collected={} purged={} failed={}",
+                            cycleId, domain, result.collected(), result.purged(), result.failed());
                 }
             } catch (RuntimeException failure) {
+                observations.put(domain, DomainObservation.withoutResult(DomainStatus.FAILED));
                 LOG.error("event=gc_domain_failed cycleId={} domain={} error={}",
                         cycleId, domain, failure.getMessage(), failure);
-                if (domain == PhysicalGcExecutor.GcDomain.MATERIALIZATION) {
-                    materializationFailed++;
-                }
             }
         }
 
-        Instant finishedAt = Instant.now();
-        GcCoordinatorReport report = new GcCoordinatorReport(
-                indexOrphaned, indexPurged, materializationCollected,
-                materializationFailed, filesReclaimed, snapshotsExpired,
-                startedAt, finishedAt);
+        GcCoordinatorReport report = new GcCoordinatorReport(observations, startedAt, Instant.now());
         if (!report.isEmpty()) {
             LOG.info("event=gc_coordinator_completed cycleId={} total={} durationMs={}",
                     cycleId, report.totalReclaimed(), report.duration().toMillis());
         }
         return report;
+    }
+
+    private Map<GcDomain, DomainObservation> initialObservations() {
+        Map<GcDomain, DomainObservation> observations = new EnumMap<>(GcDomain.class);
+        for (GcDomain domain : GcDomain.values()) {
+            DomainStatus status = !executors.containsKey(domain) ? DomainStatus.UNREGISTERED
+                    : settings.domainPriority().contains(domain) ? DomainStatus.NOT_RUN : DomainStatus.NOT_SCHEDULED;
+            observations.put(domain, DomainObservation.withoutResult(status));
+        }
+        return observations;
     }
 
     /**

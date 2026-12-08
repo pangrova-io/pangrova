@@ -3,6 +3,7 @@ package org.pangrova.coordinator.maintenance;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Policy settings for the unified GC coordinator.
@@ -22,6 +23,9 @@ public record GcCoordinatorSettings(Duration retention,
             throw new IllegalArgumentException("domainPriority must not be empty");
         }
         domainPriority = List.copyOf(domainPriority);
+        if (Set.copyOf(domainPriority).size() != domainPriority.size()) {
+            throw new IllegalArgumentException("domainPriority must not contain duplicates");
+        }
     }
 
     /** Default settings: 1-hour retention, standard domain priority. */

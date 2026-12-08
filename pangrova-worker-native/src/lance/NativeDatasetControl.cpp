@@ -2,8 +2,15 @@
 
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include <arrow/c/abi.h>
+#include <arrow/c/bridge.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/writer.h>
+
+#include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/resource/FileContentIdentity.h"
 
 #include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "engine/resource/WorkerStorageAuthority.h"
@@ -74,6 +81,33 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
     proto::DatasetSchemaFingerprintResult result;
     result.mutable_physical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
     result.mutable_physical_schema_sha256()->set_digest(fingerprint.data(), fingerprint.size());
+    if (request.include_input_arrow_schema()) {
+      // Fingerprint has already been computed from this same Native schema.
+      // Return only its metadata, using the normal Arrow IPC writer.
+      auto imported = arrow::ImportSchema(&schema.schema);
+      if (!imported.ok()) throw std::invalid_argument(imported.status().ToString());
+      auto arrowPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
+      auto sink = arrow::io::BufferOutputStream::Create(1024, arrowPool.get());
+      if (!sink.ok()) throw std::runtime_error(sink.status().ToString());
+      auto options = arrow::ipc::IpcWriteOptions::Defaults();
+      options.memory_pool = arrowPool.get();
+      options.use_threads = false;
+      auto writer = arrow::ipc::MakeStreamWriter(*sink, *imported, options);
+      if (!writer.ok()) throw std::runtime_error(writer.status().ToString());
+      const auto close = (*writer)->Close();
+      if (!close.ok()) throw std::runtime_error(close.ToString());
+      auto bytes = (*sink)->Finish();
+      if (!bytes.ok()) throw std::runtime_error(bytes.status().ToString());
+      if ((*bytes)->size() <= 0 || static_cast<uint64_t>((*bytes)->size()) > kMaxMetadataBytes) {
+        throw std::invalid_argument("Native input Arrow metadata exceeds its response grant");
+      }
+      const std::string_view ipc(reinterpret_cast<const char*>((*bytes)->data()), (*bytes)->size());
+      resource::FileContentDigest digest;
+      digest.append(ipc);
+      result.set_input_arrow_schema_ipc(ipc.data(), ipc.size());
+      result.mutable_input_arrow_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+      result.mutable_input_arrow_schema_sha256()->set_digest(digest.finish().sha256);
+    }
     return success(result);
   } catch (const std::invalid_argument& error) {
     return failure(error, true);
