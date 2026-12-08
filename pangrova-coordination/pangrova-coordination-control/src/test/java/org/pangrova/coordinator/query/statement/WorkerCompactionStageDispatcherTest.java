@@ -44,9 +44,13 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class WorkerCompactionStageDispatcherTest {
@@ -306,10 +310,56 @@ class WorkerCompactionStageDispatcherTest {
         assertEquals(2, fixture.publications);
     }
 
+    @Test
+    void blockedConnectorDoesNotHoldContinuationMonitorOrPermitTwoPublishers() throws Exception {
+        var f = new Fixture();
+        var plan = f.work.attempt().plan();
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
+                List.of(f.work.attempt().group()), Optional.empty());
+        var issued = new CompactionPageAuthority.Issued(page, List.of(f.work.attempt()));
+        var fixture = new SchedulerPage(issued);
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "f".repeat(64), "output", 1, 16);
+        fixture.state = new CompactionPageAuthority.State(issued, Optional.of(List.of(receipt)));
+        var stages = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.successor(), work -> { throw new AssertionError("Already settled"); }, 1);
+        var scheduler = new WorkerCompactionRunScheduler(plan, fixture, fixture, stages);
+        var run = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture);
+        run.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        fixture.onPublish = () -> {
+            entered.countDown();
+            try {
+                assertTrue(release.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+        };
+        var pool = Executors.newFixedThreadPool(2);
+        try {
+            var writer = pool.submit(() -> run.publish(() -> {}));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            var observer = pool.submit(() -> {
+                assertTrue(run.statistics().isPresent());
+                var busy = assertThrows(IllegalStateException.class, () -> run.publish(() -> {}));
+                assertTrue(busy.getMessage().contains("active operation"));
+            });
+            observer.get(5, TimeUnit.SECONDS);
+            release.countDown();
+            assertEquals(1, writer.get(5, TimeUnit.SECONDS).outputFilesPublished());
+            assertEquals(1, fixture.publications);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+        }
+    }
+
     private static final class SchedulerPage implements CompactionMaintenance, CompactionPageAuthority {
         private State state;
         private int settlements;
         private int publications;
+        private Runnable onPublish = () -> {};
 
         private SchedulerPage(Issued issued) {
             this.state = new State(issued, Optional.empty());
@@ -333,6 +383,7 @@ class WorkerCompactionStageDispatcherTest {
 
         @Override
         public Publication publish(CompactionPlan plan, SettlementSource source, Runnable fence) {
+            onPublish.run();
             var observed = new ArrayList<Settlement>();
             source.visit(observed::add);
             assertEquals(List.of(new Settlement(state.issued().page(), state.settled().orElseThrow())), observed);

@@ -21,6 +21,8 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -58,7 +60,7 @@ class DistributedCompactionPublishTest {
             cursor = state.issued().page().next();
         }
 
-        var source = replaySource.seal(fixture, fixture::requireAuthority);
+        var source = replaySource.seal(fixture).open(fixture::requireAuthority);
         var settlements = new ArrayList<CompactionMaintenance.Settlement>();
         source.visit(settlements::add);
 
@@ -83,6 +85,30 @@ class DistributedCompactionPublishTest {
         var replay = fixture.publish(PLAN, source, fixture::requireAuthority);
         assertThat(replay.alreadyPublished()).isTrue();
         assertThat(fixture.actualStages).isEqualTo(6);
+    }
+
+    @Test
+    void sameSealedDigestCanReplayWithTheCurrentVisitorFenceButNeverWithoutIt() {
+        var fixture = new PublishFixture();
+        var replay = new CompactionSettlementReplay(PLAN);
+        replay.append(fixture.execution().advance(FIRST, fixture::requireAuthority));
+        var originalActive = new AtomicBoolean(true);
+        var sealed = replay.seal(fixture);
+        var original = sealed.open(() -> {
+            if (!originalActive.get()) throw new IllegalStateException("Original visitor expired");
+        });
+        var initial = new ArrayList<CompactionMaintenance.Settlement>();
+        original.visit(initial::add);
+        originalActive.set(false);
+
+        var checks = new AtomicInteger();
+        var current = sealed.open(checks::incrementAndGet);
+        var observed = new ArrayList<CompactionMaintenance.Settlement>();
+        current.visit(observed::add);
+        assertThat(observed).containsExactlyElementsOf(initial);
+        assertThat(checks.get()).isEqualTo(2); // One page and the final verified sequence.
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> original.visit(ignored -> {}))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Original visitor expired");
     }
 
     @Test

@@ -154,6 +154,32 @@ class KafkaCdcSourceReaderTest {
     }
 
     @Test
+    void completedPartitionsStopConsumingTheSharedPollBudgetUntilNextExactSeek() {
+        var consumer = consumer(0, 10);
+        try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {
+            reader.seekToOffsets(Map.of(FIRST_OFFSET, 0L, SECOND_OFFSET, 0L));
+            consumer.addRecord(record(0));
+            assertThat(reader.pollBatch(1, Duration.ZERO)).extracting(SourceRecord::offset).containsExactly(0L);
+            reader.pauseCompletedPartitions(List.of(FIRST_OFFSET));
+
+            // The real SDK consumer must not hand the now irrelevant records to the Worker.
+            consumer.addRecord(record(1));
+            consumer.addRecord(record(2));
+            consumer.addRecord(new ConsumerRecord<>(TOPIC, 1, 0L, new byte[]{1}, new byte[]{2}));
+            assertThat(reader.pollBatch(1, Duration.ZERO)).extracting(SourceRecord::partition).containsExactly(1);
+            assertThat(consumer.assignment()).containsExactlyInAnyOrder(FIRST, SECOND);
+            assertThat(consumer.paused()).containsExactly(FIRST);
+            assertThat(consumer.position(FIRST)).isEqualTo(1);
+            assertThat(reader.traversedPositions(List.of(SECOND_OFFSET))).containsExactlyEntriesOf(Map.of(
+                    SECOND_OFFSET, new CdcTraversedPosition(0, 1, 0, 10)));
+
+            reader.seekToOffsets(Map.of(FIRST_OFFSET, 1L, SECOND_OFFSET, 1L));
+            assertThat(consumer.paused()).isEmpty();
+            assertThat(consumer.position(FIRST)).isEqualTo(1);
+        }
+    }
+
+    @Test
     void compactedInteriorHolesAndTruncatedPollSeekBackRemainValid() {
         var consumer = consumer(0, 10);
         try (var reader = reader(consumer, InitialOffsetPolicy.EARLIEST)) {

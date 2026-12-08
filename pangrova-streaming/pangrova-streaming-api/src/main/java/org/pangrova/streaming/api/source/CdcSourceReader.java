@@ -89,6 +89,17 @@ public interface CdcSourceReader extends AutoCloseable {
         return Map.of();
     }
 
+    /**
+     * Stops fetching partitions that have exhausted every admitted range in this Worker task.
+     *
+     * <p>The owned assignment and source identity are unchanged. This is a read-side
+     * flow-control hint only: it neither acknowledges offsets nor establishes traversal.
+     * Providers without partition-level flow control may ignore the hint; callers still
+     * enforce the exact ranges. A new explicit seek resets any such pause.</p>
+     */
+    default void pauseCompletedPartitions(Collection<TopicPartitionOffset> partitions) {
+    }
+
     /** Last known unconsumed offset distance across assigned partitions, sampled on the polling thread. */
     default OptionalLong currentLag() {
         return OptionalLong.empty();

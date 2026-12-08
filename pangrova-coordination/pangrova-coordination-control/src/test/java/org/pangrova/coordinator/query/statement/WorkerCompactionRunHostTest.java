@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -84,6 +85,12 @@ class WorkerCompactionRunHostTest {
             try (var host = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
                     Clock.systemUTC(), Duration.ofSeconds(5), 1)) {
                 var target = target(history, calls);
+                var firstVisitorActive = new AtomicBoolean(true);
+                var firstVisit = new WorkerCompactionRunHost.Target(target.table(), target.operation(), target.mode(),
+                        target.version(), target.physical(), target.catalog(), target.security(), target.connector(),
+                        () -> {
+                            if (!firstVisitorActive.get()) throw new IllegalStateException("First visitor expired");
+                        });
                 assertThatThrownBy(() -> host.execute(target))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("report route is not installed");
                 assertThat(history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
@@ -102,8 +109,9 @@ class WorkerCompactionRunHostTest {
                     // Failed report installation did not publish an execution owner on the competing route.
                     other.setCompactionPageAuthority(pages);
                 }
-                assertThatThrownBy(() -> host.execute(target))
+                assertThatThrownBy(() -> host.execute(firstVisit))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("metadata unavailable");
+                firstVisitorActive.set(false);
                 var first = history.findPendingWorkerCompaction(target.table().tableId()).orElseThrow();
                 var fence = anchors.current(first.runId().toString()).orElseThrow();
                 assertThat(first.state()).isEqualTo(MaintenanceRunState.RUNNING);

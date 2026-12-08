@@ -34,6 +34,7 @@ final class RedisCacheStore implements CacheStore {
             redis.call('PSETEX', key, ARGV[3], ARGV[4])
             return 1
             """;
+    private static final int UTF8_THREE_BYTE_MIN = 0x800;
     private final JedisPooled client;
     private final String namespace;
     private final int maxValueBytes;
@@ -77,10 +78,10 @@ final class RedisCacheStore implements CacheStore {
             i += Character.charCount(cp);
             if (cp < 0x80 || cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE) {
                 remaining--; // The Java UTF-8 encoder replaces an unpaired surrogate with one '?' byte.
-            } else if (cp < 0x800) {
+            } else if (cp < UTF8_THREE_BYTE_MIN) {
                 remaining -= 2;
             } else {
-                remaining -= cp < 0x10000 ? 3 : 4;
+                remaining -= cp < Character.MIN_SUPPLEMENTARY_CODE_POINT ? 3 : 4;
             }
             if (remaining < 0) return false;
         }

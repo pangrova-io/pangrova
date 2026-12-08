@@ -355,6 +355,34 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void pausedCompletedPartitionKeepsItsAssignmentWithoutConsumingTheNextPollBudget() throws Exception {
+        for (int offset = 0; offset < 32; offset++) {
+            producer.send(new ProducerRecord<>(topic, 0, null, new byte[]{(byte) offset}))
+                    .get(30, TimeUnit.SECONDS);
+        }
+        var first = new TopicPartitionOffset(topic, 0);
+        var second = new TopicPartitionOffset(topic, 1);
+        reader.seekToOffsets(Map.of(first, 0L, second, 0L));
+        assertThat(pollAtLeast(1, 1)).singleElement().satisfies(record -> {
+            assertThat(record.partition()).isZero();
+            assertThat(record.offset()).isZero();
+        });
+        reader.pauseCompletedPartitions(List.of(first));
+        producer.send(new ProducerRecord<>(topic, 1, null, new byte[]{1})).get(30, TimeUnit.SECONDS);
+        assertThat(pollAtLeast(1, 1)).singleElement().satisfies(record -> {
+            assertThat(record.partition()).isEqualTo(1);
+            assertThat(record.offset()).isZero();
+        });
+        assertThat(reader.endOffsets(List.of(first, second)))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(first, 32L, second, 1L));
+        reader.seekToOffsets(Map.of(first, 1L, second, 1L));
+        assertThat(pollAtLeast(1, 1)).singleElement().satisfies(record -> {
+            assertThat(record.partition()).isZero();
+            assertThat(record.offset()).isEqualTo(1);
+        });
+    }
+
+    @Test
     void recoveryCannotSilentlyQueueOffsetsForAnotherTopic() {
         assertThatThrownBy(() -> reader.seekToOffsets(Map.of(new TopicPartitionOffset("other", 0), 1L)))
                 .isInstanceOf(IllegalArgumentException.class);

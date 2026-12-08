@@ -83,6 +83,52 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void pausesPartitionOnlyAfterEveryAdmittedRangeIsComplete() {
+        var first = new TopicPartitionOffset("orders", 0);
+        var second = new TopicPartitionOffset("orders", 1);
+        var reader = new BatchReader(List.of(
+                List.of(record("orders", 0, 10)),
+                List.of(record("orders", 0, 12), record("orders", 0, 13)),
+                List.of(record("orders", 1, 20), record("orders", 1, 21))));
+        var spec = new CdcRangeIngestSpec("stream", "epoch", SOURCE, List.of(
+                new CdcTaskRange("orders", 0, 10, 11), new CdcTaskRange("orders", 0, 12, 14),
+                new CdcTaskRange("orders", 1, 20, 22)), 2, Duration.ofMillis(10), Duration.ofSeconds(1));
+        reader.pollObserver = ignored -> {
+            if (reader.nextBatch == 1) {
+                assertThat(reader.paused).isEmpty();
+            } else if (reader.nextBatch == 2) {
+                assertThat(reader.paused).containsExactly(first);
+            }
+        };
+        var result = new CdcRangeIngestor(spec, reader, CONVERTER,
+                rows -> List.of(new byte[]{1}), () -> false).ingest();
+
+        assertThat(result.consumedRecordCount()).isEqualTo(5);
+        assertThat(reader.seeks).containsExactlyInAnyOrderEntriesOf(Map.of(first, 10L, second, 20L));
+        assertThat(reader.paused).containsExactly(first);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void positiveTraversalCanPauseACompletedEmptyPartition() {
+        var first = new TopicPartitionOffset("orders", 0);
+        var reader = new BatchReader(List.of(List.of(), List.of(record("orders", 1, 20),
+                record("orders", 1, 21))), List.of(
+                        Map.of(first, new CdcTraversedPosition(10, 14, 0, 30)), Map.of()));
+        reader.pollObserver = ignored -> {
+            if (reader.nextBatch == 1) {
+                assertThat(reader.paused).containsExactly(first);
+            }
+        };
+        var result = new CdcRangeIngestor(spec(), reader, CONVERTER,
+                rows -> List.of(new byte[]{1}), () -> false).ingest();
+
+        assertThat(result.consumedRecordCount()).isEqualTo(2);
+        assertThat(reader.paused).containsExactly(first);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
     void cancellationStopsBeforeAnotherPollAndReturnsNoSyntheticSuccess() {
         AtomicBoolean written = new AtomicBoolean();
         BatchReader reader = new BatchReader(List.of(
@@ -389,6 +435,7 @@ class CdcRangeIngestorTest {
         private final List<Map<TopicPartitionOffset, CdcTraversedPosition>> traversals;
         private int nextBatch;
         private final List<Duration> pollTimeouts = new ArrayList<>();
+        private final List<TopicPartitionOffset> paused = new ArrayList<>();
         private java.util.function.Consumer<Duration> pollObserver = ignored -> {};
         private Map<TopicPartitionOffset, Long> seeks = Map.of();
         private int commits;
@@ -450,6 +497,11 @@ class CdcRangeIngestorTest {
                         : 0L);
             }
             return Map.copyOf(result);
+        }
+
+        @Override
+        public void pauseCompletedPartitions(java.util.Collection<TopicPartitionOffset> partitions) {
+            paused.addAll(partitions);
         }
 
         @Override

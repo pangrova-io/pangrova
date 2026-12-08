@@ -98,7 +98,13 @@ public final class ControlledTableMaintenance {
     private volatile WorkerReclusterDispatcher reclusterDispatcher;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
     private volatile CompactionPageAuthority compactionAuthority;
-    private volatile WorkerCompactionRunHost workerCompaction;
+    @FunctionalInterface
+    private interface WorkerCompaction {
+        Optional<WorkerCompactionRunHost.Outcome> execute(WorkerCompactionRunHost.Target target);
+    }
+
+    // The process owns host installation and shutdown; both maintenance callers borrow only execution.
+    private volatile WorkerCompaction workerCompaction;
 
     /** Installs the same qualified Worker host used by scheduled maintenance. */
     public synchronized void installWorkerCompaction(WorkerCompactionRunHost host) {
@@ -106,7 +112,7 @@ public final class ControlledTableMaintenance {
             throw new IllegalStateException("A compaction execution owner is already installed");
         }
         java.util.Objects.requireNonNull(host).install();
-        workerCompaction = host;
+        workerCompaction = host::execute;
     }
 
     public ControlledTableMaintenance(CatalogRegistry catalogs,
@@ -504,7 +510,7 @@ public final class ControlledTableMaintenance {
         }
     }
 
-    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompactionRunHost host,
+    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompaction host,
             MaintenanceOperation operation, String mode, QuerySession context, QualifiedTableName ref,
             TableControlRecord record, TableMaintenancePolicy policy, ConnectorMetadata metadata,
             ConnectorSession session, ConnectorTableHandle handle, TableControlService control) {
@@ -734,7 +740,7 @@ public final class ControlledTableMaintenance {
 
         // The connector still owns atomic publication and its transaction-size constraints.
         requireLease.run();
-        var publication = connector.publish(plan, settlements.seal(authority, requireLease), requireLease);
+        var publication = connector.publish(plan, settlements.seal(authority).open(requireLease), requireLease);
         return List.of(TypedRow.builder()
                 .putString("result", "COMPACT")
                 .putRaw("pages", statistics.map(CompactionWorkStatistics::pages).orElse(null))

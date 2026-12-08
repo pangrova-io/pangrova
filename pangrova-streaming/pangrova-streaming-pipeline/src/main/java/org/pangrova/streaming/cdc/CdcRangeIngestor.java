@@ -99,6 +99,7 @@ public final class CdcRangeIngestor {
         reader.seekToOffsets(Map.copyOf(starts));
 
         Set<Cursor> completed = new HashSet<>();
+        Set<TopicPartitionOffset> activePartitions = new HashSet<>(starts.keySet());
         Map<TopicPartitionOffset, Long> provenPositions = new HashMap<>();
         long lastProgress = nanoTime.getAsLong();
         long idleNanos = spec.idleTimeout().toNanos();
@@ -121,6 +122,17 @@ public final class CdcRangeIngestor {
                 }
                 if (batch.isEmpty() && completed.size() < orderedCursors.size()) {
                     requireAdmittedEnds(cursors, completed, traversal.checkedPartitions());
+                }
+            }
+            // Do not let a completed but continuously written partition consume the
+            // provider's shared poll budget while another admitted partition is unfinished.
+            if (completed.size() < orderedCursors.size()) {
+                var exhausted = activePartitions.stream()
+                        .filter(key -> cursors.get(key).stream().allMatch(completed::contains))
+                        .toList();
+                if (!exhausted.isEmpty()) {
+                    reader.pauseCompletedPartitions(exhausted);
+                    activePartitions.removeAll(exhausted);
                 }
             }
             if (progressed) {

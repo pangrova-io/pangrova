@@ -15,7 +15,8 @@ import org.pangrova.common.concurrency.NotThreadSafe;
 /**
  * Owns a response whose required object identity, framing and length have
  * already been admitted by the provider adapter. Consumes only that byte window, never drains
- * abandoned content or probes beyond the declared length.
+ * abandoned content or probes beyond the declared length. Each bulk read consumes at most
+ * 64 KiB directly into the borrowed buffer, even when the caller requests more.
  *
  * <p>Only one thread may read or skip. Another thread may close to cancel that
  * read. Exactly one terminal action will be invoked on the underlying response; close
@@ -25,6 +26,7 @@ import org.pangrova.common.concurrency.NotThreadSafe;
 @Internal
 @NotThreadSafe
 public final class ExactObjectReadStream extends InputStream {
+    private static final int MAX_READ_BYTES = 64 * 1024;
     private final InputStream body;
     private final Runnable abort;
     private final AtomicBoolean closing = new AtomicBoolean();
@@ -60,7 +62,7 @@ public final class ExactObjectReadStream extends InputStream {
         requireOpen();
         if (length == 0) return 0;
         if (remaining == 0) return -1;
-        int limit = (int) Math.min(remaining, length);
+        int limit = (int) Math.min(remaining, Math.min(length, MAX_READ_BYTES));
         try {
             int count = body.read(buffer, offset, limit);
             if (count < 0) throw truncated();

@@ -302,6 +302,18 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
     private record LogBounds(Map<TopicPartition, Long> beginning, Map<TopicPartition, Long> end) {}
 
     @Override
+    public void pauseCompletedPartitions(Collection<TopicPartitionOffset> partitions) {
+        requireExplicitAssignment();
+        var completed = partitions.stream()
+                .map(partition -> new TopicPartition(partition.topic(), partition.partition()))
+                .toList();
+        if (!explicitPositions.keySet().containsAll(completed)) {
+            throw unavailable("Kafka completed partitions differ from the exact checkpoint assignment");
+        }
+        consumer.pause(completed);
+    }
+
+    @Override
     public OptionalLong currentLag() {
         var assigned = consumer.assignment();
         if (assigned.isEmpty() || (explicitAssignment && explicitPositions.isEmpty())) {
@@ -572,6 +584,8 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
         // Bounded tasks own exactly these partitions, independently of other consumers in the group.
         consumer.assign(requested.keySet());
         requested.forEach(consumer::seek);
+        // A subsequent exact assignment can reuse the previous partition set.
+        consumer.resume(requested.keySet());
         explicitPositions.putAll(requested);
     }
 

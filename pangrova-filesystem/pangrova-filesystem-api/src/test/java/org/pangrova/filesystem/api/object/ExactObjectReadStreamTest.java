@@ -35,6 +35,27 @@ class ExactObjectReadStreamTest {
     }
 
     @Test
+    void largeCallerBuffersDoNotEnlargeTheProviderReadWindow() throws IOException {
+        byte[] content = new byte[256 * 1024 + 7];
+        java.util.Arrays.fill(content, (byte) 42);
+        var body = new ObservedBody(content);
+        try (var input = body.open(content.length)) {
+            byte[] buffer = new byte[content.length + 3];
+            int total = 0;
+            while (total < content.length) {
+                int count = input.read(buffer, total + 1, buffer.length - total - 1);
+                assertThat(count).isPositive().isLessThanOrEqualTo(64 * 1024);
+                total += count;
+            }
+            assertThat(java.util.Arrays.copyOfRange(buffer, 1, total + 1)).containsExactly(content);
+            assertThat(input.read()).isEqualTo(-1);
+        }
+        assertThat(body.largestRequest).hasValue(64 * 1024);
+        assertThat(body.closes).hasValue(1);
+        assertThat(body.aborts).hasValue(0);
+    }
+
+    @Test
     void skipConsumesWithinTheSameWindowAndCannotRewind() throws IOException {
         var body = new ObservedBody(new byte[]{1, 2, 3});
         try (var input = body.open(3)) {

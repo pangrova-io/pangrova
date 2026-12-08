@@ -63,38 +63,50 @@ public final class CompactionSettlementReplay {
     /**
      * Exposes a repeatable traversal of the exact sealed sequence. No missing or changed
      * durable settlement may be treated as a shortened successful publication input.
+     * Reopening the same sealed digest binds only this publication attempt's live fence.
      */
-    public CompactionMaintenance.SettlementSource seal(CompactionPageAuthority authority, Runnable requireLease) {
+    public Sealed seal(CompactionPageAuthority authority) {
         Objects.requireNonNull(authority, "authority");
-        Objects.requireNonNull(requireLease, "lease fence");
         String expected = finish();
         long expectedCount = count;
-        return visitor -> {
-            Objects.requireNonNull(visitor, "settlement visitor");
-            var replay = new CompactionSettlementReplay(plan);
-            for (long index = 0; index < expectedCount; index++) {
-                requireLease.run();
-                var cursor = replay.next.orElseThrow(() ->
-                        new IllegalStateException("Compaction settlement sequence ended early"));
-                var state = authority.load(cursor).orElseThrow(() ->
-                        new IllegalStateException("Compaction settlement missing during publication replay"));
-                replay.append(state);
-                visitor.accept(new CompactionMaintenance.Settlement(
-                        state.issued().page(), state.settled().orElseThrow()));
-            }
-            if (!expected.equals(replay.finish())) {
-                throw new IllegalStateException("Compaction settlement sequence changed during publication replay");
-            }
-            requireLease.run();
+        return requireLease -> {
+            Objects.requireNonNull(requireLease, "lease fence");
+            return visitor -> replay(authority, expected, expectedCount, requireLease, visitor);
         };
+    }
+
+    /** The immutable commitment keeps its original page authority; each visitor supplies its own live fence. */
+    @FunctionalInterface
+    public interface Sealed {
+        CompactionMaintenance.SettlementSource open(Runnable requireLease);
+    }
+
+    private void replay(CompactionPageAuthority authority, String expected, long expectedCount,
+            Runnable requireLease, java.util.function.Consumer<CompactionMaintenance.Settlement> visitor) {
+        Objects.requireNonNull(visitor, "settlement visitor");
+        var replay = new CompactionSettlementReplay(plan);
+        for (long index = 0; index < expectedCount; index++) {
+            requireLease.run();
+            var cursor = replay.next.orElseThrow(() ->
+                    new IllegalStateException("Compaction settlement sequence ended early"));
+            var state = authority.load(cursor).orElseThrow(() ->
+                    new IllegalStateException("Compaction settlement missing during publication replay"));
+            replay.append(state);
+            visitor.accept(new CompactionMaintenance.Settlement(
+                    state.issued().page(), state.settled().orElseThrow()));
+        }
+        if (!expected.equals(replay.finish())) {
+            throw new IllegalStateException("Compaction settlement sequence changed during publication replay");
+        }
+        requireLease.run();
     }
 
     private String finish() {
         if (sealed || count == 0 || next.isPresent()) {
             throw new IllegalStateException("Compaction settlement sequence has not reached its terminal page");
         }
-        sealed = true;
         frame(digest, Long.toString(count));
+        sealed = true;
         return HexFormat.of().formatHex(digest.digest());
     }
 

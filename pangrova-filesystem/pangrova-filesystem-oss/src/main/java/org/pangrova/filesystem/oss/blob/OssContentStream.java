@@ -13,6 +13,7 @@ import org.pangrova.filesystem.api.blob.BlobObjectId;
 /** Validates consumed bytes and aborts failures/partial closes without draining a rejected remote body. */
 @NotThreadSafe
 final class OssContentStream extends InputStream {
+    private static final int MAX_READ_BYTES = 64 * 1024;
     private final BlobInputStream body;
     private final BlobObjectId object;
     private final MessageDigest sha256 = OssPublicationDraft.digest("SHA-256");
@@ -48,7 +49,7 @@ final class OssContentStream extends InputStream {
         requireOpen();
         if (length == 0) return 0;
         if (count == object.size()) return -1;
-        int limit = (int) Math.min(length, object.size() - count);
+        int limit = (int) Math.min(object.size() - count, Math.min(length, MAX_READ_BYTES));
         try {
             int read = body.read(buffer, offset, limit);
             if (read == -1) throw new IOException("OSS object body is truncated");

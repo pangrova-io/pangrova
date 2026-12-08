@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -12,23 +13,34 @@ import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
+import javax.annotation.concurrent.GuardedBy;
 
 /**
  * Caller-owned bounded continuation and exact publication sequence for one admitted run.
  * Reopening starts from the original durable page chain, never a new group or local stage.
  * The caller retains its actual maintenance lease and execution anchor across visits.
+ * A visit or publication owns the continuation exclusively. A concurrent or reentrant caller
+ * cannot start another operation; no connector, Worker, or authority I/O runs under the monitor.
  */
 @Internal
+@ThreadSafe
 public final class WorkerCompactionRunExecution {
     private final WorkerCompactionRunScheduler scheduler;
     private final CompactionMaintenance connector;
     private final CompactionPageAuthority pages;
     private final CompactionSettlementReplay settlements;
     private final Runnable requireOwned;
+    @GuardedBy("this")
     private Optional<CompactionPlanPage.Cursor> next;
+    @GuardedBy("this")
     private Optional<CompactionWorkStatistics> statistics = Optional.of(CompactionWorkStatistics.empty());
-    private CompactionMaintenance.SettlementSource sealed;
+    @GuardedBy("this")
+    private boolean inProgress;
+    @GuardedBy("this")
+    private CompactionSettlementReplay.Sealed sealed;
+    @GuardedBy("this")
     private CompactionMaintenance.Publication publication;
+    @GuardedBy("this")
     private CompactionPlanPage noRewritePage;
 
     /** Opens a bounded continuation over the original plan. */
@@ -51,20 +63,29 @@ public final class WorkerCompactionRunExecution {
     }
 
     /** Processes at most one bounded scheduler quantum; pending input never implies completion. */
-    public synchronized CompactionPageExecution.VisitProgress visit(int pageLimit, Duration elapsedLimit,
+    public CompactionPageExecution.VisitProgress visit(int pageLimit, Duration elapsedLimit,
             Runnable requireAuthority) {
-        if (next.isEmpty()) {
-            throw new IllegalStateException("All original pages settled; publication is a separate owned operation");
+        CompactionPlanPage.Cursor start;
+        synchronized (this) {
+            start = next.orElseThrow(() ->
+                    new IllegalStateException("All original pages settled; publication is a separate owned operation"));
+            beginOperation();
         }
-        var progress = scheduler.visit(next.orElseThrow(), pageLimit, elapsedLimit, owned(requireAuthority),
-                this::acceptSettlement);
-        if (!next.equals(progress.next())) {
-            throw new IllegalStateException("Compaction continuation differs from its durable settled prefix");
+        try {
+            var progress = scheduler.visit(start, pageLimit, elapsedLimit, owned(requireAuthority),
+                    this::acceptSettlement);
+            synchronized (this) {
+                if (!next.equals(progress.next())) {
+                    throw new IllegalStateException("Compaction continuation differs from its durable settled prefix");
+                }
+            }
+            return progress;
+        } finally {
+            endOperation();
         }
-        return progress;
     }
 
-    private void acceptSettlement(CompactionPageAuthority.State state) {
+    private synchronized void acceptSettlement(CompactionPageAuthority.State state) {
         settlements.append(state);
         var page = state.issued().page();
         if (page.cursor().ordinal() == 0 && page.groups().isEmpty() && page.next().isEmpty()) {
@@ -84,29 +105,55 @@ public final class WorkerCompactionRunExecution {
 
     /**
      * Deliberately separate from stage/drain visits. A lost publication acknowledgement
-     * reuses the same sealed settlement source and the format's exact idempotent publication.
+     * reuses the sealed settlement digest with the current visitor fence and the format's idempotent publication.
      */
-    public synchronized CompactionMaintenance.Publication publish(Runnable requireAuthority) {
-        if (!readyToPublish()) throw new IllegalStateException("Original compaction groups have not all settled");
-        requireAuthority = owned(requireAuthority);
-        requireAuthority.run();
-        if (publication != null) return publication;
-        if (sealed == null) sealed = settlements.seal(pages, requireAuthority);
-        if (noRewritePage != null) {
-            // Seal and replay even the no-work sequence. An in-memory empty list is not durable proof.
-            sealed.visit(state -> {
-                if (!state.page().equals(noRewritePage) || !state.receipts().isEmpty()) {
-                    throw new IllegalStateException("Original no-rewrite settlement changed");
-                }
-            });
-            connector.completeNoRewrite(scheduler.plan(), noRewritePage, requireAuthority);
-            publication = new CompactionMaintenance.Publication(0, 0, false);
-        } else {
-            publication = Objects.requireNonNull(connector.publish(scheduler.plan(), sealed, requireAuthority),
-                    "actual compaction publication");
+    public CompactionMaintenance.Publication publish(Runnable requireAuthority) {
+        CompactionMaintenance.Publication previous;
+        CompactionPlanPage emptyPage;
+        synchronized (this) {
+            if (next.isPresent()) throw new IllegalStateException("Original compaction groups have not all settled");
+            beginOperation();
+            previous = publication;
+            emptyPage = noRewritePage;
         }
-        return publication;
+        try {
+            var fence = owned(requireAuthority);
+            fence.run();
+            if (previous != null) return previous;
+            CompactionMaintenance.SettlementSource source;
+            synchronized (this) {
+                if (sealed == null) sealed = settlements.seal(pages);
+                source = sealed.open(fence);
+            }
+            CompactionMaintenance.Publication result;
+            if (emptyPage != null) {
+                // Even no-work is proved by the durable sequence, never by an in-memory empty list.
+                source.visit(state -> {
+                    if (!state.page().equals(emptyPage) || !state.receipts().isEmpty()) {
+                        throw new IllegalStateException("Original no-rewrite settlement changed");
+                    }
+                });
+                connector.completeNoRewrite(scheduler.plan(), emptyPage, fence);
+                result = new CompactionMaintenance.Publication(0, 0, false);
+            } else {
+                result = Objects.requireNonNull(connector.publish(scheduler.plan(), source, fence),
+                        "actual compaction publication");
+            }
+            synchronized (this) {
+                publication = result;
+            }
+            return result;
+        } finally {
+            endOperation();
+        }
     }
+
+    private synchronized void beginOperation() {
+        if (inProgress) throw new IllegalStateException("Original compaction already has an active operation");
+        inProgress = true;
+    }
+
+    private synchronized void endOperation() { inProgress = false; }
 
     /** True only when the original first and terminal page proved there was no physical rewrite. */
     public synchronized boolean noRewrite() { return readyToPublish() && noRewritePage != null; }

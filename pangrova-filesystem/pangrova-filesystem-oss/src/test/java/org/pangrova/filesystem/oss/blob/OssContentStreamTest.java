@@ -66,6 +66,32 @@ class OssContentStreamTest {
     }
 
     @Test
+    void largeCallerBuffersPreserveDigestAndBoundTheProviderReadWindow() throws IOException {
+        byte[] content = new byte[256 * 1024 + 7];
+        java.util.Arrays.fill(content, (byte) 42);
+        var object = new BlobObjectId(OBJECT.tenantScope(), Sha256Digests.sha256Hex(content), content.length);
+        AtomicInteger largestRequest = new AtomicInteger();
+        AtomicInteger closes = new AtomicInteger();
+        var body = new ByteArrayInputStream(content) {
+            @Override public int read(byte[] buffer, int offset, int length) {
+                largestRequest.accumulateAndGet(length, Math::max);
+                return super.read(buffer, offset, length);
+            }
+            @Override public void close() { closes.incrementAndGet(); }
+        };
+        try (var input = new OssContentStream(new BlobInputStream(body, () -> {
+            throw new AssertionError("complete verified response should close normally");
+        }), object)) {
+            byte[] buffer = new byte[content.length];
+            assertThat(input.readNBytes(buffer, 0, buffer.length)).isEqualTo(content.length);
+            assertThat(buffer).containsExactly(content);
+            assertThat(input.read()).isEqualTo(-1);
+        }
+        assertThat(largestRequest).hasValue(64 * 1024);
+        assertThat(closes).hasValue(1);
+    }
+
+    @Test
     void completeSingleAndBulkReadsCloseNormallyWithoutAbort() throws Exception {
         AtomicInteger closes = new AtomicInteger();
         var body = new ByteArrayInputStream(CONTENT) {
