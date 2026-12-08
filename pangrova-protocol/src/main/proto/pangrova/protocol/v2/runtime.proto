@@ -116,6 +116,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT = 35;
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE = 36;
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY = 37;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE = 38;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -890,6 +891,31 @@ message LanceBlobStageMemberResult {
   State state = 4;
   ExactObjectRevisionRef revision = 5;
   bytes sha256 = 6;
+}
+
+// Candidate observation is independent of the original retired local stage.
+// Every object is an actual independently verified immutable provider receipt.
+// It proves a read closure; it does not activate an accepted catalog snapshot.
+message LanceBlobCandidateSelection {
+  LanceBlobStageInventory inventory = 1;
+  LanceReadObjectReceipt manifest = 2;
+  LanceReadObjectReceipt transaction = 3;
+  repeated LanceReadObjectReceipt data_and_media = 4;
+  bytes retirement_response_sha256 = 5;
+  uint64 metadata_budget_bytes = 6;
+}
+message LanceBlobCandidateObserveRequest {
+  LanceBlobStageControlRequest stage = 1;
+  LanceBlobCandidateSelection selection = 2;
+}
+message LanceBlobCandidateObserveResult {
+  bytes selection_sha256 = 1;
+  bytes inventory_sha256 = 2;
+  bytes physical_schema_sha256 = 3;
+  bytes semantic_schema_sha256 = 4;
+  bytes media_rows_sha256 = 5;
+  uint64 rows = 6;
+  bool sdk_joined = 7;
 }
 
 message LanceBlobStageInventory {

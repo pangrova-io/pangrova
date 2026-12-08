@@ -185,8 +185,13 @@ impl PreparedManagedBlob {
 }
 
 async fn digest_object(object: &ExactObject) -> Result<[u8; 32]> {
+    digest_object_window(object, CHUNK).await
+}
+
+/// Range window is selected by the actual object owner's existing read bound.
+pub(crate) async fn digest_object_window(object: &ExactObject, window: usize) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    let mut stream = object.stream_range(0..object.size(), CHUNK).await?;
+    let mut stream = object.stream_range(0..object.size(), window).await?;
     while let Some(bytes) = stream.try_next().await? { hash.update(bytes); }
     Ok(hash.finalize().into())
 }
@@ -374,6 +379,25 @@ pub(crate) struct ObservedManagedBlobCandidate {
     pub(crate) manifest: Manifest,
     /// Actual bytes per stable row (including an explicit null witness).
     pub(crate) media: Vec<Option<MediaFact>>,
+}
+
+impl ObservedManagedBlobCandidate {
+    pub(crate) fn media_rows_sha256(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"pangrova.lance.managed-blob.rows.v1\0");
+        hash.update((self.media.len() as u64).to_be_bytes());
+        for fact in &self.media {
+            match fact {
+                None => hash.update([0_u8]),
+                Some(fact) => {
+                    hash.update([1_u8]);
+                    hash.update(fact.size.to_be_bytes());
+                    hash.update(fact.digest);
+                }
+            }
+        }
+        hash.finalize().into()
+    }
 }
 
 /// Independent official SDK read of a complete exact candidate. This owner

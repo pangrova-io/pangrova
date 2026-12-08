@@ -139,11 +139,21 @@ pub(crate) fn joined_source<'a>(
     storage: &'a StorageContext, accepted: &'a AcceptedSourceSnapshotRef, deadline: u64,
     backend_bytes: u64, task: Arc<JoinedReadTask>,
 ) -> Result<RetainedSource<'a>, String> {
-    let url = url::Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
+    joined_source_at(storage, &accepted.dataset_uri, &accepted.exact_revision_scope_sha256,
+        deadline, backend_bytes, task)
+}
+
+// A previously admitted exact provider scope also serves private candidates
+// without constructing a premature accepted catalog snapshot.
+pub(crate) fn joined_source_at<'a>(
+    storage: &'a StorageContext, root_uri: &'a str, scope: &'a [u8], deadline: u64,
+    backend_bytes: u64, task: Arc<JoinedReadTask>,
+) -> Result<RetainedSource<'a>, String> {
+    let url = url::Url::parse(root_uri).map_err(|error| error.to_string())?;
     let (_, root) = object_store::ObjectStoreScheme::parse(&url).map_err(|error| error.to_string())?;
     let remaining = remaining_commit_time(deadline)?;
     Ok(RetainedSource {
-        storage, root, root_uri: &accepted.dataset_uri, scope: &accepted.exact_revision_scope_sha256,
+        storage, root, root_uri, scope,
         task, runtime: runtime()?, grant: Arc::new(ReadGrant {
             remaining: AtomicU64::new(backend_bytes),
             calls: AtomicU64::new(MAX_BACKEND_CALLS),

@@ -1,0 +1,127 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.RuntimeCommandType;
+
+/** Bounded original retired candidate observation. It creates no accepted snapshot or write grant. */
+public final class LanceBlobCandidateCodec {
+    public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
+    public static final long MAX_STAGE_BYTES = 256L * 1024 * 1024;
+    public static final long DECODED_BYTES = 16L * 1024 * 1024;
+
+    private static final int MAX_ROWS = 4096;
+    private static final int MAX_DATA_MEMBERS = 256;
+
+    private LanceBlobCandidateCodec() {}
+
+    /** Validate one original qualified candidate and exact member receipts. */
+    public static void requireRequest(LanceBlobCandidateObserveRequest request) {
+        var stage = request.getStage();
+        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                stage);
+        var selection = request.getSelection();
+        if (!request.hasSelection() || !selection.hasInventory() || !selection.hasManifest()
+                || !selection.hasTransaction() || selection.getRetirementResponseSha256().size() != 32
+                || selection.getMetadataBudgetBytes() < 64 * 1024
+                || selection.getMetadataBudgetBytes() > MAX_METADATA_BYTES
+                || selection.getInventory().getMembersCount() != selection.getDataAndMediaCount() + 2
+                || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS) {
+            throw new IllegalArgumentException("Invalid bounded original retired Blob candidate");
+        }
+        requireInventory(selection.getInventory(), stage.getPublicationIntentSha256());
+        requireMembers(request);
+    }
+
+    private static void requireInventory(LanceBlobStageInventory inventory, ByteString intent) {
+        if (inventory.getTransactionUuid().size() != 16 || inventory.getTimestampNanos() <= 0
+                || inventory.getPhysicalSchemaSha256().size() != 32 || inventory.getSemanticSchemaSha256().size() != 32
+                || !inventory.getPublicationIntentSha256().equals(intent)
+                || inventory.getInventorySha256().size() != 32 || !inventory.hasBlobFieldId()
+                || inventory.getBlobFieldId() < 0 || inventory.getRows() <= 0 || inventory.getRows() > MAX_ROWS
+                || inventory.getVersion() != 1) {
+            throw new IllegalArgumentException("Invalid bounded original retired Blob inventory");
+        }
+    }
+
+    private static void requireMembers(LanceBlobCandidateObserveRequest request) {
+        var selection = request.getSelection();
+        var inventory = selection.getInventory();
+        var data = selection.getDataAndMediaList().iterator();
+        long metadataBytes = 0;
+        long dataBytes = 0;
+        int manifests = 0;
+        int transactions = 0;
+        ByteString prior = ByteString.EMPTY;
+        for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
+            var member = inventory.getMembers(ordinal);
+            if (ByteString.unsignedLexicographicalComparator().compare(prior, member.getRelativePathBytes()) >= 0) {
+                throw new IllegalArgumentException("Retired candidate differs from original SDK ordinal order");
+            }
+            prior = member.getRelativePathBytes();
+            LanceReadObjectReceipt receipt;
+            switch (member.getRole()) {
+                case MANIFEST -> {
+                    receipt = selection.getManifest();
+                    manifests++;
+                    metadataBytes = Math.addExact(metadataBytes, member.getSizeBytes());
+                }
+                case TRANSACTION -> {
+                    receipt = selection.getTransaction();
+                    transactions++;
+                    metadataBytes = Math.addExact(metadataBytes, member.getSizeBytes());
+                }
+                case DATA, MEDIA -> {
+                    if (!data.hasNext()) throw new IllegalArgumentException("Missing retired candidate data");
+                    receipt = data.next();
+                    dataBytes = Math.addExact(dataBytes, member.getSizeBytes());
+                }
+                default -> throw new IllegalArgumentException("Unknown original candidate member role");
+            }
+            requireReceipt(request, ordinal, receipt);
+        }
+        if (data.hasNext() || manifests != 1 || transactions != 1
+                || metadataBytes > selection.getMetadataBudgetBytes() || dataBytes <= 0 || dataBytes > MAX_STAGE_BYTES
+                || metadataBytes + dataBytes != inventory.getTotalBytes()) {
+            throw new IllegalArgumentException("Incomplete bounded retired candidate member closure");
+        }
+    }
+
+    private static void requireReceipt(LanceBlobCandidateObserveRequest request, int ordinal,
+            LanceReadObjectReceipt receipt) {
+        var inventory = request.getSelection().getInventory();
+        var member = inventory.getMembers(ordinal);
+        var decoded = NativeDatasetReadReceiptCodec.decodeObject(request.getStage().getDatasetUri(), receipt);
+        if (!receipt.getRelativePath().equals(member.getRelativePath())
+                || !NativeDatasetReadReceiptCodec.checksum(decoded.sha256()).getDigest().equals(member.getSha256())) {
+            throw new IllegalArgumentException("Retired candidate receipt differs from original SDK member");
+        }
+        LanceBlobStageMemberCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY,
+                LanceBlobStageMemberRequest.newBuilder().setStage(request.getStage()).setOrdinal(ordinal)
+                        .setMember(member).setInventorySha256(inventory.getInventorySha256())
+                        .setAcknowledgedRevision(receipt.getRevision()).build());
+    }
+
+    /** Require the independently joined observation of the original complete candidate. */
+    public static LanceBlobCandidateObserveResult requireResult(LanceBlobCandidateObserveRequest request,
+            LanceBlobCandidateObserveResult result) {
+        requireRequest(request);
+        var selection = request.getSelection();
+        var inventory = selection.getInventory();
+        if (!result.getSdkJoined()
+                || !result.getSelectionSha256().equals(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())
+                || !result.getInventorySha256().equals(inventory.getInventorySha256())
+                || !result.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
+                || !result.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
+                || result.getRows() != inventory.getRows() || result.getMediaRowsSha256().size() != 32) {
+            throw new IllegalArgumentException(
+                    "SDK candidate observation differs from its original retained selection");
+        }
+        return result;
+    }
+}

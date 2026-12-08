@@ -12,6 +12,9 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
@@ -60,10 +63,31 @@ class LanceBlobStageDispatcherTest {
         var requests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobStageControlRequest>());
         var sourceAcks = new java.util.HashMap<Integer, ExactObjectRevision>();
         var retireAcks = new java.util.concurrent.atomic.AtomicInteger();
+        var candidateRequests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobCandidateObserveRequest>());
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/native-dataset/control", exchange -> {
             try (exchange) {
                 var command = RuntimeCommand.parseFrom(exchange.getRequestBody().readAllBytes());
+                if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE) {
+                    var candidate = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
+                    LanceBlobCandidateCodec.requireRequest(candidate);
+                    candidateRequests.add(candidate);
+                    var selection = candidate.getSelection();
+                    assertThat(selection.getRetirementResponseSha256())
+                            .isEqualTo(ProtocolChecksums.sha256(authority.retirement).getDigest());
+                    var observed = LanceBlobCandidateObserveResult.newBuilder()
+                            .setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())
+                            .setInventorySha256(inventory().getInventorySha256())
+                            .setPhysicalSchemaSha256(inventory().getPhysicalSchemaSha256())
+                            .setSemanticSchemaSha256(inventory().getSemanticSchemaSha256())
+                            .setMediaRowsSha256(bytes("93".repeat(32))).setRows(inventory().getRows())
+                            .setSdkJoined(true).build();
+                    byte[] body = RuntimeCommandResponse.newBuilder().setSuccess(true)
+                            .setPayload(Any.pack(observed)).build().toByteArray();
+                    exchange.sendResponseHeaders(200, body.length);
+                    exchange.getResponseBody().write(body);
+                    return;
+                }
                 if (LanceBlobStageMemberCodec.isMemberCommand(command.getCommandType())) {
                     calls.add(command.getCommandType());
                     var request = command.getPayload().unpack(LanceBlobStageMemberRequest.class);
@@ -177,6 +201,8 @@ class LanceBlobStageDispatcherTest {
             assertThat(calls.stream().filter(type -> type
                     == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE).count()).isEqualTo(1);
             assertThat(dispatcher.transferMembers(reservation, execution, () -> endpoint, () -> {})).isPresent();
+            assertThat(dispatcher.observeCandidate(reservation, execution, () -> endpoint, () -> {})).isEmpty();
+            assertThat(candidateRequests).isEmpty();
             int beforeRetire = calls.size();
             var retired = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
             assertThat(retired.workerAcknowledged()).isFalse();
@@ -201,6 +227,15 @@ class LanceBlobStageDispatcherTest {
             assertThat(requests.get(4).getRetirementResponseSha256())
                     .isEqualTo(ProtocolChecksums.sha256(retired.receipt()).getDigest());
             assertThat(authority.retirements).isEqualTo(1);
+            var observed = dispatcher.observeCandidate(reservation, execution, () -> endpoint, () -> {}).orElseThrow();
+            assertThat(observed.getRows()).isEqualTo(inventory().getRows());
+            assertThat(observed.getSdkJoined()).isTrue();
+            assertThat(candidateRequests).hasSize(1);
+            var selected = candidateRequests.get(0).getSelection();
+            assertThat(selected.getManifest()).isEqualTo(recovered.candidate().manifest());
+            assertThat(selected.getTransaction()).isEqualTo(recovered.candidate().transaction());
+            assertThat(selected.getDataAndMediaList()).isEqualTo(recovered.candidate().dataAndMedia());
+            assertThat(selected.getMetadataBudgetBytes()).isEqualTo(GRANT.metadataBytes());
         } finally {
             server.stop(0);
         }

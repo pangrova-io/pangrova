@@ -4966,6 +4966,30 @@ file {
     }
   }
   message_type {
+    name: "LanceBlobCandidateSelection"
+    field { name: "inventory" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory" json_name: "inventory" }
+    field { name: "manifest" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "manifest" }
+    field { name: "transaction" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "transaction" }
+    field { name: "data_and_media" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "dataAndMedia" }
+    field { name: "retirement_response_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "retirementResponseSha256" }
+    field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+  }
+  message_type {
+    name: "LanceBlobCandidateObserveRequest"
+    field { name: "stage" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageControlRequest" json_name: "stage" }
+    field { name: "selection" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobCandidateSelection" json_name: "selection" }
+  }
+  message_type {
+    name: "LanceBlobCandidateObserveResult"
+    field { name: "selection_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectionSha256" }
+    field { name: "inventory_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "inventorySha256" }
+    field { name: "physical_schema_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "physicalSchemaSha256" }
+    field { name: "semantic_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticSchemaSha256" }
+    field { name: "media_rows_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "mediaRowsSha256" }
+    field { name: "rows" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
+    field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
     name: "LanceBlobStageInventory"
     field { name: "publication_intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
     field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionUuid" }
@@ -5035,6 +5059,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT" number: 35 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE" number: 36 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY" number: 37 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE" number: 38 }
   }
   enum_type {
     name: "ExecutorCreationState"

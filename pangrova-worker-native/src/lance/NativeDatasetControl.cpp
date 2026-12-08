@@ -419,6 +419,20 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStageMember(
   }
 }
 
+proto::RuntimeCommandResponse NativeDatasetControl::observeBlobCandidate(const proto::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<proto::LanceBlobCandidateObserveRequest>(command);
+    const auto& stage = request.stage();
+    const auto storage = resource::workerLocalStorage(command.worker_local_storage_bindings(),
+        stage.catalog(), stage.security().tenant_id(), stage.dataset_uri());
+    return success(lance::LanceDatasetPublication::observeBlobCandidate(request, storage));
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
 proto::RuntimeCommandResponse NativeDatasetControl::drainBlobStage() {
   try {
     lance::LanceBlobStageOwner::instance().drain();

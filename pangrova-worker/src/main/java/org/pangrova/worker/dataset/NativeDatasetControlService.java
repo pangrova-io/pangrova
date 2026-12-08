@@ -15,6 +15,8 @@ import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeLanceBlobCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
 import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
 import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
@@ -96,6 +98,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
             }
             if (LanceBlobStageMemberCodec.isMemberCommand(command.getCommandType())) {
                 return blobStages.executeMember(command);
+            }
+            if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE) {
+                return blobStages.observeCandidate(command);
             }
             try (var catalog =
                     catalogs.leaseControl(intent.catalog(), intent.security(), intent.output())) {
@@ -419,6 +424,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
                  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT -> validateBlobStage(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE,
                  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY -> validateBlobStageMember(command);
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE -> validateBlobCandidate(command);
             default ->
                     throw new IllegalArgumentException(
                             "Command is not a dataset metadata operation");
@@ -647,6 +653,16 @@ public final class NativeDatasetControlService implements AutoCloseable {
         requirePayload(command, LanceBlobStageMemberRequest.getDescriptor().getFullName());
         var request = command.getPayload().unpack(LanceBlobStageMemberRequest.class);
         LanceBlobStageMemberCodec.requireRequest(command.getCommandType(), request);
+        var stage = request.getStage();
+        requireDeadline(stage.getDeadlineEpochMs());
+        requireCatalog(stage.getCatalog());
+        return new Intent(stage.getCatalog(), stage.getSecurity(), Optional.empty(), stage.getDeadlineEpochMs());
+    }
+
+    private static Intent validateBlobCandidate(RuntimeCommand command) throws InvalidProtocolBufferException {
+        requirePayload(command, LanceBlobCandidateObserveRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
+        LanceBlobCandidateCodec.requireRequest(request);
         var stage = request.getStage();
         requireDeadline(stage.getDeadlineEpochMs());
         requireCatalog(stage.getCatalog());

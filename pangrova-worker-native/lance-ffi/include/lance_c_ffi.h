@@ -494,6 +494,9 @@ int32_t lance_ffi_blob_plan(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 int32_t lance_ffi_blob_read(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+/** Independent read-only observation of a retired exact managed Blob candidate. */
+int32_t lance_ffi_blob_observe_candidate(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
 
 
 /**

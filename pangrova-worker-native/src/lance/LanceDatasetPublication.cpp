@@ -907,4 +907,38 @@ proto::LanceBlobReadResult LanceDatasetPublication::readBlob(
   return result;
 }
 
+proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandidate(
+    const proto::LanceBlobCandidateObserveRequest& request, const std::string& storageBinding) {
+  validateKnownFields(request);
+  const auto& stage = request.stage();
+  const auto& selection = request.selection();
+  const auto& inventory = selection.inventory();
+  validateCatalog(stage.catalog());
+  validateSecurity(stage.security());
+  validateDeadline(stage.deadline_epoch_ms());
+  require(request.has_stage() && request.has_selection() && selection.has_inventory() &&
+      selection.has_manifest() && selection.has_transaction() && text(stage.execution_id()) &&
+      stage.invocation_id().size() == 32 && stage.request_sha256().size() == 32 &&
+      stage.exact_revision_scope_sha256().size() == 32 && stage.control_epoch() > 0 &&
+      stage.has_execution_owner() && !stage.has_input() && stage.retirement_response_sha256().empty() &&
+      stage.publication_intent_sha256() == inventory.publication_intent_sha256() &&
+      inventory.publication_intent_sha256().size() == 32 && inventory.transaction_uuid().size() == 16 &&
+      inventory.inventory_sha256().size() == 32 && inventory.physical_schema_sha256().size() == 32 &&
+      inventory.semantic_schema_sha256().size() == 32 && inventory.has_blob_field_id() &&
+      inventory.blob_field_id() >= 0 && inventory.version() == 1 && inventory.rows() > 0 && inventory.rows() <= 4096 &&
+      selection.retirement_response_sha256().size() == 32 && selection.metadata_budget_bytes() >= 64 * 1024 &&
+      selection.metadata_budget_bytes() <= 8 * 1024 * 1024 && selection.data_and_media_size() > 0 &&
+      selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2,
+      "Blob candidate observation requires bounded original retained stage");
+  auto result = blobCommand<proto::LanceBlobCandidateObserveRequest, proto::LanceBlobCandidateObserveResult>(
+      request, storageBinding, lance_ffi_blob_observe_candidate);
+  require(result.sdk_joined() && equal(sha256(canonical(selection)), result.selection_sha256()) &&
+      result.inventory_sha256() == inventory.inventory_sha256() &&
+      result.physical_schema_sha256() == inventory.physical_schema_sha256() &&
+      result.semantic_schema_sha256() == inventory.semantic_schema_sha256() &&
+      result.rows() == inventory.rows() && result.media_rows_sha256().size() == 32,
+      "Blob candidate observation differs from original exact retained selection");
+  return result;
+}
+
 }  // namespace pangrova::lance

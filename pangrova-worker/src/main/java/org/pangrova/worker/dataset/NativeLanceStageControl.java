@@ -5,7 +5,10 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageMemberCodec;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.LanceBlobStageMemberResult;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -181,6 +184,43 @@ final class NativeLanceStageControl implements AutoCloseable {
             throw new IllegalStateException("Original Blob member result has no outcome");
         }
         return response;
+    }
+
+    /** Independent retained candidate read; no live original stage or member PUT is needed. */
+    byte[] observeCandidate(RuntimeCommand command) throws InvalidProtocolBufferException {
+        var request = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
+        LanceBlobCandidateCodec.requireRequest(request);
+        var stage = request.getStage();
+        requireCurrent(stage);
+        if (allocation == null) throw new ControlAdmissionRejectedException();
+        try (var lease = catalogs.leaseControl(stage.getCatalog(), stage.getSecurity(), Optional.empty())) {
+            requireStageScope(stage, lease);
+            for (var member : request.getSelection().getInventory().getMembersList()) {
+                lease.requireDatasetLocation(stage.getDatasetUri() + "/" + member.getRelativePath());
+            }
+            long requested = Math.addExact(request.getSelection().getMetadataBudgetBytes(),
+                    LanceBlobCandidateCodec.DECODED_BYTES);
+            long granted = allocation.reserve(requested);
+            try {
+                if (granted != requested) throw new ControlAdmissionRejectedException();
+                requireCurrent(stage);
+                var response = call(command, lease);
+                if (response.length == 0 || response.length > NativeDatasetControlService.MAX_REQUEST_BYTES) {
+                    throw new IllegalStateException("Blob candidate observation exceeds its response envelope");
+                }
+                var envelope = RuntimeCommandResponse.parseFrom(response);
+                if (envelope.getSuccess()) {
+                    LanceBlobCandidateCodec.requireResult(
+                            request, envelope.getPayload().unpack(LanceBlobCandidateObserveResult.class));
+                } else if (!envelope.hasError()) {
+                    throw new IllegalStateException("Blob candidate observation has no outcome");
+                }
+                requireCurrent(stage);
+                return response;
+            } finally {
+                if (granted > 0) allocation.unreserve(granted);
+            }
+        }
     }
 
     private static void requireStageScope(LanceBlobStageControlRequest stage, CatalogControlLease lease) {

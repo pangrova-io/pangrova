@@ -687,7 +687,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     Optional<org.pangrova.protocol.catalog.LanceBlobStageEvidence.StageReceipts> transferOriginalBlobMembers(
             ConnectorSession session, SourcePublicationReservation reservation) {
         var context = blobStageDispatch(session, reservation);
-        return context.dispatcher().transferMembers(reservation, context.execution(), this::endpoint, context.current());
+        return context.dispatcher().transferMembers(
+                reservation, context.execution(), this::endpoint, context.current());
     }
 
     /** Complete local retirement only after durable exact member readback. Not a snapshot acceptance. */
@@ -695,6 +696,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             SourcePublicationReservation reservation) {
         var context = blobStageDispatch(session, reservation);
         return context.dispatcher().retire(reservation, context.execution(), context.current());
+    }
+
+    /** Read exact retired candidate on another available Worker; not catalog acceptance. */
+    Optional<org.pangrova.protocol.v2.LanceBlobCandidateObserveResult> observeOriginalBlobCandidate(
+            ConnectorSession session, SourcePublicationReservation reservation) {
+        var context = blobStageDispatch(session, reservation);
+        return context.dispatcher().observeCandidate(
+                reservation, context.execution(), this::endpoint, context.current());
     }
 
     private record BlobStageDispatch(LanceBlobStageDispatcher dispatcher, LanceBlobStageDispatcher.Execution execution,
