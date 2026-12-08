@@ -196,6 +196,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var evidence = authority.observeBlobStage(reservation, issued.invocation(),
                 stageInventory(reservation, transaction));
         for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+            assertThat(authority.reopenBlobMember(reservation, ordinal).state())
+                    .isEqualTo(org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.RESERVED);
             authority.startBlobMember(reservation, ordinal);
             var revision = evidence.target(ordinal).acknowledged("fixture-original-" + ordinal);
             authority.acknowledgeBlobMember(reservation, ordinal, revision);
@@ -209,7 +211,13 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.load(KEY).orElseThrow().version()).isZero();
         assertThat(count(fixture.source(), "managed_lance_blob_stage_members")).isEqualTo(4);
         assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
-        // A normal abort retains the original live-stage lease and all acknowledged versions.
+        var retirement = org.pangrova.protocol.v2.LanceBlobStageControlResult.newBuilder()
+                .setInvocationId(issued.invocation().invocationId())
+                .setRequestSha256(com.google.protobuf.ByteString.copyFrom(issued.invocation().requestSha256()))
+                .setState(org.pangrova.protocol.v2.LanceBlobStageControlResult.State.RETIRED).build().toByteArray();
+        assertThat(authority.retireBlobStage(reservation, issued.invocation(), retirement)).isEqualTo(retirement);
+        assertThat(authority.reopenBlobRetirement(reservation).orElseThrow()).isEqualTo(retirement);
+        // A normal abort still retains every managed Blob output; publication/cleanup remains closed.
         authority.abort(reservation);
         assertThat(authority.reserveCleanup(reservation)).isEmpty();
         assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());

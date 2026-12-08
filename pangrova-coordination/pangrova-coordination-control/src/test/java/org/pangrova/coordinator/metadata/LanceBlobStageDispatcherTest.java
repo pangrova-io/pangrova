@@ -12,6 +12,8 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -67,11 +69,25 @@ class LanceBlobStageDispatcherTest {
                     status = 500;
                     response.setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
                             .setMessage("original response unavailable"));
-                } else {
+                } else if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE) {
                     status = 200;
                     response.setSuccess(true).setPayload(Any.pack(LanceBlobStageControlResult.newBuilder()
                             .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
                             .setState(LanceBlobStageControlResult.State.PRESENT).setInventory(inventory()).build()));
+                } else if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE) {
+                    status = 200;
+                    response.setSuccess(true).setPayload(Any.pack(LanceBlobStageControlResult.newBuilder()
+                            .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
+                            .setState(LanceBlobStageControlResult.State.RETIRED).build()));
+                } else if (calls.size() == 4) {
+                    status = 500;
+                    response.setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
+                            .setMessage("retirement cache acknowledgement outcome unavailable"));
+                } else {
+                    status = 200;
+                    response.setSuccess(true).setPayload(Any.pack(LanceBlobStageControlResult.newBuilder()
+                            .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
+                            .setState(LanceBlobStageControlResult.State.ACKNOWLEDGED).build()));
                 }
                 byte[] bytes = response.build().toByteArray();
                 exchange.sendResponseHeaders(status, bytes.length);
@@ -105,6 +121,19 @@ class LanceBlobStageDispatcherTest {
             assertThat(requests.get(0).getInvocationId()).isEqualTo(requests.get(1).getInvocationId());
             assertThat(requests.get(0).getRequestSha256()).isEqualTo(requests.get(1).getRequestSha256());
             assertThat(authority.issues).isEqualTo(1);
+            var retired = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
+            assertThat(retired.workerAcknowledged()).isFalse();
+            assertThat(authority.retirement).isEqualTo(retired.receipt());
+            var recovered = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
+            assertThat(recovered.receipt()).isEqualTo(retired.receipt());
+            assertThat(recovered.workerAcknowledged()).isTrue();
+            assertThat(calls.subList(2, calls.size())).containsExactly(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT);
+            assertThat(requests.get(4).getRetirementResponseSha256())
+                    .isEqualTo(ProtocolChecksums.sha256(retired.receipt()).getDigest());
+            assertThat(authority.retirements).isEqualTo(1);
         } finally {
             server.stop(0);
         }
@@ -141,6 +170,8 @@ class LanceBlobStageDispatcherTest {
         private LanceBlobStageEvidence evidence;
         private int issues;
         private int observations;
+        private byte[] retirement;
+        private int retirements;
 
         @Override public LanceBlobStageInputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
                 LanceBlobStageEvidence.Expected expected) {
@@ -168,6 +199,9 @@ class LanceBlobStageDispatcherTest {
         @Override public Optional<LanceBlobStageEvidence> reopenBlobInventory(SourcePublicationReservation reservation) {
             return Optional.ofNullable(evidence);
         }
+        @Override public Progress reopenBlobMember(SourcePublicationReservation reservation, int ordinal) {
+            throw new UnsupportedOperationException();
+        }
         @Override public void startBlobMember(SourcePublicationReservation reservation, int ordinal) {
             throw new UnsupportedOperationException();
         }
@@ -178,7 +212,25 @@ class LanceBlobStageDispatcherTest {
         @Override public LanceBlobStageAuthority.Member confirmBlobMember(SourcePublicationReservation reservation,
                 int ordinal, ExactObjectRevision revision, String digest) { throw new UnsupportedOperationException(); }
         @Override public LanceBlobStageEvidence.StageReceipts verifiedBlobStage(SourcePublicationReservation reservation) {
-            throw new UnsupportedOperationException();
+            var receipts = new ArrayList<CatalogObjectMembership.ExactReceipt>();
+            for (int i = 0; i < evidence.inventory().getMembersCount(); i++) {
+                var member = evidence.inventory().getMembers(i);
+                receipts.add(new CatalogObjectMembership.ExactReceipt(
+                        reservation.base().datasetUri() + "/" + member.getRelativePath(),
+                        evidence.target(i).acknowledged("fixture-version-" + i),
+                        HexFormat.of().formatHex(member.getSha256().toByteArray())));
+            }
+            return evidence.verifyReceipts(receipts.iterator());
+        }
+        @Override public byte[] retireBlobStage(SourcePublicationReservation reservation,
+                SourcePrepareInvocation invocation, byte[] response) {
+            assertThat(invocation.invocationId()).isEqualTo(original.invocation().invocationId());
+            retirements++;
+            retirement = response.clone();
+            return retirement.clone();
+        }
+        @Override public Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation) {
+            return Optional.ofNullable(retirement).map(byte[]::clone);
         }
     }
 }

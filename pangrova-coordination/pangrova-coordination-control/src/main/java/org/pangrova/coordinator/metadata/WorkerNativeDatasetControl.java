@@ -692,6 +692,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 () -> requireOwner(fencer, anchor, reservation.executionId()));
     }
 
+    /** Complete local retirement only after durable exact member readback. Not a snapshot acceptance. */
+    Optional<LanceBlobStageDispatcher.Retirement> retireOriginalBlobStage(ConnectorSession session,
+            SourcePublicationReservation reservation) {
+        if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority authority)) {
+            throw new IllegalStateException("Durable managed Blob stage authority is unavailable");
+        }
+        var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Blob stage requires durable ownership");
+        var anchor = fencer.currentAnchor(reservation.executionId());
+        var current = ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
+        var execution = new LanceBlobStageDispatcher.Execution(catalogBinding(), security(session), current,
+                dependencies.controlEpoch().getAsLong(), Math.min(deadline(), anchor.expiresAt().toEpochMilli()));
+        return new LanceBlobStageDispatcher(authority, client).retire(reservation, execution,
+                () -> requireOwner(fencer, anchor, reservation.executionId()));
+    }
+
     /** Private preparation host: preserve the original issued request and do not invent a new retry. */
     SourceSchemaMutationAuthority.Issued issueSchemaMutation(ConnectorSession session,
             SourceSchemaEvolutionIntent change, LanceMutationIntent intent, byte[] authorizationScope) {

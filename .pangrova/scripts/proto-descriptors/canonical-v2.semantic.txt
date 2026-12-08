@@ -4922,6 +4922,7 @@ file {
     field { name: "request_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
     field { name: "publication_intent_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
     field { name: "input" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInputRequest" json_name: "input" }
+    field { name: "retirement_response_sha256" number: 11 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "retirementResponseSha256" }
   }
   message_type {
     name: "LanceBlobStageControlResult"
@@ -4935,6 +4936,7 @@ file {
       value { name: "PRESENT" number: 1 }
       value { name: "ABSENT" number: 2 }
       value { name: "RETIRED" number: 3 }
+      value { name: "ACKNOWLEDGED" number: 4 }
     }
   }
   message_type {
@@ -5003,6 +5005,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE" number: 31 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE" number: 32 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL" number: 33 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT" number: 34 }
   }
   enum_type {
     name: "ExecutorCreationState"

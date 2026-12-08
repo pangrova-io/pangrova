@@ -4,6 +4,7 @@ import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
@@ -30,6 +31,7 @@ final class NativeLanceStageControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private Active active;
+    private Retired retired;
 
     NativeLanceStageControl(TaskManager tasks, WorkerCatalogRuntime catalogs, AllocationListener allocation) {
         this.tasks = tasks;
@@ -45,33 +47,33 @@ final class NativeLanceStageControl implements AutoCloseable {
         if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE) {
             return prepare(command, request);
         }
-        if (active == null) {
-            // No original local ownership is known. This is never drain or
-            // publication proof, and cannot authorize another PREPARE.
-            var absent = LanceBlobStageControlResult.newBuilder().setInvocationId(request.getInvocationId())
-                    .setRequestSha256(request.getRequestSha256())
-                    .setState(LanceBlobStageControlResult.State.ABSENT).build();
-            return RuntimeCommandResponse.newBuilder().setSuccess(true).setPayload(Any.pack(absent))
-                    .build().toByteArray();
+        if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT) {
+            return acknowledgeRetirement(request);
         }
-        active.requireOriginal(request);
+        if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE && retired != null) {
+            requireOriginal(retired.original(), request);
+            return retired.response().clone();
+        }
+        if (active == null) return state(request, LanceBlobStageControlResult.State.ABSENT);
+        requireOriginal(active.original(), request);
         requireCurrent(request);
         byte[] response = call(command, active.catalog());
         var result = requireResult(command.getCommandType(), request, response);
-        if (result != null && result.getState() == LanceBlobStageControlResult.State.RETIRED) release();
+        if (result != null && result.getState() == LanceBlobStageControlResult.State.RETIRED) {
+            // Keep the exact response before releasing the actual local
+            // resource. Lost HTTP responses can replay this retirement until
+            // the original Coordinator has durably acknowledged its digest.
+            retired = new Retired(active.original(), response.clone(),
+                    ProtocolChecksums.sha256(result.toByteArray()).getDigest());
+            release();
+        }
         return response;
     }
 
     private byte[] prepare(RuntimeCommand command, LanceBlobStageControlRequest request)
             throws InvalidProtocolBufferException {
-        if (active != null || allocation == null) throw new ControlAdmissionRejectedException();
-        long input = request.getInput().getAllocation().getMaximumTotalBytes();
-        long metadata = request.getInput().getMetadataBytes();
-        if (input <= 0 || input > 256 * MIB || metadata < 64 * 1024 || metadata > 8 * MIB
-                || request.getInput().getStageBytes() <= 0 || request.getInput().getStageBytes() > 256 * MIB) {
-            throw new IllegalArgumentException("Original Blob stage exceeds local resource limits");
-        }
-        long requested = Math.addExact(input, metadata);
+        if (active != null || retired != null || allocation == null) throw new ControlAdmissionRejectedException();
+        long requested = resourceGrant(request);
         CatalogControlLease lease = catalogs.leaseControl(
                 request.getCatalog(), request.getSecurity(), Optional.empty());
         long granted = 0;
@@ -108,6 +110,34 @@ final class NativeLanceStageControl implements AutoCloseable {
                 }
             }
         }
+    }
+
+    private static long resourceGrant(LanceBlobStageControlRequest request) {
+        long input = request.getInput().getAllocation().getMaximumTotalBytes();
+        long metadata = request.getInput().getMetadataBytes();
+        if (input <= 0 || input > 256 * MIB || metadata < 64 * 1024 || metadata > 8 * MIB
+                || request.getInput().getStageBytes() <= 0 || request.getInput().getStageBytes() > 256 * MIB) {
+            throw new IllegalArgumentException("Original Blob stage exceeds local resource limits");
+        }
+        return Math.addExact(input, metadata);
+    }
+
+    private byte[] acknowledgeRetirement(LanceBlobStageControlRequest request) {
+        if (retired == null) return state(request, LanceBlobStageControlResult.State.ABSENT);
+        requireOriginal(retired.original(), request);
+        if (!retired.digest().equals(request.getRetirementResponseSha256())) {
+            throw new IllegalArgumentException("Blob retirement acknowledgement differs from original local receipt");
+        }
+        byte[] result = state(request, LanceBlobStageControlResult.State.ACKNOWLEDGED);
+        retired = null;
+        return result;
+    }
+
+    private static byte[] state(LanceBlobStageControlRequest request, LanceBlobStageControlResult.State state) {
+        var result = LanceBlobStageControlResult.newBuilder().setInvocationId(request.getInvocationId())
+                .setRequestSha256(request.getRequestSha256()).setState(state).build();
+        return RuntimeCommandResponse.newBuilder().setSuccess(true).setPayload(Any.pack(result))
+                .build().toByteArray();
     }
 
     private void requireCurrent(LanceBlobStageControlRequest request) {
@@ -159,16 +189,19 @@ final class NativeLanceStageControl implements AutoCloseable {
         }
     }
 
-    private record Active(LanceBlobStageControlRequest original, CatalogControlLease catalog, long bytes) {
-        void requireOriginal(LanceBlobStageControlRequest request) {
-            if (!original.getExecutionId().equals(request.getExecutionId())
-                    || !original.getInvocationId().equals(request.getInvocationId())
-                    || !original.getRequestSha256().equals(request.getRequestSha256())
-                    || !original.getPublicationIntentSha256().equals(request.getPublicationIntentSha256())
-                    || !original.getCatalog().equals(request.getCatalog())
-                    || !original.getSecurity().equals(request.getSecurity())) {
-                throw new IllegalArgumentException("Blob stage command differs from its original local owner");
-            }
+    private record Active(LanceBlobStageControlRequest original, CatalogControlLease catalog, long bytes) {}
+
+    private record Retired(LanceBlobStageControlRequest original, byte[] response,
+            com.google.protobuf.ByteString digest) {}
+
+    private static void requireOriginal(LanceBlobStageControlRequest original, LanceBlobStageControlRequest request) {
+        if (!original.getExecutionId().equals(request.getExecutionId())
+                || !original.getInvocationId().equals(request.getInvocationId())
+                || !original.getRequestSha256().equals(request.getRequestSha256())
+                || !original.getPublicationIntentSha256().equals(request.getPublicationIntentSha256())
+                || !original.getCatalog().equals(request.getCatalog())
+                || !original.getSecurity().equals(request.getSecurity())) {
+            throw new IllegalArgumentException("Blob stage command differs from its original local owner");
         }
     }
 }

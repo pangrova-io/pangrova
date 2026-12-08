@@ -4,6 +4,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -30,6 +31,18 @@ public interface LanceBlobStageAuthority {
         }
     }
 
+    /** An original member's durable progress, distinct from a new PUT allocation. */
+    record Progress(int ordinal, CatalogWriteObjectState state, Optional<ExactObjectRevision> acknowledged) {
+        public Progress {
+            Objects.requireNonNull(state);
+            Objects.requireNonNull(acknowledged);
+            if (ordinal < 0 || acknowledged.isPresent() != (state == CatalogWriteObjectState.ACKNOWLEDGED
+                    || state == CatalogWriteObjectState.VERIFIED)) {
+                throw new IllegalArgumentException("Invalid original staged member progress");
+            }
+        }
+    }
+
     /** Reopens the exact elected, versioned input cohort for canonical stage dispatch. */
     LanceBlobStageInputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected);
@@ -45,6 +58,9 @@ public interface LanceBlobStageAuthority {
 
     Optional<LanceBlobStageEvidence> reopenBlobInventory(SourcePublicationReservation reservation);
 
+    /** Reopen the original slot; STARTED without an ACK cannot be issued again. */
+    Progress reopenBlobMember(SourcePublicationReservation reservation, int ordinal);
+
     /** Record the original single START; callers never retry an uncertain PUT using a new grant. */
     void startBlobMember(SourcePublicationReservation reservation, int ordinal);
 
@@ -57,4 +73,11 @@ public interface LanceBlobStageAuthority {
 
     /** A bounded complete set, including the immutable transaction receipt; not publication proof. */
     LanceBlobStageEvidence.StageReceipts verifiedBlobStage(SourcePublicationReservation reservation);
+
+    /** Persist the successful original Worker retirement only after the entire verified member closure. */
+    byte[] retireBlobStage(SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
+            byte[] originalRetirement);
+
+    /** Reopen the exact durable retirement, not a newly observed absence. */
+    Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation);
 }

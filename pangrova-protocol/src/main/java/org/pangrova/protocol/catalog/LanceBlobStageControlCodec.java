@@ -14,7 +14,8 @@ public final class LanceBlobStageControlCodec {
         return switch (type) {
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
                  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
-                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE -> true;
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT -> true;
             default -> false;
         };
     }
@@ -23,7 +24,10 @@ public final class LanceBlobStageControlCodec {
     public static void requireRequest(RuntimeCommandType type, LanceBlobStageControlRequest request) {
         boolean prepare = type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE;
         requireInvocation(request);
-        if (!isStageCommand(type) || request.hasInput() != prepare) {
+        boolean ack = type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT;
+        if (!isStageCommand(type) || request.hasInput() != prepare
+                || (ack ? request.getRetirementResponseSha256().size() != 32
+                        : !request.getRetirementResponseSha256().isEmpty())) {
             throw new IllegalArgumentException("Blob stage control requires its original durable invocation");
         }
         if (prepare && (!request.getPublicationIntentSha256().equals(request.getInput().getPublicationIntentSha256())
@@ -55,6 +59,9 @@ public final class LanceBlobStageControlCodec {
                             || result.getState() == LanceBlobStageControlResult.State.ABSENT;
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE ->
                     result.getState() == LanceBlobStageControlResult.State.RETIRED
+                            || result.getState() == LanceBlobStageControlResult.State.ABSENT;
+            case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT ->
+                    result.getState() == LanceBlobStageControlResult.State.ACKNOWLEDGED
                             || result.getState() == LanceBlobStageControlResult.State.ABSENT;
             default -> false;
         };

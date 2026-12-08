@@ -1071,6 +1071,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.inventory(c, reservation));
     }
 
+    @Override public LanceBlobStageAuthority.Progress reopenBlobMember(
+            SourcePublicationReservation reservation, int ordinal) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.progress(c, reservation, ordinal));
+    }
+
     @Override public void startBlobMember(SourcePublicationReservation reservation, int ordinal) {
         blobStageTransaction(reservation, c -> {
             if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
@@ -1103,6 +1108,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public LanceBlobStageEvidence.StageReceipts verifiedBlobStage(SourcePublicationReservation reservation) {
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.verified(c, reservation));
+    }
+
+    @Override public byte[] retireBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalRetirement) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.retire(c, reservation,
+                invocation, originalRetirement));
+    }
+
+    @Override public Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.retirement(c, reservation));
     }
 
     private <T> T blobStageTransaction(SourcePublicationReservation reservation, SqlOperation<T> operation) {
@@ -1325,6 +1340,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return preparationTransaction(reservation, expected, connection -> {
             String state = requireReservation(connection, reservation, true);
             if (!(state.equals("ACCEPTED") || state.equals("ABORTED"))) return Optional.empty();
+            // Local Blob retirement is not a published/abort cleanup inventory.
+            if (JdbcLanceBlobStages.reopen(connection, reservation).isPresent()) return Optional.empty();
             var authority = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
             JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
                     authority.scope());

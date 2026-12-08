@@ -410,7 +410,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> validateBlobPlan(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> validateBlobRead(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
-                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE -> validateBlobStage(command);
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
+                 RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT -> validateBlobStage(command);
             default ->
                     throw new IllegalArgumentException(
                             "Command is not a dataset metadata operation");

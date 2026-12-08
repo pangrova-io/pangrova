@@ -10,6 +10,8 @@ import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.protocol.v2.LanceBlobStageControlResult;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -61,6 +63,8 @@ class JdbcLanceBlobStagesIntegrationTest {
         for (int i = 0; i < 4; i++) {
             try (var c = dataSource.getConnection()) {
                 c.setAutoCommit(false);
+                assertThat(JdbcLanceBlobStages.progress(c, reservation, i).state())
+                        .isEqualTo(CatalogWriteObjectState.RESERVED);
                 JdbcLanceBlobStages.start(c, reservation, i);
                 c.commit();
             }
@@ -68,6 +72,8 @@ class JdbcLanceBlobStagesIntegrationTest {
                 c.setAutoCommit(false);
                 var observed = JdbcLanceBlobStages.inventory(c, reservation).orElseThrow();
                 var revision = observed.target(i).acknowledged("original-version-" + i);
+                assertThat(JdbcLanceBlobStages.progress(c, reservation, i).state())
+                        .isEqualTo(CatalogWriteObjectState.STARTED);
                 JdbcLanceBlobStages.acknowledge(c, reservation, i, revision);
                 c.commit();
             }
@@ -76,6 +82,8 @@ class JdbcLanceBlobStagesIntegrationTest {
                 var observed = JdbcLanceBlobStages.inventory(c, reservation).orElseThrow();
                 var revision = JdbcLanceBlobStages.acknowledged(c, reservation, i).orElseThrow();
                 assertThat(revision.versionId()).isEqualTo("original-version-" + i);
+                assertThat(JdbcLanceBlobStages.progress(c, reservation, i).state())
+                        .isEqualTo(CatalogWriteObjectState.ACKNOWLEDGED);
                 JdbcLanceBlobStages.confirm(c, reservation, i, revision,
                         HexFormat.of().formatHex(observed.inventory().getMembers(i).getSha256().toByteArray()));
                 c.commit();
@@ -90,8 +98,25 @@ class JdbcLanceBlobStagesIntegrationTest {
             try (var statement = c.createStatement();
                     var rows = statement.executeQuery("SELECT state FROM managed_source_prepare_invocations")) {
                 assertThat(rows.next()).isTrue();
-                // Physical SDK lease retirement has not occurred.
+                // Complete verified inventory is still not local SDK retirement.
                 assertThat(rows.getString(1)).isEqualTo("ISSUED");
+            }
+            var issued = JdbcLanceBlobStages.reopen(c, reservation).orElseThrow();
+            assertThat(JdbcLanceBlobStages.retirement(c, reservation)).isEmpty();
+            byte[] proof = retirement(issued.invocation());
+            assertThat(JdbcLanceBlobStages.retire(c, reservation, issued.invocation(), proof)).isEqualTo(proof);
+            c.commit();
+        }
+        try (var c = dataSource.getConnection()) {
+            c.setAutoCommit(false);
+            var issued = JdbcLanceBlobStages.reopen(c, reservation).orElseThrow();
+            byte[] proof = retirement(issued.invocation());
+            assertThat(JdbcLanceBlobStages.retirement(c, reservation).orElseThrow()).isEqualTo(proof);
+            assertThat(JdbcLanceBlobStages.retire(c, reservation, issued.invocation(), proof)).isEqualTo(proof);
+            try (var statement = c.createStatement();
+                    var rows = statement.executeQuery("SELECT state FROM managed_source_prepare_invocations")) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("DRAINED");
             }
             c.commit();
         }
@@ -119,6 +144,12 @@ class JdbcLanceBlobStagesIntegrationTest {
                     .hasMessageContaining("every original verified member");
             c.commit();
         }
+    }
+
+    private static byte[] retirement(org.pangrova.connector.api.metadata.SourcePrepareInvocation invocation) {
+        return LanceBlobStageControlResult.newBuilder().setInvocationId(invocation.invocationId())
+                .setRequestSha256(ByteString.copyFrom(invocation.requestSha256()))
+                .setState(LanceBlobStageControlResult.State.RETIRED).build().toByteArray();
     }
 
     private static org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant issue(

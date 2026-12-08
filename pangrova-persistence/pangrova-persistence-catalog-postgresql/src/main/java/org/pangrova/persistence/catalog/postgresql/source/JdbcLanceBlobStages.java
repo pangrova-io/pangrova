@@ -8,6 +8,9 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority.Progress;
+import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -26,7 +29,7 @@ import java.util.UUID;
 final class JdbcLanceBlobStages {
     private JdbcLanceBlobStages() {}
 
-    private record Stage(StageGrant issued, byte[] inventory) {}
+    private record Stage(StageGrant issued, byte[] inventory, byte[] retirement) {}
 
     private record Slot(int ordinal, ExactObjectRevision.Target target, String uri, String sha256,
             CatalogWriteObjectState state, Optional<ExactObjectRevision> revision) {
@@ -90,7 +93,7 @@ final class JdbcLanceBlobStages {
                 var expected = new Expected(row.getObject("transaction_uuid", UUID.class),
                         row.getLong("timestamp_nanos"), row.getLong("stage_bytes"), row.getLong("metadata_bytes"));
                 return Optional.of(new Stage(new StageGrant(invocation, expected, false),
-                        row.getBytes("inventory_bytes")));
+                        row.getBytes("inventory_bytes"), row.getBytes("retirement_bytes")));
             }
         }
     }
@@ -99,14 +102,7 @@ final class JdbcLanceBlobStages {
             SourcePrepareInvocation invocation, byte[] response) throws SQLException {
         var stage = read(c, reservation).orElseThrow();
         var origin = stage.issued().invocation();
-        if (!origin.executionId().equals(invocation.executionId())
-                || !origin.fingerprint().equals(invocation.fingerprint())
-                || !origin.invocationId().equals(invocation.invocationId())
-                || !origin.workerEndpoint().equals(invocation.workerEndpoint())
-                || origin.pageIndex() != invocation.pageIndex() || !origin.afterPath().equals(invocation.afterPath())
-                || !MessageDigest.isEqual(origin.requestSha256(), invocation.requestSha256())) {
-            throw new IllegalArgumentException("Blob stage inventory differs from its original invocation");
-        }
+        requireInvocation(origin, invocation);
         var evidence = LanceBlobStageEvidence.verify(reservation, stage.issued().expected(), response);
         if (stage.inventory() != null) {
             if (!Arrays.equals(stage.inventory(), response)) {
@@ -126,6 +122,59 @@ final class JdbcLanceBlobStages {
         }
         reserveMembers(c, reservation, evidence);
         return evidence;
+    }
+
+    private static void requireInvocation(SourcePrepareInvocation origin, SourcePrepareInvocation invocation) {
+        if (!origin.executionId().equals(invocation.executionId())
+                || !origin.fingerprint().equals(invocation.fingerprint())
+                || !origin.invocationId().equals(invocation.invocationId())
+                || !origin.workerEndpoint().equals(invocation.workerEndpoint())
+                || origin.pageIndex() != invocation.pageIndex() || !origin.afterPath().equals(invocation.afterPath())
+                || !MessageDigest.isEqual(origin.requestSha256(), invocation.requestSha256())) {
+            throw new IllegalArgumentException("Blob stage inventory differs from its original invocation");
+        }
+    }
+
+    static Progress progress(Connection c, SourcePublicationReservation reservation, int ordinal) throws SQLException {
+        var slot = require(c, reservation, inventory(c, reservation).orElseThrow(), ordinal);
+        return new Progress(slot.ordinal(), slot.state(), slot.revision());
+    }
+
+    static Optional<byte[]> retirement(Connection c, SourcePublicationReservation reservation) throws SQLException {
+        var stage = read(c, reservation).orElseThrow();
+        if (stage.retirement() == null) return Optional.empty();
+        var invocation = stage.issued().invocation();
+        LanceBlobStageRetirement.verify(invocation, stage.retirement());
+        JdbcSourcePreparationInvocations.requireJoinedResponse(c, invocation,
+                ProtocolChecksums.sha256(stage.retirement()).getDigest().toByteArray());
+        return Optional.of(stage.retirement().clone());
+    }
+
+    static byte[] retire(Connection c, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] response) throws SQLException {
+        var stage = read(c, reservation).orElseThrow();
+        requireInvocation(stage.issued().invocation(), invocation);
+        LanceBlobStageRetirement.verify(invocation, response);
+        if (stage.retirement() != null) {
+            if (!Arrays.equals(stage.retirement(), response)) {
+                throw new IllegalArgumentException("Blob stage retirement differs from original stored proof");
+            }
+            return retirement(c, reservation).orElseThrow();
+        }
+        // Reopen every individually verified exact provider receipt before
+        // admitting actual local retirement. This cannot publish the source.
+        verified(c, reservation);
+        try (var update = c.prepareStatement("""
+                UPDATE managed_lance_blob_stages SET retirement_bytes=? WHERE fingerprint=?
+                    AND retirement_bytes IS NULL
+                """)) {
+            update.setBytes(1, response);
+            update.setString(2, reservation.fingerprint());
+            if (update.executeUpdate() != 1) throw new IllegalStateException("Original Blob retirement lost its owner");
+        }
+        JdbcSourcePreparationInvocations.acknowledge(c, reservation, invocation,
+                ProtocolChecksums.sha256(response).getDigest().toByteArray());
+        return response.clone();
     }
 
     private static void reserveMembers(Connection c, SourcePublicationReservation reservation,
