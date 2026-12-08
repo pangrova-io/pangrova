@@ -165,7 +165,7 @@ final class TaskStatusCollector {
         }
         if ("FINISHED".equals(state) && info.request() != null
                 && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest())) {
-            publishCompactionSuccess(info, info.initialTerminalTaskEvidence());
+            publishCompactionSuccess(info, false);
             return;
         }
         if ("FINISHED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state)) {
@@ -178,18 +178,31 @@ final class TaskStatusCollector {
     }
 
     /** Stage output has its own ACK before the independent actual physical exit can be published. */
-    private void publishCompactionSuccess(TaskInfo info, TaskReportEvidence stage) {
-        if (stage == null) {
-            throw new IllegalStateException("Compaction success lacks original stage evidence");
-        }
-        var request = info.request().taskRequest();
-        CompactionStageCodec.requireStageReport(request, stage.report());
+    private void publishCompactionSuccess(TaskInfo info, boolean requireReleased) {
+        var stage = requireCompactionStage(info);
         boolean released = info.resourcesReleased();
+        if (requireReleased && !released) {
+            throw new IllegalStateException("Compaction retirement precedes actual resource release");
+        }
         var drain = released ? requireCompactionDrain(info) : null;
         info.publishTerminalStatus(false, () -> buildReport(info, "FINISHED", null, stage), reporter::report);
         if (released) {
             info.publishTerminalStatus(true, () -> buildReport(info, "FINISHED", null, drain), reporter::report);
         }
+    }
+
+    private static TaskReportEvidence requireCompactionStage(TaskInfo info) {
+        var stage = info.initialTerminalTaskEvidence();
+        if (stage == null) {
+            throw new IllegalStateException("Compaction success lacks original stage evidence");
+        }
+        CompactionStageCodec.requireStageReport(info.request().taskRequest(), stage.report());
+        return stage;
+    }
+
+    private static boolean finishedCompaction(TaskInfo info) {
+        return info.getState() == TaskState.FINISHED && info.request() != null
+                && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest());
     }
 
     private static TaskReportEvidence requireCompactionDrain(TaskInfo info) {
@@ -222,11 +235,25 @@ final class TaskStatusCollector {
     /** Publishes the actual later release, without cancelling a successfully consumed result. */
     void reportReleasedTerminal(TaskInfo info) {
         if (reporter == null) return;
+        if (finishedCompaction(info)) {
+            // Explicit successful retirement uses the same stage-then-drain owner as
+            // ordinary completion, even when it reaches publication first.
+            publishCompactionSuccess(info, true);
+            return;
+        }
         info.publishTerminalStatus(true, () -> releasedReport(info), reporter::report);
     }
 
     java.util.concurrent.CompletionStage<Void> reportReleasedTerminalAsync(TaskInfo info) {
         if (reporter == null) return java.util.concurrent.CompletableFuture.completedFuture(null);
+        if (finishedCompaction(info)) {
+            var stage = requireCompactionStage(info);
+            var drain = requireCompactionDrain(info);
+            return info.publishResultStatus(false, () -> buildReport(info, "FINISHED", null, stage),
+                    reporter::reportTerminal, null).thenCompose(ignored ->
+                            info.publishResultStatus(true, () -> buildReport(info, "FINISHED", null, drain),
+                                    reporter::reportTerminal, null));
+        }
         return info.publishResultStatus(true, () -> releasedReport(info), reporter::reportTerminal, null);
     }
 

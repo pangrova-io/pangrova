@@ -92,7 +92,11 @@ The Worker uses the `worker.compaction.stage.*` settings and the dedicated HTTPS
 control origin. The configured budget must fit every selected Worker's actual
 stage resource capacity; the Coordinator still requires the Worker's independent
 request-level preflight and the existing durable authority before dispatch.
-Publication and physical drain are separate from stage completion.
+Publication and physical drain are separate from stage completion. The Worker
+retains the exact completed stage inventory before retiring its execution handle.
+Both ordinary completion and explicit successful retirement acknowledge that
+original inventory before publishing the independently joined drain; a lost
+acknowledgement retries the same original envelope and sequence.
 
 This is the static deployment contract, not a production acceptance claim.
 Cross-node SDK execution, recovery and capacity qualification must be established

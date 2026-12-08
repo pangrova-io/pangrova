@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
@@ -41,6 +42,17 @@ import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.worker.task.report.TaskStatusReporter;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import org.pangrova.worker.execution.CompositeTaskExecutor;
+import org.pangrova.worker.execution.NativeTaskExecutor;
+import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
+import org.pangrova.worker.resource.ResourceManager;
+import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.worker.resource.tenant.TenantResourceTracker;
+import org.pangrova.worker.resource.spill.SpillManager;
+import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
+import org.pangrova.worker.task.memory.MemoryRefs;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -89,6 +101,106 @@ class CompactionTerminalPublicationTest {
         CanonicalExecutionDrainReports.decode(reports.get(2).canonicalTaskReport(), request.getAttempt());
         collector.reportStatus(info, "FINISHED", null);
         assertThat(reports).hasSize(3);
+    }
+
+    @Test
+    void actualSuccessfulStageRetirementCapturesReportBeforeReleaseAndPublishesInOrder() throws Exception {
+        Path input = Files.writeString(root.resolve("retirement-source"), "one\ntwo\n");
+        Path output = root.resolve("retirement-staged");
+        var work = work(input);
+        var request = request(work);
+        var actualClose = new AtomicBoolean();
+        var resources = new CompactionWorkerResources() {
+            @Override public boolean supports(TaskRequest selected, CompactionStageCodec.Work planned) {
+                return request.equals(selected) && work.equals(planned);
+            }
+
+            @Override public Lease open(TaskRequest selected, CompactionStageCodec.Work planned) {
+                return new Lease() {
+                    @Override public void requireActive() { assertThat(actualClose.get()).isFalse(); }
+
+                    @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
+                        active.run();
+                        try {
+                            Files.copy(input, output);
+                            var bytes = Files.readAllBytes(output);
+                            active.run();
+                            return new CompactionStage.Receipt(attempt.identity(), Sha256Digests.sha256Hex(bytes),
+                                    output.toString(), 1, bytes.length);
+                        } catch (IOException failure) {
+                            throw new java.io.UncheckedIOException(failure);
+                        }
+                    }
+
+                    @Override public void close() { actualClose.set(true); }
+                };
+            }
+        };
+        var reports = new ArrayList<TaskStatusReport>();
+        TaskStatusReporter reporter = report -> {
+            reports.add(report);
+            if (reports.size() == 1) throw new IllegalStateException("stage acknowledgement interrupted");
+        };
+        var collector = new TaskStatusCollector(reporter, "worker", null);
+        var backend = new WorkerCompactionTaskBackend(resources, 1, 1);
+        var monitor = Executors.newSingleThreadExecutor();
+        // Actual Worker backend and local file I/O. The Native executor owns no stage in this fixture.
+        try (var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), java.util.List.of(backend))) {
+            var tenants = new TenantResourceTracker();
+            var manager = new ResourceManager(new MemoryArbitrator(64L * 1024 * 1024, 0, tenants),
+                    new ThreadBudgetTracker(8, 4, 2), new SpillManager());
+            var deps = new TaskManagerContext(reporter, executor, new MemoryRefs(manager),
+                    new TransportRefs(null, null, null), monitor);
+            var info = new TaskInfo("worker-local", SubmitTaskRequest.from(request), Instant.now());
+            long handle = executor.createTask(request);
+            info.setExecutorHandle(handle);
+            executor.startTask(handle);
+            assertThat(executor.awaitFinished(handle, 5_000)).isTrue();
+            assertThat(actualClose.get()).isTrue();
+            assertThat(info.initialTerminalTaskEvidence()).isNull();
+            assertThat(Files.readString(output)).isEqualTo(Files.readString(input));
+
+            // A successful ordinary retirement uses the same immutable publication sequence,
+            // regardless of whether the completion monitor has already captured metadata.
+            info.compareAndSetState(org.pangrova.worker.enums.TaskState.RECEIVED,
+                    org.pangrova.worker.enums.TaskState.INITIALIZING);
+            info.compareAndSetState(org.pangrova.worker.enums.TaskState.INITIALIZING,
+                    org.pangrova.worker.enums.TaskState.RUNNING);
+            var releaser = new TaskResourceReleaser(null, deps, ignored -> {});
+            var callback = new TaskLifecycleManager.LifecycleCallback() {
+                @Override public boolean transition(String taskId, org.pangrova.worker.enums.TaskState target) {
+                    return info.compareAndSetState(info.getState(), target);
+                }
+                @Override public void clearCoordinatorIndex(TaskInfo task) {}
+                @Override public void watchFinishedResult(TaskInfo task) {}
+                @Override public void notifyCompletion(String queryId) {}
+            };
+            assertThatThrownBy(() -> TaskRetirement.release(info, callback, collector,
+                    () -> releaser.releaseAllResources(info, info.taskId(), () -> {})))
+                    .hasMessageContaining("stage acknowledgement interrupted");
+            assertThat(info.getState()).isEqualTo(org.pangrova.worker.enums.TaskState.FINISHED);
+            assertThat(info.resourcesReleased()).isTrue();
+            assertThat(info.executorHandle()).isZero();
+            var captured = info.initialTerminalTaskEvidence().report();
+            var receipt = CompactionStageCodec.requireStageReport(request, captured);
+            assertThat(receipt.outputBytes()).isEqualTo(Files.size(input));
+            assertThat(receipt.receiptReference()).isEqualTo(output.toString());
+            assertThat(reports).hasSize(1);
+            assertThat(reports.get(0).canonicalStatus()).isEqualTo(captured);
+            // The asynchronous release visitor retries the same original stage envelope
+            // before sending the genuine independent drain; the retained cleanup is idempotent.
+            collector.reportReleasedTerminalAsync(info).toCompletableFuture().join();
+            assertThat(info.retryCleanup()).isTrue();
+            assertThat(reports).hasSize(3);
+            assertThat(reports.get(1)).isEqualTo(reports.get(0));
+            CanonicalExecutionDrainReports.decode(reports.get(2).canonicalTaskReport(), request.getAttempt());
+            assertThat(reports.get(2).canonicalStatus().hasCompactionStageReceipt()).isFalse();
+            assertThat(reports.get(2).reportSequence()).isGreaterThan(reports.get(1).reportSequence());
+            collector.reportStatus(info, "FINISHED", null);
+            assertThat(reports).hasSize(3);
+        } finally {
+            monitor.shutdownNow();
+        }
     }
 
     private static CompactionStageCodec.Work work(Path source) throws IOException {

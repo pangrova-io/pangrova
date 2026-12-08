@@ -161,6 +161,18 @@ final class TaskResourceReleaser {
         if (!info.isWorkerExecuted() && deps.exchangeTransport() != null) {
             deps.exchangeTransport().releaseInputs(handle);
         }
+        // A successful COMPACT stage has a separate exact inventory report. Explicit
+        // retirement may own release before the completion monitor captures that report.
+        // Read the actual joined backend status while its original handle still exists;
+        // a compact release receipt by itself cannot reconstruct a stage inventory.
+        if (info.request() != null && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest())
+                && info.initialTerminalTaskEvidence() == null) {
+            var observed = TaskCompletionMonitor.validateTerminalEvidence(
+                    info.request().taskRequest(), deps.taskExecutor().getTaskStatus(handle));
+            if (observed.report().hasCompactionStageReceipt()) {
+                info.setTerminalTaskEvidence(observed);
+            }
+        }
         receipt = deps.taskExecutor().releaseTask(handle)
                 .orElseThrow(() -> new IllegalStateException(
                         "Task release returned no final report: " + info.taskId()));
