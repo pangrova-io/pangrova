@@ -1,7 +1,5 @@
 package org.pangrova.connector.runtime.lifecycle;
 
-import org.pangrova.connector.runtime.classloader.PluginClassLoader;
-
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -12,11 +10,11 @@ final class ConnectorStreams {
     private ConnectorStreams() {
     }
 
-    static InputStream input(PluginClassLoader loader, InputStream delegate, ConnectorCatalogLifetime.Resource owner) {
+    static InputStream input(ClassLoader loader, InputStream delegate, ConnectorCatalogLifetime.Resource owner) {
         return new ScopedInput(loader, delegate, owner);
     }
 
-    static OutputStream output(PluginClassLoader loader, OutputStream delegate,
+    static OutputStream output(ClassLoader loader, OutputStream delegate,
             ConnectorCatalogLifetime.Resource owner) {
         return new ScopedOutput(loader, delegate, owner);
     }
@@ -31,12 +29,12 @@ final class ConnectorStreams {
         void run() throws IOException;
     }
 
-    private static <T> T io(PluginClassLoader loader, ConnectorCatalogLifetime.Resource owner,
+    private static <T> T io(ClassLoader loader, ConnectorCatalogLifetime.Resource owner,
             boolean close, IoSupplier<T> call) throws IOException {
         if (!owner.enter(close)) return null;
         boolean success = false;
         try {
-            T value = loader.withContext(() -> {
+            T value = ConnectorServiceLease.withContext(loader, () -> {
                 try {
                     return call.get();
                 } catch (IOException failure) {
@@ -52,7 +50,7 @@ final class ConnectorStreams {
         }
     }
 
-    private static void run(PluginClassLoader loader, ConnectorCatalogLifetime.Resource owner,
+    private static void run(ClassLoader loader, ConnectorCatalogLifetime.Resource owner,
             boolean close, IoAction call) throws IOException {
         io(loader, owner, close, () -> {
             call.run();
@@ -60,12 +58,12 @@ final class ConnectorStreams {
         });
     }
 
-    private static <T> T observe(PluginClassLoader loader, ConnectorCatalogLifetime.Resource owner,
+    private static <T> T observe(ClassLoader loader, ConnectorCatalogLifetime.Resource owner,
             java.util.function.Supplier<T> call) {
         owner.enter(false);
         boolean success = false;
         try {
-            T value = loader.withContext(call);
+            T value = ConnectorServiceLease.withContext(loader, call);
             success = true;
             return value;
         } finally {
@@ -74,11 +72,11 @@ final class ConnectorStreams {
     }
 
     private static final class ScopedInput extends InputStream {
-        private final PluginClassLoader loader;
+        private final ClassLoader loader;
         private final InputStream delegate;
         private final ConnectorCatalogLifetime.Resource owner;
 
-        ScopedInput(PluginClassLoader loader, InputStream delegate, ConnectorCatalogLifetime.Resource owner) {
+        ScopedInput(ClassLoader loader, InputStream delegate, ConnectorCatalogLifetime.Resource owner) {
             this.loader = Objects.requireNonNull(loader);
             this.delegate = Objects.requireNonNull(delegate);
             this.owner = Objects.requireNonNull(owner);
@@ -135,11 +133,11 @@ final class ConnectorStreams {
     }
 
     private static final class ScopedOutput extends OutputStream {
-        private final PluginClassLoader loader;
+        private final ClassLoader loader;
         private final OutputStream delegate;
         private final ConnectorCatalogLifetime.Resource owner;
 
-        ScopedOutput(PluginClassLoader loader, OutputStream delegate, ConnectorCatalogLifetime.Resource owner) {
+        ScopedOutput(ClassLoader loader, OutputStream delegate, ConnectorCatalogLifetime.Resource owner) {
             this.loader = Objects.requireNonNull(loader);
             this.delegate = Objects.requireNonNull(delegate);
             this.owner = Objects.requireNonNull(owner);

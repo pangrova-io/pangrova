@@ -190,6 +190,13 @@ their role inventory until all calls and physical drains have completed, for
 both bundled and isolated providers. Closing admission does not release an
 active or unsuccessfully drained service; retry shutdown after its original
 lease has joined. Isolated providers also retain their private loader.
+The explicitly composed issued-Paimon Worker runtime now holds its original
+bundled format lease until the catalog declarations and nested page sinks have
+drained. Its returned PageSink provider uses the existing invocation scope, so
+the columnar capability, physical finish and retryable close retain the
+artifact context. Deferred reads of borrowed host authority restore the host
+context. Ordinary Worker discovery still does not admit this private format
+service, and this change does not qualify an isolated Paimon deployment.
 
 Worker's bounded access-ordered catalog cache retires only idle connector owners.
 If an idle retirement returns a retryable runtime failure, a later cache miss

@@ -152,6 +152,25 @@ public final class ConnectorPluginInventory implements AutoCloseable {
      */
     @Internal
     public synchronized <T> Optional<T> bundledService(String provider, Class<T> service) {
+        return resolveBundledService(provider, service);
+    }
+
+    /** The same strict bundled discovery as the private legacy entry point, with a counted owner. */
+    @Internal
+    public synchronized <T> Optional<ConnectorServiceLease<T>> acquireBundledService(
+            String provider, Class<T> service) {
+        Objects.requireNonNull(service, "service");
+        if (ConnectorFactory.class.isAssignableFrom(service)) {
+            throw new IllegalArgumentException("Connector factories must use the scoped factory registry");
+        }
+        var installed = registry().find(provider);
+        if (installed.isEmpty() || installed.get() instanceof IsolatedFactory) return Optional.empty();
+        var owner = installed.orElseThrow().getClass().getClassLoader();
+        return ConnectorServiceLease.withContext(owner, () -> resolveBundledService(provider, service)
+                .map(instance -> retainBundledService(instance, owner)));
+    }
+
+    private <T> Optional<T> resolveBundledService(String provider, Class<T> service) {
         Objects.requireNonNull(service, "service");
         var installed = registry().find(provider);
         if (installed.isEmpty() || installed.get() instanceof IsolatedFactory) {
@@ -190,12 +209,13 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         }
         var owner = factory.getClass();
         return ConnectorServiceLease.withContext(owner.getClassLoader(), () -> findService(owner, service)
-                .map(instance -> {
-                    var lease = new ConnectorServiceLease<>(instance, owner.getClassLoader(),
-                            this::releaseBundledService);
-                    bundledServices = Math.incrementExact(bundledServices);
-                    return lease;
-                }));
+                .map(instance -> retainBundledService(instance, owner.getClassLoader())));
+    }
+
+    private <T> ConnectorServiceLease<T> retainBundledService(T instance, ClassLoader loader) {
+        var lease = new ConnectorServiceLease<>(instance, loader, this::releaseBundledService);
+        bundledServices = Math.incrementExact(bundledServices);
+        return lease;
     }
 
     private synchronized void releaseBundledService() {

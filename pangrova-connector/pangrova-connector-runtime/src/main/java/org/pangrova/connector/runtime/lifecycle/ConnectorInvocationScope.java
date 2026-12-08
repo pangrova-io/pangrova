@@ -35,7 +35,6 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.plugin.Connector;
-import org.pangrova.connector.runtime.classloader.PluginClassLoader;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -83,19 +82,28 @@ final class ConnectorInvocationScope {
             CompactionMaintenance.class);
     private static final Set<Class<?>> SERVICE_TYPES = Set.copyOf(SERVICES);
 
-    private final PluginClassLoader loader;
+    private final ClassLoader loader;
     private final Runnable releaseCatalog;
     private final ConnectorCatalogLifetime lifetime = new ConnectorCatalogLifetime();
     private final ReferenceQueue<Object> retired = new ReferenceQueue<>();
     private final Map<IdentityKey, WeakReference<Object>> proxies = new HashMap<>();
 
-    ConnectorInvocationScope(PluginClassLoader loader, Runnable releaseCatalog) {
+    ConnectorInvocationScope(ClassLoader loader, Runnable releaseCatalog) {
         this.loader = Objects.requireNonNull(loader, "loader");
         this.releaseCatalog = Objects.requireNonNull(releaseCatalog, "releaseCatalog");
     }
 
     Connector connector(Connector delegate) {
         return (Connector) service(Objects.requireNonNull(delegate, "connector"));
+    }
+
+    ConnectorPageSinkProvider pageSinkProvider(ConnectorPageSinkProvider delegate) {
+        return (ConnectorPageSinkProvider) service(Objects.requireNonNull(delegate, "pageSinkProvider"));
+    }
+
+    /** A leased format service cannot release its installation before its nested resources join. */
+    void closeServiceScope() {
+        if (lifetime.beginShutdown()) lifetime.finishShutdown(true);
     }
 
     private synchronized Object service(Object value) {
@@ -160,7 +168,7 @@ final class ConnectorInvocationScope {
     private <T> T invokeDeferred(Supplier<T> call) {
         lifetime.enter();
         try {
-            return loader.withContext(call);
+            return ConnectorServiceLease.withContext(loader, call);
         } finally {
             lifetime.exit();
         }
@@ -279,7 +287,7 @@ final class ConnectorInvocationScope {
         private Object invokeService(Method method, Object[] arguments) throws Throwable {
             ClassLoader caller = Thread.currentThread().getContextClassLoader();
             try {
-                return loader.withContext(() -> {
+                return ConnectorServiceLease.withContext(loader, () -> {
                     try {
                         Object[] unwrapped = arguments == null ? null : arguments.clone();
                         if (unwrapped != null) {

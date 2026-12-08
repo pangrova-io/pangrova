@@ -77,10 +77,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
         var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
+        Optional<PaimonIssuedTaskRuntime> issued = Optional.empty();
         try {
-            return new WorkerCatalogRuntime(client, plugins, secrets, issuedPaimon.apply(plugins));
+            issued = issuedPaimon.apply(plugins);
+            return new WorkerCatalogRuntime(client, plugins, secrets, issued);
         } catch (RuntimeException | Error failure) {
-            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, plugins::close);
+            var admitted = issued;
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure,
+                    () -> admitted.ifPresent(PaimonIssuedTaskRuntime::close), plugins::close);
             throw failure;
         }
     }
@@ -224,6 +228,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     public void close() {
         // A failed drain remains retryable. Active leases still need their plugin classes.
         catalogs.close();
+        issuedPaimon.ifPresent(PaimonIssuedTaskRuntime::close);
         plugins.close();
     }
 

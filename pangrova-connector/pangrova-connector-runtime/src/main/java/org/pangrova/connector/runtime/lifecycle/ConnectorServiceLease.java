@@ -1,6 +1,7 @@
 package org.pangrova.connector.runtime.lifecycle;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 
 import java.util.Objects;
 import java.util.function.Function;
@@ -12,6 +13,7 @@ public final class ConnectorServiceLease<S> implements AutoCloseable {
     private final S service;
     private final ClassLoader owner;
     private final Runnable release;
+    private ConnectorInvocationScope scope;
     private int calls;
     private boolean closing;
     private boolean draining;
@@ -39,6 +41,16 @@ public final class ConnectorServiceLease<S> implements AutoCloseable {
         }
     }
 
+    /**
+     * Preserve the shared PageSink SPI and its real capabilities when the format service
+     * returns a provider. Nested sinks remain owned by the lease until physically closed.
+     */
+    public synchronized ConnectorPageSinkProvider scopePageSinkProvider(ConnectorPageSinkProvider provider) {
+        if (closing) throw new IllegalStateException("Connector service lease is closing");
+        if (scope == null) scope = new ConnectorInvocationScope(owner, () -> {});
+        return scope.pageSinkProvider(provider);
+    }
+
     static <T> T withContext(ClassLoader owner, Supplier<T> operation) {
         var thread = Thread.currentThread();
         var prior = thread.getContextClassLoader();
@@ -53,11 +65,36 @@ public final class ConnectorServiceLease<S> implements AutoCloseable {
     /** Capture the host context before a plugin invokes this host-owned checkpoint. */
     public static Runnable hostCallback(Runnable callback) {
         Objects.requireNonNull(callback);
-        var host = Thread.currentThread().getContextClassLoader();
-        return () -> withContext(host, () -> {
-            callback.run();
-            return null;
-        });
+        return captureHostContext().callback(callback);
+    }
+
+    /** Captures the trusted host's context for typed, deferred authority callbacks. */
+    public static HostContext captureHostContext() {
+        return new HostContext(Thread.currentThread().getContextClassLoader());
+    }
+
+    public static final class HostContext {
+        private final ClassLoader loader;
+
+        private HostContext(ClassLoader loader) { this.loader = loader; }
+
+        public <T> T call(Supplier<T> callback) {
+            return withContext(loader, Objects.requireNonNull(callback));
+        }
+
+        public Runnable callback(Runnable callback) {
+            Objects.requireNonNull(callback);
+            return () -> run(callback);
+        }
+
+        /** Invokes the host-owned operation with its captured context. */
+        public void run(Runnable callback) {
+            Objects.requireNonNull(callback);
+            call(() -> {
+                callback.run();
+                return null;
+            });
+        }
     }
 
     /** Closes the physical resource under its original context; a failed drain remains retryable. */
@@ -71,6 +108,7 @@ public final class ConnectorServiceLease<S> implements AutoCloseable {
         }
         // Never hold the ownership monitor while plugin code joins physical IO or calls back into the host.
         try {
+            if (scope != null) scope.closeServiceScope();
             withContext(owner, () -> {
                 drain.run();
                 return null;

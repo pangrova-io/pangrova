@@ -4,6 +4,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
+import org.pangrova.connector.api.data.ColumnarPageSink;
+import org.pangrova.connector.api.data.ConnectorPageSink;
+import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
+import org.pangrova.batch.api.page.Page;
+import org.pangrova.batch.api.reader.ReadableBatch;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
@@ -115,12 +123,54 @@ class BundledConnectorServiceTest {
     }
 
     @Test
+    void bundledFormatLeaseOwnsNestedColumnarSinkUntilItsActualDrain() throws Exception {
+        Path jar = writeJar(root.resolve("page-sink.jar"), true);
+        try (var loader = bundledLoader(jar);
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var lease = plugins.acquireBundledService("bundled-test", Runnable.class).orElseThrow()) {
+            var host = Thread.currentThread().getContextClassLoader();
+            var hostContext = ConnectorServiceLease.captureHostContext();
+            var provider = lease.call(service -> {
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(loader);
+                assertThat(hostContext.call(() -> Thread.currentThread().getContextClassLoader())).isSameAs(host);
+                return lease.scopePageSinkProvider((ConnectorPageSinkProvider) service);
+            });
+            var sink = provider.createPageSink(null, null, null);
+            assertThat(sink).isInstanceOf(ColumnarPageSink.class);
+            ((ColumnarPageSink) sink).appendColumnarBatch(null);
+            sink.appendPage(null);
+            assertThat(sink.finishWithMetadata()).containsExactly(2);
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+            assertThatThrownBy(lease::close).hasMessageContaining("1 resources");
+            assertThatThrownBy(sink::close).hasMessage("fixture physical drain failed");
+            assertThatThrownBy(plugins::close).hasMessageContaining("undrained bundled services: 1");
+            assertThatThrownBy(lease::close).hasMessageContaining("1 resources");
+            sink.close();
+            sink.close();
+            lease.close();
+            plugins.close();
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+        }
+    }
+
+    @Test
     void ordinaryIsolatedConnectorDoesNotInstallPrivateBundledService() throws Exception {
         writeJar(Files.createDirectory(root.resolve("isolated")).resolve("connector.jar"), true);
         try (var plugins = ConnectorPluginInventory.open(getClass().getClassLoader(),
                 ConnectorRole.COORDINATOR, Optional.of(root))) {
             assertThat(plugins.registry().names()).contains("bundled-test");
             assertThat(plugins.bundledService("bundled-test", Runnable.class)).isEmpty();
+            assertThat(plugins.acquireBundledService("bundled-test", Runnable.class)).isEmpty();
+            // The general service lease still supports an independently installed ordinary plugin.
+            try (var lease = plugins.acquireService("bundled-test", Runnable.class).orElseThrow()) {
+                var provider = lease.call(service -> lease.scopePageSinkProvider((ConnectorPageSinkProvider) service));
+                var sink = provider.createPageSink(null, null, null);
+                assertThat(sink).isInstanceOf(ColumnarPageSink.class);
+                ((ColumnarPageSink) sink).appendColumnarBatch(null);
+                assertThat(sink.finishWithMetadata()).containsExactly(1);
+                assertThatThrownBy(sink::close).hasMessage("fixture physical drain failed");
+                sink.close();
+            }
         }
     }
 
@@ -131,6 +181,8 @@ class BundledConnectorServiceTest {
                 var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty())) {
             assertThatThrownBy(() -> plugins.bundledService("bundled-test", Runnable.class))
                     .isInstanceOf(ConfigurationException.class).hasMessageContaining("Expected one bundled");
+            assertThatThrownBy(() -> plugins.acquireBundledService("bundled-test", Runnable.class))
+                    .isInstanceOf(ConfigurationException.class).hasMessageContaining("Expected one bundled");
         }
     }
 
@@ -138,7 +190,8 @@ class BundledConnectorServiceTest {
         return new URLClassLoader(new URL[] {jar.toUri().toURL()}, getClass().getClassLoader()) {
             @Override
             protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
-                if (!name.equals(Factory.class.getName()) && !name.equals(Service.class.getName())) {
+                if (!name.equals(Factory.class.getName()) && !name.equals(Service.class.getName())
+                        && !name.equals(Sink.class.getName())) {
                     return super.loadClass(name, resolve);
                 }
                 synchronized (getClassLoadingLock(name)) {
@@ -158,6 +211,7 @@ class BundledConnectorServiceTest {
             if (service) {
                 writeDeclaration(jar, Runnable.class, Service.class);
                 writeClass(jar, Service.class);
+                writeClass(jar, Sink.class);
             }
         }
         return path;
@@ -191,7 +245,47 @@ class BundledConnectorServiceTest {
         }
     }
 
-    public static final class Service implements Runnable {
+    public static final class Service implements Runnable, ConnectorPageSinkProvider {
         @Override public void run() {}
+        @Override public ConnectorPageSink createPageSink(ConnectorTransactionHandle transaction,
+                ConnectorSession session, ConnectorOutputTableHandle handle) {
+            if (Thread.currentThread().getContextClassLoader() != getClass().getClassLoader()) {
+                throw new IllegalStateException("Provider missing its original context");
+            }
+            return new Sink();
+        }
+    }
+
+    public static final class Sink implements ColumnarPageSink {
+        private int batches;
+        private boolean closeFailed;
+
+        private void requireContext() {
+            if (Thread.currentThread().getContextClassLoader() != getClass().getClassLoader()) {
+                throw new IllegalStateException("Sink missing its original context");
+            }
+        }
+        @Override public void appendPage(Page page) {
+            requireContext();
+            batches++;
+        }
+
+        @Override public void appendColumnarBatch(ReadableBatch batch) {
+            requireContext();
+            batches++;
+        }
+
+        @Override public byte[] finishWithMetadata() {
+            requireContext();
+            return new byte[]{(byte) batches};
+        }
+        @Override public void abort() { requireContext(); }
+        @Override public void close() {
+            requireContext();
+            if (!closeFailed) {
+                closeFailed = true;
+                throw new IllegalStateException("fixture physical drain failed");
+            }
+        }
     }
 }
