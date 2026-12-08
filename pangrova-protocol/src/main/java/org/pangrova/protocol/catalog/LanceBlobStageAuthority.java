@@ -4,6 +4,8 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
+import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.util.Objects;
@@ -39,6 +41,21 @@ public interface LanceBlobStageAuthority {
             if (ordinal < 0 || acknowledged.isPresent() != (state == CatalogWriteObjectState.ACKNOWLEDGED
                     || state == CatalogWriteObjectState.VERIFIED)) {
                 throw new IllegalArgumentException("Invalid original staged member progress");
+            }
+        }
+    }
+
+    /** Durable joined candidate observation, distinct from the eventual accepted source head. */
+    record ObservedCandidate(LanceBlobStageEvidence.Candidate candidate, String observerEndpoint,
+            LanceBlobCandidateObserveResult observation) {
+        private static final int MAX_ENDPOINT_LENGTH = 2048;
+
+        public ObservedCandidate {
+            Objects.requireNonNull(candidate);
+            Objects.requireNonNull(observation);
+            if (observerEndpoint == null || observerEndpoint.isBlank()
+                    || observerEndpoint.length() > MAX_ENDPOINT_LENGTH) {
+                throw new IllegalArgumentException("Invalid original Blob candidate observer");
             }
         }
     }
@@ -80,4 +97,12 @@ public interface LanceBlobStageAuthority {
 
     /** Reopen the exact durable retirement, not a newly observed absence. */
     Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation);
+    /** Preserve one actual joined observation of the exact retired original cohort. */
+    ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, String observerEndpoint, LanceBlobCandidateSelection selection,
+            byte[] originalObservation);
+
+    /** Reopen original candidate evidence without rerunning a completed SDK observation. */
+    Optional<ObservedCandidate> reopenBlobCandidate(SourcePublicationReservation reservation);
+
 }

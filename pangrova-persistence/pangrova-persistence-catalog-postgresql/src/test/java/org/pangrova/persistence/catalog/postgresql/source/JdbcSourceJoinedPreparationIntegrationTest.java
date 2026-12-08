@@ -59,6 +59,9 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJour
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
 import org.pangrova.protocol.v2.LanceWriteOperation;
@@ -217,10 +220,40 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setState(org.pangrova.protocol.v2.LanceBlobStageControlResult.State.RETIRED).build().toByteArray();
         assertThat(authority.retireBlobStage(reservation, issued.invocation(), retirement)).isEqualTo(retirement);
         assertThat(authority.reopenBlobRetirement(reservation).orElseThrow()).isEqualTo(retirement);
+        var observed = observeRetiredCandidate(reservation, authority, evidence, issued, receipts, retirement);
         // A normal abort still retains every managed Blob output; publication/cleanup remains closed.
         authority.abort(reservation);
         assertThat(authority.reserveCleanup(reservation)).isEmpty();
         assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
+        assertThat(authority.reopenBlobCandidate(reservation)).contains(observed);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
+        assertThat(authority.load(KEY).orElseThrow().version()).isZero();
+    }
+
+    private static LanceBlobStageAuthority.ObservedCandidate observeRetiredCandidate(
+            SourcePublicationReservation reservation, JdbcManagedSourceCatalog authority, LanceBlobStageEvidence evidence,
+            LanceBlobStageAuthority.StageGrant grant, LanceBlobStageEvidence.StageReceipts receipts, byte[] retirement) {
+        assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
+        var candidate = evidence.candidate(receipts);
+        var selection = LanceBlobCandidateCodec.selection(candidate, grant.expected(), retirement);
+        var inventory = candidate.inventory();
+        var actual = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
+                .setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())
+                .setInventorySha256(inventory.getInventorySha256())
+                .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
+                .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
+                .setRows(inventory.getRows()).setMediaRowsSha256(ByteString.copyFrom(SCHEMA_BYTES)).build();
+        var observed = authority.observeBlobCandidate(reservation, grant.invocation(), "https://observer.invalid",
+                selection, actual.toByteArray());
+        assertThat(observed.candidate()).isEqualTo(candidate);
+        assertThat(observed.observation()).isEqualTo(actual);
+        assertThat(observed.observerEndpoint()).isEqualTo("https://observer.invalid");
+        assertThat(authority.reopenBlobCandidate(reservation)).contains(observed);
+        // Reopening another qualified observer's identical read preserves the
+        // first exact durable result and original observer endpoint.
+        assertThat(authority.observeBlobCandidate(reservation, grant.invocation(), "https://second.invalid",
+                selection, actual.toByteArray())).isEqualTo(observed);
+        return observed;
     }
 
     private static byte[] stageInventory(SourcePublicationReservation reservation, UUID transaction) {
@@ -326,8 +359,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var logicalSchema = new Schema(List.of(
                 new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
                         Map.of("ARROW:extension:name", "lance.blob.v2")), List.of(
-                        new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
-                        new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
+                            new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
+                            new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
                 Map.of("lance.blob.managed", "true"));
         var allocation = OriginalArrowInputAllocationCodec.encode(
                 OriginalArrowInputAllocationCodec.freeze(output, logicalSchema, 2, 4096, 8192, 2));

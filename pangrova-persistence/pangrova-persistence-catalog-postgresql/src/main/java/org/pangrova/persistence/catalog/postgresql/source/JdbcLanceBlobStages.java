@@ -8,6 +8,9 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority.ObservedCandidate;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority.Progress;
 import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -29,7 +32,11 @@ import java.util.UUID;
 final class JdbcLanceBlobStages {
     private JdbcLanceBlobStages() {}
 
-    private record Stage(StageGrant issued, byte[] inventory, byte[] retirement) {}
+    private record Stage(StageGrant issued, byte[] inventory, byte[] retirement,
+            byte[] observation, byte[] selectionSha256, String observerEndpoint) {}
+
+    private record CandidateSelection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobCandidateSelection selection) {}
 
     private record Slot(int ordinal, ExactObjectRevision.Target target, String uri, String sha256,
             CatalogWriteObjectState state, Optional<ExactObjectRevision> revision) {
@@ -93,7 +100,9 @@ final class JdbcLanceBlobStages {
                 var expected = new Expected(row.getObject("transaction_uuid", UUID.class),
                         row.getLong("timestamp_nanos"), row.getLong("stage_bytes"), row.getLong("metadata_bytes"));
                 return Optional.of(new Stage(new StageGrant(invocation, expected, false),
-                        row.getBytes("inventory_bytes"), row.getBytes("retirement_bytes")));
+                        row.getBytes("inventory_bytes"), row.getBytes("retirement_bytes"),
+                        row.getBytes("candidate_observation_bytes"), row.getBytes("candidate_selection_sha256"),
+                        row.getString("candidate_observer_endpoint")));
             }
         }
     }
@@ -175,6 +184,66 @@ final class JdbcLanceBlobStages {
         JdbcSourcePreparationInvocations.acknowledge(c, reservation, invocation,
                 ProtocolChecksums.sha256(response).getDigest().toByteArray());
         return response.clone();
+    }
+
+    /** The original private candidate is immutable; no accepted-source rows are constructed. */
+    static Optional<ObservedCandidate> candidate(Connection c, SourcePublicationReservation reservation)
+            throws SQLException {
+        var existing = read(c, reservation);
+        if (existing.isEmpty() || existing.orElseThrow().observation() == null) return Optional.empty();
+        var stage = existing.orElseThrow();
+        var selection = candidateSelection(c, reservation, stage);
+        return Optional.of(reopenCandidate(stage, selection));
+    }
+
+    static ObservedCandidate observeCandidate(Connection c, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, String endpoint, LanceBlobCandidateSelection selection,
+            byte[] originalResponse) throws SQLException {
+        var stage = read(c, reservation).orElseThrow();
+        requireInvocation(stage.issued().invocation(), invocation);
+        var retained = candidateSelection(c, reservation, stage);
+        if (!retained.selection().equals(selection)) {
+            throw new IllegalArgumentException("Blob candidate differs from original durable retired selection");
+        }
+        var observed = LanceBlobCandidateCodec.requireOriginalResult(retained.selection(), originalResponse);
+        var receipt = new ObservedCandidate(retained.candidate(), endpoint, observed);
+        if (stage.observation() != null) {
+            if (!Arrays.equals(stage.observation(), originalResponse)) {
+                throw new IllegalArgumentException("Blob candidate differs from original joined observation");
+            }
+            return reopenCandidate(stage, retained);
+        }
+        try (var update = c.prepareStatement("""
+                UPDATE managed_lance_blob_stages SET candidate_observation_bytes=?,
+                    candidate_selection_sha256=?,candidate_observer_endpoint=? WHERE fingerprint=?
+                    AND candidate_observation_bytes IS NULL
+                """)) {
+            update.setBytes(1, originalResponse);
+            update.setBytes(2, observed.getSelectionSha256().toByteArray());
+            update.setString(3, endpoint);
+            update.setString(4, reservation.fingerprint());
+            if (update.executeUpdate() != 1) {
+                throw new IllegalStateException("Original Blob candidate observation lost its durable owner");
+            }
+        }
+        return receipt;
+    }
+
+    private static CandidateSelection candidateSelection(Connection c, SourcePublicationReservation reservation,
+            Stage stage) throws SQLException {
+        byte[] proof = retirement(c, reservation).orElseThrow(() ->
+                new IllegalStateException("Blob candidate observation requires original durable retirement"));
+        var candidate = inventory(c, reservation).orElseThrow().candidate(verified(c, reservation));
+        return new CandidateSelection(candidate,
+                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof));
+    }
+
+    private static ObservedCandidate reopenCandidate(Stage stage, CandidateSelection retained) {
+        var result = LanceBlobCandidateCodec.requireOriginalResult(retained.selection(), stage.observation());
+        if (!MessageDigest.isEqual(stage.selectionSha256(), result.getSelectionSha256().toByteArray())) {
+            throw new IllegalStateException("Stored Blob observation selection digest differs");
+        }
+        return new ObservedCandidate(retained.candidate(), stage.observerEndpoint(), result);
     }
 
     private static void reserveMembers(Connection c, SourcePublicationReservation reservation,

@@ -1120,6 +1120,24 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.retirement(c, reservation));
     }
 
+    @Override public LanceBlobStageAuthority.ObservedCandidate observeBlobCandidate(
+            SourcePublicationReservation reservation, SourcePrepareInvocation invocation, String observerEndpoint,
+            org.pangrova.protocol.v2.LanceBlobCandidateSelection selection, byte[] originalObservation) {
+        return blobStageTransaction(reservation, c -> {
+            if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
+                throw new IllegalStateException("Blob candidate observation requires PREPARING");
+            }
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            return JdbcLanceBlobStages.observeCandidate(c, reservation, invocation,
+                    observerEndpoint, selection, originalObservation);
+        });
+    }
+
+    @Override public Optional<LanceBlobStageAuthority.ObservedCandidate> reopenBlobCandidate(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.candidate(c, reservation));
+    }
+
     private <T> T blobStageTransaction(SourcePublicationReservation reservation, SqlOperation<T> operation) {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
         return preparationTransaction(reservation, expected, connection -> {

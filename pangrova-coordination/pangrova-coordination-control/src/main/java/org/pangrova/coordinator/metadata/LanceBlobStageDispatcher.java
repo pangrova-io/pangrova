@@ -17,7 +17,6 @@ import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
 import org.pangrova.protocol.v2.LanceBlobStageMemberResult;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
-import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -215,29 +214,31 @@ final class LanceBlobStageDispatcher {
         if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
             throw new IllegalArgumentException("Blob candidate differs from its original publication tenant");
         }
+        var durable = authority.reopenBlobCandidate(reservation);
+        if (durable.isPresent()) return durable.map(LanceBlobStageAuthority.ObservedCandidate::observation);
         var issued = authority.reopenBlobStage(reservation).orElseThrow();
         var proof = authority.reopenBlobRetirement(reservation);
         if (proof.isEmpty()) return Optional.empty();
         LanceBlobStageRetirement.verify(issued.invocation(), proof.orElseThrow());
         var candidate = authority.reopenBlobInventory(reservation).orElseThrow()
                 .candidate(authority.verifiedBlobStage(reservation));
-        var selection = LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
-                .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
-                .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(issued.expected().metadataBytes())
-                .setRetirementResponseSha256(ProtocolChecksums.sha256(proof.orElseThrow()).getDigest()).build();
+        var selection = LanceBlobCandidateCodec.selection(candidate, issued.expected(), proof.orElseThrow());
         var request = LanceBlobCandidateObserveRequest.newBuilder().setStage(request(reservation, issued, execution))
                 .setSelection(selection).build();
         LanceBlobCandidateCodec.requireRequest(request);
         requireCurrent.run();
         try {
-            var response = client.call(selectWorker.get(), RuntimeCommand.newBuilder()
+            URI observer = selectWorker.get();
+            var response = client.call(observer, RuntimeCommand.newBuilder()
                     .setProtocol(CanonicalProtocolIdentity.current())
                     .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE)
                     .setPayload(Any.pack(request)).build(), execution.deadline());
-            var result = LanceBlobCandidateCodec.requireResult(request,
+            LanceBlobCandidateCodec.requireResult(request,
                     response.getPayload().unpack(LanceBlobCandidateObserveResult.class));
             requireCurrent.run();
-            return Optional.of(result);
+            var retained = authority.observeBlobCandidate(reservation, issued.invocation(), observer.toString(),
+                    selection, response.getPayload().getValue().toByteArray());
+            return Optional.of(retained.observation());
         } catch (NativeDatasetControlRpcException uncertain) {
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {

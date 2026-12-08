@@ -1,13 +1,17 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.RuntimeCommandType;
+
+import java.util.Arrays;
 
 /** Bounded original retired candidate observation. It creates no accepted snapshot or write grant. */
 public final class LanceBlobCandidateCodec {
@@ -15,6 +19,7 @@ public final class LanceBlobCandidateCodec {
     public static final long MAX_STAGE_BYTES = 256L * 1024 * 1024;
     public static final long DECODED_BYTES = 16L * 1024 * 1024;
 
+    private static final int MAX_OBSERVATION_BYTES = 1024;
     private static final int MAX_ROWS = 4096;
     private static final int MAX_DATA_MEMBERS = 256;
 
@@ -107,11 +112,41 @@ public final class LanceBlobCandidateCodec {
                         .setAcknowledgedRevision(receipt.getRevision()).build());
     }
 
+    /** Stable selection reconstructed solely from the original durable stage and RETIRE proof. */
+    public static LanceBlobCandidateSelection selection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement) {
+        return LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
+                .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
+                .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(grant.metadataBytes())
+                .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest()).build();
+    }
+
+    /** Reopen canonical original response bytes, preserving its precise selected candidate. */
+    public static LanceBlobCandidateObserveResult requireOriginalResult(LanceBlobCandidateSelection selection,
+            byte[] original) {
+        if (original == null || original.length == 0 || original.length > MAX_OBSERVATION_BYTES) {
+            throw new IllegalArgumentException("Original Blob candidate observation exceeds its bound");
+        }
+        try {
+            var result = LanceBlobCandidateObserveResult.parseFrom(original);
+            if (!Arrays.equals(original, result.toByteArray()) || !result.getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Noncanonical original Blob candidate observation");
+            }
+            return requireObservation(selection, result);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Blob candidate observation", malformed);
+        }
+    }
+
     /** Require the independently joined observation of the original complete candidate. */
     public static LanceBlobCandidateObserveResult requireResult(LanceBlobCandidateObserveRequest request,
             LanceBlobCandidateObserveResult result) {
         requireRequest(request);
-        var selection = request.getSelection();
+        return requireObservation(request.getSelection(), result);
+    }
+
+    private static LanceBlobCandidateObserveResult requireObservation(LanceBlobCandidateSelection selection,
+            LanceBlobCandidateObserveResult result) {
         var inventory = selection.getInventory();
         if (!result.getSdkJoined()
                 || !result.getSelectionSha256().equals(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())

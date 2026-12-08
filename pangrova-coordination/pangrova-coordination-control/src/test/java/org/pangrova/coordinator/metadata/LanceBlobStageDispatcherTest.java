@@ -15,6 +15,7 @@ import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
@@ -236,6 +237,11 @@ class LanceBlobStageDispatcherTest {
             assertThat(selected.getTransaction()).isEqualTo(recovered.candidate().transaction());
             assertThat(selected.getDataAndMediaList()).isEqualTo(recovered.candidate().dataAndMedia());
             assertThat(selected.getMetadataBudgetBytes()).isEqualTo(GRANT.metadataBytes());
+            assertThat(authority.candidateObservation.observerEndpoint()).isEqualTo(endpoint.toString());
+            assertThat(dispatcher.observeCandidate(reservation, execution,
+                    () -> { throw new AssertionError("Completed durable candidate must be reopened"); }, () -> {}))
+                    .contains(observed);
+            assertThat(candidateRequests).hasSize(1);
         } finally {
             server.stop(0);
         }
@@ -274,6 +280,7 @@ class LanceBlobStageDispatcherTest {
         private int observations;
         private byte[] retirement;
         private int retirements;
+        private ObservedCandidate candidateObservation;
         private final java.util.Map<Integer, Progress> members = new java.util.concurrent.ConcurrentHashMap<>();
         private int memberStarts;
         private int memberAcks;
@@ -351,6 +358,20 @@ class LanceBlobStageDispatcherTest {
         }
         @Override public Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation) {
             return Optional.ofNullable(retirement).map(byte[]::clone);
+        }
+        @Override public ObservedCandidate observeBlobCandidate(SourcePublicationReservation reservation,
+                SourcePrepareInvocation invocation, String endpoint, LanceBlobCandidateSelection selection,
+                byte[] originalObservation) {
+            assertThat(invocation.invocationId()).isEqualTo(original.invocation().invocationId());
+            var candidate = evidence.candidate(verifiedBlobStage(reservation));
+            assertThat(selection).isEqualTo(LanceBlobCandidateCodec.selection(candidate, GRANT, retirement));
+            candidateObservation = new ObservedCandidate(candidate, endpoint,
+                    LanceBlobCandidateCodec.requireOriginalResult(selection, originalObservation));
+            return candidateObservation;
+        }
+
+        @Override public Optional<ObservedCandidate> reopenBlobCandidate(SourcePublicationReservation reservation) {
+            return Optional.ofNullable(candidateObservation);
         }
     }
 }
