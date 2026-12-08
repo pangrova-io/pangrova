@@ -4,20 +4,18 @@
 #include "lance/LanceBlobStageTransfer.h"
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceBlobInputReader.h"
+#include "lance/LanceBlobInputSpool.h"
 #include "TestTempDirectory.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
-#include <arrow/io/file.h>
-#include <arrow/ipc/writer.h>
 
 #include "pangrova/protocol/v2/runtime.pb.h"
 
 #include <algorithm>
 #include <array>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -138,18 +136,12 @@ void sdkInventoryAndTransfer() {
   // Blob input path. This fixture retains its local original instead of
   // contacting a versioned provider or proving a Catalog ownership grant.
   pangrova::test::TestTempDirectory originalInput;
-  auto path = originalInput.path() / "winner.arrow";
-  auto sink = checked(arrow::io::FileOutputStream::Open(path.string()));
-  auto writer = checked(arrow::ipc::MakeStreamWriter(sink, schema));
-  if (!writer->WriteRecordBatch(*batch).ok() || !writer->Close().ok() || !sink->Close().ok()) {
-    throw std::runtime_error("Cannot seal original SDK fixture input");
-  }
-  std::ifstream source(path, std::ios::binary);
-  std::array<char, 64 * 1024> inspection{};
-  auto fact = inspectFileContent(source, inspection);
   auto arrowPool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
+  LanceBlobInputSpool spool(originalInput.path(), schema, arrowPool.get(), 1, 8ULL << 20,
+      16ULL << 20, 2, [] { return false; });
+  spool.append(batch);
   auto reader = checked(LanceBlobInputReader::open(
-      {{path.string(), fact.size, fact.sha256, 1, 0, 1}}, schema, 1, fact.size, arrowPool, [] { return false; }));
+      spool.finish(), schema, 1, 16ULL << 20, arrowPool, [] { return false; }));
   ArrowArrayStream input{};
   const auto status = arrow::ExportRecordBatchReader(std::move(reader), &input);
   if (!status.ok()) throw std::runtime_error(status.ToString());

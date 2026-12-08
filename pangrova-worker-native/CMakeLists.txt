@@ -667,6 +667,10 @@ if(PANGROVA_BUILD_TESTS)
   add_executable(pangrova_lance_blob_input_reader_test
     "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/LanceBlobInputReaderTest.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputReader.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputSpool.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/FileContentIdentity.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/capabilities/artifact/BoundedTabularOutputStream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/capabilities/artifact/OrderedTabularChunkWriter.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/capabilities/artifact/VerifiedTabularRangeReader.cpp")
   target_include_directories(pangrova_lance_blob_input_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/test")

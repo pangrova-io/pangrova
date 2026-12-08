@@ -2,6 +2,7 @@
 #include "lance/LanceBlobStageTransfer.h"
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceBlobInputReader.h"
+#include "lance/LanceBlobInputLimits.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include <arrow/c/bridge.h>
@@ -138,13 +139,10 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromRetainedArro
     std::shared_ptr<arrow::MemoryPool> pool,
     std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
     std::function<bool()> stopped) {
-  constexpr uint64_t kMaxInputBytes = 256ULL * 1024 * 1024;
-  constexpr size_t kMaxInputs = 256;
-  constexpr uint64_t kMaxRows = 4096;
-  if (originals.empty() || originals.size() > kMaxInputs || !logicalSchema || !pool || !readBudget ||
+  if (originals.empty() || originals.size() > blob_input::kMaxInputs || !logicalSchema || !pool || !readBudget ||
       !stopped || workerStorageBinding.empty() || maximumInputObjectBytes == 0 ||
-      maximumInputObjectBytes > kMaxInputBytes || expectedRows == 0 || expectedRows > kMaxRows ||
-      options.input_bytes == 0 || options.input_bytes > kMaxInputBytes) {
+      maximumInputObjectBytes > blob_input::kMaxInputBytes || expectedRows == 0 || expectedRows > blob_input::kMaxRows ||
+      options.input_bytes == 0 || options.input_bytes > blob_input::kMaxInputBytes) {
     throw std::invalid_argument("Managed Blob requires its original bounded Arrow input and task grant");
   }
   // Admit the entire ordered cohort before touching storage. The already

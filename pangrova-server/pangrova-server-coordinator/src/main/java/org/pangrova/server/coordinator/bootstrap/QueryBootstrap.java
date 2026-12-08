@@ -220,10 +220,14 @@ final class QueryBootstrap {
         workerCompactionExpiryPoll = expiry;
     }
 
-    private synchronized void closeWorkerCompaction() {
-        workerCompactionClosed = true;
-        if (workerCompactionExpiryPoll != null) workerCompactionExpiryPoll.cancel(false);
-        if (workerCompactionHost != null) workerCompactionHost.close();
+    private void closeWorkerCompaction() {
+        org.pangrova.coordinator.query.statement.WorkerCompactionRunHost host;
+        synchronized (this) {
+            workerCompactionClosed = true;
+            if (workerCompactionExpiryPoll != null) workerCompactionExpiryPoll.cancel(false);
+            host = workerCompactionHost;
+        }
+        if (host != null) host.closeAndDrain(EXECUTOR_DRAIN_TIMEOUT_MILLIS);
     }
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;

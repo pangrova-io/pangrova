@@ -1,15 +1,12 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobInputReader.h"
+#include "lance/LanceBlobInputLimits.h"
 
 #include <arrow/memory_pool.h>
 #include <arrow/type.h>
 
 namespace pangrova::lance {
 namespace {
-constexpr uint64_t kMaxInputs = 256;
-constexpr uint64_t kMaxRows = 4096;
-constexpr uint64_t kMaxInputBytes = 256ULL * 1024 * 1024;
-constexpr uint64_t kMaxBatchBytes = 16ULL * 1024 * 1024;
 constexpr int64_t kRowsPerBatch = 64;
 }
 
@@ -24,9 +21,9 @@ arrow::Result<std::shared_ptr<LanceBlobInputReader>> LanceBlobInputReader::open(
     uint64_t maximumObjectBytes,
     std::shared_ptr<arrow::MemoryPool> pool,
     std::function<bool()> stopped) {
-  if (!pool || !logicalSchema || inputs.empty() || inputs.size() > kMaxInputs ||
-      expectedRows == 0 || expectedRows > kMaxRows ||
-      maximumObjectBytes == 0 || maximumObjectBytes > kMaxInputBytes ||
+  if (!pool || !logicalSchema || inputs.empty() || inputs.size() > blob_input::kMaxInputs ||
+      expectedRows == 0 || expectedRows > blob_input::kMaxRows ||
+      maximumObjectBytes == 0 || maximumObjectBytes > blob_input::kMaxInputBytes ||
       !stopped) {
     return arrow::Status::Invalid("Managed Blob requires an admitted bounded original Arrow input");
   }
@@ -44,7 +41,7 @@ arrow::Result<std::shared_ptr<LanceBlobInputReader>> LanceBlobInputReader::open(
   }
   ARROW_ASSIGN_OR_RAISE(auto reader, artifact::VerifiedTabularRangeReader::open(
       std::move(inputs), std::move(logicalSchema), std::move(columns), expectedRows,
-      maximumObjectBytes, kMaxBatchBytes, pool.get(), std::move(stopped), std::move(required)));
+      maximumObjectBytes, blob_input::kMaxBatchBytes, pool.get(), std::move(stopped), std::move(required)));
   return std::shared_ptr<LanceBlobInputReader>(new LanceBlobInputReader(std::move(pool), std::move(reader)));
 }
 

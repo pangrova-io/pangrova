@@ -29,6 +29,7 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.annotation.concurrent.GuardedBy;
@@ -49,6 +50,8 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     private final Policy policy;
     private final Clock clock;
     private final CountDownLatch shutdown = new CountDownLatch(1);
+    // Covers the complete use of shared dependencies, including admission before a Session exists.
+    private final ReentrantReadWriteLock visitors = new ReentrantReadWriteLock(true);
     private final Duration leaseTtl;
     private final int maxActiveRuns;
     @GuardedBy("this")
@@ -152,7 +155,17 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
      * existing governed connector path. An admitted run can never switch to that path.
      */
     public Optional<Outcome> execute(Target target) {
-        requireServing();
+        var visitor = visitors.readLock();
+        visitor.lock();
+        try {
+            requireServing();
+            return executeWhileOpen(target);
+        } finally {
+            visitor.unlock();
+        }
+    }
+
+    private Optional<Outcome> executeWhileOpen(Target target) {
         target.requireAuthority().run();
         var pending = history.findPendingWorkerCompaction(target.table().tableId());
         if (pending.filter(run -> run.operation() != target.operation()
@@ -502,16 +515,55 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
      * pending for ordinary recovery; expiry is not physical drain or publication evidence.
      */
     public void expireIdleRuns() {
-        if (isClosed()) return;
-        relinquishIdleSessions(Session::expired);
+        var visitor = visitors.readLock();
+        visitor.lock();
+        try {
+            if (!isClosed()) relinquishIdleSessions(Session::expired);
+        } finally {
+            visitor.unlock();
+        }
+    }
+
+    private synchronized void sealAdmission() {
+        shutdown.countDown();
     }
 
     @Override
     public void close() {
-        synchronized (this) {
-            shutdown.countDown();
+        sealAdmission();
+        var visitor = visitors.readLock();
+        visitor.lock();
+        try {
+            relinquishIdleSessions(session -> true);
+        } finally {
+            visitor.unlock();
         }
-        relinquishIdleSessions(session -> true);
+    }
+
+    /**
+     * Seal new visits and confirm that every previously admitted caller and expiry sweep has
+     * stopped using the shared deployment. This is a local process barrier, never proof of
+     * physical Worker drain. A timeout preserves the dependencies and allows a later retry.
+     */
+    public void closeAndDrain(long timeoutMillis) {
+        if (timeoutMillis <= 0) throw new IllegalArgumentException("Compaction drain timeout must be positive");
+        sealAdmission();
+        var drained = visitors.writeLock();
+        try {
+            if (!drained.tryLock(timeoutMillis, TimeUnit.MILLISECONDS)) {
+                throw new IllegalStateException("Compaction visitors still own deployment resources");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted waiting for compaction visitors", interrupted);
+        }
+        try {
+            // Retry exact cleanup of any remaining idle session, including a visitor whose own
+            // final handoff failed. Do not retire shared dependencies if that cleanup still fails.
+            relinquishIdleSessions(session -> true);
+        } finally {
+            drained.unlock();
+        }
     }
 
     private void relinquishIdleSessions(Predicate<Session> shouldRelinquish) {

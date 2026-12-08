@@ -1,22 +1,18 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobInputReader.h"
+#include "lance/LanceBlobInputSpool.h"
 #include "TestTempDirectory.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
 #include <arrow/c/abi.h>
-#include <arrow/io/file.h>
-#include <arrow/ipc/writer.h>
-#include <openssl/evp.h>
 
 #include <filesystem>
-#include <fstream>
 #include <iostream>
-#include <iterator>
-#include <array>
+#include <stdexcept>
 
 namespace {
-using pangrova::artifact::TabularRangeFile;
+using pangrova::lance::LanceBlobInputSpool;
 using pangrova::lance::LanceBlobInputReader;
 
 void require(bool condition, const char* message) {
@@ -40,7 +36,7 @@ std::shared_ptr<arrow::Schema> logicalSchema() {
       arrow::key_value_metadata({"lance.blob.managed"}, {"true"}));
 }
 
-TabularRangeFile writeInput(const std::filesystem::path& name,
+std::shared_ptr<arrow::RecordBatch> makeBatch(
     const std::shared_ptr<arrow::Schema>& schema, int64_t first, int64_t count) {
   arrow::Int64Builder ids;
   arrow::LargeBinaryBuilder payloads;
@@ -51,30 +47,27 @@ TabularRangeFile writeInput(const std::filesystem::path& name,
   auto uri = checked(arrow::MakeArrayOfNull(arrow::utf8(), count));
   auto data = checked(arrow::StructArray::Make({checked(payloads.Finish()), uri},
       schema->field(1)->type()->fields()));
-  auto batch = arrow::RecordBatch::Make(schema, count, {checked(ids.Finish()), data});
-  auto sink = checked(arrow::io::FileOutputStream::Open(name.string()));
-  auto writer = checked(arrow::ipc::MakeStreamWriter(sink, schema));
-  checked(writer->WriteRecordBatch(*batch));
-  checked(writer->Close());
-  checked(sink->Close());
-  std::ifstream file(name, std::ios::binary);
-  std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-  std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
-  unsigned int size = 0;
-  require(EVP_Digest(bytes.data(), bytes.size(), digest.data(), &size, EVP_sha256(), nullptr) == 1 &&
-      size == 32, "fixture SHA-256");
-  return {name.string(), bytes.size(), {reinterpret_cast<const char*>(digest.data()), size},
-      static_cast<uint64_t>(count), 0, static_cast<uint64_t>(count)};
+  return arrow::RecordBatch::Make(schema, count, {checked(ids.Finish()), data});
 }
 
 void run() {
   auto schema = logicalSchema();
   pangrova::test::TestTempDirectory directory;
-  auto first = writeInput(directory.path() / "first.arrow", schema, 0, 71);
-  auto second = writeInput(directory.path() / "second.arrow", schema, 71, 61);
-  uint64_t bytes = first.size_bytes + second.size_bytes;
   auto pool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
-  auto input = checked(LanceBlobInputReader::open({first, second}, schema, 132, bytes, pool,
+  auto first = makeBatch(schema, 0, 71);
+  auto second = makeBatch(schema, 71, 61);
+  LanceBlobInputSpool spool(directory.path(), schema, pool.get(), 132, 3500, 16384, 8, [] { return false; });
+  spool.append(first);
+  spool.append(second);
+  const auto originals = spool.finish();
+  require(originals.size() > 1, "spill bounded independently reopenable IPC streams");
+  uint64_t bytes = 0;
+  for (const auto& file : originals) {
+    require(file.size_bytes <= 3500 && file.sha256.size() == 32 && file.row_count != 0,
+        "exact local spool facts");
+    bytes += file.size_bytes;
+  }
+  auto input = checked(LanceBlobInputReader::open(originals, schema, 132, bytes, pool,
       [] { return false; }));
   require(input->schema()->Equals(*schema, true), "preserve table and logical extension metadata");
 
@@ -99,24 +92,53 @@ void run() {
     }
     ++batches;
   }
-  require(id == 132 && batches == 3, "consume every original row exactly once");
+  require(id == 132 && batches >= 3, "consume every original row exactly once");
   checked(reconstructed->Close());
 
   auto stopped = false;
-  auto live = checked(LanceBlobInputReader::open({first, second}, schema, 132, bytes, pool,
+  auto live = checked(LanceBlobInputReader::open(originals, schema, 132, bytes, pool,
       [&] { return stopped; }));
-  require(checked(live->Next())->num_rows() == 64, "read initial batch");
+  require(checked(live->Next())->num_rows() > 0, "read initial batch");
   stopped = true;
   require(live->Next().status().IsCancelled(), "cancelled input stops before next batch");
-  require(!LanceBlobInputReader::open({first, second}, schema, 132, bytes - 1, pool,
+  require(!LanceBlobInputReader::open(originals, schema, 132, bytes - 1, pool,
       [] { return false; }).ok(), "respect complete source byte grant");
+
+  const auto mustFail = [](auto operation) {
+    try { operation(); } catch (const std::exception&) { return; }
+    throw std::runtime_error("Expected original input rejection");
+  };
+  pangrova::test::TestTempDirectory attempt;
+  LanceBlobInputSpool drift(attempt.path(), schema, pool.get(), 132, 3500, 16384, 8, [] { return false; });
+  mustFail([&] { drift.append(first->ReplaceSchemaMetadata(nullptr)); });
+  mustFail([&] { (void)drift.finish(); });
+  LanceBlobInputSpool fieldDrift(attempt.path(), schema, pool.get(), 132, 3500, 16384, 8, [] { return false; });
+  const auto changed = checked(schema->SetField(1, schema->field(1)->RemoveMetadata()));
+  mustFail([&] { fieldDrift.append(arrow::RecordBatch::Make(changed, first->num_rows(), first->columns())); });
+  mustFail([&] { (void)fieldDrift.finish(); });
+  LanceBlobInputSpool tooMany(attempt.path(), schema, pool.get(), 3, 3500, 16384, 8, [] { return false; });
+  mustFail([&] { tooMany.append(first); });
+  mustFail([&] { (void)tooMany.finish(); });
+  mustFail([&] { (void)spool.finish(); });
+  bool cancel = false;
+  LanceBlobInputSpool interrupted(attempt.path(), schema, pool.get(), 132, 3500, 16384, 8, [&] { return cancel; });
+  interrupted.append(first);
+  cancel = true;
+  mustFail([&] { (void)interrupted.finish(); });
+  cancel = false;
+  mustFail([&] { (void)interrupted.finish(); });
+
+  pangrova::test::TestTempDirectory small;
+  LanceBlobInputSpool oneObject(small.path(), schema, pool.get(), 132, 3500, 3500, 1, [] { return false; });
+  mustFail([&] { oneObject.append(first); oneObject.append(second); });
+  mustFail([&] { (void)oneObject.finish(); });
 }
 }  // namespace
 
 int main() {
   try {
     run();
-    std::cout << "Managed Blob ordered Arrow C Stream, metadata, byte and cancellation grants passed\n";
+    std::cout << "Managed Blob bounded original input spool, ordered Arrow C Stream, metadata, byte and cancellation grants passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

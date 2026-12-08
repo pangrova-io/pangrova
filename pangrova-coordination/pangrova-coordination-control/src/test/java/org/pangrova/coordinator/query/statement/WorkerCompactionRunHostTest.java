@@ -183,10 +183,12 @@ class WorkerCompactionRunHostTest {
             try {
                 var pending = visitor.submit(() -> fixture.host.execute(retry));
                 assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
-                fixture.host.close();
+                assertThatThrownBy(() -> fixture.host.closeAndDrain(10))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("still own deployment");
                 proceed.countDown();
                 assertThatThrownBy(() -> pending.get(5, java.util.concurrent.TimeUnit.SECONDS))
                         .hasRootCauseMessage("metadata closed during retry");
+                fixture.host.closeAndDrain(5000);
                 assertThat(fixture.history.findPendingWorkerCompaction(target.table().tableId()))
                         .contains(original);
                 assertThat(fixture.anchors.current(executionId)).isEmpty();
@@ -199,6 +201,46 @@ class WorkerCompactionRunHostTest {
                 assertThat(anchor.executionId()).isEqualTo(executionId);
             } finally {
                 proceed.countDown();
+                visitor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void deploymentCannotRetireWhileAdmissionIsReadingMetadataBeforeSessionReservation() throws Exception {
+        try (var fixture = new HostFixture()) {
+            var target = target(fixture.history, new AtomicInteger());
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var leave = new java.util.concurrent.CountDownLatch(1);
+            var blocking = new WorkerCompactionRunHost.Target(target.table(), target.operation(), target.mode(),
+                    target.version(), target.physical(), target.catalog(), target.security(), target.connector(),
+                    () -> {
+                        entered.countDown();
+                        try {
+                            if (!leave.await(10, java.util.concurrent.TimeUnit.SECONDS)) {
+                                throw new AssertionError("Admission did not leave before timeout");
+                            }
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IllegalStateException(interrupted);
+                        }
+                    });
+            var visitor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var pending = visitor.submit(() -> fixture.host.execute(blocking));
+                assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(() -> fixture.host.closeAndDrain(10))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("still own deployment");
+                assertThatThrownBy(() -> fixture.host.execute(target))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("host is closed");
+                leave.countDown();
+                assertThatThrownBy(() -> pending.get(5, java.util.concurrent.TimeUnit.SECONDS))
+                        .hasRootCauseMessage("Distributed compaction host is closed");
+                fixture.host.closeAndDrain(5000);
+                assertThat(fixture.leases.currentHolder("table-maintenance:" + target.table().tableId())).isEmpty();
+                assertThat(fixture.history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
+            } finally {
+                leave.countDown();
                 visitor.shutdownNow();
             }
         }
