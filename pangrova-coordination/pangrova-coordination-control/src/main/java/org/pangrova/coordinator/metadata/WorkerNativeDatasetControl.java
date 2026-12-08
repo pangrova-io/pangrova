@@ -25,6 +25,10 @@ import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
+import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
+import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
@@ -204,6 +208,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final ManagedSourceCatalog sourceCatalog;
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
+    private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */
@@ -232,6 +237,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         this.readReceiptAuthority = sourceCatalog instanceof SourceExactClosureAuthority exact
                 ? Optional.of(exact) : Optional.empty();
         this.schemaMutationAuthority = sourceCatalog instanceof SourceSchemaMutationAuthority mutation
+                ? Optional.of(mutation) : Optional.empty();
+        this.rowMutationAuthority = sourceCatalog instanceof SourceRowDeletionAuthority mutation
                 ? Optional.of(mutation) : Optional.empty();
         this.mutationStorage = Objects.requireNonNull(mutationStorage);
         this.client = Objects.requireNonNull(client);
@@ -873,7 +880,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var storage = mutationStorage.orElseThrow();
             var original = authority.reopenSchemaMutation(change);
             var intent = original.map(issued -> issued.request().getSource().getIntent())
-                    .orElseGet(WorkerNativeDatasetControl::newSchemaMutationIdentity);
+                    .orElseGet(WorkerNativeDatasetControl::newMutationIdentity);
             return storage.execute(catalog, change.base().reference(), (accessor, location) ->
                     executeSchemaMutation(session, change, intent, originalAuthorizationScope, location, accessor));
         } catch (java.io.IOException failure) {
@@ -881,7 +888,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    private static LanceMutationIntent newSchemaMutationIdentity() {
+    private static LanceMutationIntent newMutationIdentity() {
         var now = java.time.Instant.now();
         long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND), now.getNano());
         return LanceMutationIntent.newBuilder()
@@ -951,7 +958,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /** Stage only the original durably joined candidate returned by the actual Native Worker. */
-    SchemaMutationOutputWriter.Outputs stageSchemaMutation(ConnectorSession session,
+    SourceMutationOutputWriter.Outputs stageSchemaMutation(ConnectorSession session,
             SourceSchemaEvolutionIntent change,
             org.pangrova.filesystem.api.object.ObjectLocation location,
             org.pangrova.filesystem.api.object.ObjectStoreAccessor storage) throws java.io.IOException {
@@ -967,7 +974,90 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         if (!security(session).equals(original.request().getSecurity())) {
             throw new IllegalArgumentException("Mutation output session differs from original admission");
         }
-        return new SchemaMutationOutputWriter(authority, change, original, storage, location, current).stage();
+        return SourceMutationOutputWriter.schema(authority, change, original, storage, location, current).stage();
+    }
+
+    /** Private hosted row publication; no connector or public SQL admission is registered here. */
+    SourceSnapshot publishPrivateRowDeletion(ConnectorSession session, SourceRowDeletionIntent deletion,
+            byte[] originalAuthorizationScope) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            if (!query.queryId().equals(deletion.executionId())
+                    || !security(session).getTenantId().equals(deletion.base().table().key().tenant())) {
+                throw new IllegalArgumentException("Row mutation differs from its admitted execution");
+            }
+            var authority = rowMutationAuthority.orElseThrow();
+            var original = authority.reopenRowDeletion(deletion);
+            var identity = original.map(issued -> issued.request().getSource().getIntent())
+                    .orElseGet(WorkerNativeDatasetControl::newMutationIdentity);
+            return mutationStorage.orElseThrow().execute(catalog, deletion.base().reference(),
+                    (accessor, location) -> executeRowDeletion(session, deletion, identity,
+                            originalAuthorizationScope, location, accessor));
+        } catch (java.io.IOException failure) {
+            throw new NativeDatasetControlRpcException("Row mutation publication is unconfirmed", failure);
+        }
+    }
+
+    SourceRowDeletionAuthority.Issued issueRowDeletion(ConnectorSession session, SourceRowDeletionIntent deletion,
+            LanceMutationIntent intent, byte[] authorizationScope) {
+        var query = session.getQueryAuthority().orElseThrow(() ->
+                new IllegalStateException("Row mutation requires the admitted query owner"));
+        if (query.isClosed() || !query.queryId().equals(deletion.executionId())
+                || !security(session).getTenantId().equals(deletion.base().table().key().tenant())) {
+            throw new IllegalStateException("Row mutation query owner differs from its original execution");
+        }
+        var authority = rowMutationAuthority.orElseThrow();
+        var existing = authority.reopenRowDeletion(deletion);
+        if (existing.isPresent()) {
+            var issued = existing.orElseThrow();
+            if (!issued.request().getSource().getIntent().equals(intent)
+                    || !security(session).equals(issued.request().getSecurity())) {
+                throw new IllegalArgumentException("Row mutation retry differs from original request");
+            }
+            return issued;
+        }
+        return authority.issueRowDeletion(deletion,
+                rowDeleteRequest(session, deletion.base().reference(), intent, deletion.stableRowIds()),
+                endpoint().toString(), authorizationScope);
+    }
+
+    SourceSnapshot executeRowDeletion(ConnectorSession session, SourceRowDeletionIntent deletion,
+            LanceMutationIntent identity, byte[] authorizationScope,
+            ObjectLocation location, ObjectStoreAccessor storage) throws java.io.IOException {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var authority = rowMutationAuthority.orElseThrow();
+            var original = issueRowDeletion(session, deletion, identity, authorizationScope);
+            var dispatcher = new RowMutationDispatcher(authority, readReceiptAuthority.orElseThrow(), client);
+            return dispatcher.complete(deletion, original, storage, location,
+                    () -> mutationLease(query, deletion.executionId()), this::observationEndpoint);
+        }
+    }
+
+    private RowMutationDispatcher.Lease mutationLease(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority query, String executionId) {
+        var fencer = dependencies.fencer().get();
+        var anchor = fencer.currentAnchor(executionId);
+        Runnable current = () -> {
+            if (query.isClosed() || !query.queryId().equals(executionId)) {
+                throw new IllegalStateException("Row mutation requires its current query owner");
+            }
+            requireOwner(fencer, anchor, executionId);
+        };
+        current.run();
+        var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
+        return new RowMutationDispatcher.Lease(owner, dependencies.controlEpoch().getAsLong(),
+                Math.min(deadline(), anchor.expiresAt().toEpochMilli()), current);
+    }
+
+    private URI observationEndpoint(URI originalEndpoint) {
+        return dependencies.workers().get().stream()
+                .min(Comparator.<WorkerInfo, Boolean>comparing(
+                        worker -> workerEndpoint(worker).equals(originalEndpoint))
+                        .thenComparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .map(WorkerNativeDatasetControl::workerEndpoint)
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 
     private record MutationPreparation(LanceMutationSource source, SecurityContext security, String executionId,
@@ -1213,6 +1303,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         || !stagedBy.contains(candidate.workerExecutionIdentity().toProto()))
                         .thenComparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        return workerEndpoint(worker);
+    }
+
+    private static URI workerEndpoint(WorkerInfo worker) {
         try {
             return new URI("http", null, worker.host(), worker.httpPort(), "/v1/native-dataset/control", null, null);
         } catch (java.net.URISyntaxException invalid) {
