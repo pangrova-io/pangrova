@@ -245,7 +245,8 @@ final class JdbcLanceBlobStages {
                 || !target.provider().name().equals(row.getString("provider"))
                 || !target.scopeSha256().equals(row.getString("scope_sha256"))
                 || !target.objectKey().equals(row.getString("object_key"))
-                || target.sizeBytes() != row.getLong("bytes") || !digest.equals(row.getString("sha256"))) {
+                || target.sizeBytes() != row.getLong("bytes")
+                || !Sha256Digests.equalSha256(digest, row.getString("sha256"))) {
             throw new IllegalStateException("Blob member reservation differs from original inventory");
         }
         return new Slot(ordinal, target, reservation.base().datasetUri() + "/" + member.getRelativePath(), digest,
