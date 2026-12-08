@@ -48,6 +48,21 @@ final class LanceBlobStageDispatcher {
 
     record Prepared(LanceBlobStageAuthority.StageGrant grant, LanceBlobStageEvidence evidence) {}
 
+    /** Continue one durable private write from its original elected task cohort, not a fresh producer. */
+    Optional<LanceBlobCandidateObserveResult> complete(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected, Execution execution, Supplier<URI> worker,
+            Runnable requireCurrent) {
+        requireCurrent.run();
+        var existing = authority.reopenBlobCandidate(reservation);
+        if (existing.isPresent()) return existing.map(LanceBlobStageAuthority.ObservedCandidate::observation);
+        if (prepare(reservation, expected, execution, worker, requireCurrent).isEmpty()
+                || transferMembers(reservation, execution, worker, requireCurrent).isEmpty()
+                || retire(reservation, execution, requireCurrent).isEmpty()) {
+            return Optional.empty();
+        }
+        return observeCandidate(reservation, execution, worker, requireCurrent);
+    }
+
     Optional<Prepared> prepare(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
             Execution execution, Supplier<URI> selectWorker, Runnable requireCurrent) {
         requireCurrent.run();

@@ -26,6 +26,9 @@ import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
@@ -546,6 +549,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 () -> new IllegalStateException("Native preparation requires a durable write intent"));
         validateIntent(intent, fragments, context);
         validateOutput(intent, output, catalog.name());
+        if (output.nativeOriginalArrowInputAllocation().isPresent()) {
+            return prepareRetainedBlobCandidate(session, output, intent, reservation);
+        }
         WriteCommitFencer fencer = Objects.requireNonNull(
                 dependencies.fencer().get(), "Preparation requires durable ownership");
         ExecutionAnchor anchor = fencer.currentAnchor(context.executionId());
@@ -624,6 +630,38 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             after = page.objects().lastPath();
         }
         throw new IllegalStateException("SDK object registration exceeds its admitted page bound");
+    }
+
+    /** Drive the private producer's actual durable V269 -> V281 -> V286 chain. */
+    private NativeWritePreparation prepareRetainedBlobCandidate(ConnectorSession session,
+            ConnectorOutputTableHandle output, WriteCommitEntry intent, SourcePublicationReservation reservation) {
+        try {
+            var original = WriteOutputBinding.parseFrom(intent.writeOutputBinding()).getLance();
+            if (!catalogBinding().equals(original.getCatalog())
+                    || !security(session).getTenantId().equals(intent.tenantId())
+                    || !reservation.executionId().equals(intent.queryId())
+                    || !reservation.fingerprint().equals(intent.commitFingerprint())) {
+                throw new SecurityException("Private Blob candidate differs from original write intent");
+            }
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed durable private Blob write intent", malformed);
+        }
+        var input = output.nativeOriginalArrowInputAllocation().orElseThrow();
+        var timestamp = java.time.Instant.now();
+        long now = Math.addExact(Math.multiplyExact(timestamp.getEpochSecond(), NANOS_PER_SECOND), timestamp.getNano());
+        long stageBytes = Math.min(LanceBlobCandidateCodec.MAX_STAGE_BYTES,
+                Math.max(input.maximumTotalBytes() * 2, LanceBlobCandidateCodec.MAX_METADATA_BYTES));
+        var grant = new LanceBlobStageEvidence.Expected(java.util.UUID.randomUUID(), now,
+                stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
+        var dispatch = blobStageDispatch(session, reservation);
+        if (dispatch.dispatcher().complete(reservation, grant, dispatch.execution(), this::endpoint,
+                dispatch.current()).isPresent()) {
+            LOG.info("event=managed_blob_candidate_retained executionId={} fingerprint={} "
+                    + "publication=qualification_hold", reservation.executionId(), reservation.fingerprint());
+        }
+        // Full native candidate evidence is durable, but the actual accepted
+        // source CAS and public capability remain gated until qualification.
+        return new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
     }
 
     /** Private mutation request construction. A caller must durably issue the exact request
@@ -986,6 +1024,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new IllegalArgumentException("Durable Native output binding is missing");
             }
             validateAllocation(allocation, binding.getLance());
+            var originalInput = output.nativeOriginalArrowInputAllocation();
+            if (originalInput.isPresent() != binding.getLance().hasOriginalInputAllocation()
+                    || binding.getLance().hasOriginalInputTask()
+                    || (originalInput.isPresent()
+                            && !OriginalArrowInputAllocationCodec.encode(originalInput.orElseThrow())
+                                    .equals(binding.getLance().getOriginalInputAllocation()))) {
+                throw new IllegalArgumentException("Original Native input differs from its durable write intent");
+            }
             var acceptedBase = output.acceptedWriteBaseSnapshot();
             if ((base > 0) != acceptedBase.isPresent()
                     || binding.getLance().hasBaseSnapshot() != acceptedBase.isPresent()

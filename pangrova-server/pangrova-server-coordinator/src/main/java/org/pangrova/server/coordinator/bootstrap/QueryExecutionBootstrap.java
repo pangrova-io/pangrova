@@ -179,6 +179,11 @@ final class QueryExecutionBootstrap {
                 cb != null ? cb : CircuitBreakerPolicy.noOp(), tracingProvider,
                 config.internalAuthSecret());
         rtd.setRecoveryWorkers(wm::getActiveWorkers);
+        if (metadataBootstrap != null && metadataBootstrap.catalogRegistry() != null) {
+            var originalInputStorage = new org.pangrova.coordinator.metadata.OriginalArrowInputStorageAuthority(
+                    metadataBootstrap.catalogRegistry());
+            rtd.setOriginalInputStorageResolver(originalInputStorage::resolve);
+        }
         if (config.shuffleTlsConfig() != null) {
             rtd.configureCopyTaskTls(config.shuffleTlsConfig());
         }

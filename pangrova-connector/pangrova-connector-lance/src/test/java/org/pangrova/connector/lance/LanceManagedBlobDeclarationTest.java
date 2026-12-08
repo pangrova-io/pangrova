@@ -5,6 +5,28 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
+import com.google.protobuf.ByteString;
+import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskExecutionOptions;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WriteOutputBinding;
+import org.pangrova.protocol.v2.WriteTaskOptions;
+import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
@@ -27,6 +49,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.lang.reflect.Proxy;
+import java.net.URI;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -98,8 +121,62 @@ class LanceManagedBlobDeclarationTest {
         assertThat(OriginalArrowInputAllocationCodec.encode(
                 decodedOutput.nativeOriginalArrowInputAllocation().orElseThrow()))
                 .isEqualTo(OriginalArrowInputAllocationCodec.encode(managed));
+        requireOriginalCommit(decodedOutput);
         assertThat(LanceManagedBlobDeclaration.declared(Map.of())).isFalse();
     }
+
+    private static void requireOriginalCommit(LanceOutputHandle output) {
+        var allocation = output.allocation();
+        var original = OriginalArrowInputAllocationCodec.encode(output.nativeOriginalArrowInputAllocation()
+                .orElseThrow());
+        var codec = new LanceOutputHandleCodec();
+        byte[] handle = codec.serialize(output);
+        var fence = original.getDatasetSchemaFenceSha256();
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(output.table().catalog())
+                .setConnectorProvider("lance").setCatalogIncarnationId("incarnation").setCatalogRevision(1)
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
+        var binding = LanceWriteBinding.newBuilder().setCatalog(catalog).setOutputHandle(
+                    SerializedConnectorOutputHandle.newBuilder().setTypeUrl(codec.typeUrl())
+                        .setCodecVersion(codec.codecVersion()).setPayload(ByteString.copyFrom(handle))
+                        .setPayloadChecksum(ProtocolChecksums.sha256(handle))
+                        .addAllWriteColumnNames(allocation.writeColumnNames()))
+                .setDatasetUri(allocation.datasetUri()).setWriteId(allocation.writeId())
+                .setGeneration(allocation.generation()).setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                .setSchemaFenceSha256(fence).setAllocationStagingPrefix(allocation.stagingPrefix())
+                .setOriginalInputAllocation(original).addAllWriteColumnNames(allocation.writeColumnNames()).build();
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId("execution").setTaskId("worker-task")
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("incarnation").setFencingToken(1)).build();
+        var unbound = WriteOutputBinding.newBuilder().setLance(binding).build();
+        var request = TaskRequest.newBuilder().setAttempt(attempt).setTaskKind(TaskKind.TASK_KIND_WRITE)
+                .setResourceGrant(StageResourceGrant.newBuilder().setSpillBytes(original.getMaximumTotalBytes())
+                        .setObjectStoreWriteBytes(original.getMaximumTotalBytes()))
+                .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(
+                        WriteTaskOptions.newBuilder().setOutputBinding(unbound))).build();
+        var root = allocation.datasetUri() + "/" + NativeWriteBinder.attemptPrefix(allocation.stagingPrefix(), attempt)
+                + "/original-arrow";
+        var scope = ProtocolChecksums.sha256(new byte[]{2}).getDigest();
+        var authority = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(root)
+                .setRequireS3Version(true).setExactRevisionScopeSha256(scope).build();
+        var planned = OriginalArrowInputTaskPlan.bind(request, original, authority);
+        var issued = OriginalArrowInputTaskPlan.require(planned);
+        String uri = issued.getObjectUris(0);
+        var receipt = ArtifactObject.newBuilder().setObjectId("original-0").setOpaqueUri(uri)
+                .setChecksum(ProtocolChecksums.sha256(new byte[]{3})).setRowCount(1).setSizeBytes(256)
+                .setObjectRole("TABULAR_DATA").setSourceObjectId(attempt.getTaskId())
+                .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setS3VersionId("version")
+                .setExactRevision(ExactObjectRevisionRef.newBuilder().setProvider(
+                        ExactObjectRevisionRef.Provider.PROVIDER_S3).setScopeSha256(scope)
+                        .setObjectKey(URI.create(uri).getPath().substring(1)).setVersionId("version").setSizeBytes(256));
+        var winner = LanceOriginalArrowInputFragment.newBuilder().setContractVersion(1).setTaskAttempt(attempt)
+                .setAllocationSha256(ProtocolChecksums.sha256(issued.toByteArray())).setIssuedTask(issued)
+                .addObjects(receipt).setRowsWritten(1).setInputBytes(256).build();
+        var context = new DistributedWriteCommitContext("execution", output.table().tenantId(), 0,
+                unbound.toByteArray(), "a".repeat(64), "fixture", LanceWriteReceiptFixtures.receipt(), null);
+        assertThat(LanceCommitFragments.validate(output, List.of(winner.toByteArray()), context)).isOne();
+    }
+
     private static ConnectorSession session() {
         return new ConnectorSession() {
             @Override public String getUser() { return "fixture"; }

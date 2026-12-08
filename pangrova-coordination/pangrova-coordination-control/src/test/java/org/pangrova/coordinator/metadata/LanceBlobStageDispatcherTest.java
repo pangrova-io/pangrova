@@ -174,7 +174,7 @@ class LanceBlobStageDispatcherTest {
                     ExecutionOwnerIdentity.newBuilder().setOwnerId("owner").setOwnerIncarnation("incarnation")
                             .setFencingToken(1).build(), 1, System.currentTimeMillis() + 30_000);
             var endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/native-dataset/control");
-            var first = dispatcher.prepare(reservation, GRANT, execution, () -> endpoint, () -> {});
+            var first = dispatcher.complete(reservation, GRANT, execution, () -> endpoint, () -> {});
             assertThat(first).isEmpty();
             assertThat(authority.issues).isEqualTo(1);
             var second = dispatcher.prepare(reservation, GRANT, execution,
@@ -242,6 +242,9 @@ class LanceBlobStageDispatcherTest {
                     () -> { throw new AssertionError("Completed durable candidate must be reopened"); }, () -> {}))
                     .contains(observed);
             assertThat(candidateRequests).hasSize(1);
+            assertThat(dispatcher.complete(reservation, GRANT, execution,
+                    () -> { throw new AssertionError("Candidate recovery must not schedule another Worker"); },
+                    () -> {})).contains(observed);
         } finally {
             server.stop(0);
         }

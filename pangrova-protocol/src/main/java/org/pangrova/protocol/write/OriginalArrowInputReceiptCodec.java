@@ -20,6 +20,15 @@ public final class OriginalArrowInputReceiptCodec {
 
     /** Decode the actual completed producer fragment before any winner election or commit side effect. */
     public static LanceOriginalArrowInputFragment require(TaskRequest issued, byte[] original) {
+        return require(issued, decode(original));
+    }
+
+    /** Reopen canonical actual producer bytes from the durable original write intent. */
+    public static LanceOriginalArrowInputFragment reopen(LanceWriteBinding original, byte[] receipt) {
+        return reopen(original, decode(receipt));
+    }
+
+    private static LanceOriginalArrowInputFragment decode(byte[] original) {
         if (original == null || original.length == 0 || original.length > MAX_FRAGMENT_BYTES) {
             throw new IllegalArgumentException("Original Arrow producer receipt exceeds its bound");
         }
@@ -28,7 +37,7 @@ public final class OriginalArrowInputReceiptCodec {
             if (!Arrays.equals(original, winner.toByteArray()) || !winner.getUnknownFields().asMap().isEmpty()) {
                 throw new IllegalArgumentException("Original Arrow producer receipt is not canonical");
             }
-            return require(issued, winner);
+            return winner;
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed original Arrow producer receipt", malformed);
         }

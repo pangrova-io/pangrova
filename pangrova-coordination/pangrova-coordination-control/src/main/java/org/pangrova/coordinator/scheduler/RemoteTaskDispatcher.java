@@ -87,6 +87,8 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     private volatile java.util.function.UnaryOperator<SubmitTaskRequest> copySourceBinder;
     private volatile LongSupplier controlEpochSupplier;
     private volatile Function<String, ExecutionOwnerIdentity> executionOwnerResolver;
+    private volatile Function<org.pangrova.protocol.v2.TaskRequest,
+            org.pangrova.protocol.v2.ArtifactStorageAuthority> originalInputResolver;
 
     /** Installs explicit mutual-TLS identity and CA for private COPY task submissions. */
     public void configureCopyTaskTls(ShuffleTlsConfig config) {
@@ -161,7 +163,13 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
      */
     @Override
     public SubmitTaskRequest bindControlIdentity(SubmitTaskRequest request) {
-        return TaskDispatchAuthority.bind(request, controlEpochSupplier, executionOwnerResolver);
+        return TaskDispatchAuthority.bind(request, controlEpochSupplier, executionOwnerResolver, originalInputResolver);
+    }
+
+    /** Exact private producer storage authority, resolved only for an unfrozen original allocation. */
+    public void setOriginalInputStorageResolver(Function<org.pangrova.protocol.v2.TaskRequest,
+            org.pangrova.protocol.v2.ArtifactStorageAuthority> resolver) {
+        originalInputResolver = checkNotNull(resolver, "originalInputResolver");
     }
 
     private volatile java.util.function.Supplier<java.util.List<WorkerInfo>> recoveryWorkers;
