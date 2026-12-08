@@ -93,5 +93,6 @@ final class JdbcMaterializationRecoveryScan {
     }
 
     private record Cursor(long revision, Optional<AttemptId> last, Optional<AttemptId> upper) { }
+
     private record Row(AttemptId id, Optional<RefreshAttempt> candidate) { }
 }

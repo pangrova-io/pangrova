@@ -470,18 +470,7 @@ public final class JdbcStreamOffsetStore {
             connection.setAutoCommit(false);
             try {
                 lockCurrentCheckpoint(connection, expected);
-                var order = new ArrayList<TopicPartitionOffset>();
-                try (var statement = connection.prepareStatement("""
-                        SELECT topic, partition_id FROM ingestion_stream_offsets
-                        WHERE stream_name=? ORDER BY updated_at,topic COLLATE "C",partition_id
-                        """)) {
-                    statement.setString(1, expected.streamName());
-                    try (var rows = statement.executeQuery()) {
-                        while (rows.next()) {
-                            order.add(new TopicPartitionOffset(rows.getString("topic"), rows.getInt("partition_id")));
-                        }
-                    }
-                }
+                var order = readPartitionAdvanceOrder(connection, expected.streamName());
                 connection.commit();
                 return List.copyOf(order);
             } catch (SQLException | RuntimeException | Error failure) {
@@ -492,6 +481,23 @@ public final class JdbcStreamOffsetStore {
             throw new StreamingStoreException("Failed to read CDC scheduling order for stream="
                     + expected.streamName(), failure);
         }
+    }
+
+    private static List<TopicPartitionOffset> readPartitionAdvanceOrder(Connection connection, String streamName)
+            throws SQLException {
+        var order = new ArrayList<TopicPartitionOffset>();
+        try (var statement = connection.prepareStatement("""
+                SELECT topic, partition_id FROM ingestion_stream_offsets
+                WHERE stream_name=? ORDER BY updated_at,topic COLLATE "C",partition_id
+                """)) {
+            statement.setString(1, streamName);
+            try (var rows = statement.executeQuery()) {
+                while (rows.next()) {
+                    order.add(new TopicPartitionOffset(rows.getString("topic"), rows.getInt("partition_id")));
+                }
+            }
+        }
+        return order;
     }
 
     /** Load the last durable next offsets, without advancing the checkpoint. */

@@ -366,35 +366,36 @@ public final class ControlledTableMaintenance {
         control.requireRetainedReadIdentity(record, identity, "COMPACTION STATUS");
         var rows = policyService.findWorkerCompactionStatus(record.tableId(), context.tenantId(), runId)
                 .stream().map(status -> {
-            var run = status.run();
-            var observed = status.observation();
-            var page = observed.flatMap(WorkerCompactionStatus.Observation::latestPage);
-            var published = run.state() == MaintenanceRunState.SUCCEEDED
-                    ? CompactionPublicationMetrics.fromDetails(run.details())
-                    : Optional.<CompactionPublicationMetrics>empty();
-            return TypedRow.builder().putString("table", ref.toString())
-                    .putString("task_id", run.runId().toString()).putString("state", run.state().name())
-                    .putString("operation", run.operation().name()).putString("mode", run.mode())
-                    .putString("source_version", run.versionBefore())
-                    .putString("published_version", run.versionAfter().isEmpty() ? null : run.versionAfter())
-                    .putRaw("files_compacted", published.map(CompactionPublicationMetrics::inputFilesReplaced)
-                            .orElse(null))
-                    .putRaw("files_produced", published.map(CompactionPublicationMetrics::outputFilesPublished)
-                            .orElse(null))
-                    .putString("started_at", run.startedAt().toString())
-                    .putString("finished_at", run.finishedAt() == null ? null : run.finishedAt().toString())
-                    .putString("execution_state", observed.map(o -> o.executionState().name()).orElse(null))
-                    .putRaw("original_lease_live",
-                            observed.flatMap(WorkerCompactionStatus.Observation::originalLeaseLive).orElse(null))
-                    .putRaw("latest_page", page.map(WorkerCompactionStatus.Page::ordinal).orElse(null))
-                    .putRaw("page_groups", page.map(WorkerCompactionStatus.Page::groups).orElse(null))
-                    .putRaw("page_issued_groups", page.map(WorkerCompactionStatus.Page::issued).orElse(null))
-                    .putRaw("page_drained_groups", page.map(WorkerCompactionStatus.Page::drained).orElse(null))
-                    .putRaw("page_settled_groups", page.map(WorkerCompactionStatus.Page::settled).orElse(null))
-                    .putRaw("page_settled", page.map(WorkerCompactionStatus.Page::pageSettled).orElse(null))
-                    .putString("recovery_disposition", status.recoveryDisposition().orElse(null))
-                    .build();
-        }).toList();
+                    var run = status.run();
+                    var observed = status.observation();
+                    var page = observed.flatMap(WorkerCompactionStatus.Observation::latestPage);
+                    var published = run.state() == MaintenanceRunState.SUCCEEDED
+                            ? CompactionPublicationMetrics.fromDetails(run.details())
+                            : Optional.<CompactionPublicationMetrics>empty();
+                    return TypedRow.builder().putString("table", ref.toString())
+                            .putString("task_id", run.runId().toString()).putString("state", run.state().name())
+                            .putString("operation", run.operation().name()).putString("mode", run.mode())
+                            .putString("source_version", run.versionBefore())
+                            .putString("published_version", run.versionAfter().isEmpty() ? null : run.versionAfter())
+                            .putRaw("files_compacted", published.map(CompactionPublicationMetrics::inputFilesReplaced)
+                                    .orElse(null))
+                            .putRaw("files_produced", published.map(CompactionPublicationMetrics::outputFilesPublished)
+                                    .orElse(null))
+                            .putString("started_at", run.startedAt().toString())
+                            .putString("finished_at", run.finishedAt() == null ? null : run.finishedAt().toString())
+                            .putString("execution_state", observed.map(o -> o.executionState().name()).orElse(null))
+                            .putRaw("original_lease_live",
+                                    observed.flatMap(WorkerCompactionStatus.Observation::originalLeaseLive)
+                                            .orElse(null))
+                            .putRaw("latest_page", page.map(WorkerCompactionStatus.Page::ordinal).orElse(null))
+                            .putRaw("page_groups", page.map(WorkerCompactionStatus.Page::groups).orElse(null))
+                            .putRaw("page_issued_groups", page.map(WorkerCompactionStatus.Page::issued).orElse(null))
+                            .putRaw("page_drained_groups", page.map(WorkerCompactionStatus.Page::drained).orElse(null))
+                            .putRaw("page_settled_groups", page.map(WorkerCompactionStatus.Page::settled).orElse(null))
+                            .putRaw("page_settled", page.map(WorkerCompactionStatus.Page::pageSettled).orElse(null))
+                            .putString("recovery_disposition", status.recoveryDisposition().orElse(null))
+                            .build();
+                }).toList();
         control.requireReadOwner(record, "COMPACTION STATUS");
         return rows;
     }

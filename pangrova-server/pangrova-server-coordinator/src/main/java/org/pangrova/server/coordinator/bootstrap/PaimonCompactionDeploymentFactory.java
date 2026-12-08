@@ -28,6 +28,7 @@ import java.util.Optional;
 public final class PaimonCompactionDeploymentFactory implements CoordinatorCompactionDeploymentFactory {
     private static final int MAX_MANIFEST_BYTES = 1024 * 1024;
     private static final int MAX_PEERS = 4096;
+    private static final int MAX_TCP_PORT = 65535;
     private static final int MAX_CREDENTIAL_BYTES = 4096;
     private static final int MIN_CREDENTIAL_BYTES = 32;
 
@@ -141,7 +142,7 @@ public final class PaimonCompactionDeploymentFactory implements CoordinatorCompa
     record Listener(String host, int port, String certificateChain, String privateKey, String rootCa,
             int backlog, int threads, int queue, long drainTimeoutMs) {
         Listener {
-            if (host == null || host.isBlank() || port <= 0 || port > 65535
+            if (host == null || host.isBlank() || port <= 0 || port > MAX_TCP_PORT
                     || backlog <= 0 || threads <= 0 || queue <= 0) {
                 throw new IllegalArgumentException("Qualified compaction requires an explicit bounded HTTPS listener");
             }

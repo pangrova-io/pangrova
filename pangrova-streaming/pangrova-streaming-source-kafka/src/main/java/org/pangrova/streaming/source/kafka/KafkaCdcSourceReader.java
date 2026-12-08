@@ -52,6 +52,7 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
     private static final Logger LOG = LoggerFactory.getLogger(KafkaCdcSourceReader.class);
     private static final Duration INVENTORY_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration CLOSE_TIMEOUT = Duration.ofSeconds(5);
+    private static final int DEFAULT_FETCH_MAX_BYTES = 50 * 1024 * 1024;
 
     private final Consumer<byte[], byte[]> consumer;
     private final Admin admin;
@@ -144,7 +145,7 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
         props.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, "false");
         // Kafka fetch limits are advisory for the first record batch; the delivery window below
         // also enforces exact handed bytes and restores unread positions.
-        boundFetch(props, ConsumerConfig.FETCH_MAX_BYTES_CONFIG, 50 * 1024 * 1024, budget.payloadBytes());
+        boundFetch(props, ConsumerConfig.FETCH_MAX_BYTES_CONFIG, DEFAULT_FETCH_MAX_BYTES, budget.payloadBytes());
         boundFetch(props, ConsumerConfig.MAX_PARTITION_FETCH_BYTES_CONFIG, 1024 * 1024, budget.payloadBytes());
         return props;
     }

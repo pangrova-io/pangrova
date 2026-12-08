@@ -58,7 +58,8 @@ final class JdbcWorkerCompactionObservation {
                 if (!rows.getBoolean("live")) return ExecutionState.EXPIRED;
                 boolean originalOwner = owner.equals(admitted.get("compaction_owner_id"))
                         && rows.getString("owner_incarnation").equals(admitted.get("compaction_owner_incarnation"))
-                        && Long.toString(rows.getLong("fencing_token")).equals(admitted.get("compaction_execution_fence"));
+                        && Long.toString(rows.getLong("fencing_token"))
+                                .equals(admitted.get("compaction_execution_fence"));
                 return originalOwner ? ExecutionState.ORIGINAL_ACTIVE : ExecutionState.RECOVERY_ACTIVE;
             }
         }

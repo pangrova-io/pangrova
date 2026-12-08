@@ -131,7 +131,8 @@ public final class CdcStreamExecution {
                 executionId, stream, session,
                 writePlan, source, fragments, baseSnapshotId, timestampMs,
                 ownerId, ownerIncarnation, executionFencingToken);
-        new CdcWriteCommitCoordinator(journal, admitted -> {
+        new CdcWriteCommitCoordinator(journal,
+                admitted -> {
                     preparedRecorder.ifPresent(recorder ->
                             recorder.accept(new CdcPreparedExecution(admitted, joinedTasks)));
                     publisher.publish(admitted);

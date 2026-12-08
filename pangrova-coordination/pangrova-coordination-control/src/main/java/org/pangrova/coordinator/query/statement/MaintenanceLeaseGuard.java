@@ -20,6 +20,7 @@ public final class MaintenanceLeaseGuard implements AutoCloseable {
     private final ScheduledExecutorService renewal;
     private final AtomicReference<String> failure = new AtomicReference<>();
 
+    /** Starts periodic renewal of the supplied maintenance attempt lease. */
     public MaintenanceLeaseGuard(DistributedLease leases, LeaseEntry acquired, Duration ttl) {
         this.leases = leases;
         this.acquired = acquired;

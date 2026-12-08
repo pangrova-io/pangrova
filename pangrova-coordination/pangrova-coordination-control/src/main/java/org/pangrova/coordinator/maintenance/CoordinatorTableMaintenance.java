@@ -10,7 +10,6 @@ import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.enums.TableControlState;
-import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
@@ -33,7 +32,6 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
