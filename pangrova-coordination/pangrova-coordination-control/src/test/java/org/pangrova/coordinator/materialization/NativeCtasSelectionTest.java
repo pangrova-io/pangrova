@@ -49,8 +49,7 @@ class NativeCtasSelectionTest {
         assertThat(NativeCtasExecutionEngine.usesAppendRange(ChangeSetMode.APPEND_ONLY)).isTrue();
         assertThat(NativeCtasExecutionEngine.usesAppendRange(ChangeSetMode.PARTITION_REPLACE)).isFalse();
         assertThat(NativeCtasExecutionEngine.usesAppendRange(ChangeSetMode.AFFECTED_KEY)).isFalse();
-        assertThatThrownBy(() -> NativeCtasExecutionEngine.usesAppendRange(ChangeSetMode.CDC))
-                .hasMessageContaining("qualified execution");
+        assertThat(NativeCtasExecutionEngine.usesAppendRange(ChangeSetMode.CDC)).isFalse();
     }
 
     @Test
