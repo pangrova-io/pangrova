@@ -269,6 +269,73 @@ class WorkerCompactionStageDispatcherTest {
     }
 
     @Test
+    void workerActionBudgetIsSharedAcrossPagesOfOneSchedulerVisit() {
+        var f = new Fixture();
+        var request = f.request.taskRequest();
+        var seal = CanonicalTaskAdmissionSeals.create(request);
+        f.original = new TaskStateEvent(new org.pangrova.query.api.journal.JournalEventContext(
+                f.work.attempt().attemptId(), f.now.toEpochMilli(), f.anchor.ownerId()),
+                f.anchor.executionId(), seal.getAttempt().getTaskId(), "w-1", "SCHEDULED", 0, 0,
+                new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
+                        f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
+        f.bound = true;
+        var plan = f.work.attempt().plan();
+        var first = CompactionPlanPage.Cursor.start(plan);
+        var second = new CompactionPlanPage.Cursor(plan, 1, Optional.of("second"));
+        var firstPage = new CompactionPlanPage(first, List.of(f.work.attempt().group()), Optional.of(second));
+        var group = new CompactionPlan.Group(1, f.work.attempt().group().scope(), "e".repeat(64),
+                "second-inventory", 1, 10, 4096);
+        var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
+        f.unissuedAttempts.add(attempt.attemptId());
+        var secondPage = new CompactionPlanPage(second, List.of(group), Optional.empty());
+        var firstStore = new SchedulerPage(new CompactionPageAuthority.Issued(firstPage, List.of(f.work.attempt())));
+        var secondStore = new SchedulerPage(new CompactionPageAuthority.Issued(secondPage, List.of(attempt)));
+        CompactionPageAuthority authority = new CompactionPageAuthority() {
+            @Override
+            public Optional<State> load(CompactionPlanPage.Cursor cursor) {
+                return (cursor.equals(first) ? firstStore : secondStore).load(cursor);
+            }
+
+            @Override
+            public State issue(CompactionPlanPage page) {
+                throw new AssertionError("Each page is already durably issued");
+            }
+
+            @Override
+            public State settleAfterDrains(Issued issued, List<CompactionStage.Receipt> receipts) {
+                var store = issued.page().cursor().equals(first) ? firstStore : secondStore;
+                return store.settleAfterDrains(issued, receipts);
+            }
+        };
+        var receipt = new CompactionStage.Receipt(f.work.attempt().identity(), "f".repeat(64), "output", 1, 10);
+        f.adapter.retainStageReport(request, f.original.workerId(), 1, f.now.toEpochMilli(),
+                CompactionStageCodec.stageReport(request, receipt).toByteArray());
+        var selections = new java.util.concurrent.atomic.AtomicInteger();
+        var stages = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.successor(), work -> {
+                    assertEquals(attempt, work.attempt());
+                    selections.incrementAndGet();
+                    return Optional.empty();
+                }, 1);
+        var scheduler = new WorkerCompactionRunScheduler(plan, firstStore, authority, stages);
+        var progress = scheduler.visit(first, 4, java.time.Duration.ofSeconds(30), () -> {});
+        assertEquals(List.of("stage-output", "recover", "retain"), f.calls);
+        assertEquals(Optional.of(second), progress.next());
+        assertEquals(1, progress.completedPages());
+        assertTrue(progress.pending());
+        assertEquals(0, selections.get());
+        assertEquals(1, firstStore.settlements);
+        assertEquals(0, secondStore.settlements);
+
+        // A new scheduler visit replenishes exactly one unit, leaving the same pending page.
+        var resumed = scheduler.visit(second, 4, java.time.Duration.ofSeconds(30), () -> {});
+        assertEquals(Optional.of(second), resumed.next());
+        assertEquals(0, resumed.completedPages());
+        assertTrue(resumed.pending());
+        assertEquals(1, selections.get());
+    }
+
+    @Test
     void boundedRunPublishesOnlyAfterDurableStageAndDrainAndReusesExactReceiptOnReplay() {
         var f = new Fixture();
         var request = f.request.taskRequest();
@@ -530,6 +597,7 @@ class WorkerCompactionStageDispatcherTest {
         private boolean holdAssociation;
         private boolean holdDrain;
         private boolean anyUnissued;
+        private final java.util.Set<UUID> unissuedAttempts = new java.util.HashSet<>();
         private boolean originalWorkerAvailable;
         private boolean loseAcknowledgement;
         private final QueryStateJournal journal = (QueryStateJournal) Proxy.newProxyInstance(
@@ -587,7 +655,7 @@ class WorkerCompactionStageDispatcherTest {
 
         @Override
         public Optional<Original> original(UUID runId, long pageOrdinal, long groupOrdinal, UUID attemptId) {
-            if (anyUnissued) return Optional.empty();
+            if (anyUnissued || unissuedAttempts.contains(attemptId)) return Optional.empty();
             assertEquals(work.attempt().attemptId(), attemptId);
             return Optional.ofNullable(original).map(event -> new Original(17, Optional.of(event), bound, drained));
         }

@@ -54,16 +54,23 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
     }
 
     @Override
-    public synchronized Optional<List<CompactionStage.Receipt>> stageOrReplayAvailable(
+    public Optional<List<CompactionStage.Receipt>> stageOrReplayAvailable(
             CompactionPageAuthority.Issued issued, Runnable requireAuthority) {
+        return forVisit().stageOrReplayAvailable(issued, requireAuthority);
+    }
+
+    /** One budget spans every page in the caller's scheduler quantum. */
+    CompactionPageExecution.DeferredStageExecutor forVisit() {
+        var budget = new VisitBudget(maxActionsPerVisit);
+        return (issued, requireAuthority) -> stagePage(issued, requireAuthority, budget);
+    }
+
+    private synchronized Optional<List<CompactionStage.Receipt>> stagePage(
+            CompactionPageAuthority.Issued issued, Runnable requireAuthority, VisitBudget budget) {
         requireRun(issued.page().cursor().plan());
         requireAuthority.run();
-        int[] remaining = {Math.min(maxActionsPerVisit, issued.attempts().size())};
-        BooleanSupplier permit = () -> {
-            if (remaining[0] == 0) return false;
-            remaining[0]--;
-            return true;
-        };
+        int allowance = Math.min(budget.remaining, issued.attempts().size());
+        BooleanSupplier permit = budget::take;
         long pageOrdinal = issued.page().cursor().ordinal();
         int count = issued.attempts().size();
         if (count == 0) return Optional.of(List.of());
@@ -87,9 +94,23 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
         }
         // A permanently unavailable early group must not monopolize every bounded visit.
         // Only action order rotates; the output retains the original canonical group order.
-        nextActionOffset = (nextActionOffset + Math.min(maxActionsPerVisit, count)) % count;
+        nextActionOffset = (nextActionOffset + allowance) % count;
         requireAuthority.run();
         return filled == count ? Optional.of(List.of(receipts)) : Optional.empty();
+    }
+
+    private static final class VisitBudget {
+        private int remaining;
+
+        VisitBudget(int limit) {
+            remaining = limit;
+        }
+
+        boolean take() {
+            if (remaining == 0) return false;
+            remaining--;
+            return true;
+        }
     }
 
     /** Invoked only for a group without original journal issuance, within the action budget. */

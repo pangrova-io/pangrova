@@ -50,6 +50,61 @@ std::shared_ptr<arrow::RecordBatch> makeBatch(
   return arrow::RecordBatch::Make(schema, count, {checked(ids.Finish()), data});
 }
 
+std::shared_ptr<arrow::RecordBatch> physicalBatch(int64_t first, int64_t count) {
+  arrow::Int64Builder ids;
+  arrow::BinaryBuilder payloads;
+  for (auto id = first; id < first + count; ++id) {
+    checked(ids.Append(id));
+    checked(payloads.Append("physical-" + std::to_string(id)));
+  }
+  auto uri = checked(arrow::MakeArrayOfNull(arrow::utf8(), count));
+  auto blob = checked(arrow::StructArray::Make({checked(payloads.Finish()), uri},
+      {arrow::field("data", arrow::binary()), arrow::field("uri", arrow::utf8())}));
+  return arrow::RecordBatch::Make(arrow::schema({arrow::field("id", arrow::int64()),
+      arrow::field("payload", blob->type())}), count, {checked(ids.Finish()), blob});
+}
+
+void runPhysicalProjection() {
+  auto pool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
+  auto logical = logicalSchema();
+  auto all = physicalBatch(0, 100);
+  auto physical = all->Slice(3, 94);
+  pangrova::lance::LanceBlobInputProjection projection(physical->schema(), logical);
+  auto projected = checked(projection.bind(physical, pool.get()));
+  require(projected->schema()->Equals(*logical, true), "restore the complete frozen logical schema");
+  auto originalBlob = std::static_pointer_cast<arrow::StructArray>(physical->column(1));
+  auto logicalBlob = std::static_pointer_cast<arrow::StructArray>(projected->column(1));
+  auto originalData = originalBlob->field(0);
+  auto logicalData = std::static_pointer_cast<arrow::LargeBinaryArray>(logicalBlob->field(0));
+  require(logicalData->GetString(0) == "physical-3" && logicalData->GetString(93) == "physical-96",
+      "preserve actual child offsets in sliced struct batches");
+  require(originalData->data()->buffers[2] == logicalData->data()->buffers[2] &&
+      physical->column(0)->data()->buffers[1] == projected->column(0)->data()->buffers[1],
+      "reuse original media and scalar value buffers");
+  require(originalData->data()->buffers[1] != logicalData->data()->buffers[1],
+      "widen only the Blob offsets");
+
+  pangrova::test::TestTempDirectory directory;
+  LanceBlobInputSpool spool(directory.path(), logical, pool.get(), 94, 3500, 16384, 8,
+      [] { return false; }, physical->schema());
+  spool.appendPhysical(physical);
+  auto input = checked(LanceBlobInputReader::open(spool.finish(), logical, 94, 16384, pool,
+      [] { return false; }));
+  int64_t rowId = 3;
+  for (;;) {
+    auto batch = checked(input->Next());
+    if (!batch) break;
+    const auto ids = std::static_pointer_cast<arrow::Int64Array>(batch->column(0));
+    const auto blob = std::static_pointer_cast<arrow::StructArray>(batch->column(1));
+    const auto media = std::static_pointer_cast<arrow::LargeBinaryArray>(blob->field(0));
+    for (int64_t row = 0; row < batch->num_rows(); ++row, ++rowId) {
+      require(ids->Value(row) == rowId && media->GetString(row) == "physical-" + std::to_string(rowId) &&
+          blob->field(1)->IsNull(row), "physical Arrow batch -> logical spool -> exact ordered replay");
+    }
+  }
+  require(rowId == 97, "consumed all rows with a sliced physical source");
+}
+
 void run() {
   auto schema = logicalSchema();
   pangrova::test::TestTempDirectory directory;
@@ -138,6 +193,7 @@ void run() {
 int main() {
   try {
     run();
+    runPhysicalProjection();
     std::cout << "Managed Blob bounded original input spool, ordered Arrow C Stream, metadata, byte and cancellation grants passed\n";
     return 0;
   } catch (const std::exception& error) {

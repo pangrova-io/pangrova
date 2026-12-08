@@ -121,25 +121,28 @@ T checked(arrow::Result<T> value) {
 void sdkInventoryAndTransfer() {
   using namespace pangrova::protocol::v2;
   const auto ids = checked(arrow::MakeArrayFromScalar(arrow::Int64Scalar(47), 1));
-  auto media = arrow::LargeBinaryScalar(arrow::Buffer::FromString(std::string(2 * 1024 * 1024, 'a')));
+  auto media = arrow::BinaryScalar(arrow::Buffer::FromString(std::string(2 * 1024 * 1024, 'a')));
   const auto payloads = checked(arrow::MakeArrayFromScalar(media, 1));
   const auto uris = checked(arrow::MakeArrayOfNull(arrow::utf8(), 1));
-  arrow::FieldVector children{arrow::field("data", arrow::large_binary()), arrow::field("uri", arrow::utf8())};
+  arrow::FieldVector children{arrow::field("data", arrow::binary()), arrow::field("uri", arrow::utf8())};
   const auto blob = checked(arrow::StructArray::Make({payloads, uris}, children));
-  const auto field = arrow::field("payload", blob->type(), true,
+  const auto physicalSchema = arrow::schema({arrow::field("id", arrow::int64()),
+      arrow::field("payload", blob->type())});
+  const auto field = arrow::field("payload", arrow::struct_({
+      arrow::field("data", arrow::large_binary()), arrow::field("uri", arrow::utf8())}), true,
       arrow::key_value_metadata({"ARROW:extension:name", "lance-encoding:blob-inline-size-threshold"},
                                 {"lance.blob.v2", "16"}));
   const auto schema = arrow::schema({arrow::field("id", arrow::int64(), false), field},
       arrow::key_value_metadata({"lance.blob.managed"}, {"true"}));
-  const auto batch = arrow::RecordBatch::Make(schema, 1, {ids, blob});
+  const auto batch = arrow::RecordBatch::Make(physicalSchema, 1, {ids, blob});
   // Exercise the same verified, ordered retained Arrow reader as the Native
   // Blob input path. This fixture retains its local original instead of
   // contacting a versioned provider or proving a Catalog ownership grant.
   pangrova::test::TestTempDirectory originalInput;
   auto arrowPool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
   LanceBlobInputSpool spool(originalInput.path(), schema, arrowPool.get(), 1, 8ULL << 20,
-      16ULL << 20, 2, [] { return false; });
-  spool.append(batch);
+      16ULL << 20, 2, [] { return false; }, physicalSchema);
+  spool.appendPhysical(batch);
   auto reader = checked(LanceBlobInputReader::open(
       spool.finish(), schema, 1, 16ULL << 20, arrowPool, [] { return false; }));
   ArrowArrayStream input{};

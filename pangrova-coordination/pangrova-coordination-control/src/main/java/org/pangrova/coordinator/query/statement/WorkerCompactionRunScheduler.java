@@ -22,14 +22,18 @@ import java.util.Objects;
 @Internal
 public final class WorkerCompactionRunScheduler {
     private final CompactionPlan plan;
-    private final CompactionPageExecution execution;
+    private final CompactionMaintenance connector;
+    private final CompactionPageAuthority authority;
+    private final WorkerCompactionStageExecutor stages;
 
     /** Composes the admitted plan, original authority and already qualified stage dispatch port. */
     public WorkerCompactionRunScheduler(CompactionPlan plan, CompactionMaintenance connector,
             CompactionPageAuthority authority, WorkerCompactionStageExecutor stages) {
         this.plan = Objects.requireNonNull(plan, "plan");
-        Objects.requireNonNull(stages, "Worker stage executor").requireRun(plan);
-        this.execution = CompactionPageExecution.withDeferredStages(connector, authority, stages);
+        this.connector = Objects.requireNonNull(connector, "connector");
+        this.authority = Objects.requireNonNull(authority, "page authority");
+        this.stages = Objects.requireNonNull(stages, "Worker stage executor");
+        stages.requireRun(plan);
     }
 
     /**
@@ -49,6 +53,7 @@ public final class WorkerCompactionRunScheduler {
         if (!plan.equals(requested.plan())) {
             throw new IllegalArgumentException("Compaction visitor requires its original admitted plan");
         }
+        var execution = CompactionPageExecution.withDeferredStages(connector, authority, stages.forVisit());
         return execution.advanceAvailableBatch(requested, pageLimit, elapsedLimit, requireAuthority, onSettled);
     }
 }
