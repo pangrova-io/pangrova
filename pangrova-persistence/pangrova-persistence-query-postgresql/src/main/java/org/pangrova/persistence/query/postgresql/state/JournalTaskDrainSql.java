@@ -65,6 +65,8 @@ final class JournalTaskDrainSql {
                 AND t.admission_seal IS NOT NULL AND t.recovery_drain_receipt IS NULL
                 AND NOT EXISTS (SELECT 1 FROM managed_source_task_drain_evidence r
                     WHERE r.issuance_event_id=t.event_id AND r.issuance_state<>'PENDING_RECEIPT')
+                AND NOT EXISTS (SELECT 1 FROM compaction_group_worker_issuances i
+                    WHERE i.issuance_event_id=t.event_id AND i.drained_at IS NOT NULL)
             ORDER BY t.id LIMIT ?
             """;
 

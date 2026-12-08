@@ -243,6 +243,43 @@ public final class PaimonAuthoritativeCatalogFactory {
         return authority::openIssuedStage;
     }
 
+    /** Exact catalog/tenant qualification of retained original publication, without acquiring a new lease. */
+    Optional<PreparedRecovery> preparedRecovery(
+            org.pangrova.table.api.ownership.TableControlRecord table,
+            org.pangrova.table.api.maintenance.TableMaintenanceRun run,
+            CoordinatorCompactionDeployment.PreparedRecoveryPolicy qualification) {
+        if (!"PAIMON".equals(table.format()) || table.catalogIncarnationId() == null
+                || table.catalogRevision() == null || !table.tableId().equals(run.tableId())) {
+            return Optional.empty();
+        }
+        var deployment = new SourceCatalogDeployment(table.catalog(), table.catalogIncarnationId(),
+                table.catalogRevision());
+        var descriptor = current(deployment);
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
+        String tenant = run.details().get("maintenance_tenant");
+        if (tenant == null || tenant.isBlank() || !qualification.qualifies(binding, tenant)
+                || !org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission.reopen(run).catalogSha256()
+                    .equals(org.pangrova.common.crypto.Sha256Digests.sha256Hex(binding.toByteArray()))) {
+            return Optional.empty();
+        }
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(tenant,
+                new SchemaTableName(table.schema(), table.table()));
+        var original = new org.pangrova.connector.api.metadata.ConnectorMaintenanceRun(run.tableId(),
+                run.runId(), run.details().get("lease_holder"), Long.parseLong(run.details().get("lease_epoch")),
+                run.versionBefore());
+        var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
+                data, deployment);
+        return Optional.of((claim, lease) -> authority.recoverPreparedPublication(key, run.actor(), original,
+                new org.pangrova.protocol.catalog.PaimonCompactionAuthority.PublicationRecoveryGrant(
+                        claim, lease.holderId(), lease.epoch()), format).isPresent());
+    }
+
+    @FunctionalInterface
+    interface PreparedRecovery {
+        boolean publish(org.pangrova.execution.api.ownership.ExecutionAnchor claim,
+                org.pangrova.coordination.api.lease.LeaseEntry successor);
+    }
+
     private static void requireStorageDescriptor(CatalogDescriptor descriptor) {
         CatalogStorageRoutingContract.validateRaw(descriptor.provider(), descriptor.properties());
         var root = descriptor.properties().getOrDefault("warehouse", "");

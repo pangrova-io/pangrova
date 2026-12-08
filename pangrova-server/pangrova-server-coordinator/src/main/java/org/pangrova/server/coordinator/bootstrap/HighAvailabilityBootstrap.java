@@ -212,7 +212,8 @@ final class HighAvailabilityBootstrap {
                     .map(ExecutionAnchor::executionId)
                     .filter(id -> !deferredWrites.contains(id))
                     .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            var observed = query.observedRecoveryExecutions(queryIds);
+            var observed = new java.util.HashSet<>(query.observedRecoveryExecutions(queryIds));
+            observed.addAll(query.observedCompactionRecoveries(ordinaryClaims, queryIds));
             settleRecoveryClaims(claimed, queryIds, observed);
             query.trackRecoveredTaskDrains(ordinaryClaims.stream()
                     .filter(anchor -> observed.contains(anchor.executionId()))

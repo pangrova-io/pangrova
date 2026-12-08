@@ -7,6 +7,7 @@ import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 
 import java.time.Duration;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Explicit, already qualified deployment supplied by a trusted embedding owner.
@@ -17,16 +18,32 @@ import java.util.Objects;
 @Internal
 public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
         WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
-        Duration leaseTtl, StageControlFactory stageControl) {
+        Duration leaseTtl, StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> preparedRecovery) {
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
+            Duration leaseTtl, StageControlFactory stageControl) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, Optional.empty());
+    }
 
     public CoordinatorCompactionDeployment {
         Objects.requireNonNull(policy, "deployment qualification");
         Objects.requireNonNull(grants, "qualified Worker grants");
         Objects.requireNonNull(leaseTtl, "maintenance lease ttl");
         Objects.requireNonNull(stageControl, "qualified stage control");
+        Objects.requireNonNull(preparedRecovery, "prepared publication recovery qualification");
         if (maxActiveRuns <= 0 || leaseTtl.isNegative() || leaseTtl.isZero()) {
             throw new IllegalArgumentException("Qualified compaction requires bounded run ownership");
         }
+    }
+
+    /**
+     * Explicit independent qualification of a fully prepared successor publication.
+     * No Worker stage qualification or static provider implicitly enables recovery.
+     */
+    @FunctionalInterface
+    public interface PreparedRecoveryPolicy {
+        boolean qualifies(org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String tenant);
     }
 
     /**

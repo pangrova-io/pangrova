@@ -7,8 +7,11 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
+import java.time.Duration;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import java.util.UUID;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The empty migrated catalog has no prepared original to recover; no serving source is synthesized. */
@@ -17,6 +20,30 @@ class JdbcPaimonPreparedRecoveryMigrationTest extends ContainerTestBase {
     @Test
     void noOriginalPreparationDoesNotProduceAPublication() throws Exception {
         verifyEmptySelection(MigratedPostgres.create());
+    }
+
+    @Test
+    void ordinaryClaimWithNoFormatTerminalRemainsOwned() throws Exception {
+        verifyUnresolvedRetirement(MigratedPostgres.create());
+    }
+
+    static void verifyUnresolvedRetirement(DataSource db) {
+        UUID runId = UUID.randomUUID();
+        var anchors = new JdbcExecutionAnchorStore(db);
+        Duration duration = Duration.ofMinutes(5);
+        var original = anchors.tryAcquire(runId.toString(), "original", "original-incarnation", duration)
+                .orElseThrow();
+        assertThat(anchors.yield(original)).isTrue();
+        var claim = anchors.claimExpired("successor", "successor-incarnation", duration, 256).stream()
+                .filter(grant -> grant.executionId().equals(runId.toString())).findFirst().orElseThrow();
+        var recovery = new JdbcPaimonCompactionRecoveryRetirement(db);
+        assertThat(recovery.ownsOriginal(runId)).isFalse();
+        assertThat(recovery.hasRetainedPreparation(runId)).isFalse();
+        assertThat(recovery.confirm(claim)).isFalse();
+        assertThat(anchors.current(claim.executionId())).isPresent();
+        assertThat(anchors.isQueryRetired(claim.executionId())).isFalse();
+        // No physical task was admitted in this ordinary backend fixture.
+        assertThat(anchors.release(claim)).isTrue();
     }
 
     static void verifyEmptySelection(DataSource db) throws SQLException {

@@ -191,6 +191,71 @@ class RecoveredTaskDrainPollTest {
         }
     }
 
+    @Test
+    void formatTerminalDecisionUsesTheExistingBoundedOwnerWithoutASecondWorkerRequest() {
+        var original = claim("prepared-compaction", 4);
+        var journal = new SingleAttemptJournal();
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var visited = new CompletableFuture<ExecutionAnchor>();
+        try (var poll = new RecoveredTaskDrainPoll(journal, event -> {
+            throw new AssertionError("Already proven format terminal must not request another Worker drain");
+        }, anchor -> {
+            throw new AssertionError("Generic retirement must not replace the format-owned decision");
+        }, executor, 25)) {
+            poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
+                @Override public boolean owns(ExecutionAnchor claim) { return original.equals(claim); }
+                @Override public RecoveredTaskDrainPoll.CompactionVisit visit(ExecutionAnchor claim) {
+                    // Routing-only test; the format/PG terminal proof is independently verified.
+                    visited.complete(claim);
+                    return RecoveredTaskDrainPoll.CompactionVisit.RETIRED;
+                }
+                @Override public void defer(ExecutionAnchor claim) {
+                    throw new AssertionError("Terminal route was already completed");
+                }
+            });
+            poll.start(scheduler);
+            poll.track(List.of(original));
+            await().atMost(Duration.ofSeconds(5)).until(visited::isDone);
+            assertThat(visited.join()).isEqualTo(original);
+            assertThat(journal.read).isEmpty();
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
+    @Test
+    void pendingFormatWithoutSqlEvidenceRetainsDrainThenYieldsWithoutRetiring() {
+        var original = claim("partial-compaction", 5);
+        var journal = new SingleAttemptJournal(RecoveredTaskDrainOutcome.NO_SQL_EVIDENCE);
+        var scheduler = Executors.newSingleThreadScheduledExecutor();
+        var executor = Executors.newSingleThreadExecutor();
+        var deferred = new CompletableFuture<ExecutionAnchor>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
+        try (var poll = new RecoveredTaskDrainPoll(journal,
+                event -> CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt)), anchor -> {
+                    throw new AssertionError("Incomplete original must not retire");
+                }, executor, 25)) {
+            poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
+                @Override public boolean owns(ExecutionAnchor claim) { return original.equals(claim); }
+                @Override public RecoveredTaskDrainPoll.CompactionVisit visit(ExecutionAnchor claim) {
+                    return RecoveredTaskDrainPoll.CompactionVisit.COLLECT_DRAINS;
+                }
+                @Override public void defer(ExecutionAnchor claim) { deferred.complete(claim); }
+            });
+            poll.start(scheduler);
+            poll.track(List.of(original));
+            await().atMost(Duration.ofSeconds(5)).until(deferred::isDone);
+            assertThat(deferred.join()).isEqualTo(original);
+            assertThat(journal.retained).containsExactly(original);
+        } finally {
+            executor.shutdownNow();
+            scheduler.shutdownNow();
+        }
+    }
+
     private static ExecutionAnchor claim(String executionId, long token) {
         return new ExecutionAnchor(executionId, "successor", "incarnation", token, Instant.EPOCH,
                 Instant.EPOCH.plusSeconds(60));
@@ -199,6 +264,11 @@ class RecoveredTaskDrainPollTest {
     private static final class SingleAttemptJournal implements RecoveredTaskDrainJournal {
         private final ConcurrentLinkedQueue<ExecutionAnchor> read = new ConcurrentLinkedQueue<>();
         private final ConcurrentLinkedQueue<ExecutionAnchor> retained = new ConcurrentLinkedQueue<>();
+        private final RecoveredTaskDrainOutcome outcome;
+
+        private SingleAttemptJournal() { this(RecoveredTaskDrainOutcome.CONFIRMED); }
+
+        private SingleAttemptJournal(RecoveredTaskDrainOutcome outcome) { this.outcome = outcome; }
 
         @Override
         public Set<String> observedRecoveryExecutions(Set<String> executions) { return executions; }
@@ -211,7 +281,7 @@ class RecoveredTaskDrainPollTest {
         }
 
         @Override
-        public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return RecoveredTaskDrainOutcome.CONFIRMED; }
+        public RecoveredTaskDrainOutcome confirmRecoveredTaskDrains(ExecutionAnchor claim) { return outcome; }
 
         @Override
         public boolean retainTaskDrains(ExecutionAnchor claim, List<DrainReceipt> receipts) {

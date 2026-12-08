@@ -186,6 +186,10 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         query.start(processStore == null ? null : processStore.identity());
+        if (compactionDeployment != null) {
+            query.prepareQualifiedCompactionRecovery(compactionDeployment, paimonCatalogFactory.orElseThrow(
+                    () -> new IllegalStateException("No authoritative Paimon catalog recovery owner")));
+        }
         http = buildHttpBootstrap();
         int boundPort = http.bind();
         ha.start(query, boundPort);

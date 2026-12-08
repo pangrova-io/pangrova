@@ -39,6 +39,7 @@ import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
@@ -221,7 +222,7 @@ final class PaimonRetainedCompactionStageProbe {
 
     /** Actual independently issued Worker proof is retained before a different real Coordinator claims recovery. */
     private static void recoverPrepared(DataSource db, PaimonCompactionAuthority.Recorded recorded,
-            ExecutionAnchor originalExecution, LeaseEntry originalMaintenance) {
+            ExecutionAnchor originalExecution, LeaseEntry originalMaintenance) throws SQLException {
         var admitted = recorded.admission();
         var anchors = new JdbcExecutionAnchorStore(db);
         var leases = new JdbcDistributedLease(db);
@@ -244,6 +245,25 @@ final class PaimonRetainedCompactionStageProbe {
             assertThat(authority.published(recorded)).contains(accepted);
             assertThat(authority.recoverPreparedPublication(admitted.key(), admitted.principal(),
                     admitted.run(), grant, new PaimonSdkCatalogFormat())).contains(accepted);
+            var retirement = new org.pangrova.persistence.catalog.postgresql.source
+                    .JdbcPaimonCompactionRecoveryRetirement(db);
+            assertThat(retirement.confirm(claim)).isTrue();
+            assertThat(anchors.releaseDrainedQuery(claim, false)).isTrue();
+            assertThat(anchors.isQueryRetired(claim.executionId())).isTrue();
+            try (var c = db.getConnection(); var query = c.prepareStatement("""
+                    SELECT (SELECT count(*) FROM task_state_journal WHERE query_id=?) AS journal_events,
+                           (SELECT count(*) FROM compaction_group_worker_issuances
+                             WHERE run_id=? AND drained_at IS NOT NULL) AS retained_drains
+                    """)) {
+                query.setString(1, claim.executionId());
+                query.setObject(2, admitted.run().runId());
+                try (var rows = query.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong("journal_events")).isZero();
+                    assertThat(rows.getLong("retained_drains")).isPositive();
+                }
+            }
+            assertThat(authority.published(recorded)).contains(accepted);
         } finally {
             leases.release(successor.leaseKey(), successor.holderId(), successor.epoch());
         }

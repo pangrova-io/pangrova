@@ -248,6 +248,18 @@ public final class TableControlMaintenanceService {
                 && tenant.equals(run.details().get("maintenance_tenant")));
     }
 
+    /** Exact internal HA routing lookup; arbitrary non-maintenance execution IDs have no match. */
+    public Optional<TableMaintenanceRun> findWorkerCompactionExecution(String executionId) {
+        UUID runId;
+        try {
+            runId = UUID.fromString(executionId);
+        } catch (IllegalArgumentException notMaintenance) {
+            return Optional.empty();
+        }
+        return runId.toString().equals(executionId)
+                ? store.findRun(runId).filter(TableMaintenanceRun::isWorkerCompaction) : Optional.empty();
+    }
+
     /** Read current physical evidence without joining mutable state outside the backend snapshot. */
     public Optional<WorkerCompactionStatus> findWorkerCompactionStatus(
             UUID tableId, String tenant, Optional<UUID> runId) {

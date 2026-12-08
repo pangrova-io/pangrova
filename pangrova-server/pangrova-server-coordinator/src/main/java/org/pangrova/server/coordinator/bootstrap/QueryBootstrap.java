@@ -155,6 +155,24 @@ final class QueryBootstrap {
     private boolean workerCompactionClosed;
     private java.util.concurrent.ScheduledFuture<?> workerCompactionExpiryPoll;
 
+    private PaimonCompactionRecoveryRuntime compactionRecovery;
+
+    /** Route exact old maintenance anchors before HA can classify them as ordinary SQL. */
+    synchronized void prepareQualifiedCompactionRecovery(CoordinatorCompactionDeployment deployment,
+            PaimonAuthoritativeCatalogFactory factory) {
+        if (compactionRecovery != null || recoveredTaskDrains == null || metadataDataSource == null
+                || coordinationService == null || moduleBootstrap == null
+                || moduleBootstrap.getDistributedLease() == null) {
+            throw new IllegalStateException("Qualified compaction recovery composition is unavailable");
+        }
+        var catalogs = metadataBootstrap.catalogRegistry();
+        compactionRecovery = new PaimonCompactionRecoveryRuntime(coordinationService,
+                moduleBootstrap.getDistributedLease(), catalogs.tableMaintenance(), catalogs.tableControl(),
+                new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(
+                        metadataDataSource), factory, deployment);
+        recoveredTaskDrains.installCompactionRecovery(compactionRecovery);
+    }
+
     /** The transport and Worker route become live before any public query or maintenance entry. */
     synchronized void startQualifiedCompaction(CoordinatorCompactionDeployment deployment,
             PaimonAuthoritativeCatalogFactory factory) {
@@ -166,6 +184,7 @@ final class QueryBootstrap {
         // it before stage operations, catalog or persistence can be closed.
         installWorkerCompaction(deployment.policy(), deployment.grants(), deployment.maxActiveRuns(),
                 deployment.leaseTtl());
+        if (compactionRecovery != null) compactionRecovery.enable();
     }
 
     /**
@@ -242,6 +261,7 @@ final class QueryBootstrap {
         org.pangrova.coordinator.query.statement.WorkerCompactionRunHost host;
         synchronized (this) {
             workerCompactionClosed = true;
+            if (compactionRecovery != null) compactionRecovery.seal();
             if (workerCompactionExpiryPoll != null) workerCompactionExpiryPoll.cancel(false);
             host = workerCompactionHost;
         }
@@ -822,6 +842,16 @@ final class QueryBootstrap {
             throw new IllegalStateException("Durable recovery requires the shared task journal");
         }
         return journal.observedRecoveryExecutions(executions);
+    }
+
+    java.util.Set<String> observedCompactionRecoveries(
+            java.util.List<org.pangrova.execution.api.ownership.ExecutionAnchor> claims,
+            java.util.Set<String> eligible) {
+        var recovery = compactionRecovery;
+        if (recovery == null) return java.util.Set.of();
+        return claims.stream().filter(claim -> eligible.contains(claim.executionId()) && recovery.owns(claim))
+                .map(org.pangrova.execution.api.ownership.ExecutionAnchor::executionId)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
     }
 
     void trackRecoveredTaskDrains(java.util.List<org.pangrova.execution.api.ownership.ExecutionAnchor> claims) {
