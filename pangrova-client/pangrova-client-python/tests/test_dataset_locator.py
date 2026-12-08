@@ -125,6 +125,44 @@ class LocatorPageTest(unittest.TestCase):
             server.shutdown()
             thread.join()
 
+    def test_ordered_output_projection_uses_same_manifest_and_actual_flight(self):
+        selected = pa.schema([pa.field("body", pa.string(), nullable=False),
+                              pa.field("id", pa.int64(), nullable=False)])
+        wire = pa.schema([pa.field(POSITION, pa.int64(), nullable=False), *selected])
+        batch = pa.record_batch([pa.array([4, 9], pa.int64()),
+                                 pa.array(["four", "nine"]), pa.array([40, 90], pa.int64())], schema=wire)
+        server = _Flight([batch], wire)
+        thread = Thread(target=server.serve)
+        thread.start()
+        rest = FixtureRest(server)
+        try:
+            manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
+                                               "c" * 64, ("id", "image", "body"), rest.retention,
+                                               (DatasetSourceVersion("lake.raw.samples", "ICEBERG", "1"),))
+            rest.qualification_pages = [{"read": {
+                "manifestSha256": manifest.manifest_sha256, "readId": "fixture-snapshot",
+                "admissionDeadlineEpochMs": rest.read_expiry,
+                "resultEndpoint": {"host": "127.0.0.1", "port": server.port,
+                                   "ticket": "admitted", "protocol": "grpc"}},
+                "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                          "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+                          "columns": list(selected.names), "checkpointToken": INITIAL.to_token(), "maxRows": 3}}]
+            with rest.client() as client:
+                received = []
+                confirmed = read_and_confirm_physical_page(client, manifest, INITIAL, selected, 3, 4096,
+                    lambda batches, candidate: received.extend(batch.to_pylist() for batch in batches))
+                self.assertEqual([[{"body": "four", "id": 40}, {"body": "nine", "id": 90}]], received)
+                self.assertEqual(LocatorCheckpoint(INITIAL.plan_sha256, INITIAL.member_id, 9, True), confirmed)
+                submitted = [entry[2] for entry in rest.events if entry[0] == "POST"
+                             and entry[1].endswith("/qualification/physical-page")]
+                self.assertEqual([{"manifestSha256": manifest.manifest_sha256,
+                                   "checkpointToken": INITIAL.to_token(), "maxRows": 3,
+                                   "columns": ["body", "id"]}], submitted)
+        finally:
+            rest.close()
+            server.shutdown()
+            thread.join()
+
     def test_external_dispatcher_and_consumer_resume_with_bounded_real_flight_pages(self):
         class AssignedFlight(flight.FlightServerBase):
             def __init__(self):

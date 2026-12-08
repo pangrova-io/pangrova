@@ -43,6 +43,8 @@ import java.util.concurrent.CompletionException;
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
 public final class TrainingDatasetsResource {
+    private static final int MAX_PHYSICAL_PROJECTION_COLUMNS = 4096;
+    private static final int MAX_PHYSICAL_COLUMN_NAME = 256;
     private final TrainingDatasetReadService reads;
     private final TenantResolver tenants;
     private final ExecutionTraceContextFactory traces;
@@ -228,7 +230,8 @@ public final class TrainingDatasetsResource {
         var scope = parsePhysical(request, true);
         var session = session(context);
         reads.openPhysicalPage(key(session, catalog, schema, name, version), scope.manifestSha256(),
-                scope.checkpoint().orElseThrow(), scope.maxRows(), session).whenComplete((result, failure) -> {
+                scope.checkpoint().orElseThrow(), scope.maxRows(), scope.columns(), session)
+                .whenComplete((result, failure) -> {
                     if (failure == null) {
                         if (!response.resume(noStore(Response.ok(result)).build())) {
                             reads.close(session.tenantId(), result.read().readId(), session.userIdentity().principal());
@@ -247,29 +250,56 @@ public final class TrainingDatasetsResource {
     }
 
     record PhysicalRequest(String manifestSha256, Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint,
-            int maxRows) { }
+            int maxRows, Optional<List<String>> columns) { }
 
     static PhysicalRequest parsePhysical(JsonNode request, boolean page) {
-        if (request == null || !request.isObject() || request.size() != (page ? 3 : 2)
-                || !request.path("manifestSha256").isTextual()
-                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())
-                || !request.has("checkpointToken")) {
+        var fields = new java.util.HashSet<String>();
+        if (request != null && request.isObject()) request.fieldNames().forEachRemaining(fields::add);
+        boolean projected = page && fields.remove("columns");
+        var expected = page ? java.util.Set.of("manifestSha256", "checkpointToken", "maxRows")
+                : java.util.Set.of("manifestSha256", "checkpointToken");
+        if (!fields.equals(expected) || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())) {
             throw new IllegalArgumentException(
                     "Physical Dataset qualification requires the exact manifest and checkpoint");
         }
-        JsonNode token = request.path("checkpointToken");
+        var checkpoint = parsePhysicalCheckpoint(request.path("checkpointToken"), page);
+        int maxRows = page ? parsePhysicalRows(request.path("maxRows"), checkpoint.orElseThrow()) : 0;
+        var columns = projected ? Optional.of(parsePhysicalProjection(request.path("columns")))
+                : Optional.<List<String>>empty();
+        return new PhysicalRequest(request.path("manifestSha256").asText(), checkpoint, maxRows, columns);
+    }
+
+    private static Optional<DatasetPhysicalSplitPlan.Checkpoint> parsePhysicalCheckpoint(JsonNode token, boolean page) {
         if ((!token.isNull() && !token.isTextual()) || (page && token.isNull())) {
             throw new IllegalArgumentException("Invalid physical Dataset checkpoint");
         }
-        var checkpoint = token.isNull() ? Optional.<DatasetPhysicalSplitPlan.Checkpoint>empty()
+        return token.isNull() ? Optional.empty()
                 : Optional.of(DatasetPhysicalSplitPlan.Checkpoint.fromToken(token.asText()));
-        if (page && (!request.path("maxRows").isIntegralNumber() || !request.path("maxRows").canConvertToInt()
-                || request.path("maxRows").intValue() <= 0
-                || checkpoint.orElseThrow().exhausted())) {
+    }
+
+    private static int parsePhysicalRows(JsonNode rows, DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
+        if (!rows.isIntegralNumber() || !rows.canConvertToInt() || rows.intValue() <= 0 || checkpoint.exhausted()) {
             throw new IllegalArgumentException("Invalid physical Dataset page");
         }
-        return new PhysicalRequest(request.path("manifestSha256").asText(), checkpoint,
-                page ? request.path("maxRows").intValue() : 0);
+        return rows.intValue();
+    }
+
+    private static List<String> parsePhysicalProjection(JsonNode array) {
+        if (!array.isArray() || array.isEmpty() || array.size() > MAX_PHYSICAL_PROJECTION_COLUMNS) {
+            throw new IllegalArgumentException("Invalid physical Dataset output projection");
+        }
+        var values = new java.util.ArrayList<String>(array.size());
+        for (var node : array) {
+            if (!node.isTextual() || node.asText().isBlank() || node.asText().length() > MAX_PHYSICAL_COLUMN_NAME) {
+                throw new IllegalArgumentException("Invalid physical Dataset output column");
+            }
+            values.add(node.textValue());
+        }
+        if (new java.util.HashSet<>(values).size() != values.size()) {
+            throw new IllegalArgumentException("Physical Dataset output columns must be unique");
+        }
+        return List.copyOf(values);
     }
 
     private void requireReadableVersion(TrainingDatasetReadService.Range range, QuerySession session) {

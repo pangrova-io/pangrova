@@ -144,8 +144,9 @@ final class DatasetPhysicalSplitManifest {
         }
 
         DatasetPhysicalSplitPlan.PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint from,
-                org.pangrova.planner.analysis.AuthorizedRelation current, int maxRows) {
-            return DatasetPhysicalSplitPlan.preparePage(context, requireCheckpoint(from), from, current, maxRows);
+                org.pangrova.planner.analysis.AuthorizedRelation current, int maxRows, List<String> columns) {
+            return DatasetPhysicalSplitPlan.preparePage(context, requireCheckpoint(from), from, current, maxRows,
+                    columns);
         }
     }
 

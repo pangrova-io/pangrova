@@ -6,6 +6,8 @@ import io.substrait.proto.FetchRel;
 import io.substrait.proto.FilterRel;
 import io.substrait.proto.FunctionArgument;
 import io.substrait.proto.Plan;
+import io.substrait.proto.ProjectRel;
+import io.substrait.proto.RelCommon;
 import io.substrait.proto.Rel;
 import io.substrait.proto.SortField;
 import io.substrait.proto.SortRel;
@@ -13,11 +15,14 @@ import io.substrait.proto.Type;
 import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SimpleExtensionURN;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Set;
 import java.util.Optional;
 import io.substrait.proto.NamedStruct;
 import org.pangrova.protocol.function.catalog.FunctionCatalogView;
 import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
@@ -90,7 +95,54 @@ final class PhysicalLocatorPagePlan {
         }
     }
 
+    /** Final application projection, separate from all original protected source expressions and the locator. */
+    record Projection(List<String> columns, List<Integer> ordinals) {
+        Projection {
+            columns = List.copyOf(columns);
+            ordinals = List.copyOf(ordinals);
+        }
+
+        static Projection resolve(List<String> original, List<String> selected) {
+            if (selected.isEmpty() || selected.size() > original.size()) {
+                throw new IllegalArgumentException("Physical page requires a bounded Dataset projection");
+            }
+            var available = new HashMap<String, Integer>();
+            for (int index = 0; index < original.size(); index++) {
+                if (available.put(original.get(index), index) != null) {
+                    throw new IllegalArgumentException("Dataset output column names must be unique");
+                }
+            }
+            var ordinals = new ArrayList<Integer>(selected.size());
+            for (String column : selected) {
+                Integer ordinal = available.remove(column);
+                if (ordinal == null) {
+                    throw new IllegalArgumentException("Unknown or repeated physical Dataset output column");
+                }
+                ordinals.add(ordinal);
+            }
+            return new Projection(selected, ordinals);
+        }
+
+        /** Logical column indexes are still unshifted; DatasetReadPageTasks prepends the locator. */
+        List<ResultColumnLogicalType> logicalTypes(List<ResultColumnLogicalType> original) {
+            var byIndex = new HashMap<Integer, ResultColumnLogicalType>();
+            for (var type : original) byIndex.put(type.getColumnIndex(), type);
+            var selected = new ArrayList<ResultColumnLogicalType>();
+            for (int index = 0; index < ordinals.size(); index++) {
+                var type = byIndex.get(ordinals.get(index));
+                if (type != null) selected.add(type.toBuilder().setColumnIndex(index).build());
+            }
+            return List.copyOf(selected);
+        }
+    }
+
     byte[] page(long afterExclusive, int maxRows) {
+        var schema = SubstraitRelationLayout.rootSchema(template.getRelations(0).getRoot());
+        var original = SubstraitRelationLayout.topLevelNames(schema);
+        return page(afterExclusive, maxRows, original.subList(1, original.size()));
+    }
+
+    byte[] page(long afterExclusive, int maxRows, List<String> columns) {
         if (afterExclusive < BEFORE_FIRST || maxRows <= 0 || maxRows > MAX_PAGE_ROWS) {
             throw new IllegalArgumentException("Physical locator page bounds are invalid");
         }
@@ -111,7 +163,22 @@ final class PhysicalLocatorPagePlan {
         // Output is bounded by a per-page keyset and retains sparse physical positions, not an OFFSET.
         var fetch = Rel.newBuilder().setFetch(FetchRel.newBuilder().setInput(sort)
                 .setOffsetExpr(literal(0)).setCountExpr(literal(maxRows)));
+        var schema = SubstraitRelationLayout.rootSchema(root);
+        var full = SubstraitRelationLayout.topLevelNames(schema);
+        var original = full.subList(1, full.size());
+        var selected = Projection.resolve(original, columns);
         var pageRoot = root.toBuilder().setInput(fetch);
+        if (!selected.columns().equals(original)) {
+            // Select only final, already-protected outputs. The original physical scan schema and
+            // filter remain unchanged, and the locator is always first even for reordered columns.
+            var ordinals = new ArrayList<Integer>(selected.ordinals().size() + 1);
+            ordinals.add(0);
+            selected.ordinals().forEach(index -> ordinals.add(Math.addExact(index, 1)));
+            var projected = SubstraitRelationLayout.projectSchema(schema, ordinals);
+            pageRoot.setInput(Rel.newBuilder().setProject(ProjectRel.newBuilder().setInput(fetch)
+                    .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder()
+                            .addAllOutputMapping(ordinals))))).clearNames().addAllNames(projected.getNamesList());
+        }
         return template.toBuilder().setRelations(0, template.getRelations(0).toBuilder().setRoot(pageRoot))
                 .build().toByteArray();
     }

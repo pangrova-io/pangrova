@@ -199,7 +199,8 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
     private static void publish(IndependentLocalProcesses processes, long snapshot) throws Exception {
         var definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
                 "source_snapshots", Map.of(SOURCE, Long.toString(snapshot)),
-                "source_query", "SELECT id FROM " + SOURCE, "schema", Map.of("id", "BIGINT"),
+                "source_query", "SELECT id, id AS companion FROM " + SOURCE,
+                "schema", Map.of("id", "BIGINT", "companion", "BIGINT"),
                 "lineage", List.of(SOURCE), "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15))
                         .toEpochMilli(), "read_strategy", "SNAPSHOT"));
         processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
@@ -255,18 +256,28 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
     private static DatasetPhysicalSplitPlan.Checkpoint readAndConfirm(IndependentLocalProcesses processes,
             IndependentDatasetSnapshotE2ETest.Api api, String manifest,
             DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows, List<Long> confirmed) throws Exception {
-        return readAndConfirm(processes, api, PAGE, manifest, checkpoint, maxRows, confirmed);
+        return readAndConfirm(processes, api, PAGE, manifest, checkpoint, maxRows, confirmed, true);
     }
 
     static DatasetPhysicalSplitPlan.Checkpoint readAndConfirm(IndependentLocalProcesses processes,
             IndependentDatasetSnapshotE2ETest.Api api, String pagePath, String manifest,
             DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows, List<Long> confirmed) throws Exception {
-        var receipt = api.json("POST", pagePath, request(manifest, checkpoint.token(), maxRows));
+        return readAndConfirm(processes, api, pagePath, manifest, checkpoint, maxRows, confirmed, false);
+    }
+
+    private static DatasetPhysicalSplitPlan.Checkpoint readAndConfirm(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, String pagePath, String manifest,
+            DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows, List<Long> confirmed, boolean project)
+            throws Exception {
+        var request = (com.fasterxml.jackson.databind.node.ObjectNode) request(manifest, checkpoint.token(), maxRows);
+        if (project) request.putArray("columns").add("id");
+        var receipt = api.json("POST", pagePath, request);
         var read = receipt.path("read");
         var scope = receipt.path("scope");
         assertThat(read.path("manifestSha256").asText()).isEqualTo(manifest);
         assertThat(scope.path("checkpointToken").asText()).isEqualTo(checkpoint.token());
         assertThat(scope.path("maxRows").asInt()).isEqualTo(maxRows);
+        assertThat(scope.path("columns")).isEqualTo(JsonMapperFactory.shared().valueToTree(List.of("id")));
         assertThat(scope.path("schemaSha256").asText()).matches("[0-9a-f]{64}");
         var endpoint = JsonMapperFactory.shared().treeToValue(read.path("resultEndpoint"), ResultEndpoint.class);
         assertThat(endpoint.protocol()).isEqualTo(ResultProtocol.GRPC_TLS.value());

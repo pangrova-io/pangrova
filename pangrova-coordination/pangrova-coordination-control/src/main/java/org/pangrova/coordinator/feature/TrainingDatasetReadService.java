@@ -286,18 +286,25 @@ public final class TrainingDatasetReadService {
 
         static PhysicalPageScope of(ReadRequest request, String schemaSha256,
                 DatasetPhysicalSplitPlan.Checkpoint from, int maxRows) {
+            return of(request, schemaSha256, from, maxRows, request.columns());
+        }
+
+        static PhysicalPageScope of(ReadRequest request, String schemaSha256,
+                DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, List<String> columns) {
             var key = request.key();
             if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
                 throw new IllegalArgumentException("Physical page requires an exact snapshot read");
             }
             return new PhysicalPageScope(key.id().catalogName(), key.id().schemaName(), key.id().datasetName(),
-                    key.version(), schemaSha256, request.columns(), from.token(), maxRows);
+                    key.version(), schemaSha256,
+                    PhysicalLocatorPagePlan.Projection.resolve(request.columns(), columns).columns(),
+                    from.token(), maxRows);
         }
 
         /** Ensure that the actual activated durable read remains the source of this scope. */
         OpenedPhysicalPage receipt(OpenedSnapshot opened, ReadRequest request) {
             if (!equals(of(request, schemaSha256, DatasetPhysicalSplitPlan.Checkpoint.fromToken(checkpointToken),
-                    maxRows))
+                    maxRows, columns))
                     || !opened.readId().equals(request.readId())
                     || !opened.manifestSha256().equals(request.manifestSha256())
                     || opened.admissionDeadlineEpochMs() != request.expiresAt().toEpochMilli()) {
@@ -311,22 +318,28 @@ public final class TrainingDatasetReadService {
     public record OpenedPhysicalPage(OpenedSnapshot read, PhysicalPageScope scope) { }
 
     /**
-     * Internal qualification path through the real Native task and Flight owners. It does not
-     * authorize public resumable serving or construct an application-confirmed checkpoint.
+     * Internal qualification through the real Native task and Flight owners. An absent projection
+     * selects the entire protected output; an explicit projection selects only its ordered columns.
+     * No public resumable capability or application-confirmed checkpoint is created.
      */
     public CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
-            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller) {
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Optional<List<String>> projection,
+            QuerySession caller) {
         Objects.requireNonNull(from);
+        var selected = Objects.requireNonNull(projection).map(List::copyOf);
         if (from.exhausted() || maxRows <= 0 || maxRows > PhysicalLocatorPagePlan.MAX_PAGE_ROWS) {
             throw new IllegalArgumentException("Invalid physical Dataset page bounds");
         }
         var scope = new AtomicReference<PhysicalPageScope>();
+        Consumer<PhysicalPageScope> recordScope = value -> {
+            if (!scope.compareAndSet(null, value)) {
+                throw new IllegalStateException("Physical page preparation repeated");
+            }
+        };
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET PHYSICAL PAGE",
-                (state, read, request) -> dispatchQualificationPage(state, read, request, from, maxRows, value -> {
-                    if (!scope.compareAndSet(null, value)) {
-                        throw new IllegalStateException("Physical page preparation repeated");
-                    }
-                }),
+                (state, read, request) -> dispatchQualificationPage(state, read, request, from, maxRows,
+                        PhysicalLocatorPagePlan.Projection.resolve(request.columns(),
+                                selected.orElse(request.columns())), recordScope),
                 (opened, request) -> Objects.requireNonNull(scope.get(), "Missing admitted physical page scope")
                         .receipt(opened, request));
     }
@@ -508,43 +521,47 @@ public final class TrainingDatasetReadService {
 
     private CompletionStage<QueryDispatchOutcome> dispatchQualificationPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
-            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> admittedScope) {
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
+            Consumer<PhysicalPageScope> admittedScope) {
         return switch (TrainingDatasetStatementService.locatorDomain(read)) {
-            case OBJECT_REVISION -> dispatchPhysicalPage(state, read, lease, from, maxRows, admittedScope);
-            case MANIFEST_PARTITION -> dispatchNativePartitionPage(state, read, lease, from, maxRows, admittedScope);
+            case OBJECT_REVISION -> dispatchPhysicalPage(state, read, lease, from, maxRows, projection, admittedScope);
+            case MANIFEST_PARTITION -> dispatchNativePartitionPage(
+                    state, read, lease, from, maxRows, projection, admittedScope);
         };
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchPhysicalPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
-            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> admittedScope) {
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
+            Consumer<PhysicalPageScope> admittedScope) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.preparePhysicalManifest(read);
-        var page = plan.preparePage(from, read.relation(), maxRows);
+        var page = plan.preparePage(from, read.relation(), maxRows, projection.columns());
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
-                page.from(), maxRows));
+                page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
         var placement = selectPageWorker(selector, read.session().tenantId(),
                 page.member().file().revision().sizeBytes(), PhysicalLocatorPagePlan::supportsPage);
         var worker = placement.worker();
         var grant = placement.grant();
-        var logicalTypes = read.relation().stageGraph().stages().get(0).resultColumnTypes();
+        var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
         var exact = DatasetReadPageTasks.wholeObject(read.session(), page, grant, lease, logicalTypes, clock.instant());
         return issuePhysicalPage(state, lease, worker, exact);
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchNativePartitionPage(QueryStateMachine state,
             TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
-            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> admittedScope) {
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, PhysicalLocatorPagePlan.Projection projection,
+            Consumer<PhysicalPageScope> admittedScope) {
         if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
         var plan = statements.preparePartitionManifest(read);
-        var page = plan.preparePage(from, maxRows, nativeReadReceipts);
+        var page = plan.preparePage(from, maxRows, projection.columns(), nativeReadReceipts);
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
-                page.from(), maxRows));
+                page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
         var placement = selectPageWorker(selector, read.session().tenantId(),
                 page.exactObjectBytes(), PhysicalLocatorPagePlan::supportsPage);
-        var logicalTypes = read.relation().stageGraph().stages().get(0).resultColumnTypes();
+        var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
         var exact = DatasetReadPageTasks.nativePartition(read.session(), page, placement.grant(),
                 lease, logicalTypes, clock.instant());
         return issuePhysicalPage(state, lease, placement.worker(), exact);

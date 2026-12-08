@@ -154,6 +154,21 @@ class TrainingDatasetReadServiceTest {
     }
 
     @Test
+    void projectedPhysicalReceiptKeepsOrdinaryFullLeaseAndChosenResultOrder() {
+        var lease = TrainingDatasetLifecycleStore.ReadRequest.snapshot(REQUEST.key(), MANIFEST, REQUEST.principal(),
+                REQUEST.readId(), List.of("id", "image", "text"), REQUEST.ownerId(), REQUEST.ownerIncarnation(),
+                REQUEST.ownerFence(), REQUEST.expiresAt());
+        var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), 7);
+        var scope = TrainingDatasetReadService.PhysicalPageScope.of(lease, "d".repeat(64), checkpoint, 64,
+                List.of("text", "id"));
+        var endpoint = new org.pangrova.common.client.result.ResultEndpoint("worker", 9000, "ticket", "grpc");
+        var opened = new TrainingDatasetReadService.OpenedSnapshot(MANIFEST, REQUEST.readId(), endpoint,
+                REQUEST.expiresAt().toEpochMilli());
+        assertThat(scope.receipt(opened, lease).scope().columns()).containsExactly("text", "id");
+        assertThat(lease.columns()).containsExactly("id", "image", "text");
+    }
+
+    @Test
     void immutableRangeRejectsLatestAliasUnknownSplitOrEmptyProjection() {
         assertThatCode(() -> new TrainingDatasetReadService.Range("cat", "db", "dataset", 1, MANIFEST,
                 "all", 0, TrainingDatasetLifecycleStore.ORDER_VERSION, 0, 10, List.of("id")))

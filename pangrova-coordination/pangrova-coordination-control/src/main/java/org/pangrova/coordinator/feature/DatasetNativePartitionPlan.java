@@ -25,6 +25,7 @@ import org.pangrova.protocol.v2.DataSplit;
 
 import java.time.Clock;
 import java.util.Map;
+import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.function.Function;
@@ -151,7 +152,7 @@ final class DatasetNativePartitionPlan {
         }
 
         PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows,
-                Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
+                List<String> columns, Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
             return owned(read, () -> {
                 var receipts = authorities.apply(catalog).orElseThrow(() ->
                         new IllegalStateException("Original Native partition receipt authority is unavailable"));
@@ -161,7 +162,7 @@ final class DatasetNativePartitionPlan {
                     throw new IllegalArgumentException("Partition checkpoint is outside its recorded physical extent");
                 }
                 byte[] page = PhysicalLocatorPagePlan.forRelation(read.relation())
-                        .page(checkpoint.confirmedPosition(), maxRows);
+                        .page(checkpoint.confirmedPosition(), maxRows, columns);
                 var source = read.relation().sources().get(0);
                 var connectorSession = SessionContextConverter.toConnectorSession(
                         read.session(), source.catalogName(), source.schemaName());

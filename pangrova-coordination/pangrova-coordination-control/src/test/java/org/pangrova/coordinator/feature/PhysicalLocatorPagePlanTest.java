@@ -60,6 +60,40 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void projectedPageRetainsProtectedMapAndOrdersOnlySelectedOutputs() throws Exception {
+        var original = compile("SELECT id, CASE WHEN id > 3 THEN 'masked' ELSE text END AS body, "
+                + "id AS other FROM rows WHERE id > 1");
+        var scan = original.getRelations(0).getRoot().getInput();
+        while (!scan.hasRead()) scan = scan.hasProject() ? scan.getProject().getInput()
+                : scan.getFilter().getInput();
+        var plan = new PhysicalLocatorPagePlan(original.toByteArray(), scan.getRead().getNamedTable().getNamesList());
+        var full = Plan.parseFrom(plan.page(17, 3)).getRelations(0).getRoot();
+        var selected = Plan.parseFrom(plan.page(17, 3, java.util.List.of("other", "body")))
+                .getRelations(0).getRoot();
+        assertThat(selected.getNamesList()).containsExactly(
+                BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN, "other", "body");
+        assertThat(selected.getInput().getProject().getInput()).isEqualTo(full.getInput());
+        assertThat(selected.getInput().getProject().getCommon().getEmit().getOutputMappingList())
+                .containsExactly(0, 3, 2);
+        var types = SubstraitRelationLayout.rootSchema(selected).getStruct().getTypesList();
+        assertThat(types.get(0).hasI64()).isTrue();
+        assertThat(types.get(1).hasI64()).isTrue();
+        assertThat(types.get(2).hasVarchar() || types.get(2).hasString()).isTrue();
+    }
+
+    @Test
+    void projectedLogicalVectorTypesFollowFinalColumnOrderBeforeLocatorOffset() {
+        var first = org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder().setColumnIndex(0)
+                .setLogicalType(org.pangrova.protocol.type.VectorLogicalType.create(3)).build();
+        var last = first.toBuilder().setColumnIndex(2)
+                .setLogicalType(org.pangrova.protocol.type.VectorLogicalType.create(5)).build();
+        var projection = PhysicalLocatorPagePlan.Projection.resolve(java.util.List.of("a", "id", "b"),
+                java.util.List.of("b", "id"));
+        assertThat(projection.logicalTypes(java.util.List.of(first, last)))
+                .containsExactly(last.toBuilder().setColumnIndex(0).build());
+    }
+
+    @Test
     void actualNativeInventoryAdmitsTheAddedKeysetShape() throws Exception {
         var path = org.pangrova.testing.testkit.TestProjectPaths.findProjectRoot().resolve(
                 "pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin");

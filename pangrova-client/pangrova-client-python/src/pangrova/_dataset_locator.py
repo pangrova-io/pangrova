@@ -127,6 +127,16 @@ def verify_locator_page(
     return VerifiedLocatorPage(tuple(batches), candidate)
 
 
+def _output_projection(manifest: SnapshotDatasetManifest, schema: Schema) -> tuple[str, ...]:
+    # The immutable manifest still identifies the entire protected authorized
+    # output. An application may ask for a nonempty ordered subset of those names.
+    columns = tuple(schema.names)
+    if (not columns or len(columns) > 4096 or len(set(columns)) != len(columns)
+            or POSITION in columns or not set(columns).issubset(manifest.columns)):
+        raise ProtocolError("Physical Dataset schema differs from the immutable projection")
+    return columns
+
+
 def consume_locator_page(
     client: Client, receipt: dict, manifest: SnapshotDatasetManifest,
     checkpoint: LocatorCheckpoint, expected_schema: Schema, max_rows: int, max_bytes: int,
@@ -152,15 +162,13 @@ def consume_locator_page(
         expected = {
             "catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
             "version": manifest.version, "schemaSha256": manifest.schema_sha256,
-            "columns": list(manifest.columns), "checkpointToken": checkpoint.to_token(),
+            "columns": list(_output_projection(manifest, expected_schema)), "checkpointToken": checkpoint.to_token(),
             "maxRows": max_rows,
         }
         if scope != expected or type(scope.get("version")) is not int or type(scope.get("maxRows")) is not int:
             raise ProtocolError("Physical Dataset receipt differs from the exact admitted page scope")
         if opened.get("manifestSha256") != manifest.manifest_sha256:
             raise ProtocolError("Physical Dataset receipt differs from its immutable manifest")
-        if tuple(expected_schema.names) != manifest.columns:
-            raise ProtocolError("Physical Dataset schema differs from the immutable projection")
         _check_expiry(manifest.retention_until)
         try:
             expires = _epoch_ms(integer(opened.get("admissionDeadlineEpochMs"), "physical read deadline"),
@@ -310,9 +318,11 @@ def read_and_confirm_physical_page(
         raise ValueError("Locator page row bound exceeds the qualified maximum")
     if type(max_bytes) is not int or not 0 < max_bytes <= MAX_PAGE_BYTES:
         raise ValueError("Locator page byte bound exceeds the qualified maximum")
-    _, receipt = client._request_json("POST", _qualification_path(manifest) + "/physical-page", body={
-        "manifestSha256": manifest.manifest_sha256, "checkpointToken": checkpoint.to_token(), "maxRows": max_rows,
-    })
+    columns = _output_projection(manifest, expected_schema)
+    body = {"manifestSha256": manifest.manifest_sha256, "checkpointToken": checkpoint.to_token(), "maxRows": max_rows}
+    if columns != manifest.columns:
+        body["columns"] = list(columns)
+    _, receipt = client._request_json("POST", _qualification_path(manifest) + "/physical-page", body=body)
     return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes, commit)
 
 

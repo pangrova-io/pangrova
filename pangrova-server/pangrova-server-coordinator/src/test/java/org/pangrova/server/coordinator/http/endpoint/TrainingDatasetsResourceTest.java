@@ -67,6 +67,10 @@ class TrainingDatasetsResourceTest {
         var request = TrainingDatasetsResource.parsePhysical(page, true);
         assertThat(request.checkpoint().orElseThrow().token()).isEqualTo(token);
         assertThat(request.maxRows()).isEqualTo(128);
+        assertThat(request.columns()).isEmpty();
+        page.putArray("columns").add("media").add("id");
+        var projected = TrainingDatasetsResource.parsePhysical(page, true);
+        assertThat(projected.columns().orElseThrow()).containsExactly("media", "id");
         var complete = new TrainingDatasetReadService.PhysicalMember(manifest, "b".repeat(64), null, true);
         var response = mapper.readTree(mapper.writeValueAsBytes(complete));
         assertThat(response.get("complete").asBoolean()).isTrue();
