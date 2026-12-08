@@ -106,6 +106,54 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
     }
 
     @Test
+    void qualifiedOssOrderedReportPersistsOriginalProviderVersionWithoutS3() throws Exception {
+        verifyOssOrderedReceiptCandidate(MigratedPostgres.create());
+    }
+
+    /** Actual durable generation-page receipt; no SDK upload or serving capability is asserted. */
+    static void verifyOssOrderedReceiptCandidate(DataSource ds) throws Exception {
+        Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
+        var id = new TrainingDatasetId("oss-cohort-tenant", "lake", "ml", "dataset");
+        var scope = sourceScope(false);
+        GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
+        var jobs = ModelAuthorityFixtures.artifacts().builds(ds);
+        var job = job(id, now, 1, Map.of("lake.raw.source", "42"), "oss://warehouse/training-generation");
+        var frozen = binding(job, true).toBuilder();
+        frozen.getStorageAuthorityBuilder().setRequireS3Version(false)
+                .setExactRevisionProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS);
+        var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
+                .setOutputArtifact(frozen).setResources(OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreWriteBytes(4096))).build();
+        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                new byte[]{1}, GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
+                List.of(), List.of(), true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
+        var dispatch = GenerationDispatchSpecFactory.create(job.jobId(), graph, id.tenantId(), "alice", scope,
+                new GenerationDispatchSpec.ResourceGrant(4096, 1, 4096, 60_000));
+        jobs.createJob(job, dispatch, List.of(new GenerationPage(job.jobId(), "terminal-0", 0, 0, 0,
+                GenerationPageKind.RELATIONAL_PARTITION, List.of(), List.of(), 3)));
+        try (var executions = new CoordinatorGenerationExecutionFixtures(ds)) {
+            var anchor = executions.takeOwnership(id.tenantId(), job.jobId(), "oss-dispatcher", 1);
+            var lease = jobs.claimNextPage(id.tenantId(), job.jobId(), anchor, 1,
+                    Duration.ofSeconds(30), now).orElseThrow();
+            var owner = executions.reportedOwner(job.tenantId(), job.jobId(), 1);
+            var exact = new ExactObjectRevision(StorageType.OSS, SHA, "training-generation/terminal-0", "oss-v1", 7);
+            var output = new GenerationOutput("oss-object", job.stagingUri() + "/terminal-0",
+                    "TABULAR_DATA", lease.pageId(), 0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "",
+                    Optional.of(exact));
+            byte[] report = report(job, lease, owner, List.of(output));
+            assertThat(jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
+                    lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
+                    List.of(output), Instant.now(), owner))).isTrue();
+            var reopened = ModelAuthorityFixtures.artifacts().builds(ds);
+            assertThat(reopened.loadCompleteOutputs(job.tenantId(), job.jobId())).containsExactly(output);
+            assertThat(reopened.findJob(job.tenantId(), job.jobId()).orElseThrow().state())
+                    .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+        }
+    }
+
+    @Test
     void legacyFeatureViewStillRejectsMultiObjectWorkUnit() throws Exception {
         verifyLegacySingleton(MigratedPostgres.create());
     }
@@ -817,12 +865,15 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                 .setTabularOutputSchemaSha256(ByteString.copyFrom(
                         Sha256Digests.sha256().digest(trainingSchema().toByteArray())));
         for (var output : outputs) {
-            work.addOutputs(ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
+            var object = ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
                     .setObjectRole(output.objectRole()).setSourceObjectId(output.sourceObjectId())
                     .setOrdinal(output.ordinal()).setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
                     .setSizeBytes(output.sizeBytes()).setRowCount(output.rowCount())
                     .setChecksum(checksum(java.util.HexFormat.of().parseHex(output.checksumSha256())))
-                    .setS3VersionId(output.s3VersionId()));
+                    .setS3VersionId(output.s3VersionId());
+            output.exactRevision().ifPresent(revision ->
+                    object.setExactRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(revision)));
+            work.addOutputs(object);
         }
         long bytes = outputs.stream().mapToLong(GenerationOutput::sizeBytes).sum();
         work.setUsage(ResourceUsage.newBuilder().setSpillBytes(bytes).setObjectStoreWriteBytes(bytes));
@@ -846,11 +897,16 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
 
     private static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages,
             Map<String, String> snapshots) {
+        return job(id, now, expectedPages, snapshots, "s3://warehouse/training-generation");
+    }
+
+    private static GenerationJob job(TrainingDatasetId id, Instant now, int expectedPages,
+            Map<String, String> snapshots, String stagingUri) {
         return new GenerationJob(id.tenantId(), "training-export-job", "training-dataset/" + SHA,
                 GenerationOutputTypeIds.TABULAR_EXPORT, "generation", "lake.raw.source", "42",
                 GenerationExecutionKind.EXPORT, GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots,
                         Sha256Digests.sha256Hex(trainingSchema().toByteArray())),
-                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://warehouse/training-generation",
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, stagingUri,
                 "pangrova.tabular-export.arrow-stream", 1, 0, java.util.HexFormat.of().formatHex(
                         org.pangrova.protocol.capability.BuiltInCapabilityCatalog.tabularExportFormat()
                                 .getSchemaSha256().toByteArray()),

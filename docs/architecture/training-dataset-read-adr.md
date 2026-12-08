@@ -78,6 +78,14 @@ is available. Public and private materialized data readers share this normal
 lifecycle; metadata-only qualification remains separate. Expiry is not a
 physical drain receipt and cannot release a retained source or generation.
 
+Ordered output metadata also has an explicit typed-provider candidate
+contract. An OSS candidate retains its original OSS route/key/version
+receipt through the canonical ordered generation report and durable page
+acceptance. It does not reuse the S3 version field. Existing public
+artifact scope, Worker admission, Dataset binding, Native streaming read
+and physical reclamation are still gated separately. A PostgreSQL receipt
+fixture is not proof of a real OSS SDK write or a qualified OSS Dataset.
+
 ## What a retained source receipt proves
 
 The logical catalog records the version selectors. A separate physical receipt binds each

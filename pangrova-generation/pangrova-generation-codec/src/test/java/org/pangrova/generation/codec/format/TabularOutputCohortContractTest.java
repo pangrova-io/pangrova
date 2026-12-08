@@ -9,6 +9,7 @@ import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
@@ -20,6 +21,7 @@ import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
@@ -145,6 +147,51 @@ class TabularOutputCohortContractTest {
                     .containsExactly(persisted);
             contract.requireReportEvidence(bytes, digest, identity, List.of(persisted));
         }
+    }
+
+    @Test
+    void qualifiedOssCohortReplaysOriginalTypedReceiptWithoutS3Projection() {
+        String root = "oss://bucket/training/generation";
+        var frozen = target().toBuilder().setStagingUri(root);
+        frozen.getStorageAuthorityBuilder().setRootUri(root).setRequireS3Version(false)
+                .setExactRevisionProvider(ExactObjectRevisionRef.Provider.PROVIDER_OSS)
+                .setExactRevisionScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(SHA)));
+        var target = frozen.build();
+        var authority = target.getStorageAuthority();
+        assertThat(ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority)).contains(StorageType.OSS);
+        // Existing public Worker/reader validators remain the already-qualified S3/local contract.
+        assertThatThrownBy(() -> ArtifactStorageAuthorityContract.validate(authority))
+                .hasMessageContaining("exact authorized catalog");
+        var contract = TabularOutputCohortContract.fromBinding(target).orElseThrow();
+        var receipt = new ExactObjectRevision(StorageType.OSS, SHA, "training/generation/obj-0", "oss-original", 7);
+        var projected = new GenerationOutput("obj-0", root + "/obj-0", "TABULAR_DATA", "page", 0,
+                GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "", java.util.Optional.of(receipt));
+        contract.requireOutputs("page", List.of(projected));
+        TabularOutputCohortContract.requirePersistedRevision(authority, projected);
+        var object = ArtifactObject.newBuilder().setObjectId(projected.objectId()).setOpaqueUri(projected.opaqueUri())
+                .setObjectRole(projected.objectRole()).setSourceObjectId(projected.sourceObjectId())
+                .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setRowCount(projected.rowCount())
+                .setSizeBytes(projected.sizeBytes()).setExactRevision(ObjectRevisionCodec.encode(receipt))
+                .setChecksum(sha256(HexFormat.of().parseHex(SHA)));
+        var owner = new GenerationExecutionOwner("owner", "instance", 5);
+        var identity = new GenerationArtifactReportEvidence.Identity("job", "page", "generation",
+                target.getSourceId(), target.getSourceSnapshot(), 8, 7, owner);
+        var work = ArtifactWorkReport.newBuilder().setJobId("job").setPageId("page").setStagingGeneration("generation")
+                .setSourceId(target.getSourceId()).setSourceSnapshot(target.getSourceSnapshot()).setFencingToken(8)
+                .setTabularOutputSchemaSha256(ByteString.copyFrom(Sha256Digests.sha256()
+                        .digest(target.getTabularOutputSchema().toByteArray()))).addOutputs(object);
+        work.getUsageBuilder().setSpillBytes(7).setObjectStoreWriteBytes(7);
+        work.setReportChecksum(sha256(Sha256Digests.sha256().digest(work.build().toByteArray())));
+        byte[] bytes = TaskReport.newBuilder().setState(TaskState.TASK_STATE_FINISHED)
+                .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId("job").setStageId(3).setPartitionId(2)
+                        .setAttemptId(1).setFencingToken(8).setControlEpoch(7)
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                                .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())))
+                .setArtifactWork(work).build().toByteArray();
+        String digest = Sha256Digests.sha256Hex(bytes);
+        assertThat(contract.admitReportEvidence(bytes, digest, identity, List.of(projected)))
+                .containsExactly(projected);
+        contract.requireReportEvidence(bytes, digest, identity, List.of(projected));
     }
 
     private static Checksum sha256(byte[] digest) {

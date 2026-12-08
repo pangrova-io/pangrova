@@ -105,7 +105,7 @@ public final class TabularOutputCohortContract {
         }
         requireSchemaDependency(target);
         ArtifactStorageAuthority storage = target.getStorageAuthority();
-        ArtifactStorageAuthorityContract.validate(storage);
+        ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(storage);
         if (!storage.getRootUri().equals(target.getStagingUri())) {
             throw invalid("Ordered tabular cohort storage root differs from its immutable generation");
         }
@@ -167,7 +167,9 @@ public final class TabularOutputCohortContract {
         for (int ordinal = 0; ordinal < outputs.size(); ordinal++) {
             var output = outputs.get(ordinal);
             requireChunk(output, workUnitId, ordinal, outputs.size());
-            if (output.exactRevision().isPresent()) requirePersistedRevision(authority, output);
+            if (output.exactRevision().isPresent() || ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
+                requirePersistedRevision(authority, output);
+            }
             if (!ids.add(output.objectId()) || !uris.add(output.opaqueUri())
                     || !ownsObject(output.opaqueUri())
                     || !target.getEncryptionKeyRef().equals(output.encryptionKeyRef())
@@ -226,9 +228,9 @@ public final class TabularOutputCohortContract {
         }
     }
 
-    /** The current read projection is still S3-only; verify the durably scoped receipt first. */
+    /** Verify the exact receipt against its frozen provider and generation scope. */
     public static void requirePersistedRevision(ArtifactStorageAuthority authority, GenerationOutput output) {
-        ArtifactStorageAuthorityContract.validate(authority);
+        var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority);
         if (authority.getExactRevisionScopeSha256().isEmpty()) {
             if (output.exactRevision().isPresent()) {
                 throw invalid("Historical storage authority cannot adopt a new revision proof");
@@ -236,7 +238,7 @@ public final class TabularOutputCohortContract {
             return;
         }
         if (output.exactRevision().isEmpty()
-                || output.exactRevision().orElseThrow().provider() != StorageType.S3
+                || !provider.filter(output.exactRevision().orElseThrow().provider()::equals).isPresent()
                 || !output.exactRevision().orElseThrow().scopeSha256().equals(
                         HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()))) {
             throw invalid("Persisted artifact revision differs from its immutable authority");
@@ -264,7 +266,10 @@ public final class TabularOutputCohortContract {
     private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected) {
         requireReportBytes(bytes.length);
-        var verified = GenerationArtifactReportEvidence.verify(bytes, reportSha256, expected);
+        var verified = ArtifactStorageAuthorityContract.isOssCandidate(authority)
+                ? GenerationArtifactReportEvidence.verifyQualifiedOrderedReport(
+                        bytes, reportSha256, expected, authority)
+                : GenerationArtifactReportEvidence.verify(bytes, reportSha256, expected);
         requireReportSchema(verified.tabularOutputSchemaSha256());
         var reported = verified.outputs();
         requireOutputs(expected.pageId(), reported);
@@ -313,7 +318,7 @@ public final class TabularOutputCohortContract {
     }
 
     private static boolean supportedBackend(URI uri) {
-        if ("s3".equals(uri.getScheme())) {
+        if ("s3".equals(uri.getScheme()) || "oss".equals(uri.getScheme())) {
             return uri.getHost() != null && uri.getPort() == -1;
         }
         return "file".equals(uri.getScheme()) && uri.getAuthority() == null;

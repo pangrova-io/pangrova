@@ -87,6 +87,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
     private CoordinatorQualification coordinatorQualification;
+    private Path qualifiedArtifactRoot;
 
     private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory) { }
 
@@ -279,6 +280,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     Path enableMaterializedDatasetQualification() throws IOException {
+        // The real ordered-output authority requires a strict child of the retained source warehouse.
+        qualifiedArtifactRoot = Files.createDirectory(warehouse.resolve("dataset-artifacts"));
         return enableCoordinatorQualification(
                 org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
                 "pangrova.test.materialized-qualification", "materialized-qualification");
@@ -356,7 +359,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
-                "-Dpangrova.index.basePath=" + workspace.resolve("indexes"),
+                "-Dpangrova.index.basePath=" + (qualifiedArtifactRoot == null
+                        ? workspace.resolve("indexes") : qualifiedArtifactRoot),
                 // CLI status polling and multi-file seeding exceed the public default of 100/min.
                 // Rate-limit behavior is covered by dedicated HTTP integration tests.
                 "-Dpangrova.http.max-requests-per-minute=100000",

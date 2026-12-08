@@ -2561,6 +2561,7 @@ file {
     field { name: "root_uri" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "rootUri" }
     field { name: "require_s3_version" number: 3 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "requireS3Version" }
     field { name: "exact_revision_scope_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "exactRevisionScopeSha256" }
+    field { name: "exact_revision_provider" number: 5 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.ExactObjectRevisionRef.Provider" json_name: "exactRevisionProvider" }
   }
   message_type {
     name: "ArtifactWriteBinding"

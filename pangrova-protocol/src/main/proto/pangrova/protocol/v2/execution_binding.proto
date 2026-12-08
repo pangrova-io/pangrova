@@ -110,6 +110,9 @@ message ArtifactStorageAuthority {
   // Optional v2 control-plane receipt scope, derived from the exact authorized filesystem route.
   // Legacy authorities omit it; Native still reports the actual immutable write version.
   bytes exact_revision_scope_sha256 = 4;
+  // Explicit provider-qualified artifact candidate. Existing S3 authorities use
+  // require_s3_version and never reinterpret another provider's version as S3.
+  ExactObjectRevisionRef.Provider exact_revision_provider = 5;
 }
 
 // Explicit terminal TABULAR_EXPORT publication shape. Default stays the

@@ -5,6 +5,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 
 import java.net.URI;
 import java.util.Optional;
@@ -22,10 +23,32 @@ public final class ArtifactStorageAuthorityContract {
 
     /** Rejects incomplete catalog identities, storage roots and version requirements. */
     public static void validate(ArtifactStorageAuthority authority) {
-        if (!validCatalog(authority) || !validRootAndScope(authority)) {
-            throw new IllegalArgumentException(
-                    "Artifact storage requires an exact authorized catalog deployment and root");
+        if (!validCatalog(authority) || !validServingRootAndScope(authority)) {
+            throw invalidAuthority();
         }
+    }
+
+    /** Explicit frozen provider candidate for ordered metadata/report qualification only. */
+    public static void validateQualifiedVersionedCandidate(ArtifactStorageAuthority authority) {
+        if (!validCatalog(authority) || (!validServingRootAndScope(authority) && !validOssCandidate(authority))) {
+            throw invalidAuthority();
+        }
+    }
+
+    public static boolean isOssCandidate(ArtifactStorageAuthority authority) {
+        return authority.getExactRevisionProvider() == ExactObjectRevisionRef.Provider.PROVIDER_OSS;
+    }
+
+    /** A typed version never borrows the S3 legacy projection of another provider. */
+    public static Optional<StorageType> qualifiedVersionProvider(ArtifactStorageAuthority authority) {
+        validateQualifiedVersionedCandidate(authority);
+        return authority.getRequireS3Version() ? Optional.of(StorageType.S3)
+                : isOssCandidate(authority) ? Optional.of(StorageType.OSS) : Optional.empty();
+    }
+
+    private static IllegalArgumentException invalidAuthority() {
+        return new IllegalArgumentException(
+                "Artifact storage requires an exact authorized catalog deployment and root");
     }
 
     private static boolean validCatalog(ArtifactStorageAuthority authority) {
@@ -38,29 +61,78 @@ public final class ArtifactStorageAuthorityContract {
                 && catalog.getConfigurationFingerprint().getDigest().size() == 32;
     }
 
-    private static boolean validRootAndScope(ArtifactStorageAuthority authority) {
+    private static boolean validServingRootAndScope(ArtifactStorageAuthority authority) {
         String root = authority.getRootUri();
         var scope = authority.getExactRevisionScopeSha256();
         return !root.isBlank() && root.length() <= MAX_ROOT_URI_LENGTH
                 && (root.startsWith("/") || root.startsWith("file:/") || root.startsWith("s3://"))
                 && authority.getRequireS3Version() == root.startsWith("s3://")
+                && authority.getExactRevisionProvider() == ExactObjectRevisionRef.Provider.PROVIDER_UNSPECIFIED
                 && (scope.isEmpty() || (authority.getRequireS3Version() && scope.size() == 32));
+    }
+
+    private static boolean validOssCandidate(ArtifactStorageAuthority authority) {
+        String root = authority.getRootUri();
+        if (!isOssCandidate(authority) || authority.getRequireS3Version()
+                || !root.startsWith("oss://") || root.length() > MAX_ROOT_URI_LENGTH
+                || authority.getExactRevisionScopeSha256().size() != 32) {
+            return false;
+        }
+        return canonicalObjectRoot(root);
+    }
+
+    private static boolean canonicalObjectRoot(String root) {
+        URI uri = URI.create(root);
+        return uri.getHost() != null && uri.getUserInfo() == null && uri.getPort() == -1
+                && uri.getQuery() == null && uri.getFragment() == null && uri.normalize().equals(uri)
+                && uri.getPath() != null && uri.getPath().length() > 1 && !uri.getRawPath().contains("//")
+                && root.indexOf('%') < 0 && root.indexOf('\\') < 0;
     }
 
     /** Decode only the currently admitted S3 typed projection, independently of the caller's owner. */
     public static Optional<ExactObjectRevision> decodeTypedRevision(ArtifactObject object) {
         if (!object.hasExactRevision()) return Optional.empty();
-        var revision = ObjectRevisionCodec.decode(object.getExactRevision());
-        URI uri = URI.create(object.getOpaqueUri());
-        if (revision.provider() != StorageType.S3 || !"s3".equals(uri.getScheme()) || uri.getHost() == null
-                || uri.getUserInfo() != null || uri.getPort() != -1 || uri.getQuery() != null
-                || uri.getFragment() != null || !uri.normalize().equals(uri)
-                || !("/" + revision.objectKey()).equals(uri.getRawPath())
-                || revision.sizeBytes() != object.getSizeBytes()
-                || !revision.versionId().equals(object.getS3VersionId())) {
+        var revision = decodeProviderRevision(object);
+        if (revision.provider() != StorageType.S3) {
             throw new IllegalArgumentException("Typed artifact revision differs from its original S3 projection");
         }
         return Optional.of(revision);
+    }
+
+    /** Decodes an explicitly qualified ordered receipt against its originally frozen storage scope. */
+    public static Optional<ExactObjectRevision> requireQualifiedTypedRevision(
+            ArtifactStorageAuthority authority, ArtifactObject object) {
+        validateQualifiedVersionedCandidate(authority);
+        if (!isOssCandidate(authority)) {
+            requireTypedRevision(authority, object);
+            return decodeTypedRevision(object);
+        }
+        if (!object.hasExactRevision()) {
+            throw new IllegalArgumentException("Qualified OSS artifact requires its original typed provider receipt");
+        }
+        var revision = decodeProviderRevision(object);
+        if (revision.provider() != StorageType.OSS
+                || !authority.getExactRevisionScopeSha256().equals(object.getExactRevision().getScopeSha256())
+                || !contains(authority, object.getOpaqueUri(), false)) {
+            throw new IllegalArgumentException("Qualified OSS artifact differs from its frozen storage authority");
+        }
+        return Optional.of(revision);
+    }
+
+    private static ExactObjectRevision decodeProviderRevision(ArtifactObject object) {
+        var revision = ObjectRevisionCodec.decode(object.getExactRevision());
+        URI uri = URI.create(object.getOpaqueUri());
+        String scheme = revision.provider() == StorageType.S3 ? "s3" : "oss";
+        boolean legacyVersion = revision.provider() == StorageType.S3
+                ? revision.versionId().equals(object.getS3VersionId()) : object.getS3VersionId().isEmpty();
+        if (!scheme.equals(uri.getScheme()) || uri.getHost() == null
+                || uri.getUserInfo() != null || uri.getPort() != -1 || uri.getQuery() != null
+                || uri.getFragment() != null || !uri.normalize().equals(uri)
+                || !("/" + revision.objectKey()).equals(uri.getRawPath())
+                || revision.sizeBytes() != object.getSizeBytes() || !legacyVersion) {
+            throw new IllegalArgumentException("Typed artifact revision differs from its original provider projection");
+        }
+        return revision;
     }
 
     /** A typed projection retains the frozen owner's scope; it cannot introduce a new provider or root. */
