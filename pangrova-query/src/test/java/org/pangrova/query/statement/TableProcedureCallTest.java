@@ -49,6 +49,17 @@ class TableProcedureCallTest {
                 .isInstanceOf(PangrovaException.class);
     }
 
+    @Test
+    void compactionStatusWithMissingNamedRunArgumentPreservesValidationError() {
+        var latest = bind("CALL lake.system.compaction_status('db.rows')");
+        var missingRun = new TableProcedureCall(latest.procedureName(), latest.target(),
+                java.util.Map.of("arg0", "db.rows", "unrelated", "unused"));
+        assertThatThrownBy(missingRun::compactionRunId).isInstanceOf(PangrovaException.class)
+                .hasMessageContaining("compaction_status requires an exact run UUID")
+                .satisfies(failure -> assertThat(((PangrovaException) failure).getErrorCode())
+                        .isEqualTo(org.pangrova.common.enums.PangrovaErrorCode.PLANNER_VALIDATION_FAILURE));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "CALL lake.warmup_table()", "CALL lake.warmup_table('db.rows', 'other', 'ignored')",

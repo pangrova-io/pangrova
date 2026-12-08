@@ -49,11 +49,12 @@ public record TableProcedureCall(String procedureName, QualifiedTableName target
         }
         if (arguments.size() == 1) return Optional.empty();
         String id = arguments.get("arg1");
+        if (id == null) throw invalid("compaction_status requires an exact run UUID");
         try {
             UUID uuid = UUID.fromString(id);
             if (!uuid.toString().equalsIgnoreCase(id)) throw new IllegalArgumentException("Noncanonical UUID");
             return Optional.of(uuid);
-        } catch (IllegalArgumentException | NullPointerException failure) {
+        } catch (IllegalArgumentException failure) {
             throw invalid("compaction_status requires an exact run UUID");
         }
     }
