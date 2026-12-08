@@ -141,9 +141,16 @@ The scheduler distinguishes that callback outcome from durable schedule
 settlement and reports a lost claim without recording success, backoff or
 deferral for the stale lease. Reclaiming the same due window reuses its command
 identity and reconciles any already-published generation.
-The reconciliation scan reads each attempt together with its persisted commit
-evidence. Attempts without evidence remain eligible for reconciliation; an
-expired execution lease does not discard evidence already recorded by a writer.
+The reconciliation scan visits at most 64 active attempt IDs per maintenance tick,
+including live or otherwise ineligible rows, before reading exact commit evidence
+for eligible attempts. V291 persists an immutable-ID sweep cursor and upper bound;
+a failure on one attempt cannot indefinitely prevent later attempts from being
+visited. A restarted Coordinator resumes the acknowledged cursor, and an incomplete
+page can be reobserved. The cursor is scheduling state only: existing execution
+fences, exact publication evidence, recovery probes and original physical drain
+obligations remain authoritative. Attempts without evidence remain eligible for
+reconciliation under the existing recovery conditions; an expired execution lease
+does not discard evidence already recorded by a writer.
 
 ### Distributed recovery scheduler
 

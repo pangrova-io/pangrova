@@ -180,17 +180,14 @@ public interface MaterializationRepository {
     Optional<Generation> findGenerationByAttempt(AttemptId attempt);
 
     /**
-     * Lists attempts that may need reconciliation.
-     *
-     * <p>An attempt is reconcilable only when its execution anchor is no longer
-     * live, or when it is quarantined and has been observed for the full grace
-     * period. A live anchor means the owning coordinator may still be writing,
-     * so recovery must never race it.</p>
-     *
-     * @param observedBefore quarantine observation cutoff
-     * @return attempts safe to reconcile
+     * Visits at most {@code limit} potential recovery attempts in one durable sweep page.
+     * Only a dead-anchor attempt or an originally eligible quarantined attempt is returned as a
+     * candidate. This is a scheduling observation, not publication, physical drain or reclamation proof.
      */
-    List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore);
+    ReconciliationScanPage scanReconciliationPage(Instant observedBefore, int limit);
+
+    /** Advances the exact observed scheduling cursor once; an unacknowledged page can be visited again. */
+    boolean completeReconciliationPage(ReconciliationScanPage page);
 
     /**
      * Marks an attempt as executing in the data plane.

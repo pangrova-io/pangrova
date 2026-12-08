@@ -1032,6 +1032,80 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     @Test
+    void boundedRecoveryScanSurvivesReopenAndDoesNotRevisitHeadFailuresForever() throws Exception {
+        verifyBoundedRecoveryScan(MigratedPostgres.create());
+    }
+
+    static void verifyBoundedRecoveryScan(DataSource source) throws Exception {
+        var repository = new JdbcMaterializationRepository(source);
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        Principal principal = new Principal("role:analytics");
+        SourceRef reference = new SourceRef("iceberg", "lake", "raw", "events");
+        var reserved = new java.util.ArrayList<RetentionAttempt>();
+        for (int i = 0; i < 3; i++) {
+            var object = objectId(uniqueTenant());
+            var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                    IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL,
+                    Optional.empty(), now);
+            var definition = definition(object, reference, principal, now);
+            var schedule = Schedule.manual(object);
+            var command = CommandId.random();
+            repository.createObject(header, definition, schedule, command,
+                    definitionIntent(header, definition, schedule),
+                    event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+            reserved.add(reserveRetentionAttempt(source, repository, header, definition,
+                    scheduledVector(reference, now, 1), command, TriggerKind.CREATION, now));
+        }
+        reserved.sort(java.util.Comparator.comparing(row -> row.attempt().id().value().toString()));
+        var live = reserved.get(0);
+        var committed = reserved.get(1);
+        var pending = reserved.get(2);
+        var evidence = new CommitEvidence("iceberg",
+                Sha256Digests.sha256Hex(committed.attempt().id().value().toString()), MANIFEST_HASH, "iceberg-v3", now);
+        repository.markAttemptBuilding(committed.attempt().id(), now);
+        seedCommittedJournal(source, committed.authority(), committed.attempt().object().tenant().value(),
+                principal, committed.attempt().candidateTable(), evidence, now);
+        repository.recordCommitEvidence(committed.attempt().id(), evidence, now);
+        expireAnchor(source, committed.authority().anchor());
+        repository.markAttemptBuilding(pending.attempt().id(), now);
+        expireAnchor(source, pending.authority().anchor());
+
+        Instant cutoff = now.minusSeconds(60);
+        var first = repository.scanReconciliationPage(cutoff, 1);
+        assertThat(first.visited()).isOne();
+        assertThat(first.lastVisited()).contains(live.attempt().id());
+        assertThat(first.upper()).contains(pending.attempt().id());
+        assertThat(first.candidates()).isEmpty();
+        assertThat(first.exhausted()).isFalse();
+        var peer = new JdbcMaterializationRepository(source);
+        assertThat(peer.scanReconciliationPage(cutoff, 1)).isEqualTo(first);
+        assertThat(repository.completeReconciliationPage(first)).isTrue();
+        assertThat(peer.completeReconciliationPage(first)).isFalse();
+
+        var second = peer.scanReconciliationPage(cutoff, 1);
+        assertThat(second.visited()).isOne();
+        assertThat(second.candidates()).singleElement().satisfies(candidate -> {
+            assertThat(candidate.id()).isEqualTo(committed.attempt().id());
+            assertThat(candidate.evidence()).contains(evidence);
+        });
+        // A failed recovery leaves its original committed attempt unchanged but must not pin the cursor.
+        assertThat(peer.completeReconciliationPage(second)).isTrue();
+        var reopened = new JdbcMaterializationRepository(source);
+        var third = reopened.scanReconciliationPage(cutoff, 1);
+        assertThat(third.candidates()).extracting(RefreshAttempt::id).containsExactly(pending.attempt().id());
+        assertThat(third.exhausted()).isTrue();
+        assertThat(reopened.completeReconciliationPage(third)).isTrue();
+
+        expireAnchor(source, live.authority().anchor());
+        var next = new JdbcMaterializationRepository(source).scanReconciliationPage(cutoff, 3);
+        assertThat(next.visited()).isEqualTo(3);
+        assertThat(next.candidates()).extracting(RefreshAttempt::id).containsExactly(
+                live.attempt().id(), committed.attempt().id(), pending.attempt().id());
+        assertThat(next.exhausted()).isTrue();
+        assertThat(reopened.completeReconciliationPage(next)).isTrue();
+    }
+
+    @Test
     void rejectsExpiredFenceAndConflictingEvidence() throws Exception {
         DataSource dataSource = MigratedPostgres.create();
         MaterializationRepository repository = new JdbcMaterializationRepository(dataSource);
@@ -1084,7 +1158,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                 evidence, now);
         repository.recordCommitEvidence(attemptId, evidence, now);
 
-        assertThat(repository.findReconcilableAttempts(now.plusSeconds(1)))
+        assertThat(repository.scanReconciliationPage(now.plusSeconds(1), 64).candidates())
                 .extracting(RefreshAttempt::id)
                 .doesNotContain(attemptId);
 
@@ -1096,7 +1170,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
                                 .isEqualTo(PangrovaErrorCode.MATERIALIZATION_EVIDENCE_MISMATCH));
 
         expireAnchor(dataSource, authority.anchor());
-        assertThat(repository.findReconcilableAttempts(now.plusSeconds(1)))
+        assertThat(repository.scanReconciliationPage(now.plusSeconds(1), 64).candidates())
                 .filteredOn(reconciled -> reconciled.id().equals(attemptId))
                 .singleElement().satisfies(reconciled ->
                         assertThat(reconciled.evidence()).contains(evidence));

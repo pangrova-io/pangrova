@@ -255,18 +255,6 @@ final class JdbcMaterializationQueries {
                 statement.setObject(1, attempt.value()), JdbcMaterializationRows::mapGeneration);
     }
 
-    public List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore) {
-        String sql = "SELECT " + JdbcMaterializationRows.ATTEMPT_COLUMNS + " FROM materialization.attempts a "
-                + "LEFT JOIN materialization.commit_evidence e ON e.attempt_id=a.attempt_id "
-                + "WHERE a.state IN ('PREPARING','BUILDING','COMMITTED','QUARANTINED') "
-                + "AND (NOT EXISTS (SELECT 1 FROM execution_anchor x "
-                + "  WHERE x.execution_id=a.execution_anchor AND x.expires_at > clock_timestamp()) "
-                + "  OR (a.state='QUARANTINED' AND a.updated_at < ?)) "
-                + "ORDER BY a.updated_at, a.attempt_id";
-        return jdbc.queryList("findReconcilableAttempts", sql, statement ->
-                setInstant(statement, 1, observedBefore), JdbcMaterializationRows::mapAttempt);
-    }
-
     public Optional<Schedule> findSchedule(MaterializationId object) {
         String sql = "SELECT " + JdbcMaterializationRows.SCHEDULE_COLUMNS + " FROM materialization.schedules "
                 + "WHERE tenant_id=? AND object_name=?";

@@ -127,6 +127,28 @@ class MaterializationRecoverySchedulerTest {
     }
 
     @Test
+    void failedCandidatesCannotHoldLaterBoundedPagesHostage() {
+        for (int i = 1; i <= 65; i++) {
+            var id = new org.pangrova.materialization.api.domain.AttemptId(new java.util.UUID(0, i));
+            repository.putAttempt(MaterializationTestFixtures.attempt(object.id(), id, candidateTable(),
+                    RefreshKind.FULL, MaterializationTestFixtures.vector(MaterializationTestFixtures.source("orders")),
+                    Optional.empty()).markBuilding(TRANSITION_AT));
+        }
+        // Missing generation records are ordinary recovery errors, not proof of abandonment.
+        var first = scheduler.runRecoveryPass().reconcileReport();
+        assertThat(first.examined()).isEqualTo(64);
+        assertThat(first.failed()).isEqualTo(64);
+        assertThat(first.scanVisited()).isEqualTo(64);
+        assertThat(first.scanExhausted()).isFalse();
+        assertThat(first.cursorAdvanced()).isTrue();
+        var last = scheduler.runRecoveryPass().reconcileReport();
+        assertThat(last.examined()).isOne();
+        assertThat(last.failed()).isOne();
+        assertThat(last.scanExhausted()).isTrue();
+        assertThat(scheduler.runRecoveryPass().reconcileReport().examined()).isEqualTo(64);
+    }
+
+    @Test
     void reportsNoActivityWhenNothingNeedsRecovery() {
         DistributedRecoveryReport report = scheduler.runRecoveryPass();
 

@@ -53,6 +53,7 @@ import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.MaterializationStatus;
 import org.pangrova.persistence.materialization.api.lifecycle.GenerationGcPage;
+import org.pangrova.persistence.materialization.api.lifecycle.ReconciliationScanPage;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
@@ -89,6 +90,9 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private final java.util.Set<String> liveAnchors = new java.util.HashSet<>();
     private Consumer<Runnable> buildingWrite = Runnable::run;
     private int reconciliationScans;
+    private long reconciliationRevision;
+    private Optional<AttemptId> reconciliationLast = Optional.empty();
+    private Optional<AttemptId> reconciliationUpper = Optional.empty();
     private boolean failNextScheduleUpdate;
 
     public InMemoryMaterializationRepository(Clock clock) {
@@ -322,16 +326,35 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
-    public List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore) {
+    public ReconciliationScanPage scanReconciliationPage(Instant observedBefore, int limit) {
+        if (observedBefore == null || limit < 1 || limit > 1024) {
+            throw new IllegalArgumentException("Recovery scan requires a cutoff and a limit of 1..1024");
+        }
         reconciliationScans++;
-        return attempts.values().stream()
-                .filter(attempt -> isActive(attempt.state()))
+        Comparator<AttemptId> order = Comparator.comparing(id -> id.value().toString());
+        var active = attempts.values().stream().filter(attempt -> isActive(attempt.state()))
+                .sorted(Comparator.comparing(RefreshAttempt::id, order)).toList();
+        var upper = reconciliationUpper.or(() -> active.stream().map(RefreshAttempt::id).max(order));
+        var rows = active.stream().filter(attempt -> upper.isPresent()
+                        && order.compare(attempt.id(), upper.orElseThrow()) <= 0
+                        && reconciliationLast.map(last -> order.compare(attempt.id(), last) > 0).orElse(true))
+                .limit(limit).toList();
+        var last = rows.isEmpty() ? reconciliationLast : Optional.of(rows.get(rows.size() - 1).id());
+        var candidates = rows.stream()
                 .filter(attempt -> !liveAnchors.contains(attempt.fence().executionAnchor())
                         || (attempt.state() == AttemptState.QUARANTINED
-                                && attempt.updatedAt().isBefore(observedBefore)))
-                .sorted(Comparator.comparing(RefreshAttempt::updatedAt)
-                        .thenComparing(attempt -> attempt.id().value()))
-                .toList();
+                                && attempt.updatedAt().isBefore(observedBefore))).toList();
+        return new ReconciliationScanPage(reconciliationRevision, upper, last, rows.size(), candidates,
+                rows.size() < limit || last.equals(upper));
+    }
+
+    @Override
+    public boolean completeReconciliationPage(ReconciliationScanPage page) {
+        if (reconciliationRevision != page.revision()) return false;
+        reconciliationRevision++;
+        reconciliationLast = page.exhausted() ? Optional.empty() : page.lastVisited();
+        reconciliationUpper = page.exhausted() ? Optional.empty() : page.upper();
+        return true;
     }
 
     public int reconciliationScans() {

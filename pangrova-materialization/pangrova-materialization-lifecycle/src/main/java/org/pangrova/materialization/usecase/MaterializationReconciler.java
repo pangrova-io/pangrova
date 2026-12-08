@@ -39,6 +39,7 @@ import org.slf4j.LoggerFactory;
  */
 public final class MaterializationReconciler {
 
+    private static final int MAX_SCAN_VISITS = 64;
     private static final Logger LOG = LoggerFactory.getLogger(MaterializationReconciler.class);
 
     private final MaterializationRepository repository;
@@ -80,8 +81,8 @@ public final class MaterializationReconciler {
     }
 
     /**
-     * Reconciles every attempt whose execution anchor is no longer live, plus
-     * quarantined attempts observed for longer than the grace period.
+     * Reconciles one bounded durable page of attempts whose execution anchor is no longer live,
+     * plus quarantined attempts observed for longer than the grace period.
      *
      * @param grace minimum observation period of a quarantined attempt
      * @return reconciliation counters
@@ -103,7 +104,8 @@ public final class MaterializationReconciler {
         int quarantined = 0;
         int failed = 0;
         int deadWorkerAttempts = 0;
-        for (RefreshAttempt attempt : repository.findReconcilableAttempts(now.minus(grace))) {
+        var page = repository.scanReconciliationPage(now.minus(grace), MAX_SCAN_VISITS);
+        for (RefreshAttempt attempt : page.candidates()) {
             examined++;
             // The repository admits BUILDING only if its execution anchor is no longer live.
             if (attempt.state() == AttemptState.BUILDING) {
@@ -111,12 +113,12 @@ public final class MaterializationReconciler {
                 LOG.warn("event=materialization_dead_worker_detected attempt={} state=BUILDING "
                         + "note=execution_anchor_no_longer_live", attempt.id().value());
             }
-            Optional<Generation> generation = repository.findGenerationByAttempt(attempt.id());
-            if (generation.isEmpty()) {
-                failed++;
-                continue;
-            }
             try {
+                Optional<Generation> generation = repository.findGenerationByAttempt(attempt.id());
+                if (generation.isEmpty()) {
+                    failed++;
+                    continue;
+                }
                 ReconciliationOutcome kind = reconcile(attempt, generation.orElseThrow(), now);
                 switch (kind) {
                     case ADOPTED -> adopted++;
@@ -130,8 +132,11 @@ public final class MaterializationReconciler {
                 failed++;
             }
         }
+        // An ordinary per-attempt failure is retried in the next finite sweep, not at the head forever.
+        boolean advanced = repository.completeReconciliationPage(page);
         return new DistributedRecoveryReport(
-                new ReconcileReport(examined, adopted, superseded, abandoned, quarantined, failed),
+                new ReconcileReport(examined, adopted, superseded, abandoned, quarantined, failed,
+                        page.visited(), page.exhausted(), advanced),
                 deadWorkerAttempts, now);
     }
 

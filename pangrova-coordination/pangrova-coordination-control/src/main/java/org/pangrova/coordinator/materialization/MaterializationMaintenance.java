@@ -298,11 +298,13 @@ public final class MaterializationMaintenance implements AutoCloseable {
                     repository, recovery, kernels.verifier(), fence, fence,
                     kernels.clock(), settings.recoveryLease());
             var report = reconciler.runOnce(settings.recoveryGrace());
-            if (report.examined() > 0) {
+            if (report.examined() > 0 || !report.scanExhausted() || !report.cursorAdvanced()) {
                 LOG.info("event=materialization_reconciled examined={} adopted={} "
-                                + "superseded={} abandoned={} quarantined={} failed={}",
-                        report.examined(), report.adopted(), report.superseded(),
-                        report.abandoned(), report.quarantined(), report.failed());
+                                + "superseded={} abandoned={} quarantined={} failed={} scanVisited={} "
+                                + "scanExhausted={} cursorAdvanced={}",
+                        report.examined(), report.adopted(), report.superseded(), report.abandoned(),
+                        report.quarantined(), report.failed(), report.scanVisited(), report.scanExhausted(),
+                        report.cursorAdvanced());
             }
         } catch (RuntimeException failure) {
             LOG.warn("event=materialization_reconcile_failed error={}",
