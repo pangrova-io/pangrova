@@ -1,11 +1,15 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputSpool.h"
+#include "lance/LanceBlobInputSchema.h"
+#include "engine/resource/FileContentIdentity.h"
 #include "TestTempDirectory.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
 #include <arrow/c/abi.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/writer.h>
 
 #include <filesystem>
 #include <iostream>
@@ -64,9 +68,23 @@ std::shared_ptr<arrow::RecordBatch> physicalBatch(int64_t first, int64_t count) 
       arrow::field("payload", blob->type())}), count, {checked(ids.Finish()), blob});
 }
 
+pangrova::lance::LanceBlobInputSchema allocatedSchema(
+    const std::shared_ptr<arrow::Schema>& schema, arrow::MemoryPool* pool) {
+  auto sink = checked(arrow::io::BufferOutputStream::Create(1024, pool));
+  auto writer = checked(arrow::ipc::MakeStreamWriter(sink, schema));
+  checked(writer->Close());
+  const auto serialized = checked(sink->Finish())->ToString();
+  pangrova::resource::FileContentDigest digest;
+  digest.append(serialized);
+  return pangrova::lance::LanceBlobInputSchema::fromAllocation(serialized, digest.finish().sha256, pool);
+}
+
 void runPhysicalProjection() {
   auto pool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
-  auto logical = logicalSchema();
+  const auto frozen = allocatedSchema(logicalSchema(), pool.get());
+  auto logical = frozen.schema();
+  require(logical->Equals(*logicalSchema(), true) && frozen.sha256().size() == 32,
+      "retained metadata-only allocation survives original wire-buffer release");
   auto all = physicalBatch(0, 100);
   auto physical = all->Slice(3, 94);
   pangrova::lance::LanceBlobInputProjection projection(physical->schema(), logical);
@@ -194,7 +212,7 @@ int main() {
   try {
     run();
     runPhysicalProjection();
-    std::cout << "Managed Blob bounded original input spool, ordered Arrow C Stream, metadata, byte and cancellation grants passed\n";
+    std::cout << "Managed Blob frozen IPC schema, physical input, bounded spool and ordered Arrow replay passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

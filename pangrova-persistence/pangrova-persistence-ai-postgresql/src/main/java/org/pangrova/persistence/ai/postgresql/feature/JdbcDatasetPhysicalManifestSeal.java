@@ -12,6 +12,7 @@ import java.sql.SQLException;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -20,7 +21,6 @@ import java.util.Objects;
  * metadata or a read grant; only the existing immutable V253 seal commits.
  */
 final class JdbcDatasetPhysicalManifestSeal {
-    private static final int DESCRIPTOR_FETCH = 8;
     private static final int DIGEST_FETCH = 256;
 
     private JdbcDatasetPhysicalManifestSeal() {}
@@ -171,84 +171,90 @@ final class JdbcDatasetPhysicalManifestSeal {
         return HexFormat.of().formatHex(hash.digest());
     }
 
-    /** Use a short keyset window per query; no full descriptor JDBC ResultSet or heap inventory. */
+    /**
+     * Determine the next actual page using a skinny ordered scan before fetching descriptor payloads.
+     * The payload query is bounded by the page's exact member count and retained bytes, independently
+     * of aggregate manifest size and descriptor-size skew. The temporary table is transaction-private.
+     */
     private static int writePages(Connection connection, Version version, DatasetPhysicalManifest.Header header)
             throws SQLException {
-        var writer = new PageWriter(connection, version, header);
+        var key = version.definition().key();
+        int ordinal = 0;
+        int count = 0;
         String previous = "";
-        try (var statement = connection.prepareStatement("""
-                SELECT member_id,data_object_id,split_base64,split_sha256,retained_bytes
+        try (var keys = connection.prepareStatement("""
+                SELECT member_id,retained_bytes
                 FROM pg_temp.dataset_physical_member_staging
                 WHERE member_id>? ORDER BY member_id LIMIT ?
+                """);
+                var payload = connection.prepareStatement("""
+                SELECT member_id,data_object_id,split_base64,split_sha256,retained_bytes
+                FROM pg_temp.dataset_physical_member_staging
+                WHERE member_id>? AND member_id<=? ORDER BY member_id LIMIT ?
                 """)) {
+            keys.setInt(2, DatasetPhysicalManifest.MAX_PAGE_MEMBERS);
             while (true) {
-                statement.setString(1, previous);
-                statement.setInt(2, DESCRIPTOR_FETCH);
-                int fetched = 0;
-                try (var rows = statement.executeQuery()) {
-                    while (rows.next()) {
-                        var member = new DatasetPhysicalManifest.Member(rows.getString(1), new GenerationSplit(
-                                rows.getString(2), rows.getString(3), rows.getString(4)));
-                        writer.accept(member, rows.getLong(5));
-                        previous = member.memberId();
-                        fetched++;
-                    }
+                var bounds = nextWindow(keys, previous);
+                if (bounds.memberCount() == 0) break;
+                if (bounds.memberCount() > header.memberCount() - count) {
+                    throw new IllegalStateException("Physical Dataset page count exceeds its staged seal");
                 }
-                if (fetched < DESCRIPTOR_FETCH) break;
+                var members = readWindow(payload, previous, bounds);
+                var page = DatasetPhysicalManifest.Page.of(header.planSha256(), ordinal, previous, members);
+                try {
+                    JdbcDatasetPhysicalManifests.insertPage(connection, key, page);
+                } catch (IOException failure) {
+                    throw new IllegalStateException("Cannot persist staged physical Dataset page", failure);
+                }
+                previous = page.lastMemberId();
+                ordinal++;
+                count += bounds.memberCount();
             }
         }
-        return writer.finish();
+        if (count != header.memberCount()) {
+            throw new IllegalStateException("Physical Dataset page member count differs from its staged seal");
+        }
+        return ordinal;
     }
 
-    private static final class PageWriter {
-        private final Connection connection;
-        private final Version version;
-        private final DatasetPhysicalManifest.Header header;
-        private final ArrayList<DatasetPhysicalManifest.Member> members = new ArrayList<>();
-        private String previous = "";
-        private long bytes;
-        private int count;
-        private int ordinal;
-
-        PageWriter(Connection connection, Version version, DatasetPhysicalManifest.Header header) {
-            this.connection = connection;
-            this.version = version;
-            this.header = header;
-        }
-
-        void accept(DatasetPhysicalManifest.Member member, long cost) throws SQLException {
-            if (cost <= 0 || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES || count >= header.memberCount()) {
-                throw new IllegalStateException("Invalid staged physical Dataset member budget");
+    private static DatasetPhysicalPageWindow.Bounds nextWindow(PreparedStatement keys, String previous)
+            throws SQLException {
+        var window = pageWindow(previous);
+        keys.setString(1, previous);
+        try (var rows = keys.executeQuery()) {
+            while (rows.next()) {
+                if (!window.accept(rows.getString(1), rows.getLong(2))) break;
             }
-            if (members.size() == DatasetPhysicalManifest.MAX_PAGE_MEMBERS
-                    || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES - bytes) {
-                flush();
-            }
-            members.add(member);
-            bytes += cost;
-            count++;
         }
+        return window.bounds();
+    }
 
-        private void flush() throws SQLException {
-            if (members.isEmpty()) return;
-            var page = DatasetPhysicalManifest.Page.of(header.planSha256(), ordinal, previous, members);
-            try {
-                JdbcDatasetPhysicalManifests.insertPage(connection, version.definition().key(), page);
-            } catch (IOException failure) {
-                throw new IllegalStateException("Cannot persist staged physical Dataset page", failure);
+    private static List<DatasetPhysicalManifest.Member> readWindow(PreparedStatement payload,
+            String previous, DatasetPhysicalPageWindow.Bounds expected) throws SQLException {
+        payload.setString(1, previous);
+        payload.setString(2, expected.lastMemberId());
+        payload.setInt(3, expected.memberCount());
+        var window = pageWindow(previous);
+        var members = new ArrayList<DatasetPhysicalManifest.Member>(expected.memberCount());
+        try (var rows = payload.executeQuery()) {
+            while (rows.next()) {
+                var id = rows.getString(1);
+                long cost = rows.getLong(5);
+                if (!window.accept(id, cost)) {
+                    throw new IllegalStateException("Physical Dataset payload exceeds its planned page");
+                }
+                members.add(new DatasetPhysicalManifest.Member(id, new GenerationSplit(
+                        rows.getString(2), rows.getString(3), rows.getString(4))));
             }
-            previous = page.lastMemberId();
-            ordinal++;
-            members.clear();
-            bytes = 0;
         }
+        if (!expected.equals(window.bounds())) {
+            throw new IllegalStateException("Physical Dataset payload differs from its planned page");
+        }
+        return members;
+    }
 
-        int finish() throws SQLException {
-            if (count != header.memberCount()) {
-                throw new IllegalStateException("Physical Dataset page member count differs from its staged seal");
-            }
-            flush();
-            return ordinal;
-        }
+    private static DatasetPhysicalPageWindow pageWindow(String previous) {
+        return new DatasetPhysicalPageWindow(previous,
+                DatasetPhysicalManifest.MAX_PAGE_MEMBERS, DatasetPhysicalManifest.MAX_PAGE_BYTES);
     }
 }

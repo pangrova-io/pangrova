@@ -267,6 +267,11 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         verifyStreamedPhysicalManifest(MigratedPostgres.create(), 513, 128);
     }
 
+    @Test
+    void streamedFirstSealUsesRetainedBytesRatherThanOnlyMemberCount() throws Exception {
+        verifyStreamedPhysicalManifest(MigratedPostgres.create(), 129, 9000);
+    }
+
     /** Independent canonical descriptor generator; no list of descriptors is retained by the producer. */
     static void verifyStreamedPhysicalManifest(DataSource db, int memberCount, int payloadBytes) throws Exception {
         var config = new com.zaxxer.hikari.HikariConfig();
@@ -360,7 +365,8 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
             // A connector performs its own ordinary catalogue lookup during split enumeration.
             // With one available connection, the old inside-transaction callback could not do so.
             assertThat(db.getHikariPoolMXBean().getActiveConnections()).isZero();
-            try (var nested = db.getConnection(); var lookup = nested.createStatement();
+            try (var nested = db.getConnection();
+                    var lookup = nested.createStatement();
                     var rows = lookup.executeQuery("SELECT 1")) {
                 assertThat(rows.next()).isTrue();
                 assertThat(rows.getInt(1)).isOne();

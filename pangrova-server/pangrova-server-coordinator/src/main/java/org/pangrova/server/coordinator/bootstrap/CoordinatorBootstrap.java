@@ -58,6 +58,7 @@ public final class CoordinatorBootstrap {
 
     private final CoordinatorBootstrapConfig config;
     private final Path admissionStateDirectory;
+    private final CoordinatorCompactionDeployment compactionDeployment;
     private final CurrentModelAuthority modelAuthority =
             new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
@@ -96,46 +97,27 @@ public final class CoordinatorBootstrap {
         return lifecycle.isRunning() ? paimonCatalogFactory : java.util.Optional.empty();
     }
 
-    /**
-     * Internal stage control assembly for a trusted deployment transport that independently
-     * authenticates exact Worker incarnations. Obtaining this service does not enable SQL COMPACT,
-     * register a public HTTP route, or grant dispatch authority.
-     */
-    @org.pangrova.common.api.annotation.Internal
-    public org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations qualifiedPaimonStageControl() {
-        if (!lifecycle.isRunning() || query == null) {
-            throw new IllegalStateException("Coordinator query and maintenance owners are not running");
-        }
-        return query.paimonStageOperations(paimonCatalogFactory.orElseThrow(
-                () -> new IllegalStateException("No authoritative Paimon catalog stage owner")));
-    }
-
-    /**
-     * Installs a qualified storage deployment's actual Worker compaction route. Calling
-     * start alone does not enable a format whose distributed resources are not installed.
-     */
-    @org.pangrova.common.api.annotation.Internal
-    public void installQualifiedWorkerCompaction(
-            org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Policy deployment,
-            org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
-            int maxActiveRuns, java.time.Duration leaseTtl) {
-        if (!lifecycle.isRunning() || query == null) {
-            throw new IllegalStateException("Coordinator query and maintenance owners are not running");
-        }
-        query.installWorkerCompaction(deployment, grants, maxActiveRuns, leaseTtl);
-    }
-
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config) {
         this(config, null);
     }
 
     /** Configures the durable local ownership domain for Coordinator-hosted statements. */
     public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory) {
+        this(config, admissionStateDirectory, null);
+    }
+
+    /** Embedding with an explicitly qualified stage transport and real Worker placement policy. */
+    public CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
+            CoordinatorCompactionDeployment compactionDeployment) {
         this.config = checkNotNull(config, "config must not be null");
         if (admissionStateDirectory != null && admissionStateDirectory.toString().isBlank()) {
             throw new IllegalArgumentException("Coordinator admission state directory must not be blank");
         }
+        if (compactionDeployment != null && !config.role().isQuery()) {
+            throw new IllegalArgumentException("Qualified compaction requires the Coordinator query owner");
+        }
         this.admissionStateDirectory = admissionStateDirectory;
+        this.compactionDeployment = compactionDeployment;
     }
 
     /** Starts configured subsystems and rolls back all owned resources if any phase fails. */
@@ -186,7 +168,9 @@ public final class CoordinatorBootstrap {
             startBranchCleanup();
             moduleBootstrap.setStreamingBootstrap(streamingBootstrap);
             moduleBootstrap.setBranchTtlCleanupTask(branchTtlCleanupTask);
-            startMaintenanceLeadership();
+            // In qualified combined deployments, the automatic scheduler must not run a
+            // coordinator-local compaction before the shared Worker owner is installed.
+            if (compactionDeployment == null) startMaintenanceLeadership();
         }
         if (config.role().isQuery()) {
             startQueryAndHttp();
@@ -210,6 +194,11 @@ public final class CoordinatorBootstrap {
             invalidationPoller.start();
         }
         query.startCoordinationLoops();
+        if (compactionDeployment != null) {
+            query.startQualifiedCompaction(compactionDeployment, paimonCatalogFactory.orElseThrow(
+                    () -> new IllegalStateException("No authoritative Paimon catalog stage owner")));
+            if (config.role().isMaintenance()) startMaintenanceLeadership();
+        }
         startCdcWorkerRuntime();
         http.start();
     }

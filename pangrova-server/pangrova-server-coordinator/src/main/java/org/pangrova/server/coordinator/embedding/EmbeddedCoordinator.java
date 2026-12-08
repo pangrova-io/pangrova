@@ -34,6 +34,20 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         return start(config, new CoordinatorBootstrap(config, directory));
     }
 
+    /**
+     * Trusted deployment entry for a qualified Worker compaction stage channel and placement policy.
+     * The supplied transport has its own authentication and shutdown ownership.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedCompaction(PangrovaConfiguration configuration,
+            org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeployment deployment) {
+        validator().validate(configuration);
+        var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
+        var directory = Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY));
+        return start(config, new CoordinatorBootstrap(config, directory,
+                java.util.Objects.requireNonNull(deployment, "qualified compaction deployment")));
+    }
+
     /** Starts a coordinator from an already-built bootstrap configuration. */
     public static EmbeddedCoordinator start(CoordinatorBootstrapConfig config) {
         return start(config, new CoordinatorBootstrap(config));

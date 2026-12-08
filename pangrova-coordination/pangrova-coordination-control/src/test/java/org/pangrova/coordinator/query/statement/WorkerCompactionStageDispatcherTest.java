@@ -363,7 +363,9 @@ class WorkerCompactionStageDispatcherTest {
         assertTrue(!run.visit(1, java.time.Duration.ofSeconds(1), () -> {}).pending());
         assertTrue(run.readyToPublish());
         assertEquals(0, fixture.publications);
+        assertEquals(Optional.empty(), run.acknowledgedPublication());
         var actual = run.publish(() -> {});
+        assertEquals(Optional.of(actual), run.acknowledgedPublication());
         assertEquals(1, actual.outputFilesPublished());
         assertEquals(1, fixture.publications);
         assertEquals(actual, run.publish(() -> {}));
@@ -373,7 +375,9 @@ class WorkerCompactionStageDispatcherTest {
         var reopened = new WorkerCompactionRunExecution(plan, scheduler, fixture, fixture);
         assertTrue(!reopened.visit(1, java.time.Duration.ofSeconds(1), () -> {}).pending());
         assertEquals(1, fixture.settlements);
+        assertEquals(Optional.empty(), reopened.acknowledgedPublication());
         assertTrue(reopened.publish(() -> {}).alreadyPublished());
+        assertTrue(reopened.acknowledgedPublication().orElseThrow().alreadyPublished());
         assertEquals(2, fixture.publications);
     }
 

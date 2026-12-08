@@ -18,6 +18,7 @@
 #include "jni/JniEntryPoints.h"
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
+#include "lance/LanceBlobInputWriter.h"
 #include "lance/LancePhysicalBatchWriter.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/shuffle/ShuffleEgressExecutor.h"
@@ -433,6 +434,18 @@ void drainOutputToLance(
     operation_failure = std::current_exception();
   }
   closeSinkAfterOperation(*writer, operation_failure, "Dataset sink");
+}
+
+std::optional<std::vector<artifact::TabularRangeFile>> drainOutputToOriginalLanceInput(
+    OutputQueue* queue, const WriteProducerOutcomeRef& outcome,
+    lance::LanceBlobInputWriter& writer) {
+  if (!queue || !outcome) throw std::invalid_argument("Original input requires its actual producer");
+  std::optional<std::vector<artifact::TabularRangeFile>> result;
+  const auto finished = drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
+      [&](const facebook::velox::RowVectorPtr& batch) { writer.writeBatch(batch); },
+      [&] { result.emplace(writer.finish()); });
+  if (!finished) return std::nullopt;
+  return result;
 }
 
 void drainOutputToPhysicalWriter(

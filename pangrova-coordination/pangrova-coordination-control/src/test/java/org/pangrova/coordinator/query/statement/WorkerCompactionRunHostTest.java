@@ -124,6 +124,14 @@ class WorkerCompactionRunHostTest {
                 assertThat(result.run().runId()).isEqualTo(first.runId());
                 assertThat(result.run().state()).isEqualTo(MaintenanceRunState.SKIPPED);
                 assertThat(result.run().versionAfter()).isEqualTo("source-1");
+                assertThat(result.statistics()).hasValueSatisfying(statistics -> {
+                    assertThat(statistics.pages()).isEqualTo(1);
+                    assertThat(statistics.groups()).isZero();
+                });
+                assertThat(result.publication()).hasValueSatisfying(publication -> {
+                    assertThat(publication.inputFilesReplaced()).isZero();
+                    assertThat(publication.outputFilesPublished()).isZero();
+                });
                 assertThat(calls).hasValue(2);
                 assertThat(pages.issues).isEqualTo(1);
                 assertThat(history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();

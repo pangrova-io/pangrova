@@ -1,13 +1,16 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <vector>
+#include "capabilities/artifact/VerifiedTabularRangeReader.h"
 #include <string>
 #include "engine/executor/driver/WriteOutputDrain.h"
 #include "engine/executor/queue/OutputQueue.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
-namespace pangrova::lance { class LanceBatchWriter; class LancePhysicalBatchWriter; }
+namespace pangrova::lance { class LanceBatchWriter; class LancePhysicalBatchWriter; class LanceBlobInputWriter; }
 namespace pangrova::observability { class NativeMetricsCollector; }
 namespace pangrova::shuffle { class SerializedShuffleQueue; }
 
@@ -31,6 +34,12 @@ void drainOutputToLance(OutputQueue* queue, const WriteConfigInfo& config,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
     const WriteProducerOutcomeRef& outcome,
     std::shared_ptr<lance::LanceBatchWriter>& taskWriter);
+// Private producer sink, not a public write route or a provider receipt.
+// The allocation owner retains the local files, chooses a winner and persists
+// its actual object receipts before any independent Blob stage publication.
+std::optional<std::vector<artifact::TabularRangeFile>> drainOutputToOriginalLanceInput(
+    OutputQueue* queue, const WriteProducerOutcomeRef& outcome,
+    lance::LanceBlobInputWriter& writer);
 void drainOutputToPhysicalWriter(OutputQueue* queue, const TaskExecutorConfig& task,
     const facebook::velox::RowTypePtr& outputType,
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,

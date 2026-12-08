@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -11,6 +12,7 @@ import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.types.value.TypedRow;
@@ -61,11 +63,25 @@ final class WorkerCompactionStatement {
     static List<TypedRow> rows(WorkerCompactionRunHost.Outcome outcome) {
         var run = outcome.run();
         if (run.state() == MaintenanceRunState.SKIPPED) return List.of();
-        var builder = TypedRow.builder().putString("result", "COMPACT")
-                .putString("task_id", run.runId().toString()).putString("snapshot_id", run.versionAfter());
-        outcome.publication().ifPresent(publication -> builder
-                .putLong("files_compacted", publication.inputFilesReplaced())
-                .putLong("files_produced", publication.outputFilesPublished()));
-        return List.of(builder.build());
+        var statistics = outcome.statistics();
+        var publication = outcome.publication();
+        return List.of(TypedRow.builder().putString("result", "COMPACT")
+                .putString("task_id", run.runId().toString()).putString("snapshot_id", run.versionAfter())
+                // Estimated inputs and staged candidate outputs never become publication metrics.
+                .putRaw("pages", statistics.map(CompactionWorkStatistics::pages).orElse(null))
+                .putRaw("groups", statistics.map(CompactionWorkStatistics::groups).orElse(null))
+                .putRaw("input_files", statistics.map(CompactionWorkStatistics::estimatedInputFiles).orElse(null))
+                .putRaw("input_bytes", statistics.map(CompactionWorkStatistics::estimatedInputBytes).orElse(null))
+                .putRaw("output_files", statistics.map(CompactionWorkStatistics::stagedOutputFiles).orElse(null))
+                .putRaw("output_bytes", statistics.map(CompactionWorkStatistics::stagedOutputBytes).orElse(null))
+                // Keep the scheduler's existing exact-count fields; a lost format
+                // acknowledgement produces NULL, not a fabricated zero or input estimate.
+                .putRaw("files_compacted", publication.map(CompactionMaintenance.Publication::inputFilesReplaced)
+                        .orElse(null))
+                .putRaw("files_produced", publication.map(CompactionMaintenance.Publication::outputFilesPublished)
+                        .orElse(null))
+                .putRaw("already_published", publication.map(CompactionMaintenance.Publication::alreadyPublished)
+                        .map(String::valueOf).orElse(null))
+                .build());
     }
 }

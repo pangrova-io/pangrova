@@ -14,6 +14,7 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
@@ -141,12 +142,14 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     }
 
     /** Durable terminal receipt plus exact publication metrics when acknowledged. */
-    public record Outcome(TableMaintenanceRun run, Optional<CompactionMaintenance.Publication> publication) {
+    public record Outcome(TableMaintenanceRun run, Optional<CompactionMaintenance.Publication> publication,
+            Optional<CompactionWorkStatistics> statistics) {
         public Outcome {
             if (run.state() != MaintenanceRunState.SUCCEEDED && run.state() != MaintenanceRunState.SKIPPED) {
                 throw new IllegalArgumentException("Worker compaction has no successful terminal outcome");
             }
             publication = Objects.requireNonNull(publication);
+            statistics = Objects.requireNonNull(statistics);
         }
     }
 
@@ -422,11 +425,10 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 if (isClosed() || expired()) {
                     throw new IllegalStateException("Compaction host closed or run expired before publication");
                 }
-                var publication = execution.publish(target.requireAuthority());
+                execution.publish(target.requireAuthority());
                 var confirmed = history.confirmedTerminal(admission).orElseThrow(() ->
                         new IllegalStateException("Format did not confirm its exact maintenance terminal receipt"));
-                confirmedOutcome(confirmed);
-                return new Outcome(confirmed, Optional.of(publication));
+                return confirmedOutcome(confirmed);
             } catch (RuntimeException failure) {
                 // A format can commit atomically but lose the publication acknowledgement.
                 // No exception proposes FAILED or a second operation after this boundary.
@@ -446,7 +448,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                     || execution.noRewrite() != (terminal.state() == MaintenanceRunState.SKIPPED)) {
                 throw new IllegalStateException("Format terminal disposition differs from original settled work");
             }
-            return new Outcome(terminal, Optional.empty());
+            return new Outcome(terminal, execution.acknowledgedPublication(), execution.statistics());
         }
 
         private void retire() {

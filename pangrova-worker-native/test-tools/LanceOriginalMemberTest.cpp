@@ -4,12 +4,17 @@
 #include "lance/LanceBlobStageTransfer.h"
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceBlobInputReader.h"
-#include "lance/LanceBlobInputSpool.h"
+#include "lance/LanceBlobInputWriter.h"
+#include "engine/velox/serde/CanonicalArrowBatchBridge.h"
+#include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/executor/driver/PlanExecutionWriteSinks.h"
 #include "TestTempDirectory.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
+#include <arrow/io/memory.h>
+#include <arrow/ipc/writer.h>
 
 #include "pangrova/protocol/v2/runtime.pb.h"
 
@@ -139,12 +144,32 @@ void sdkInventoryAndTransfer() {
   // Blob input path. This fixture retains its local original instead of
   // contacting a versioned provider or proving a Catalog ownership grant.
   pangrova::test::TestTempDirectory originalInput;
-  auto arrowPool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
-  LanceBlobInputSpool spool(originalInput.path(), schema, arrowPool.get(), 1, 8ULL << 20,
-      16ULL << 20, 2, [] { return false; }, physicalSchema);
-  spool.appendPhysical(batch);
+  pangrova::velox::VeloxMemoryGovernor governor(128LL << 20, nullptr);
+  auto pool = governor.veloxMemoryManager()->addLeafPool("lance-sdk-original-transfer");
+  auto arrowPool = std::make_shared<pangrova::memory::ColumnarMemoryPool>(pool);
+  auto schemaBytes = checked(arrow::io::BufferOutputStream::Create(1024, arrowPool.get()));
+  auto schemaWriter = checked(arrow::ipc::MakeStreamWriter(schemaBytes, schema));
+  const auto schemaStatus = schemaWriter->Close();
+  if (!schemaStatus.ok()) throw std::runtime_error(schemaStatus.ToString());
+  const auto frozenIpc = checked(schemaBytes->Finish())->ToString();
+  FileContentDigest schemaDigest;
+  schemaDigest.append(frozenIpc);
+  auto frozen = LanceBlobInputSchema::fromAllocation(frozenIpc, schemaDigest.finish().sha256, arrowPool.get());
+
+  auto vector = pangrova::velox::importArrowRecordBatch(*batch, pool.get());
+  auto planType = std::dynamic_pointer_cast<const facebook::velox::RowType>(vector->type());
+  LanceBlobInputWriter original(pool, planType, frozen,
+      {originalInput.path(), 1, 8ULL << 20, 16ULL << 20, 2, [] { return false; }});
+  pangrova::executor::OutputQueue queue(1);
+  auto outcome = std::make_shared<std::atomic<pangrova::executor::WriteProducerOutcome>>(
+      pangrova::executor::WriteProducerOutcome::RUNNING);
+  require(queue.tryPush(vector), "actual Native output queue");
+  require(pangrova::executor::markWriteProducerSucceeded(outcome), "completed producer");
+  queue.close();
+  auto facts = pangrova::executor::drainOutputToOriginalLanceInput(&queue, outcome, original);
+  require(facts.has_value(), "original result only after completed producer drain");
   auto reader = checked(LanceBlobInputReader::open(
-      spool.finish(), schema, 1, 16ULL << 20, arrowPool, [] { return false; }));
+      std::move(*facts), frozen.schema(), 1, 16ULL << 20, arrowPool, [] { return false; }));
   ArrowArrayStream input{};
   const auto status = arrow::ExportRecordBatchReader(std::move(reader), &input);
   if (!status.ok()) throw std::runtime_error(status.ToString());
@@ -191,8 +216,6 @@ void sdkInventoryAndTransfer() {
   originals.reserve(2 * report.members_size());
   std::array<char, 4096> scratch{};
   auto budget = std::make_shared<TaskObjectReadBudget>(4 * report.total_bytes());
-  pangrova::velox::VeloxMemoryGovernor governor(128LL << 20, nullptr);
-  auto pool = governor.veloxMemoryManager()->addLeafPool("lance-sdk-original-transfer");
   std::array<bool, 5> seen{};
   uint64_t total = 0;
   for (int i = 0; i < report.members_size(); ++i) {

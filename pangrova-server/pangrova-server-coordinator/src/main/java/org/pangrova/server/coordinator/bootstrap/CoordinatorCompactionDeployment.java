@@ -1,0 +1,47 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
+import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
+
+import java.time.Duration;
+import java.util.Objects;
+
+/**
+ * Explicit, already qualified deployment supplied by a trusted embedding owner.
+ * Neither catalog discovery nor a configuration flag grants Worker compaction authority.
+ * The owner must install its independently authenticated stage channel and provide the
+ * exact deployment/resource qualification used by the existing scheduler.
+ */
+@Internal
+public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+        WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
+        Duration leaseTtl, StageControlFactory stageControl) {
+
+    public CoordinatorCompactionDeployment {
+        Objects.requireNonNull(policy, "deployment qualification");
+        Objects.requireNonNull(grants, "qualified Worker grants");
+        Objects.requireNonNull(leaseTtl, "maintenance lease ttl");
+        Objects.requireNonNull(stageControl, "qualified stage control");
+        if (maxActiveRuns <= 0 || leaseTtl.isNegative() || leaseTtl.isZero()) {
+            throw new IllegalArgumentException("Qualified compaction requires bounded run ownership");
+        }
+    }
+
+    /**
+     * Starts the supplied deployment's independent, authenticated Worker control transport.
+     * Startup must be atomic: a factory failure must close any partially opened resources.
+     */
+    @FunctionalInterface
+    public interface StageControlFactory {
+        StageControlLifetime start(PaimonWorkerStageOperations operations);
+    }
+
+    /** Actual stage transport lifetime: close seals admission and joins every admitted call. */
+    @FunctionalInterface
+    public interface StageControlLifetime extends AutoCloseable {
+        @Override
+        void close();
+    }
+}

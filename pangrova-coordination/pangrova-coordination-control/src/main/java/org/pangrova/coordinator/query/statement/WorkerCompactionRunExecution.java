@@ -103,6 +103,11 @@ public final class WorkerCompactionRunExecution {
 
     public synchronized Optional<CompactionWorkStatistics> statistics() { return statistics; }
 
+    /** Actual connector result only; a durable terminal alone cannot supply publication counts. */
+    synchronized Optional<CompactionMaintenance.Publication> acknowledgedPublication() {
+        return Optional.ofNullable(publication);
+    }
+
     /**
      * Deliberately separate from stage/drain visits. A lost publication acknowledgement
      * reuses the sealed settlement digest with the current visitor fence and the format's idempotent publication.

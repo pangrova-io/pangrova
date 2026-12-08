@@ -151,25 +151,43 @@ final class QueryBootstrap {
     }
 
     private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
+    private CoordinatorCompactionDeployment.StageControlLifetime compactionStageTransport;
     private boolean workerCompactionClosed;
     private java.util.concurrent.ScheduledFuture<?> workerCompactionExpiryPoll;
+
+    /** The transport and Worker route become live before any public query or maintenance entry. */
+    synchronized void startQualifiedCompaction(CoordinatorCompactionDeployment deployment,
+            PaimonAuthoritativeCatalogFactory factory) {
+        requireWorkerCompactionAvailable();
+        config.requireAuthenticatedTenancy();
+        compactionStageTransport = java.util.Objects.requireNonNull(
+                deployment.stageControl().start(paimonStageOperations(factory)), "qualified stage transport");
+        // Retain the opened owner if host installation fails. Bootstrap rollback joins
+        // it before stage operations, catalog or persistence can be closed.
+        installWorkerCompaction(deployment.policy(), deployment.grants(), deployment.maxActiveRuns(),
+                deployment.leaseTtl());
+    }
 
     /**
      * Installs the actual JDBC-backed Worker route only after the deployment has positively
      * qualified format resources and Worker grants. SQL and the existing scheduled maintenance
      * use one host and one report receiver; no separate local execution path is registered.
      */
-    synchronized void installWorkerCompaction(
-            org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Policy deployment,
-            org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
-            int maxActiveRuns, java.time.Duration leaseTtl) {
-        if (workerCompactionClosed || workerCompactionHost != null
+    private void requireWorkerCompactionAvailable() {
+        if (workerCompactionClosed || workerCompactionHost != null || compactionStageTransport != null
                 || metadataDataSource == null || coordinationService == null
                 || moduleBootstrap == null || moduleBootstrap.getDistributedLease() == null
                 || taskStatusReceiver == null || queryExecutionBootstrap == null || terminalCleanupExecutor == null
-                || !(stateJournal instanceof RecoveredTaskDrainJournal drains)) {
+                || !(stateJournal instanceof RecoveredTaskDrainJournal)) {
             throw new IllegalStateException("Qualified distributed compaction composition is unavailable");
         }
+    }
+
+    private void installWorkerCompaction(
+            org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Policy deployment,
+            org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
+            int maxActiveRuns, java.time.Duration leaseTtl) {
+        var drains = (RecoveredTaskDrainJournal) stateJournal;
         var coordinator = new org.pangrova.coordinator.query.statement.WorkerCompactionCoordinator(
                 queryDispatcher.taskDispatcher(), stateJournal, drains,
                 new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
@@ -229,6 +247,20 @@ final class QueryBootstrap {
         }
         if (host != null) host.closeAndDrain(EXECUTOR_DRAIN_TIMEOUT_MILLIS);
     }
+
+    private void closeCompactionStageTransport() {
+        CoordinatorCompactionDeployment.StageControlLifetime transport;
+        synchronized (this) {
+            transport = compactionStageTransport;
+        }
+        if (transport != null) {
+            transport.close();
+            synchronized (this) {
+                compactionStageTransport = null;
+            }
+        }
+    }
+
     private org.pangrova.coordinator.feature.TrainingDatasetReadService trainingDatasetReads;
     private java.util.concurrent.ScheduledFuture<?> trainingReadPoll;
     private StageImportRuntime stageImports;
@@ -494,6 +526,7 @@ final class QueryBootstrap {
     private void drainSubmissions() {
         sealAdmission();
         closeWorkerCompaction();
+        closeCompactionStageTransport();
         closePaimonStageOperations();
         if (stageImportPoll != null) stageImportPoll.cancel(false);
         if (stageImports != null) stageImports.close();

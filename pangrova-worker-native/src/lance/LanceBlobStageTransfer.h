@@ -11,6 +11,7 @@ namespace arrow { class Schema; class MemoryPool; }
 namespace pangrova::protocol::v2 { class ArtifactObject; class ArtifactStorageAuthority; }
 
 namespace pangrova::lance {
+class LanceBlobInputSchema;
 
 // Bound by the original publisher, never inferred from observing an SDK
 // filename. The provider key and the SDK-relative member are separate facts.
@@ -57,7 +58,7 @@ class LanceBlobStageTransfer final {
       const std::vector<protocol::v2::ArtifactObject>& originals,
       const protocol::v2::ArtifactStorageAuthority& authority,
       const std::string& workerStorageBinding,
-      std::shared_ptr<arrow::Schema> logicalSchema,
+      const LanceBlobInputSchema& logicalSchema,
       const LanceCBlobStageOptions& options,
       uint64_t expectedRows, uint64_t maximumInputObjectBytes,
       std::shared_ptr<arrow::MemoryPool> pool,

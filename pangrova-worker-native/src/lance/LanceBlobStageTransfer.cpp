@@ -3,6 +3,7 @@
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputLimits.h"
+#include "lance/LanceBlobInputSchema.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include <arrow/c/bridge.h>
@@ -133,13 +134,13 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromRetainedArro
     const std::vector<protocol::v2::ArtifactObject>& originals,
     const protocol::v2::ArtifactStorageAuthority& authority,
     const std::string& workerStorageBinding,
-    std::shared_ptr<arrow::Schema> logicalSchema,
+    const LanceBlobInputSchema& logicalSchema,
     const LanceCBlobStageOptions& options,
     uint64_t expectedRows, uint64_t maximumInputObjectBytes,
     std::shared_ptr<arrow::MemoryPool> pool,
     std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
     std::function<bool()> stopped) {
-  if (originals.empty() || originals.size() > blob_input::kMaxInputs || !logicalSchema || !pool || !readBudget ||
+  if (originals.empty() || originals.size() > blob_input::kMaxInputs || !pool || !readBudget ||
       !stopped || workerStorageBinding.empty() || maximumInputObjectBytes == 0 ||
       maximumInputObjectBytes > blob_input::kMaxInputBytes || expectedRows == 0 || expectedRows > blob_input::kMaxRows ||
       options.input_bytes == 0 || options.input_bytes > blob_input::kMaxInputBytes) {
@@ -180,7 +181,7 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromRetainedArro
     remaining -= input.size_bytes();
     leases.push_back(std::move(lease));
   }
-  auto reader = LanceBlobInputReader::open(std::move(files), std::move(logicalSchema),
+  auto reader = LanceBlobInputReader::open(std::move(files), logicalSchema.schema(),
       expectedRows, maximumInputObjectBytes, std::move(pool), cancelled);
   if (!reader.ok()) throw std::runtime_error("Managed Blob input verification failed: " + reader.status().ToString());
   ArrowArrayStream stream{};
