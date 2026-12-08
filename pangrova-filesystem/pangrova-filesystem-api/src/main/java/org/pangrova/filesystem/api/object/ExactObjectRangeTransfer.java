@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.util.HexFormat;
@@ -157,6 +158,12 @@ public final class ExactObjectRangeTransfer {
         void run() throws IOException;
     }
 
+    /** Opens one already authorized exact response; provider owns version and framing verification. */
+    @FunctionalInterface
+    public interface RangeInput {
+        InputStream open(long offset, long length) throws IOException;
+    }
+
     /**
      * Streams an already admitted immutable source to its borrowed, synchronous private sink and
      * returns the complete SHA-256. The caller still owns original metadata selection, authority,
@@ -168,16 +175,25 @@ public final class ExactObjectRangeTransfer {
     public static String streamRevisionTo(ObjectStoreAccessor accessor, ObjectLocation location,
             ExactObjectRevision revision, long windowBytes, OutputStream sink,
             LongConsumer reserveRead, LongConsumer reserveOutput, StreamCheckpoint checkpoint) throws IOException {
+        location.requireRevisionPath(accessor.storageType(), revision);
+        return streamRangesTo(revision.sizeBytes(), windowBytes,
+                (offset, length) -> accessor.openRevisionRange(location, revision, offset, length),
+                sink, reserveRead, reserveOutput, checkpoint);
+    }
+
+    // Shared physical window reader for the exact-revision copy and owner-checked provider
+    // reclamation. Both callers retain their own scope, initial observation and lifecycle.
+    static String streamRangesTo(long expectedSize, long windowBytes, RangeInput reader, OutputStream sink,
+            LongConsumer reserveRead, LongConsumer reserveOutput, StreamCheckpoint checkpoint) throws IOException {
+        Objects.requireNonNull(reader);
         Objects.requireNonNull(sink);
         Objects.requireNonNull(reserveRead);
         Objects.requireNonNull(reserveOutput);
         Objects.requireNonNull(checkpoint);
-        if (windowBytes <= 0 || windowBytes > MAX_STREAMED_RANGE_BYTES) {
+        if (expectedSize < 0 || windowBytes <= 0 || windowBytes > MAX_STREAMED_RANGE_BYTES) {
             throw new IllegalArgumentException("Invalid exact object streaming range");
         }
-        location.requireRevisionPath(accessor.storageType(), revision);
         var digest = Sha256Digests.sha256();
-        long expectedSize = revision.sizeBytes();
         int bufferSize = (int) Math.min(BUFFER_BYTES, Math.min(expectedSize, windowBytes));
         byte[] buffer = new byte[bufferSize];
         for (long offset = 0; offset < expectedSize;) {
@@ -185,7 +201,7 @@ public final class ExactObjectRangeTransfer {
             checkpoint.run();
             reserveRead.accept(range);
             checkpoint.run();
-            try (var input = accessor.openRevisionRange(location, revision, offset, range)) {
+            try (var input = reader.open(offset, range)) {
                 long remaining = range;
                 while (remaining > 0) {
                     checkpoint.run();

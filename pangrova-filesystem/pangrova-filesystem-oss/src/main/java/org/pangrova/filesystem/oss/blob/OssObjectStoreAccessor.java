@@ -41,6 +41,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.FileListing;
@@ -487,6 +488,9 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     private Optional<ExactObjectAbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision
             receipt,
             String sha256, Runnable requireOwner) throws IOException {
+        if (receipt.sizeBytes() > ExactObjectRangeTransfer.MAX_RANGE_BYTES) {
+            return verifyLargeRevision(request, receipt, sha256, requireOwner);
+        }
         // Only the initial exact GET can provide absence; an error consuming an already
         // returned body or checking the owner is not a provider absence observation.
         GetObjectResult result;
@@ -504,6 +508,51 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             }
         }
         return Optional.empty();
+    }
+
+    private Optional<ExactObjectAbsenceReason> verifyLargeRevision(GetObjectRequest original,
+            ExactObjectRevision receipt, String sha256, Runnable requireOwner) throws IOException {
+        try {
+            if (!ExactObjectReclaimVerifier.matchesRanges(receipt.sizeBytes(), sha256,
+                    (offset, length) -> openVerificationRange(original, receipt, offset, length), requireOwner)) {
+                throw precondition("OSS reclaim digest differs");
+            }
+            return Optional.empty();
+        } catch (InitialRevisionAbsence absence) {
+            return Optional.of(absence.reason);
+        }
+    }
+
+    private InputStream openVerificationRange(GetObjectRequest original, ExactObjectRevision receipt,
+            long offset, long count) throws IOException {
+        long end = offset + count - 1;
+        var request = GetObjectRequest.newBuilder().bucket(original.bucket()).key(original.key())
+                .versionId(original.versionId()).range("bytes=" + offset + "-" + end).rangeBehavior("standard").build();
+        GetObjectResult result;
+        try {
+            result = client.getObject(request, ONCE);
+        } catch (RuntimeException failure) {
+            // Only the first provider response can observe pre-existing absence. Once a
+            // positive window has entered verification, no incomplete digest becomes absence.
+            if (offset == 0) {
+                var absence = exactAbsenceReason(failure);
+                if (absence.isPresent()) throw new InitialRevisionAbsence(absence.orElseThrow());
+            }
+            if (failure instanceof PangrovaException translated) throw translated;
+            throw translate("OSS exact reclaim verification failed", failure);
+        }
+        return verifiedBody(result, receipt.versionId(), count,
+                "bytes " + offset + "-" + end + "/" + receipt.sizeBytes());
+    }
+
+    private static final class InitialRevisionAbsence extends IOException {
+        private static final long serialVersionUID = 1L;
+        private final ExactObjectAbsenceReason reason;
+
+        private InitialRevisionAbsence(ExactObjectAbsenceReason reason) {
+            super("Original OSS revision was absent before verification");
+            this.reason = reason;
+        }
     }
 
     private ExactObjectAbsenceReason confirmExactAbsence(GetObjectRequest request) {

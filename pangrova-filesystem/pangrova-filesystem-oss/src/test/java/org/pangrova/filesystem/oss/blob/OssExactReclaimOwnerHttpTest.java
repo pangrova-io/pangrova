@@ -2,6 +2,7 @@ package org.pangrova.filesystem.oss.blob;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -19,6 +20,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
@@ -61,6 +63,46 @@ class OssExactReclaimOwnerHttpTest {
             assertThat(retry.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
             assertThat(http.deletes).hasValue(1);
             assertThat(accessor.statRevision(location, replacement).size()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void largeOriginalVersionReclaimsOnlyAfterAllJoinedRangesAndPreservesLaterVersion() throws Exception {
+        var location = location();
+        int window = ExactObjectRangeTransfer.MAX_RANGE_BYTES;
+        byte[] data = new byte[2 * window + 137];
+        for (int index = 0; index < data.length; index++) data[index] = (byte) (index % 251);
+        String checksum = Sha256Digests.sha256Hex(data);
+        try (var provider = provider()) {
+            var accessor = provider.accessor(location.profile());
+            var original = write(accessor, location, data, "large-original");
+            byte[] next = {9, 8, 7};
+            http.putVersion = "later-version";
+            var published = accessor.put(location, "part", new ByteArrayInputStream(next), next.length, null);
+            var replacement = location.exactRevision("part", published.immutableVersionId(), published.size());
+
+            var first = accessor.reclaimRevisionWithEvidence(location, original, checksum);
+            assertThat(first.revision()).isEqualTo(original);
+            assertThat(first.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+            var expectedRanges = List.of("bytes=0-" + (window - 1),
+                    "bytes=" + window + "-" + (2 * window - 1),
+                    "bytes=" + (2 * window) + "-" + (data.length - 1));
+            assertThat(http.exactGets).containsExactly(
+                    new OssHttpFixture.ExactGet(original.versionId(), expectedRanges.get(0)),
+                    new OssHttpFixture.ExactGet(original.versionId(), expectedRanges.get(1)),
+                    new OssHttpFixture.ExactGet(original.versionId(), expectedRanges.get(2)),
+                    new OssHttpFixture.ExactGet(original.versionId(), null));
+            assertThat(http.deletes).hasValue(1);
+
+            var observed = accessor.reclaimRevisionWithEvidence(location, original, checksum);
+            assertThat(observed.observation()).isEqualTo(ExactObjectReclaimObservation.ALREADY_ABSENT);
+            assertThat(http.exactGets).hasSize(5);
+            assertThat(http.exactGets).last().isEqualTo(
+                    new OssHttpFixture.ExactGet(original.versionId(), expectedRanges.get(0)));
+            assertThat(http.deletes).hasValue(1);
+            try (var input = accessor.openRevisionRange(location, replacement, 0, next.length)) {
+                assertThat(input.readNBytes(next.length)).containsExactly(next);
+            }
         }
     }
 
