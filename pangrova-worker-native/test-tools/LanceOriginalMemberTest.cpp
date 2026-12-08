@@ -158,7 +158,7 @@ void sdkInventoryAndTransfer() {
   FileContentDigest schemaDigest;
   schemaDigest.append(frozenIpc);
   LanceWriteBinding base;
-  base.set_operation(LANCE_WRITE_OPERATION_CREATE);
+  base.set_operation(pangrova::protocol::v2::LANCE_WRITE_OPERATION_CREATE);
   base.set_write_id("native-blob-fixture");
   base.set_generation("original-1");
   base.mutable_schema_fence_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
