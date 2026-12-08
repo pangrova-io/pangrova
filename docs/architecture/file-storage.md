@@ -160,8 +160,12 @@ tracked by their originating Worker now have a dedicated once-per-minute
 maintenance loop: no new upload is needed to retire expired parts. Each
 cycle scans at most 512 tracked sessions and joins at most eight original
 expired upload aborts, retaining failed ones for a later scan. Worker shutdown
-stops the loop and joins any entered abort and its absence observation before
-closing provider clients. The original 24-hour absolute upload lifetime and
+first seals synchronous file operations and joins already entered metadata,
+upload, part and completion calls through their original returned receipts.
+The same operation boundary covers range admission before the separate
+streaming read owner takes over. Shutdown then stops the maintenance loop and
+joins any entered abort and its absence observation before closing provider
+clients. Independent ordinary operations remain concurrent during serving. The original 24-hour absolute upload lifetime and
 authorization are unchanged; nonexpired or unknown sessions after process
 loss still rely on the existing client or provider lifecycle policy. The
 integration uses the official OSS SDK over local TLS, not a real OSS service. OSS governed FILE publication does not by
