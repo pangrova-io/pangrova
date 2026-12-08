@@ -20,6 +20,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
         this.data = Objects.requireNonNull(data);
     }
 
+    /** Observes whether the original run has a retained Paimon compaction admission. */
     public boolean ownsOriginal(UUID runId) {
         try (var c = data.getConnection(); var select = c.prepareStatement(
                 "SELECT 1 FROM paimon_compaction_admissions WHERE run_id=?")) {
@@ -72,17 +73,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
             c.setAutoCommit(false);
             try {
                 JdbcExecutionIdentityLock.lock(c, claim.executionId());
-                boolean confirmed;
-                try (var statement = c.prepareStatement(decision)) {
-                    statement.setObject(1, runId);
-                    statement.setString(2, claim.ownerId());
-                    statement.setString(3, claim.ownerIncarnation());
-                    statement.setLong(4, claim.fencingToken());
-                    try (var rows = statement.executeQuery()) {
-                        if (!rows.next()) throw new SQLException("Missing compaction recovery retirement decision");
-                        confirmed = rows.getBoolean(1);
-                    }
-                }
+                boolean confirmed = readDecision(c, runId, claim, decision);
                 c.commit();
                 return confirmed;
             } catch (SQLException | RuntimeException failure) {
@@ -91,6 +82,20 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
             }
         } catch (SQLException failure) {
             throw new IllegalStateException("Cannot confirm original Paimon compaction retirement", failure);
+        }
+    }
+
+    private static boolean readDecision(Connection connection, UUID runId, ExecutionAnchor claim, String decision)
+            throws SQLException {
+        try (var statement = connection.prepareStatement(decision)) {
+            statement.setObject(1, runId);
+            statement.setString(2, claim.ownerId());
+            statement.setString(3, claim.ownerIncarnation());
+            statement.setLong(4, claim.fencingToken());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Missing compaction recovery retirement decision");
+                return rows.getBoolean(1);
+            }
         }
     }
 }
