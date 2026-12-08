@@ -30,6 +30,21 @@ the physical rows of the input tables. This storage contract does **not** open
 public multi-source `MATERIALIZED` creation or read leases. Those routes still
 require independent Native Worker and Flight qualification.
 
+The internal materialized qualification entry now enrolls a canonical vector of
+two to sixteen inputs through the ordinary serving catalog and the existing
+selected-snapshot MATERIALIZATION_INPUT SPI. The immutable MATERIALIZED
+definition with multiple members is private; public syntax, description,
+publication and range admission remain unqualified. Each source's current
+authorization, exact declaration and connector-retention owner is checked
+before the ordinary Native export is bound to its generic generation job.
+Restarted scheduler validation and publication reconciliation recheck every
+confirmed member, not just the canonical primary input. This is the same
+generation lifecycle used for a single-source export, not a second scheduler.
+The current ordinary connector capability limits still apply: a direct-read
+Lance declaration or a specialized Paimon snapshot metadata path does not
+authorize materialization. Actual independent Native completion and ordered
+Flight serving must qualify separately before these public gates can move.
+
 ## What a retained source receipt proves
 
 The logical catalog records the version selectors. A separate physical receipt binds each

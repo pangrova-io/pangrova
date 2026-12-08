@@ -67,6 +67,20 @@ final class TrainingDatasetDefinitionValidator {
     record OutputSchema(String base64, String sha256) {}
 
     Definition validate(String raw) {
+        return validate(raw, false);
+    }
+
+    /** Internal materialized-candidate syntax, not public creation or connector capability authority. */
+    Definition validateMaterializedQualification(String raw) {
+        var definition = validate(raw, true);
+        if (definition.strategy() != TrainingDatasetReadStrategy.MATERIALIZED
+                || definition.sources().size() < 2) {
+            throw invalid("Materialized qualification requires multiple retained inputs");
+        }
+        return definition;
+    }
+
+    private Definition validate(String raw, boolean materializedQualification) {
         if (raw == null || raw.isBlank() || raw.getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) {
             throw invalid("Training Dataset definition must be non-empty and at most 1 MiB");
         }
@@ -85,7 +99,8 @@ final class TrainingDatasetDefinitionValidator {
             }
             var strategy = strategy(root);
             var selected = requireSources(root);
-            if (selected.size() > 1 && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+            if (selected.size() > 1 && strategy != TrainingDatasetReadStrategy.SNAPSHOT
+                    && !materializedQualification) {
                 throw invalid("Multi-source materialized Dataset is not qualified");
             }
             String query = text(root, "source_query");

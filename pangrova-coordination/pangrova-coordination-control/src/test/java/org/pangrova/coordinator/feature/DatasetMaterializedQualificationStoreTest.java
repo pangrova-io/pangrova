@@ -1,0 +1,332 @@
+package org.pangrova.coordinator.feature;
+
+import org.apache.calcite.jdbc.CalciteSchema;
+import org.apache.calcite.rel.type.RelDataType;
+import org.apache.calcite.rel.type.RelDataTypeFactory;
+import org.apache.calcite.schema.impl.AbstractSchema;
+import org.apache.calcite.schema.impl.AbstractTable;
+import org.apache.calcite.sql.type.SqlTypeName;
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.enums.CatalogExportKind;
+import org.pangrova.ai.control.enums.TrainingDatasetPinState;
+import org.pangrova.ai.control.enums.TrainingDatasetState;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.enums.WriterFenceKind;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.metadata.ConnectorSplitSource;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableCapabilities;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.catalog.CatalogHealthStatus;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
+import org.pangrova.parser.api.ast.statement.PublishTrainingDatasetStatement;
+import org.pangrova.persistence.ai.postgresql.feature.JdbcFeatureCatalogStore;
+import org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore;
+import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
+import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.planner.analysis.PangrovaPlanner;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.analysis.SqlCompiler;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
+import org.pangrova.planner.substrait.NativeDatasetSchemaCompiler;
+import org.pangrova.planner.substrait.SubstraitConverter;
+import org.pangrova.planner.substrait.SubstraitPlanSerializer;
+import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.security.api.authorization.AccessControl;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
+import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.pangrova.types.enums.PangrovaType;
+
+import javax.sql.DataSource;
+import java.lang.reflect.Proxy;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.function.Function;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Real PostgreSQL lifecycle/generation integration; process-owned compiler and connector SPI are fixtures. */
+class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
+    private static final String TENANT = "qualification-tenant";
+    private static final String PRINCIPAL = "dataset-owner";
+    private static final String QUERY = "SELECT a.id AS id FROM lake.raw.a a JOIN lake.raw.b b ON a.id=b.id";
+    private static final String ROOT = "file:/qualification/warehouse";
+
+    @Test
+    void ordinaryRetainedMaterializedCandidateBindsItsCompleteGenerationAndReopens() throws Exception {
+        verify(MigratedPostgres.create());
+    }
+
+    static void verify(DataSource db) throws Exception {
+        var first = selection("a", 42);
+        var second = selection("b", 17);
+        var selections = List.of(first, second);
+        var pins = new HashSet<SnapshotPinOwner>();
+        var observed = new ArrayList<String>();
+        var metadata = metadata(selections, pins, observed);
+        var repository = new PostgresCatalogDeploymentRepository(db);
+        repository.saveCatalogDescriptor(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
+                CatalogState.ACTIVE, Map.of("warehouse", ROOT), "", Set.of(TENANT)));
+        var catalogs = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), repository,
+                descriptor -> new LocalCatalog(descriptor, metadata), null, null);
+        catalogs.initialize();
+        try {
+            verifyPublication(db, catalogs, selections, pins, observed);
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
+    private static void verifyPublication(DataSource db, CatalogRegistry catalogs,
+            List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins, List<String> observed)
+            throws Exception {
+        var relation = relation(selections);
+        var name = Identifier.of("lake", "ml", "materialized_qualification");
+        var snapshots = Map.of("lake.raw.a", "42", "lake.raw.b", "17");
+        var statement = new CreateTrainingDatasetStatement(name, 1, false,
+                CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
+                        "source_snapshots", snapshots, "source_query", QUERY, "schema", Map.of("id", "BIGINT"),
+                        "lineage", List.of("lake.raw.a", "lake.raw.b"), "read_strategy", "MATERIALIZED",
+                        "retention_until_epoch_ms", Instant.now().plusSeconds(300).toEpochMilli())));
+        var exportDefinition = new DurableTabularExportPlanner.ExportDefinition(TENANT,
+                CatalogExportKind.TRAINING_DATASET, "lake", "ml", "materialized_qualification", 1,
+                "lake.raw.a", "a".repeat(64), "fixture");
+        GenerationAuthorityFixtures.provision(db, TENANT, PRINCIPAL,
+                DurableTabularExportPlanner.authorizationScope(exportDefinition, relation));
+
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var jobs = artifacts.builds(db);
+        Function<JdbcTrainingDatasetLifecycleStore, TrainingDatasetStatementService> services =
+                lifecycle -> new TrainingDatasetStatementService(new JdbcFeatureCatalogStore(db), lifecycle, jobs,
+                        access(), (sql, session, selected, metadataOnly) -> {
+                            assertThat(sql).isEqualTo(QUERY);
+                            assertThat(selected).isEmpty();
+                            assertThat(metadataOnly).isEmpty();
+                            assertThat(session.sourceSnapshots()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                                    PlanningSnapshotSelectors.tableKey("lake", "raw", "a"), 42L,
+                                    PlanningSnapshotSelectors.tableKey("lake", "raw", "b"), 17L));
+                            return relation;
+                        }, new SnapshotGenerationSplitPlanner(catalogs), ROOT + "/exports", catalogs,
+                        reference -> { throw new AssertionError("Local fixture requires no credentials"); },
+                        Optional.empty());
+        var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
+                new JdbcExecutionTransactionFence());
+        var service = services.apply(store);
+        var tracker = new CoordinatorTaskTracker();
+        var state = new QueryStateMachine();
+        String queryId = "materialized-qualification-owner";
+        var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
+        var session = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "ml"),
+                new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
+        try {
+            var key = TrainingDatasetStatementService.key(name, 1, session);
+            var created = service.createMaterializedQualificationCandidate(statement, session);
+            assertThat(created.state()).isEqualTo(TrainingDatasetState.DEFINED);
+            assertThat(created.definition().privateMaterializedVector(2)).isTrue();
+            assertThat(store.sourceHolds(key)).hasSize(2);
+            var pending = service.publishMaterializedQualificationCandidate(key, session);
+            assertThat(pending.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+            assertThat(pending.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
+            assertThat(pins).hasSize(2);
+            assertThat(store.sourceHolds(key)).allSatisfy(member ->
+                    assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
+            var export = pending.export().orElseThrow();
+            var job = jobs.findJob(TENANT, export.jobId()).orElseThrow();
+            assertThat(job.dependencySet().tabularInputs().orElseThrow().snapshots()).isEqualTo(snapshots);
+            assertThat(jobs.loadAuthorizedDispatchSpec(TENANT, job.jobId()).stageGraph().stages().stream()
+                    .flatMap(stage -> stage.sourceKeys().stream()).distinct())
+                    .containsExactlyInAnyOrderElementsOf(snapshots.keySet());
+            var reopened = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
+                    new JdbcExecutionTransactionFence());
+            var restarted = services.apply(reopened);
+            observed.clear();
+            restarted.validateExportSnapshot(job);
+            assertThat(observed).containsExactly("a", "b");
+            assertThat(restarted.publishMaterializedQualificationCandidate(key, session)).isEqualTo(pending);
+            assertThat(reopened.find(key)).contains(pending);
+            assertThatThrownBy(() -> restarted.publish(new PublishTrainingDatasetStatement(name, 1), session))
+                    .hasMessageContaining("not yet qualified");
+            assertThatThrownBy(() -> restarted.describeVersion(key, session))
+                    .hasMessageContaining("no public description");
+            assertThat(reopened.sourceHolds(key)).isEqualTo(store.sourceHolds(key));
+        } finally {
+            state.tryTransition(QueryState.CANCELLED);
+            tracker.sealQueryIssuance(queryId);
+            authority.cleanupMetadata().requireSuccess();
+            tracker.retireQueryIssuance(queryId);
+        }
+    }
+
+    private static AccessControl access() {
+        return AccessControl.class.cast(Proxy.newProxyInstance(AccessControl.class.getClassLoader(),
+                new Class<?>[]{AccessControl.class}, (proxy, method, args) -> {
+                    assertThat(method.getName()).isIn("checkCanCreateTable", "checkCanAlterTable",
+                            "checkCanSelectFromTable");
+                    return null;
+                }));
+    }
+
+    private record Handle(String table, long snapshot, TableIdentity identity) implements ConnectorTableHandle {
+        @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
+    }
+
+    private static ConnectorReadSelection selection(String table, long snapshot) {
+        var identity = new TableIdentity("ICEBERG", "physical-" + table, ROOT + "/" + table,
+                Sha256Digests.sha256Hex("schema-" + table));
+        var declaration = new ConnectorTableMetadata(new SchemaTableName("raw", table), List.of("id"),
+                List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT)), Map.of(), Optional.of(identity));
+        return new ConnectorReadSelection(new Handle(table, snapshot, identity),
+                new ConnectorTableReadMetadata(declaration, TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN,
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(snapshot), "retained-" + table + "-" + snapshot,
+                Optional.empty(), Optional.empty(), Optional.empty());
+    }
+
+    private static ConnectorMetadata metadata(List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins,
+            List<String> observed) {
+        var handles = new HashMap<String, Handle>();
+        for (var selected : selections) {
+            var handle = (Handle) selected.handle();
+            handles.put(handle.table(), handle);
+        }
+        var provider = SnapshotPinProvider.class.cast(Proxy.newProxyInstance(SnapshotPinProvider.class.getClassLoader(),
+                new Class<?>[]{SnapshotPinProvider.class}, (proxy, method, args) -> {
+                    var handle = handles.get((String) args[2]);
+                    assertThat(args[3]).isEqualTo(Long.toString(handle.snapshot()));
+                    assertThat(args[5]).isEqualTo(handle.identity());
+                    var owner = (SnapshotPinOwner) args[4];
+                    switch (method.getName()) {
+                        case "pinRetainedSnapshot" -> pins.add(owner);
+                        case "validateRetainedSnapshot" -> {
+                            assertThat(pins).contains(owner);
+                            observed.add(handle.table());
+                        }
+                        case "unpinRetainedSnapshot" -> pins.remove(owner);
+                        default -> throw new AssertionError(method);
+                    }
+                    return null;
+                }));
+        return ConnectorMetadata.class.cast(Proxy.newProxyInstance(ConnectorMetadata.class.getClassLoader(),
+                new Class<?>[]{ConnectorMetadata.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getTableHandle" -> handles.get(((SchemaTableName) args[1]).table());
+                    case "getTableIdentity" -> ((Handle) args[1]).tableIdentity();
+                    case "validateReadBinding" -> {
+                        assertThat(selections).contains((ConnectorReadSelection) args[1]);
+                        yield null;
+                    }
+                    case "getTableCapabilities" -> new TableCapabilities(false, false, false, true, false, false,
+                            Set.of(), Set.of(), WriterFenceKind.NONE);
+                    case "retainedSnapshotUses" -> Set.of(RetainedSnapshotUse.MATERIALIZATION_INPUT);
+                    case "getRetainedSnapshotPinProvider" -> Optional.of(provider);
+                    case "beginQuery", "cleanupQuery" -> null;
+                    default -> throw new AssertionError(method);
+                }));
+    }
+
+    private record Split(DataSplit data) implements CanonicalConnectorSplit {
+        @Override public DataSplit toDataSplit() { return data; }
+    }
+
+    private static final class LocalCatalog implements CatalogHandle {
+        private final CatalogDescriptor descriptor;
+        private final ConnectorMetadata metadata;
+        private CatalogState state = CatalogState.ACTIVE;
+
+        LocalCatalog(CatalogDescriptor descriptor, ConnectorMetadata metadata) {
+            this.descriptor = descriptor;
+            this.metadata = metadata;
+        }
+        @Override public CatalogDescriptor getDescriptor() { return descriptor; }
+        @Override public CatalogState getState() { return state; }
+        @Override public void setState(CatalogState value) { state = value; }
+        @Override public ConnectorMetadata getMetadata(ConnectorSession session) { return metadata; }
+        @Override public ConnectorSplitManager getSplitManager() {
+            return (transaction, session, table, dynamicFilter, constraint) -> {
+                var handle = (Handle) table;
+                var split = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                        "iceberg", "lake.raw." + handle.table(), Long.toString(handle.snapshot()),
+                        "object-" + handle.table(), ROOT + "/" + handle.table() + ".parquet",
+                        0, 1024, Map.of(), FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                                .build()));
+                return ConnectorSplitSource.fixed(List.of(new Split(split)));
+            };
+        }
+        @Override public ConnectorPageSourceProvider getPageSourceProvider() { throw new UnsupportedOperationException(); }
+        @Override public CatalogHealthStatus checkHealth() { return CatalogHealthStatus.healthy(); }
+        @Override public void shutdown() {}
+    }
+
+    private static AuthorizedRelation relation(List<ConnectorReadSelection> selected) {
+        var root = CalciteSchema.createRootSchema(false);
+        var schema = root.plus().add("lake", new AbstractSchema()).add("raw", new AbstractSchema());
+        var policy = new PolicySnapshot(Optional.empty(), Map.of("id", Optional.empty()));
+        var sources = new ArrayList<SplitSourceDescriptor>();
+        var schemas = new HashMap<String, byte[]>();
+        var policies = new HashMap<String, PolicySnapshot>();
+        for (var member : selected) {
+            var metadata = member.declaration().metadata();
+            String name = metadata.table().table();
+            schema.add(name, new AbstractTable() {
+                @Override public RelDataType getRowType(RelDataTypeFactory factory) {
+                    return factory.builder().add("id", SqlTypeName.BIGINT).build();
+                }
+            });
+            String source = "lake.raw." + name;
+            sources.add(new SplitSourceDescriptor("lake", "raw", name, Constraint.EMPTY, List.of("id"),
+                    Optional.of(member)));
+            schemas.put(source, NativeDatasetSchemaCompiler.compile(metadata.typedColumns()).schema().toByteArray());
+            policies.put(source, policy);
+        }
+        var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
+        var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
+        var plan = planner.plan(QUERY).toPlannedQuery();
+        return new AuthorizedRelation(plan.serializeValidated(compiler), sources, plan.columnNames(),
+                plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(), plan.isSplitIndependent(), schemas,
+                policies, plan.serializeAuthorizedStageGraph(compiler, 1));
+    }
+}

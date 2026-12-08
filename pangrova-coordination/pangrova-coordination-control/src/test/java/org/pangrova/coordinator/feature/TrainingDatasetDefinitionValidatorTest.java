@@ -98,6 +98,10 @@ class TrainingDatasetDefinitionValidatorTest {
                 .hasMessageContaining("every exact declared source");
         assertThatThrownBy(() -> validator.validate(multi.replace("SNAPSHOT", "MATERIALIZED")))
                 .hasMessageContaining("Multi-source materialized");
+        var candidate = validator.validateMaterializedQualification(multi.replace("SNAPSHOT", "MATERIALIZED"));
+        assertThat(candidate.sourceSnapshots()).isEqualTo(definition.sourceSnapshots());
+        assertThat(candidate.strategy().name()).isEqualTo("MATERIALIZED");
+
         assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"42\"", "\"042\"")))
                 .hasMessageContaining("canonical positive decimal");
         var tooMany = new java.util.LinkedHashMap<String, String>();

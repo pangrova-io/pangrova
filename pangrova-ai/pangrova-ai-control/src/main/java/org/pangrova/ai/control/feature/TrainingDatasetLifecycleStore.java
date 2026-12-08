@@ -113,6 +113,12 @@ public interface TrainingDatasetLifecycleStore {
             }
         }
 
+        /** Materialized vectors are qualified internally only; ordinary materialization remains singleton. */
+        public boolean privateMaterializedVector(int count) {
+            return strategy == TrainingDatasetReadStrategy.MATERIALIZED && !publicSnapshotVector
+                    && !privateSingletonQualification && count >= 2 && count <= DatasetSourceHold.MAX_SOURCES;
+        }
+
         /** A singleton is a qualification only with its immutable positive definition mode. */
         public boolean qualifiesMemberCount(int count) {
             return strategy == TrainingDatasetReadStrategy.SNAPSHOT && !publicSnapshotVector
