@@ -1720,7 +1720,9 @@ artifacts:
         - pangrova-common
         - pangrova-connector-api
         - pangrova-governance-api
+        - pangrova-persistence-query-api
         - pangrova-persistence-security-api
+        - pangrova-query
         - pangrova-security-access
         - pangrova-security-api
         - pangrova-security-policy-builtin
