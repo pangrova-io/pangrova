@@ -39,17 +39,26 @@ public final class MaterializedDatasetQualificationMain {
     public static final String CATALOG = "spec_catalog";
     public static final String SCHEMA = "default";
     public static final String DATASET = "materialized_qualification";
+    public static final String OSS_DESTINATION = "training_artifacts";
     public static final String FIRST = CATALOG + "." + SCHEMA + ".materialized_first";
     public static final String SECOND = CATALOG + "." + SCHEMA + ".materialized_second";
     public static final Duration TIMEOUT = Duration.ofMinutes(3);
 
-    public record Input(UserIdentity actor, String tenant, long firstSnapshot, long secondSnapshot) {
+    public record Input(UserIdentity actor, String tenant, long firstSnapshot, long secondSnapshot,
+            String destination) {
+        public Input(UserIdentity actor, String tenant, long firstSnapshot, long secondSnapshot) {
+            this(actor, tenant, firstSnapshot, secondSnapshot, CATALOG);
+        }
+
         public Input {
-            if (actor == null || tenant == null || tenant.isBlank() || firstSnapshot <= 0 || secondSnapshot <= 0) {
+            if (actor == null || tenant == null || tenant.isBlank() || firstSnapshot <= 0 || secondSnapshot <= 0
+                    || (!CATALOG.equals(destination) && !OSS_DESTINATION.equals(destination))) {
                 throw new IllegalArgumentException("Invalid bounded materialized fixture");
             }
         }
     }
+
+    public record Publication(String manifest, long rows) {}
 
     private MaterializedDatasetQualificationMain() {}
 
@@ -74,10 +83,10 @@ public final class MaterializedDatasetQualificationMain {
         Path request = directory.resolve("input.json");
         waitFor(() -> Files.isRegularFile(request), "source publication");
         var input = JsonMapperFactory.shared().readValue(request.toFile(), Input.class);
-        var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", CATALOG, "schema", SCHEMA),
+        var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", input.destination(), "schema", SCHEMA),
                 input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture());
         var services = bootstrap.datasetQualificationServices();
-        var name = Identifier.of(CATALOG, SCHEMA, DATASET);
+        var name = Identifier.of(input.destination(), SCHEMA, DATASET);
         var key = TrainingDatasetStatementService.key(name, 1, caller);
         var query = bootstrap.getQueryManager();
         String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
@@ -95,9 +104,13 @@ public final class MaterializedDatasetQualificationMain {
             throw new IllegalStateException("Materialized generation did not freeze its four retained source rows");
         }
         String manifest = published.readManifestSha256().orElseThrow();
-        read(services, caller, directory, manifest, 0, rows, "full");
-        read(services, caller, directory, manifest, 1, 3, "range");
-        read(services, caller, directory, manifest, 0, rows, "close");
+        if (OSS_DESTINATION.equals(input.destination())) {
+            write(directory.resolve("published.json"), new Publication(manifest, rows));
+            waitFor(() -> Files.isRegularFile(directory.resolve("publication.observed")), "exact provider observation");
+        }
+        read(services, caller, directory, input.destination(), manifest, 0, rows, "full");
+        read(services, caller, directory, input.destination(), manifest, 1, 3, "range");
+        read(services, caller, directory, input.destination(), manifest, 0, rows, "close");
         if (services.statements().lifecycle().sourceHolds(key).size() != 2
                 || services.statements().lifecycle().sourceHolds(key).stream()
                         .anyMatch(member -> member.state()
@@ -144,8 +157,8 @@ public final class MaterializedDatasetQualificationMain {
     }
 
     private static void read(QueryBootstrap.DatasetQualificationServices services, QuerySession caller,
-            Path directory, String manifest, long start, long stop, String kind) throws Exception {
-        var range = new TrainingDatasetReadService.Range(CATALOG, SCHEMA, DATASET, 1, manifest, "all", 0,
+            Path directory, String destination, String manifest, long start, long stop, String kind) throws Exception {
+        var range = new TrainingDatasetReadService.Range(destination, SCHEMA, DATASET, 1, manifest, "all", 0,
                 TrainingDatasetLifecycleStore.ORDER_VERSION, start, stop, List.of("id"));
         var page = services.reads().nextMaterializedQualificationPage(range, caller);
         if (page.pageStop() != stop) throw new IllegalStateException("Expected one bounded fixture page");

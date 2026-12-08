@@ -390,6 +390,10 @@ class StructuralPolicyTest(unittest.TestCase):
                 'native-tests', 'Native tests failed',
                 'python3 bin/run-native-tests.py --prepared-java "$RUNNER_TEMP/native-java-fixture" '
                 '-- --output-junit test-results.xml'),
+            'Build independently linked Native OSS qualification': (
+                'native-oss-linked-qualification', 'Native OSS linked qualification failed',
+                'source ~/.pangrova/env.sh\ncmake --preset dev-release -DPANGROVA_LINK_OSS_READER=ON\n'
+                'cmake --build build --target pangrova_native'),
         }
         diagnostics = {}
         for step in re.split(r'(?m)^      - name: ', platform)[1:]:
@@ -426,6 +430,15 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertNotRegex(oss_upload, r'(?m)^\s*continue-on-error:')
         self.assertIn('if-no-files-found: error', oss_upload)
         self.assertIn('path: pangrova-worker-native/build/oss-range-qualification/artifact/', oss_upload)
+        self.assertLess(platform.index('name: Upload classifier JAR'), platform.index(
+            'name: Build independently linked Native OSS qualification'))
+        linked = diagnostics['Build independently linked Native OSS qualification']
+        self.assertIn("if: fromJSON(inputs.platform).name == 'linux-x86_64'", linked)
+        linked_upload = platform.split('name: Upload independently linked Native OSS qualification', 1)[1].split(
+            '  native-validation:', 1)[0]
+        self.assertIn('if-no-files-found: error', linked_upload)
+        self.assertIn('native-oss-linked-qualification-linux-x86_64', linked_upload)
+        self.assertNotRegex(linked_upload, r'(?m)^\s*continue-on-error:')
         for log in ('native-setup', 'native-asan-setup', 'native-asan-restore',
                     'native-lance', 'native-sanitizer-configure', 'native-sanitizer-build',
                     'native-sanitizer-tests'):

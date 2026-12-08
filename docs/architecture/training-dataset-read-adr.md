@@ -103,7 +103,16 @@ version through the direct-read carrier. The private Worker owner must be
 installed explicitly in-process and leases only the declared artifact
 route, never an ordinary OSS source or connector write. The ordinary
 bootstrap and public Dataset path remain unchanged. Independent Native
-SDK execution remains a separate qualification gate. The typed artifact
+SDK execution uses a separate Linux Release qualification build with the pinned
+official OSS SDK linked. The isolated test Worker installs the existing private
+artifact owner before startup, retaining ordinary source gates. It reads the
+published version through actual Flight after an independently observed newer
+object revision is written by the official Java SDK. The fixture verifies the
+original Native output receipt, exact bounded historical GET and physical reader
+drain. The test's ephemeral HTTPS CA is provided only through the Worker-process
+deployment trust bundle, preserving mandatory peer/hostname verification.
+The isolated classifier and its runtime manifest are not the production image
+or its ordinary serving admission. Hosted execution must still pass. The typed artifact
 retirement path joins the existing immutable output seal and retains the
 provider's exact absence observation. It requires both source releases
 and reader/execution drain after the retention deadline, uses bounded

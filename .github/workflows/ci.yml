@@ -403,6 +403,18 @@ jobs:
             -Dpangrova.e2e.image="$PANGROVA_E2E_IMAGE" -Dpangrova.e2e.image-id="$PANGROVA_E2E_IMAGE_ID"
           done
 
+      - name: Download independently linked Native OSS qualification
+        uses: actions/download-artifact@v8
+        with:
+          name: native-oss-linked-qualification-linux-x86_64
+          path: ${{ runner.temp }}/native-oss-linked
+          digest-mismatch: error
+
+      - name: Run independent Native OSS materialized Dataset qualification
+        run: |
+          bash .pangrova/scripts/run-oss-materialized-qualification.sh \
+            "$PANGROVA_LOCAL_STAGE" "$RUNNER_TEMP/native-oss-linked" "$GITHUB_SHA"
+
       - name: Upload full regression reports
         if: always()
         uses: actions/upload-artifact@v7

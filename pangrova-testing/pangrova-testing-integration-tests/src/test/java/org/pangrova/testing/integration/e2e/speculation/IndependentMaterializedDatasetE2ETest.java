@@ -72,7 +72,7 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static long snapshot(IndependentLocalProcesses processes, String table) throws Exception {
+    static long snapshot(IndependentLocalProcesses processes, String table) throws Exception {
         try (var c = processes.openJdbc(); var statement = c.createStatement();
                 var rows = statement.executeQuery("SELECT snapshot_id FROM " + table + "$refs WHERE name='main'")) {
             assertThat(rows.next()).isTrue();
@@ -83,9 +83,9 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private record Read(String manifest, List<Long> rows) { }
+    record Read(String manifest, List<Long> rows) { }
 
-    private static Read consume(IndependentLocalProcesses processes, Path directory, String kind, boolean exhausted)
+    static Read consume(IndependentLocalProcesses processes, Path directory, String kind, boolean exhausted)
             throws Exception {
         Path receipt = directory.resolve(kind + ".json");
         await("real Native materialized read " + kind).atMost(MaterializedDatasetQualificationMain.TIMEOUT)

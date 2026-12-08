@@ -87,7 +87,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
     private CoordinatorQualification coordinatorQualification;
-    private Path qualifiedArtifactRoot;
+    private String qualifiedArtifactRoot;
+    private Path ossQualificationCa;
 
     private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory) { }
 
@@ -281,7 +282,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     Path enableMaterializedDatasetQualification() throws IOException {
         // The real ordered-output authority requires a strict child of the retained source warehouse.
-        qualifiedArtifactRoot = Files.createDirectory(warehouse.resolve("dataset-artifacts"));
+        qualifiedArtifactRoot = Files.createDirectory(warehouse.resolve("dataset-artifacts")).toString();
+        return enableCoordinatorQualification(
+                org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
+                "pangrova.test.materialized-qualification", "materialized-qualification");
+    }
+
+    /** Test-only owner and trust are distinct from ordinary Worker bootstrap and task credentials. */
+    Path enableOssMaterializedDatasetQualification(String artifactRoot, Path ca) throws IOException {
+        if (coordinator != null || qualifiedArtifactRoot != null || !artifactRoot.startsWith("oss://")) {
+            throw new IllegalStateException("Configure exactly one private materialized fixture before startup");
+        }
+        qualifiedArtifactRoot = artifactRoot;
+        ossQualificationCa = ca.toRealPath();
         return enableCoordinatorQualification(
                 org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
                 "pangrova.test.materialized-qualification", "materialized-qualification");
@@ -360,7 +373,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
                 "-Dpangrova.index.basePath=" + (qualifiedArtifactRoot == null
-                        ? workspace.resolve("indexes") : qualifiedArtifactRoot),
+                        ? workspace.resolve("indexes").toString() : qualifiedArtifactRoot),
                 // CLI status polling and multi-file seeding exceed the public default of 100/min.
                 // Rate-limit behavior is covered by dedicated HTTP integration tests.
                 "-Dpangrova.http.max-requests-per-minute=100000",
@@ -449,8 +462,18 @@ final class IndependentLocalProcesses implements AutoCloseable {
         long after = System.nanoTime();
         Path spill = Files.createDirectories(workspace.resolve(id + "-spill"));
         Path shuffleSpill = Files.createDirectories(workspace.resolve(id + "-shuffle-spill"));
-        OwnedProcess process = launch(id, artifacts.workerClasspath(),
-                "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain",
+        String classpath = artifacts.workerClasspath();
+        String mainClass = "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain";
+        if (ossQualificationCa != null) {
+            var fixture = org.pangrova.server.worker.bootstrap.OssMaterializedQualificationWorkerMain.class;
+            Path fixtureClasses = Path.of(fixture.getProtectionDomain().getCodeSource().getLocation().toURI());
+            if (!Files.isDirectory(fixtureClasses)) {
+                throw new IllegalStateException("Expected separate compiled qualification Worker classes");
+            }
+            classpath += java.io.File.pathSeparator + fixtureClasses;
+            mainClass = fixture.getName();
+        }
+        OwnedProcess process = launch(id, classpath, mainClass,
                 workerYaml(id, spill, shuffleSpill), "-Xms128m", "-Xmx384m",
                 "-XX:MaxDirectMemorySize=128m", "-Dio.netty.maxDirectMemory=0");
         workers.put(id, process);
@@ -844,6 +867,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "-cp", classpath, mainClass, "--config", config.toString()));
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (stageStorage != null) stageStorage.configureEnvironment(builder.environment());
+        if (ossQualificationCa != null && name.startsWith(nodeName + "-worker-")) {
+            builder.environment().put("PANGROVA_NATIVE_OSS_CA_BUNDLE", ossQualificationCa.toString());
+        }
         if (durableLineage) {
             builder.environment().put("OPENLINEAGE_URL", lineageCollector.toASCIIString());
             builder.environment().remove("OPENLINEAGE_API_KEY");

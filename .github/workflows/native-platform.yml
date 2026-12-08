@@ -621,6 +621,50 @@ jobs:
           path: pangrova-native-bundle/target/pangrova-native-bundle-*-${{ fromJSON(inputs.platform).classifier }}.jar
           retention-days: 1
 
+      # The canonical build above remains unchanged. Link the already pinned
+      # official OSS SDK only into the isolated qualification variant after
+      # all canonical binaries and test reports are sealed.
+      - name: Build independently linked Native OSS qualification
+        if: fromJSON(inputs.platform).name == 'linux-x86_64'
+        uses: ./.github/actions/run-native-step
+        with:
+          log: native-oss-linked-qualification
+          title: Native OSS linked qualification failed
+          working-directory: pangrova-worker-native
+          command: |
+            source ~/.pangrova/env.sh
+            cmake --preset dev-release -DPANGROVA_LINK_OSS_READER=ON
+            cmake --build build --target pangrova_native
+
+      - name: Seal independently linked Native OSS qualification
+        if: fromJSON(inputs.platform).name == 'linux-x86_64'
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/native-oss-linked"
+          mkdir "$stage"
+          cp "$NATIVE_LIB_DIR/libpangrova_native.so" "$NATIVE_LIB_DIR/CMakeCache.txt" "$stage/"
+          grep -Fx 'CMAKE_BUILD_TYPE:STRING=Release' "$stage/CMakeCache.txt"
+          grep -Fx 'PANGROVA_LINK_OSS_READER:BOOL=ON' "$stage/CMakeCache.txt"
+          printf '%s\n' "$GITHUB_SHA" > "$stage/source.commit"
+          sdk="$NATIVE_LIB_DIR/oss-range-qualification"
+          mapfile -t archives < <(find "$sdk" -type f -path '*/sdk-build-*/lib/libalibabacloud-oss-cpp-sdk.a')
+          test "${#archives[@]}" -eq 1
+          cmp "${archives[0]}" "$sdk/artifact/libalibabacloud-oss-cpp-sdk.a"
+          (cd "$sdk/artifact" && sha256sum -c SHA256SUMS)
+          cp "$sdk/artifact/SHA256SUMS" "$stage/official-sdk.sha256"
+          nm --defined-only -C "$stage/libpangrova_native.so" \
+            | grep -F 'pangrova::resource::OssProviderSession::putVersioned(' >/dev/null
+          (cd "$stage" && sha256sum libpangrova_native.so CMakeCache.txt source.commit official-sdk.sha256 > SHA256SUMS)
+
+      - name: Upload independently linked Native OSS qualification
+        if: fromJSON(inputs.platform).name == 'linux-x86_64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-oss-linked-qualification-linux-x86_64
+          path: ${{ runner.temp }}/native-oss-linked/
+          if-no-files-found: error
+          retention-days: 7
+
   native-validation:
     name: Require Native build and tests
     if: ${{ !cancelled() && !inputs.sdk-only }}

@@ -34,6 +34,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final ToLongFunction<byte[]> checksum;
     private final boolean discovery;
     private final boolean retirement;
+    private final boolean nativeArtifacts;
     private final AtomicInteger sequence = new AtomicInteger();
     private final Map<Version, byte[]> historical = new ConcurrentHashMap<>();
     private final Map<String, CurrentObject> current = new ConcurrentHashMap<>();
@@ -41,25 +42,36 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private volatile boolean omitPutVersion;
 
     public OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum) throws IOException {
-        this(tls, checksum, false, false);
+        this(tls, checksum, false, false, false);
     }
 
     /** Only the metadata-discovery fixture may select current metadata and list the current namespace. */
     public static OssVersionedObjectFixture metadataDiscovery(SSLContext tls, ToLongFunction<byte[]> checksum)
             throws IOException {
-        return new OssVersionedObjectFixture(tls, checksum, true, false);
+        return new OssVersionedObjectFixture(tls, checksum, true, false, false);
     }
 
     /** Opt-in historical exact-version verification and retirement; ordinary fixtures remain range-only. */
     public static OssVersionedObjectFixture exactRetirement(SSLContext tls, ToLongFunction<byte[]> checksum)
             throws IOException {
-        return new OssVersionedObjectFixture(tls, checksum, false, true);
+        return new OssVersionedObjectFixture(tls, checksum, false, true, false);
+    }
+
+    /**
+     * Independent Native ordered-artifact fixture with versioned storage and default bucket encryption.
+     * The separate official SDK component suite owns signature verification; this records exact I/O,
+     * never retains a presigned bearer, and is not a cloud authorization oracle.
+     */
+    public static OssVersionedObjectFixture nativeArtifacts(SSLContext tls, ToLongFunction<byte[]> checksum)
+            throws IOException {
+        return new OssVersionedObjectFixture(tls, checksum, false, true, true);
     }
 
     private OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum, boolean discovery,
-            boolean retirement) throws IOException {
+            boolean retirement, boolean nativeArtifacts) throws IOException {
         this.discovery = discovery;
         this.retirement = retirement;
+        this.nativeArtifacts = nativeArtifacts;
         this.checksum = java.util.Objects.requireNonNull(checksum);
         server = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
         server.setHttpsConfigurator(new HttpsConfigurator(tls));
@@ -96,17 +108,16 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         try (exchange) {
             String method = exchange.getRequestMethod();
             String path = exchange.getRequestURI().getPath();
-            String query = exchange.getRequestURI().getRawQuery();
-            var request = exchange.getRequestHeaders();
-            String range = request.getFirst("Range");
+            var scope = requestScope(exchange);
+            String query = scope.operationQuery();
+            String range = exchange.getRequestHeaders().getFirst("Range");
             int[] bounds = range == null ? null : parseRange(range);
             int count = bounds == null ? 0 : bounds[1] - bounds[0] + 1;
-            requests.add(new Request(method, path, query, request.getFirst("Authorization"),
-                    request.getFirst("x-oss-security-token"), count));
+            requests.add(new Request(method, path, scope.observedQuery(), scope.authorization(), scope.token(), count));
             if ("GET".equals(method) && query != null && query.startsWith("versioning")) {
                 sendXml(exchange, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
             } else if ("PUT".equals(method)) {
-                put(exchange, path);
+                put(exchange, path, scope.nativeSigned());
             } else if (retirement && "DELETE".equals(method)) {
                 deleteOriginal(exchange, path, query);
             } else if (discovery && "GET".equals(method) && query != null
@@ -120,6 +131,29 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
                 read(exchange, method, path, query, bounds);
             }
         }
+    }
+
+    private record RequestScope(String operationQuery, String observedQuery, String authorization, String token,
+            boolean nativeSigned) {}
+
+    private RequestScope requestScope(HttpExchange exchange) {
+        String query = exchange.getRequestURI().getRawQuery();
+        var headers = exchange.getRequestHeaders();
+        String authorization = headers.getFirst("Authorization");
+        if (!nativeArtifacts) {
+            return new RequestScope(query, query, authorization, headers.getFirst("x-oss-security-token"), false);
+        }
+        var parsed = query == null ? Map.<String, String>of() : parameters(query);
+        String version = parsed.get("versionId");
+        String exactQuery = version == null ? null : "versionId=" + version;
+        boolean signedNative = "OSS4-HMAC-SHA256".equals(parsed.get("x-oss-signature-version"))
+                && parsed.containsKey("x-oss-signature");
+        if (signedNative) {
+            return new RequestScope(exactQuery, exactQuery, "NATIVE_OSS_PRESIGNED", null, true);
+        }
+        String observed = exactQuery != null || query == null ? exactQuery
+                : query.startsWith("versioning") ? "versioning" : "<other>";
+        return new RequestScope(query, observed, authorization == null ? null : "JAVA_OSS_SDK", null, false);
     }
 
     private static Map<String, String> parameters(String query) {
@@ -173,11 +207,12 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         writer.writeEndElement();
     }
 
-    private void put(HttpExchange exchange, String path) throws IOException {
+    private void put(HttpExchange exchange, String path, boolean signedNative) throws IOException {
         byte[] bytes = exchange.getRequestBody().readNBytes(MAX_FIXTURE_OBJECT_BYTES + 1);
         var request = exchange.getRequestHeaders();
+        boolean ordinaryEncrypted = "AES256".equals(request.getFirst("x-oss-server-side-encryption"));
         if (bytes.length > MAX_FIXTURE_OBJECT_BYTES
-                || !"AES256".equals(request.getFirst("x-oss-server-side-encryption"))) {
+                || (signedNative ? !validNativePayload(exchange, bytes) : !ordinaryEncrypted)) {
             throw new IOException("Unexpected fixture upload");
         }
         String version = "v" + sequence.incrementAndGet();
@@ -189,6 +224,19 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         response.set("x-oss-hash-crc64ecma", Long.toUnsignedString(checksum.applyAsLong(bytes)));
         response.set("ETag", etag(bytes));
         exchange.sendResponseHeaders(200, -1);
+    }
+
+    private static boolean validNativePayload(HttpExchange exchange, byte[] bytes) throws IOException {
+        try {
+            var headers = exchange.getRequestHeaders();
+            return "application/octet-stream".equals(headers.getFirst("Content-Type"))
+                    && Integer.toString(bytes.length).equals(headers.getFirst("Content-Length"))
+                    && java.util.Base64.getEncoder().encodeToString(
+                            java.security.MessageDigest.getInstance("MD5").digest(bytes))
+                            .equals(headers.getFirst("Content-MD5"));
+        } catch (java.security.NoSuchAlgorithmException unavailable) {
+            throw new IOException("Fixture cannot verify Native payload integrity", unavailable);
+        }
     }
 
     private void deleteOriginal(HttpExchange exchange, String path, String query) throws IOException {

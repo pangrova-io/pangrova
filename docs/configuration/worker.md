@@ -384,6 +384,12 @@ responses, a still-present upload and an uncertain probe remain held. Closed
 upload evidence never proves absence or deletion of completed FILE content.
 
 SQL file spaces discover their own `ObjectStoreAccessorProvider` implementations.
+The separately linked private Native OSS qualification can use an operator-owned
+absolute PEM trust bundle via the Worker process environment
+`PANGROVA_NATIVE_OSS_CA_BUNDLE`. Unset selects the normal transport CA store.
+This does not activate public OSS Native I/O or accept task-supplied trust;
+certificate and hostname verification remain mandatory.
+
 The standard Worker installs LOCAL, S3 and OSS file-space accessors through the
 shared filesystem SPI. The current governed COPY stage listener still requires
 its managed S3 cohort; ordinary FILE access or an OSS Blob factory does not

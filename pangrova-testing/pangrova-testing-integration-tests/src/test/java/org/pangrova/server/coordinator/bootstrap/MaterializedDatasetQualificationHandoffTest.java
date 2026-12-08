@@ -23,6 +23,22 @@ class MaterializedDatasetQualificationHandoffTest {
     @TempDir Path directory;
 
     @Test
+    void reopensIndependentOssDestinationAndPublishedVersionReceipt() throws Exception {
+        var actor = new UserIdentity("fixture-actor", Set.of("fixture"), Map.of(), Instant.EPOCH);
+        var input = new MaterializedDatasetQualificationMain.Input(actor, "fixture-tenant", 19, 20,
+                MaterializedDatasetQualificationMain.OSS_DESTINATION);
+        Path request = directory.resolve("input.json");
+        MaterializedDatasetQualificationMain.write(request, input);
+        assertThat(JsonMapperFactory.shared().readValue(request.toFile(),
+                MaterializedDatasetQualificationMain.Input.class)).isEqualTo(input);
+        var publication = new MaterializedDatasetQualificationMain.Publication("b".repeat(64), 4);
+        Path receipt = directory.resolve("published.json");
+        MaterializedDatasetQualificationMain.write(receipt, publication);
+        assertThat(JsonMapperFactory.shared().readValue(receipt.toFile(),
+                MaterializedDatasetQualificationMain.Publication.class)).isEqualTo(publication);
+    }
+
+    @Test
     void reopensExactActorAndFrozenRangeReceiptWithoutPartialFiles() throws Exception {
         var actor = new UserIdentity("fixture-actor", Set.of("fixture"), Map.of("directory", "ldap"),
                 Instant.parse("2026-01-01T00:00:00Z"));

@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Isolated linked variant: retain the canonical image and installed classifier.
+# Only this separately staged test role receives its real linked classifier.
+set -euo pipefail
+export LC_ALL=C
+[[ $# -eq 3 && "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]] || exit 1
+canonical="$(realpath "$1")"
+linked="$(realpath "$2")"
+source_commit="$3"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$root"
+[[ "$source_commit" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$source_commit" ]]
+[[ "$(cat "$linked/source.commit")" == "$source_commit" ]]
+grep -Fx "source.commit=$source_commit" "$canonical/image-provenance.properties"
+(cd "$canonical" && sha256sum -c runtime.sha256)
+(cd "$linked" && sha256sum -c SHA256SUMS)
+grep -Fx 'CMAKE_BUILD_TYPE:STRING=Release' "$linked/CMakeCache.txt"
+grep -Fx 'PANGROVA_LINK_OSS_READER:BOOL=ON' "$linked/CMakeCache.txt"
+linked_sha=$(sha256sum "$linked/libpangrova_native.so" | cut -d ' ' -f1)
+canonical_sha=$(sed -n 's/^native.sha256=//p' "$canonical/image-provenance.properties")
+[[ "$canonical_sha" =~ ^[0-9a-f]{64}$ && "$linked_sha" != "$canonical_sha" ]]
+stage=$(mktemp -d "${RUNNER_TEMP:-/tmp}/pangrova-oss-linked-runtime.XXXXXXXX")
+echo "Independent linked role runtime: $stage"
+# Hardlink immutable unchanged JARs for a bounded extra staging footprint.
+cp -al "$canonical/lib" "$canonical/cli" "$canonical/shuffle" "$stage/"
+mvn -B clean package -pl pangrova-native-bundle -DskipTests \
+  -Dnative.platform.classifier=linux-x86_64 -Dnative.resource.os=linux \
+  -Dnative.resource.arch=x86_64 -Dnative.resource.dir="$linked" \
+  -Dnative.library.path="$linked/libpangrova_native.so"
+shopt -s nullglob
+bundles=(pangrova-native-bundle/target/pangrova-native-bundle-*-linux-x86_64.jar)
+[[ ${#bundles[@]} -eq 1 ]]
+bundle="${bundles[0]}"
+name="$(basename "$bundle")"
+# Replacing a hardlink via a new inode cannot mutate the production stage.
+[[ -f "$stage/lib/$name" && -f "$stage/lib/worker/$name" ]]
+while IFS= read -r -d '' destination; do
+    cp "$bundle" "$destination.qualification"
+    mv "$destination.qualification" "$destination"
+done < <(find "$stage/lib" -name "$name" -type f -print0)
+(
+  cd "$stage"
+  sha256sum -- cli/*.jar lib/*.jar lib/coordinator/classpath.list lib/coordinator/*.jar \
+    lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar > runtime.sha256
+)
+# The test itself checks the actual linked native bytes against every staged
+# JNI resource. No image-provenance property is supplied to this local cohort.
+mvn -B -Pnative-runtime,full-regression \
+  -pl pangrova-testing/pangrova-testing-integration-tests \
+  -Dpangrova.e2e.excludedGroups=none \
+  -Dtest=IndependentOssMaterializedDatasetE2ETest -DfailIfNoTests=true \
+  -Dpangrova.e2e.local.lib-dir="$stage/lib" \
+  -Dpangrova.e2e.local.native-lib="$linked/libpangrova_native.so" \
+  -Dpangrova.e2e.local.jar-manifest="$stage/runtime.sha256" test
+# Recheck the untouched canonical role byte inventory after linked execution.
+(cd "$canonical" && sha256sum -c runtime.sha256)

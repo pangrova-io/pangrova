@@ -2,6 +2,7 @@
 #include "engine/resource/oss/OssSdkSigner.h"
 #include "engine/resource/oss/OssProviderSession.h"
 #include "engine/resource/oss/OssPutReceipt.h"
+#include "engine/resource/oss/WorkerOssTrust.h"
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/ExactRangePlan.h"
@@ -369,7 +370,8 @@ std::unique_ptr<ScopedObjectVersionReader> openOssReader(std::string objectKey,
 
 OssProviderSession::OssProviderSession(ExactObjectRoute route,
     const pb::ObjectStoreExecutionBinding& storage, std::string workerCaBundle)
-    : route_(std::move(route)), warehouse_(storage.warehouse_uri()), workerCaBundle_(std::move(workerCaBundle)),
+    : route_(std::move(route)), warehouse_(storage.warehouse_uri()),
+      workerCaBundle_(workerOssCaBundle(std::move(workerCaBundle))),
       signer_([&] {
         const auto& settings = storage.oss();
         if (!route_.tls || route_.bucket.size() < 3 || !label(route_.bucket) || !label(route_.region)
