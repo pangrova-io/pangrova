@@ -12,6 +12,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -425,9 +426,17 @@ final class PaimonSdkSessionTests {
         // Separate original lease and exact current accepted source for a real SDK
         // physical stage, not the historical earlier admission.
         var servingLatest = new JdbcPaimonServingCatalog(db, root.deployment());
-        int minimum = new org.apache.paimon.CoreOptions(org.apache.paimon.options.Options.fromMap(schema.options()))
-                .compactionMinFileNum();
+        var compactOptions = new org.apache.paimon.CoreOptions(
+                org.apache.paimon.options.Options.fromMap(schema.options()));
+        int minimum = compactOptions.compactionMinFileNum();
         assertThat(minimum).isBetween(2, 16);
+        // Match the admitted SDK working-set estimate to the actual fixture input cohort.
+        // The independent Worker process is provisioned with this heap allowance, not an
+        // imaginary grant much greater than its own JVM and node pool.
+        long workingSet = Math.max(16_000_000L,
+                Math.multiplyExact((long) minimum, compactOptions.targetFileSize(false)));
+        var budget = new CompactionPlan.Budget(1, 65_536, minimum, 16_000_000,
+                workingSet, 8, 16_000_000);
         // Populate the actual SDK's default bounded compaction group without inventing
         // a format receipt or extending the serving CREATE option contract.
         for (int i = 2; i < minimum; i++) {
@@ -461,9 +470,9 @@ final class PaimonSdkSessionTests {
             PaimonRetainedPublication publishedCompact;
             try (var worker = workerTrustMaterial == null ? null
                     : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
-                            objects.storageType())) {
+                            objects.storageType(), workingSet)) {
                 publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
-                    location, objects::provider, drafts, worker, (page, endpoint) -> {
+                    location, objects::provider, drafts, worker, budget, (page, endpoint) -> {
                         var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
                         var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
                                 .setCatalogName(root.deployment().catalog()).setConnectorProvider("paimon")
@@ -632,7 +641,8 @@ final class PaimonSdkSessionTests {
                 .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
                 .setSecurity(SecurityContext.newBuilder().setTenantId(tenant).setPrincipal("alice"))
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
-                        .setJvmHeapBytes(16_000_000_000L).setSpillBytes(128_000_000).setObjectStoreReadBytes(16_000_000)
+                        .setJvmHeapBytes(work.attempt().plan().budget().maxWorkingSetBytesPerGroup())
+                        .setSpillBytes(128_000_000).setObjectStoreReadBytes(16_000_000)
                         .setObjectStoreWriteBytes(16_000_000))
                 .setDeadlineEpochMs(Instant.now().plusSeconds(600).toEpochMilli())
                 .setCompactionStage(CompactionStageCodec.encode(work)).build();

@@ -171,66 +171,102 @@ void sdkInventoryAndTransfer() {
   inputAllocation.set_logical_schema_ipc(frozenIpc);
   inputAllocation.mutable_logical_schema_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
   inputAllocation.mutable_logical_schema_sha256()->set_digest(schemaDigest.finish().sha256);
-  inputAllocation.set_maximum_rows(1);
+  inputAllocation.set_maximum_rows(2);
   inputAllocation.set_maximum_object_bytes(8ULL << 20);
   inputAllocation.set_maximum_total_bytes(16ULL << 20);
   inputAllocation.set_maximum_objects(2);
 
   auto vector = pangrova::velox::importArrowRecordBatch(*batch, pool.get());
   auto planType = std::dynamic_pointer_cast<const facebook::velox::RowType>(vector->type());
-  auto original = LanceBlobInputWriter::fromAllocation(pool, planType, inputAllocation, base,
-      {originalInput.path(), 1, 8ULL << 20, 16ULL << 20, 2, [] { return false; }});
-  pangrova::executor::OutputQueue queue(1);
-  auto outcome = std::make_shared<std::atomic<pangrova::executor::WriteProducerOutcome>>(
-      pangrova::executor::WriteProducerOutcome::RUNNING);
-  require(queue.tryPush(vector), "actual Native output queue");
-  require(pangrova::executor::markWriteProducerSucceeded(outcome), "completed producer");
-  queue.close();
-  auto facts = pangrova::executor::drainOutputToOriginalLanceInput(&queue, outcome, *original);
-  require(facts.has_value(), "original result only after completed producer drain");
-  // Retain actual input bytes through the same scoped provider contract
-  // before reconstructing the independent SDK stage. The local provider
-  // fixture proves the ordered receipt contract, not remote qualification.
-  require(facts->size() == 1, "fixture single whole-object input");
-  LocalVersion retainedStorage(ArtifactObjectProvider::S3);
-  std::array<char, 4096> retainedScratch{};
-  int inputStarts = 0, inputAcks = 0;
-  auto retained = retainOriginalBlobInput(*facts,
-      {{"input-0", "s3://local-bucket/retained/original.arrow"}}, retainedStorage,
-      pool.get(), 1, 16ULL << 20, retainedScratch, [] {},
-      [&](uint32_t ordinal) { require(ordinal == 0 && ++inputStarts == 1, "one input START"); },
-      [&](const RetainedBlobInputMember& member) {
-        require(member.rows == 1 && ++inputAcks == 1, "one original input ACK");
-      });
-  ArtifactStorageAuthority authority;
-  authority.set_root_uri("s3://local-bucket/retained");
-  authority.set_require_s3_version(true);
-  authority.set_exact_revision_scope_sha256(std::string(32, 0x63));
-  OriginalArrowInputTaskBinding issued;
-  issued.mutable_task_attempt()->set_task_id("fixture-work-unit");
-  *issued.mutable_storage_authority() = authority;
-  issued.add_object_uris("s3://local-bucket/retained/original.arrow");
-  auto originalReceipt = retainedBlobInputFragment(retained, issued);
-  auto receipts = retainedBlobInputObjects(retained, authority, "fixture-work-unit");
-  require(originalReceipt.objects_size() == 1 && originalReceipt.objects(0).SerializeAsString() ==
-      receipts[0].SerializeAsString() && originalReceipt.rows_written() == 1,
-      "typed original producer winner describes actual retained receipt");
-  require(receipts.size() == 1 && receipts[0].exact_revision().version_id() == "local-version-1",
-      "real input ACK becomes the existing typed artifact receipt");
+  // Two independent Native output attempts each produce and retain a
+  // complete Arrow stream under their own originally reserved root.
+  FileContentDigest allocationDigest;
+  allocationDigest.append(inputAllocation.SerializeAsString());
+  const auto allocationSha = allocationDigest.finish().sha256;
+  CatalogExecutionBinding catalog;
+  catalog.set_catalog_name("fixture");
+  catalog.set_connector_provider("lance");
+  catalog.set_catalog_incarnation_id("fixture-catalog-1");
+  catalog.set_catalog_revision(1);
+  catalog.mutable_configuration_fingerprint()->set_algorithm(Checksum::ALGORITHM_SHA256);
+  catalog.mutable_configuration_fingerprint()->set_digest(std::string(32, 0x21));
+  LanceBlobStageInputRequest elected;
+  elected.set_publication_intent_sha256(std::string(32, 0x41));
+  elected.set_transaction_uuid(std::string(16, 0x52));
+  elected.set_timestamp_nanos(1234567);
+  elected.set_stage_bytes(32ULL << 20);
+  elected.set_metadata_bytes(8ULL << 20);
+  *elected.mutable_allocation() = inputAllocation;
   pangrova::test::TestTempDirectory restored;
-  const auto restoredPath = restored.path() / "retained.arrow";
-  const auto& originalRevision = retained[0].revision;
-  auto readBudget = std::make_shared<TaskObjectReadBudget>(originalRevision.size());
-  {
+  std::vector<pangrova::artifact::TabularRangeFile> files;
+  std::array<char, 4096> retainedScratch{};
+  for (int partition = 0; partition < 2; ++partition) {
+    pangrova::test::TestTempDirectory producer;
+    auto original = LanceBlobInputWriter::fromAllocation(pool, planType, inputAllocation, base,
+        {producer.path(), 2, 8ULL << 20, 16ULL << 20, 2, [] { return false; }});
+    pangrova::executor::OutputQueue queue(1);
+    auto outcome = std::make_shared<std::atomic<pangrova::executor::WriteProducerOutcome>>(
+        pangrova::executor::WriteProducerOutcome::RUNNING);
+    require(queue.tryPush(vector), "actual Native output queue");
+    require(pangrova::executor::markWriteProducerSucceeded(outcome), "completed producer");
+    queue.close();
+    auto facts = pangrova::executor::drainOutputToOriginalLanceInput(&queue, outcome, *original);
+    require(facts.has_value() && facts->size() == 1, "original result only after completed producer drain");
+    LocalVersion retainedStorage(ArtifactObjectProvider::S3);
+    const auto id = std::to_string(partition);
+    const auto root = "s3://local-bucket/retained/winner-" + id + "/original-arrow";
+    const auto firstSlot = root + "/segment-0.arrow";
+    int inputStarts = 0, inputAcks = 0;
+    auto retained = retainOriginalBlobInput(*facts, {{"input-" + id, firstSlot}}, retainedStorage,
+        pool.get(), 1, 16ULL << 20, retainedScratch, [] {},
+        [&](uint32_t ordinal) { require(ordinal == 0 && ++inputStarts == 1, "one input START"); },
+        [&](const RetainedBlobInputMember& member) {
+          require(member.rows == 1 && ++inputAcks == 1, "one original input ACK");
+        });
+    OriginalArrowInputTaskIssuance issued;
+    auto* attempt = issued.mutable_task_attempt();
+    attempt->set_query_or_job_id("fixture-create");
+    attempt->set_stage_id(1);
+    attempt->set_partition_id(partition);
+    attempt->set_task_id("fixture-work-unit-" + id);
+    attempt->set_plan_epoch(1);
+    attempt->set_fencing_token(1);
+    attempt->set_control_epoch(1);
+    attempt->mutable_execution_owner()->set_owner_id("fixture-create-owner");
+    issued.mutable_logical_allocation_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
+    issued.mutable_logical_allocation_sha256()->set_digest(allocationSha);
+    auto* authority = issued.mutable_storage_authority();
+    *authority->mutable_catalog() = catalog;
+    authority->set_root_uri(root);
+    authority->set_require_s3_version(true);
+    authority->set_exact_revision_scope_sha256(std::string(32, static_cast<char>(0x63 + partition)));
+    issued.add_object_uris(firstSlot);
+    issued.add_object_uris(root + "/segment-1.arrow");
+    auto originalReceipt = retainedBlobInputFragment(retained, issued);
+    auto receipts = retainedBlobInputObjects(retained, *authority, attempt->task_id());
+    require(originalReceipt.objects_size() == 1 && originalReceipt.objects(0).SerializeAsString() ==
+        receipts[0].SerializeAsString() && originalReceipt.rows_written() == 1,
+        "typed original producer winner describes actual retained receipt");
+    require(receipts.size() == 1 && receipts[0].exact_revision().version_id() == "local-version-1",
+        "real input ACK becomes the existing typed artifact receipt");
+    const auto restoredPath = restored.path() / (id + ".arrow");
+    const auto& originalRevision = retained[0].revision;
+    auto readBudget = std::make_shared<TaskObjectReadBudget>(originalRevision.size());
     std::ofstream file(restoredPath, std::ios::binary);
     retainedStorage.copyVersionedFile(originalRevision, retainedScratch, *readBudget,
         [&](std::string_view bytes) { file.write(bytes.data(), bytes.size()); }, [] {});
     file.close();
-    require(file.good(), "restore exact retained IPC artifact");
+    require(file.good(), "restore exact retained IPC artifact independently for each producer");
+    files.push_back({restoredPath.string(), receipts[0].size_bytes(), receipts[0].checksum().digest(), 1, 0, 1});
+    elected.set_rows(elected.rows() + originalReceipt.rows_written());
+    elected.set_input_object_bytes(elected.input_object_bytes() + originalReceipt.input_bytes());
+    *elected.add_winners() = std::move(originalReceipt);
   }
-  auto reader = checked(LanceBlobInputReader::open(
-      {{restoredPath.string(), receipts[0].size_bytes(), receipts[0].checksum().digest(), 1, 0, 1}},
-      original->allocation().schema(), 1, 16ULL << 20, arrowPool, [] { return false; }));
+  const auto frozen = LanceBlobStageTransfer::requireElectedInput(elected, catalog, arrowPool.get());
+  require(frozen.schema()->Equals(*schema, true) && elected.rows() == 2,
+      "original winner plan preserves independently retained scopes and complete logical schema");
+  auto reader = checked(LanceBlobInputReader::open(std::move(files), frozen.schema(),
+      elected.rows(), elected.input_object_bytes(), arrowPool, [] { return false; }));
   ArrowArrayStream input{};
   const auto status = arrow::ExportRecordBatchReader(std::move(reader), &input);
   if (!status.ok()) throw std::runtime_error(status.ToString());
@@ -246,7 +282,7 @@ void sdkInventoryAndTransfer() {
   LanceBlobStageTransfer stage(input, options);
   LanceBlobStageInventory report;
   require(report.ParseFromString(stage.describeSealedInventory()), "valid canonical SDK inventory");
-  require(report.rows() == 1 && report.version() == 1 && report.has_blob_field_id() && report.blob_field_id() >= 0
+  require(report.rows() == elected.rows() && report.version() == 1 && report.has_blob_field_id() && report.blob_field_id() >= 0
       && report.physical_schema_sha256().size() == 32 && report.semantic_schema_sha256().size() == 32
       && report.publication_intent_sha256() == std::string(32, 0x41)
       && report.transaction_uuid() == std::string(16, 0x52) && report.timestamp_nanos() == options.timestamp_nanos,

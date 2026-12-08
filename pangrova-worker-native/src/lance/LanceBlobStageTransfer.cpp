@@ -7,13 +7,18 @@
 #include "lance/LanceBlobInputRetention.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/WorkerStorageAuthority.h"
 #include <arrow/c/bridge.h>
 #include <arrow/c/abi.h>
+#include <arrow/type.h>
 
 #include "pangrova/protocol/v2/runtime.pb.h"
 
 #include <algorithm>
 #include <istream>
+#include <optional>
+#include <string_view>
+#include <utility>
 #include <streambuf>
 #include <unordered_set>
 
@@ -147,7 +152,7 @@ std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
 
 protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
     const std::vector<RetainedBlobInputMember>& retained,
-    const protocol::v2::OriginalArrowInputTaskBinding& issued) {
+    const protocol::v2::OriginalArrowInputTaskIssuance& issued) {
   using namespace protocol::v2;
   if (issued.task_attempt().task_id().empty() || retained.size() > static_cast<size_t>(issued.object_uris_size())) {
     throw std::invalid_argument("Original Blob input receipt requires its issued slot inventory");
@@ -206,59 +211,167 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
   detail::requireTransferableInventory(members_, info_.total_bytes);
 }
 
-std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromRetainedArrowInput(
-    const std::vector<protocol::v2::ArtifactObject>& originals,
-    const protocol::v2::ArtifactStorageAuthority& authority,
-    const std::string& workerStorageBinding,
-    const LanceBlobInputSchema& logicalSchema,
-    const LanceCBlobStageOptions& options,
-    uint64_t expectedRows, uint64_t maximumInputObjectBytes,
-    std::shared_ptr<arrow::MemoryPool> pool,
-    std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
-    std::function<bool()> stopped) {
-  if (originals.empty() || originals.size() > blob_input::kMaxInputs || !pool || !readBudget ||
-      !stopped || workerStorageBinding.empty() || maximumInputObjectBytes == 0 ||
-      maximumInputObjectBytes > blob_input::kMaxInputBytes || expectedRows == 0 || expectedRows > blob_input::kMaxRows ||
-      options.input_bytes == 0 || options.input_bytes > blob_input::kMaxInputBytes) {
-    throw std::invalid_argument("Managed Blob requires its original bounded Arrow input and task grant");
+LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
+    const protocol::v2::LanceBlobStageInputRequest& request,
+    const protocol::v2::CatalogExecutionBinding& catalog, arrow::MemoryPool* pool) {
+  using namespace protocol::v2;
+  constexpr uint64_t kMaxWire = 16ULL * 1024 * 1024;
+  constexpr uint64_t kMaxObject = 64ULL * 1024 * 1024 - kWindow;
+  constexpr uint64_t kMaxMetadata = 8ULL * 1024 * 1024;
+  const auto& allocation = request.allocation();
+  if (!pool || request.ByteSizeLong() > kMaxWire || request.publication_intent_sha256().size() != 32 ||
+      request.transaction_uuid().size() != 16 || request.transaction_uuid() == std::string(16, '\0') ||
+      request.timestamp_nanos() == 0 || request.stage_bytes() == 0 ||
+      request.stage_bytes() > blob_input::kMaxInputBytes || request.metadata_bytes() < kWindow ||
+      request.metadata_bytes() > kMaxMetadata || allocation.write_id().empty() || allocation.generation().empty() ||
+      allocation.dataset_schema_fence_sha256().algorithm() != Checksum::ALGORITHM_SHA256 ||
+      allocation.dataset_schema_fence_sha256().digest().size() != 32 ||
+      allocation.logical_schema_sha256().algorithm() != Checksum::ALGORITHM_SHA256 ||
+      allocation.maximum_rows() == 0 || allocation.maximum_rows() > blob_input::kMaxRows ||
+      allocation.maximum_object_bytes() == 0 || allocation.maximum_object_bytes() > kMaxObject ||
+      allocation.maximum_total_bytes() < allocation.maximum_object_bytes() ||
+      allocation.maximum_total_bytes() > blob_input::kMaxInputBytes || allocation.maximum_objects() == 0 ||
+      allocation.maximum_objects() > blob_input::kMaxInputs || request.winners_size() == 0 ||
+      static_cast<uint32_t>(request.winners_size()) > allocation.maximum_objects() || request.rows() == 0 ||
+      request.rows() > allocation.maximum_rows() || request.input_object_bytes() == 0 ||
+      request.input_object_bytes() > allocation.maximum_total_bytes()) {
+    throw std::invalid_argument("Managed Blob requires its bounded original elected input request");
   }
-  // Admit the entire ordered cohort before touching storage. The already
-  // authorized exact object route owns S3/OSS qualification, not this reader.
-  uint64_t rows = 0;
-  uint64_t bytes = 0;
-  std::unordered_set<std::string> identifiers;
-  std::unordered_set<std::string> locations;
-  for (const auto& input : originals) {
-    if (!input.has_exact_revision() || input.object_id().empty() ||
-        !identifiers.insert(input.object_id()).second || !locations.insert(input.opaque_uri()).second ||
-        input.row_count() == 0 || input.row_count() > expectedRows - rows ||
-        input.size_bytes() == 0 || input.size_bytes() > maximumInputObjectBytes - bytes ||
-        input.checksum().algorithm() != protocol::v2::Checksum::ALGORITHM_SHA256 ||
-        input.checksum().digest().size() != 32 || !input.encryption_key_ref().empty()) {
-      throw std::invalid_argument("Managed Blob input exceeds the original immutable cohort");
+  auto logicalSchema = LanceBlobInputSchema::fromAllocation(allocation.logical_schema_ipc(),
+      allocation.logical_schema_sha256().digest(), pool);
+  const auto names = logicalSchema.schema()->field_names();
+  if (names.size() != static_cast<size_t>(allocation.write_column_names_size()) ||
+      !std::equal(names.begin(), names.end(), allocation.write_column_names().begin())) {
+    throw std::invalid_argument("Managed Blob input differs from its frozen column order");
+  }
+  auto sha256 = [](const auto& message) {
+    resource::FileContentDigest hash;
+    hash.append(message.SerializeAsString());
+    return hash.finish().sha256;
+  };
+  auto sameDigest = [](const Checksum& checksum, const std::string& digest) {
+    return checksum.algorithm() == Checksum::ALGORITHM_SHA256 && checksum.digest() == digest;
+  };
+  const auto allocationSha = sha256(allocation);
+  // The original journal restores (stage, partition) order regardless of
+  // report arrival. Preserve each winner's exact ordered prefix of slots.
+  std::optional<std::pair<int32_t, int32_t>> previous;
+  std::unordered_set<std::string> tasks, scopes, identifiers, locations;
+  const auto catalogBytes = catalog.SerializeAsString();
+  const auto& queryId = request.winners(0).task_attempt().query_or_job_id();
+  uint64_t rows = 0, bytes = 0;
+  for (const auto& winner : request.winners()) {
+    const auto& issued = winner.issued_task();
+    const auto& attempt = winner.task_attempt();
+    const auto& authority = issued.storage_authority();
+    const auto key = std::pair{attempt.stage_id(), attempt.partition_id()};
+    if (winner.contract_version() != 1 || !winner.has_issued_task() ||
+        attempt.SerializeAsString() != issued.task_attempt().SerializeAsString() ||
+        queryId.empty() || attempt.query_or_job_id() != queryId || attempt.task_id().empty() ||
+        attempt.plan_epoch() == 0 || attempt.fencing_token() == 0 || attempt.control_epoch() == 0 ||
+        !attempt.has_execution_owner() || !tasks.insert(attempt.task_id()).second ||
+        (previous && key <= *previous) || !sameDigest(issued.logical_allocation_sha256(), allocationSha) ||
+        !sameDigest(winner.allocation_sha256(), sha256(issued)) ||
+        authority.catalog().SerializeAsString() != catalogBytes || !authority.require_s3_version() ||
+        authority.exact_revision_scope_sha256().size() != 32 ||
+        !scopes.insert(authority.root_uri()).second ||
+        static_cast<uint32_t>(issued.object_uris_size()) != allocation.maximum_objects() ||
+        winner.objects_size() == 0 || winner.objects_size() > issued.object_uris_size()) {
+      throw std::invalid_argument("Managed Blob input differs from its original ordered winner");
     }
-    resource::requireTypedArtifactRevision(authority, input);
-    rows += input.row_count();
-    bytes += input.size_bytes();
+    previous = key;
+    for (int ordinal = 0; ordinal < issued.object_uris_size(); ++ordinal) {
+      if (issued.object_uris(ordinal) != authority.root_uri() + "/segment-" + std::to_string(ordinal) + ".arrow") {
+        throw std::invalid_argument("Managed Blob input differs from its originally reserved slots");
+      }
+    }
+    uint64_t winnerRows = 0, winnerBytes = 0;
+    for (int ordinal = 0; ordinal < winner.objects_size(); ++ordinal) {
+      const auto& input = winner.objects(ordinal);
+      if (!input.has_exact_revision() || input.object_id().empty() ||
+          !identifiers.insert(input.object_id()).second || !locations.insert(input.opaque_uri()).second ||
+          locations.size() > allocation.maximum_objects() || input.opaque_uri() != issued.object_uris(ordinal) ||
+          input.ordinal() != static_cast<uint32_t>(ordinal) || input.object_role() != "TABULAR_DATA" ||
+          input.source_object_id() != attempt.task_id() || input.scope() != ARTIFACT_OBJECT_SCOPE_WORK_UNIT ||
+          input.row_count() == 0 || input.row_count() > request.rows() - rows ||
+          input.size_bytes() == 0 || input.size_bytes() > allocation.maximum_object_bytes() ||
+          input.size_bytes() > request.input_object_bytes() - bytes ||
+          input.checksum().algorithm() != Checksum::ALGORITHM_SHA256 ||
+          input.checksum().digest().size() != 32 || !input.encryption_key_ref().empty()) {
+        throw std::invalid_argument("Managed Blob input differs from its complete immutable cohort");
+      }
+      resource::requireTypedArtifactRevision(authority, input);
+      rows += input.row_count();
+      bytes += input.size_bytes();
+      winnerRows += input.row_count();
+      winnerBytes += input.size_bytes();
+    }
+    if (winnerRows != winner.rows_written() || winnerBytes != winner.input_bytes()) {
+      throw std::invalid_argument("Managed Blob winner input closure differs");
+    }
   }
-  if (rows != expectedRows) throw std::invalid_argument("Managed Blob input row closure differs");
+  if (rows != request.rows() || bytes != request.input_object_bytes()) {
+    throw std::invalid_argument("Managed Blob elected input closure differs");
+  }
+  return logicalSchema;
+}
+
+std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrowInput(
+    const protocol::v2::LanceBlobStageInputRequest& request,
+    const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
+    const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
+    const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
+    std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped) {
+  if (!pool || !readBudget || !stopped || !localGrant.spill_directory || !*localGrant.spill_directory) {
+    throw std::invalid_argument("Managed Blob stage requires its local execution grant");
+  }
+  const auto logicalSchema = requireElectedInput(request, catalog, pool.get());
+  if (tenant.empty() || request.allocation().maximum_total_bytes() > localGrant.input_bytes ||
+      request.stage_bytes() > localGrant.stage_bytes || request.metadata_bytes() > localGrant.metadata_bytes ||
+      request.publication_intent_sha256() != std::string_view(
+          reinterpret_cast<const char*>(localGrant.intent_sha256), sizeof(localGrant.intent_sha256)) ||
+      request.transaction_uuid() != std::string_view(
+          reinterpret_cast<const char*>(localGrant.transaction_uuid), sizeof(localGrant.transaction_uuid)) ||
+      request.timestamp_nanos() != localGrant.timestamp_nanos) {
+    throw std::invalid_argument("Managed Blob stage differs from its original execution owner");
+  }
+  // Preflight all independently admitted scopes before the first object
+  // read. Resolve credentials only from the actual local catalog deployment.
+  const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, "");
+  for (const auto& winner : request.winners()) {
+    const auto& authority = winner.issued_task().storage_authority();
+    resource::validateStorageLocation(local, authority.root_uri());
+    for (const auto& object : winner.objects()) {
+      resource::validateStorageLocation(local, object.opaque_uri());
+      resource::requireRetainedExactObjectRoute(object.exact_revision(), object.opaque_uri(), catalog,
+          authority.root_uri(), resource::ExactObjectRouteProfile::ArtifactGeneration, local, tenant);
+    }
+  }
+  const auto storage = local.SerializeAsString();
+  auto options = localGrant;
+  options.input_bytes = request.allocation().maximum_total_bytes();
+  options.stage_bytes = request.stage_bytes();
+  options.metadata_bytes = request.metadata_bytes();
   std::vector<artifact::MaterializedArtifact> leases;
   std::vector<artifact::TabularRangeFile> files;
-  leases.reserve(originals.size());
-  files.reserve(originals.size());
-  uint64_t remaining = maximumInputObjectBytes;
+  leases.reserve(request.allocation().maximum_objects());
+  files.reserve(request.allocation().maximum_objects());
+  uint64_t remaining = request.input_object_bytes();
   const auto cancelled = [&] { return readBudget->stopped() || stopped(); };
-  const auto originalAuthority = authority.SerializeAsString();
-  for (const auto& input : originals) {
-    auto lease = artifact::ImmutableArtifactCache::instance().materialize(input, remaining, readBudget,
-        workerStorageBinding, originalAuthority, cancelled);
-    files.push_back({lease.local_path, lease.size_bytes, input.checksum().digest(),
-        input.row_count(), 0, input.row_count()});
-    remaining -= input.size_bytes();
-    leases.push_back(std::move(lease));
+  for (int group = 0; group < request.winners_size(); ++group) {
+    const auto& winner = request.winners(group);
+    const auto authority = winner.issued_task().storage_authority().SerializeAsString();
+    for (const auto& input : winner.objects()) {
+      auto lease = artifact::ImmutableArtifactCache::instance().materialize(input, remaining, readBudget,
+          storage, authority, cancelled);
+      files.push_back({lease.local_path, lease.size_bytes, input.checksum().digest(),
+          input.row_count(), 0, input.row_count()});
+      remaining -= input.size_bytes();
+      leases.push_back(std::move(lease));
+    }
   }
   auto reader = LanceBlobInputReader::open(std::move(files), logicalSchema.schema(),
-      expectedRows, maximumInputObjectBytes, std::move(pool), cancelled);
+      request.rows(), request.input_object_bytes(), std::move(pool), cancelled);
   if (!reader.ok()) throw std::runtime_error("Managed Blob input verification failed: " + reader.status().ToString());
   ArrowArrayStream stream{};
   auto status = arrow::ExportRecordBatchReader(std::move(*reader), &stream);
@@ -267,7 +380,13 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromRetainedArro
     ArrowArrayStream& stream;
     ~StreamGuard() { if (stream.release) stream.release(&stream); }
   } guard{stream};
-  return std::make_unique<LanceBlobStageTransfer>(stream, options);
+  // Every immutable cache lease remains live until the official SDK has
+  // consumed the complete bounded input and sealed this original stage.
+  auto stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
+  if (stage->inventory().row_count != request.rows()) {
+    throw std::runtime_error("Managed Blob SDK stage differs from the original elected row closure");
+  }
+  return stage;
 }
 
 std::string LanceBlobStageTransfer::describeSealedInventory() const {

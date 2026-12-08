@@ -119,13 +119,13 @@ class LocalOriginalStorage final : public pangrova::resource::ScopedArtifactStor
 
 std::vector<pangrova::artifact::TabularRangeFile> retainAndRestore(
     const std::vector<pangrova::artifact::TabularRangeFile>& originals,
-    const std::filesystem::path& reopened) {
+    const std::filesystem::path& reopened, const std::string& owner) {
   using namespace pangrova::lance;
   LocalOriginalStorage storage;
   std::vector<OriginalBlobInputTarget> targets;
   for (size_t ordinal = 0; ordinal < originals.size(); ++ordinal) {
     const auto identity = std::to_string(ordinal);
-    targets.push_back({"original-" + identity, "s3://local/input/" + identity + ".arrow"});
+    targets.push_back({owner + "-" + identity, "s3://local/input/" + owner + "/segment-" + identity + ".arrow"});
   }
   std::array<char, 4096> scratch{};
   uint32_t starts = 0, acks = 0;
@@ -180,12 +180,19 @@ void runPhysicalProjection() {
       "widen only the Blob offsets");
 
   pangrova::test::TestTempDirectory directory;
-  LanceBlobInputSpool spool(directory.path(), logical, pool.get(), 94, 3500, 16384, 8,
+  // Independent producers write independently bounded cohorts and obtain
+  // their own provider receipts. The final reader consumes the ordered union.
+  pangrova::test::TestTempDirectory secondDirectory;
+  LanceBlobInputSpool spool(directory.path(), logical, pool.get(), 47, 3500, 8192, 4,
       [] { return false; }, physical->schema());
-  spool.appendPhysical(physical);
+  LanceBlobInputSpool secondSpool(secondDirectory.path(), logical, pool.get(), 47, 3500, 8192, 4,
+      [] { return false; }, physical->schema());
+  spool.appendPhysical(physical->Slice(0, 47));
+  secondSpool.appendPhysical(physical->Slice(47, 47));
   pangrova::test::TestTempDirectory reopened;
-  const auto originals = spool.finish();
-  auto retained = retainAndRestore(originals, reopened.path());
+  auto retained = retainAndRestore(spool.finish(), reopened.path(), "winner-first");
+  auto secondRetained = retainAndRestore(secondSpool.finish(), reopened.path(), "winner-second");
+  retained.insert(retained.end(), secondRetained.begin(), secondRetained.end());
   auto input = checked(LanceBlobInputReader::open(std::move(retained), logical, 94, 16384, pool,
       [] { return false; }));
   int64_t rowId = 3;
@@ -200,7 +207,7 @@ void runPhysicalProjection() {
           blob->field(1)->IsNull(row), "physical Arrow batch -> logical spool -> exact ordered replay");
     }
   }
-  require(rowId == 97, "consumed all rows with a sliced physical source");
+  require(rowId == 97, "consumed both independently retained cohorts with a sliced physical source");
 }
 
 void run() {

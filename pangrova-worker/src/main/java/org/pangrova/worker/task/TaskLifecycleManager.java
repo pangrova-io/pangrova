@@ -79,7 +79,7 @@ final class TaskLifecycleManager {
     }
 
     /**
-     * Reserves the exact serialized-buffer admission budget before the task is
+     * Reserves exact serialized-buffer and JVM compaction admission budgets before the task is
      * visible or receives HTTP success. Canonical Native memory is a hard
      * per-task growth limit charged by the Native allocation callback, not
      * pre-reserved resident memory. A rejected task has no Native executor.
@@ -395,6 +395,10 @@ final class TaskLifecycleManager {
         }
         memoryRequestor.releaseTaskMemory(info.memoryAccount());
         memoryRequestor.releaseBufferMemory(info.memoryAccount());
+        // The same resource-join owner retires the per-tenant slot and any reserved
+        // JVM working set. A terminal status alone is not a retirement.
+        TenantExecutionQuotaEnforcer enforcer = this.quotaEnforcer;
+        if (enforcer != null) enforcer.releaseTask(info.taskId());
         LOG.debug("event=task_memory_released taskId={} queryId={}",
                 info.taskId(), info.queryId());
     }

@@ -428,6 +428,9 @@ public interface TrainingDatasetLifecycleStore {
     /** Returns the number of bounded intake-reclamation steps advanced, including partial drains. */
     default int reclaimExpiredPhysicalManifestIntakes(int limit, Instant now) { return 0; }
 
+    /** Returns the number of bounded published-manifest GC steps after reader/source release. */
+    default int reclaimRetiredPhysicalManifests(int limit) { return 0; }
+
     default SnapshotQualifications snapshotQualifications() {
         throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
     }

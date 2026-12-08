@@ -36,6 +36,7 @@ import org.pangrova.worker.execution.NativeTaskExecutor;
 import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.resource.memory.RootMemoryPool;
 import org.pangrova.worker.resource.spill.SpillManager;
 import org.pangrova.worker.resource.tenant.TenantResourceTracker;
@@ -43,6 +44,7 @@ import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
 import org.pangrova.worker.task.TaskLifecycleMetrics;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.worker.task.TaskManagerContext;
+import org.pangrova.worker.task.TenantExecutionQuotaEnforcer;
 import org.pangrova.worker.task.TransportRefs;
 import org.pangrova.worker.task.memory.MemoryRefs;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
@@ -216,10 +218,13 @@ class IndependentCompactionWorkerHttpTest {
             String secret = args[1];
             String coordinator = "http://127.0.0.1:" + args[2];
             var node = new RootMemoryPool("compact", NODE_BYTES).createNodePool("compact-worker", NODE_BYTES);
-            var resources = new ResourceManager(new MemoryArbitrator(NODE_BYTES, 0, new TenantResourceTracker()),
+            var tenants = new TenantResourceTracker();
+            var arbitrator = new MemoryArbitrator(NODE_BYTES, 0, tenants);
+            var resources = new ResourceManager(arbitrator,
                     new ThreadBudgetTracker(8, 4, 2), new SpillManager());
             var incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));
-            var backend = new WorkerCompactionTaskBackend(new FileResources(directory), 1, 1);
+            var backend = new WorkerCompactionTaskBackend(new FileResources(directory, node, arbitrator, tenants),
+                    1, 1);
             // Actual Native executor is never entered by this JVM-only compaction test.
             var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), List.of(backend));
             var reporter = new RemoteTaskStatusReporter(coordinator, new NoOpTracingProvider(), new org.pangrova.observability.noop.NoOpMetricsProvider(), secret);
@@ -227,6 +232,7 @@ class IndependentCompactionWorkerHttpTest {
                     new MemoryRefs(resources, node, null), new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
                     Executors.newSingleThreadExecutor()), "compaction-worker", 0.0, incarnation,
                     TaskLifecycleMetrics.disabled());
+            manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
             manager.requireControlEpochHandshake();
             manager.observeControlEpoch(1);
             var server = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(0, "127.0.0.1", 0, secret)
@@ -243,13 +249,24 @@ class IndependentCompactionWorkerHttpTest {
             } finally {
                 server.stop();
                 incarnation.closeAfterDrain(manager::close);
+                assertThat(node.getUsedBytes()).isZero();
+                assertThat(arbitrator.getUsedMemory()).isZero();
+                assertThat(tenants.getMemoryUsage("tenant")).isZero();
                 reporter.close();
             }
         }
     }
 
     /** Local test connector performs real bounded streaming file work under a scoped Worker lease. */
-    private record FileResources(Path directory) implements CompactionWorkerResources {
+    private record FileResources(Path directory, NodeMemoryPool node, MemoryArbitrator arbitrator,
+            TenantResourceTracker tenants) implements CompactionWorkerResources {
+        private void requireReserved(TaskRequest request) {
+            long grant = request.getResourceGrant().getJvmHeapBytes();
+            assertThat(node.getUsedBytes()).isEqualTo(grant);
+            assertThat(arbitrator.getUsedMemory()).isEqualTo(grant);
+            assertThat(tenants.getMemoryUsage("tenant")).isEqualTo(grant);
+        }
+
         @Override
         public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
             return work.catalog().getCatalogName().equals("fixture")
@@ -261,6 +278,7 @@ class IndependentCompactionWorkerHttpTest {
         @Override
         public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
             if (!supports(request, work)) throw new IllegalArgumentException("Unqualified fixture group");
+            requireReserved(request);
             try {
                 Files.createFile(directory.resolve("opened"));
             } catch (IOException failure) {
@@ -295,6 +313,7 @@ class IndependentCompactionWorkerHttpTest {
                 }
 
                 @Override public void close() {
+                    requireReserved(request);
                     try {
                         Files.createFile(directory.resolve("closed"));
                         closed = true;

@@ -275,7 +275,10 @@ final class TaskSubmissionHandler {
         TenantExecutionQuotaEnforcer enforcer = owner.quotaEnforcer;
         String tenantId = info.request().taskRequest().getSecurity().getTenantId();
         if (enforcer != null && tenantId != null && !tenantId.isBlank()) {
-            if (!enforcer.tryReserveTask(info.taskId(), tenantId)) {
+            long heap = info.memoryAccount().requestedJvmHeapReservationBytes();
+            boolean reserved = heap > 0 ? enforcer.tryReserveTask(info.taskId(), tenantId, heap)
+                    : enforcer.tryReserveTask(info.taskId(), tenantId);
+            if (!reserved) {
                 throw new IllegalStateException(
                         "Tenant quota exceeded: tenantId="
                                 + tenantId

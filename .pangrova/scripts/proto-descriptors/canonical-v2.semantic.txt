@@ -3592,7 +3592,7 @@ file {
     field { name: "allocation_staging_prefix" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "allocationStagingPrefix" }
     field { name: "base_snapshot" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "baseSnapshot" }
     field { name: "original_input_allocation" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputAllocation" json_name: "originalInputAllocation" }
-    field { name: "original_input_task" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskBinding" json_name: "originalInputTask" }
+    field { name: "original_input_task" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskIssuance" json_name: "originalInputTask" }
   }
   message_type {
     name: "OriginalArrowInputAllocation"
@@ -3608,7 +3608,7 @@ file {
     field { name: "maximum_objects" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maximumObjects" }
   }
   message_type {
-    name: "OriginalArrowInputTaskBinding"
+    name: "OriginalArrowInputTaskIssuance"
     field { name: "task_attempt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
     field { name: "logical_allocation_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "logicalAllocationSha256" }
     field { name: "storage_authority" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "storageAuthority" }
@@ -3814,7 +3814,7 @@ file {
     field { name: "objects" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactObject" json_name: "objects" }
     field { name: "rows_written" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowsWritten" }
     field { name: "input_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputBytes" }
-    field { name: "issued_task" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskBinding" json_name: "issuedTask" }
+    field { name: "issued_task" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskIssuance" json_name: "issuedTask" }
   }
   message_type {
     name: "PhysicalFileWriteFragment"

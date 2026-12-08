@@ -31,6 +31,15 @@ Worker deployment. The stage service has an independently provisioned credential
 and an explicit trust root; neither the normal cluster HTTP credential nor
 the JVM's global TLS trust store substitutes for them.
 
+The admitted JVM working-set grant is reserved in full from the existing node,
+global memory and tenant budgets before the stage is visible to the Worker
+executor. The allowance stays reserved until the task's real resources have
+joined. It is not a measurement of Native memory consumption. Provision the
+Worker JVM with enough heap for its concurrent stage grants and runtime
+headroom, and size the node and global memory budgets for both regular
+execution and maintenance reservations. The Worker rejects an unavailable
+full grant rather than partially admitting a maintenance task.
+
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `worker.compaction.stage.enabled` | bool | `false` | Install the qualified stage resources before Worker startup |

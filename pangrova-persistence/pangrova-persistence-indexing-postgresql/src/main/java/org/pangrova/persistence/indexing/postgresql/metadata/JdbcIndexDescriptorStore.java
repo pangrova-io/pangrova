@@ -7,6 +7,8 @@ import org.pangrova.persistence.jdbc.api.security.policy.CurrentTableAuthorizati
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.NativeSubmissionCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.DroppedMappingRetirement;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappingRetirementState;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;
@@ -1085,7 +1087,9 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         updateIndexState(indexId, IndexState.DROPPED.name(), timestamp);
     }
 
-    boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
+    DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
+        if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
         try (Connection connection = dataSource().getConnection()) {
             connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
             connection.setAutoCommit(false);
@@ -1093,11 +1097,14 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
                 if (!lockExpectedDescriptor(connection, indexId, expectedUpdatedAt,
                         IndexState.DROPPED, expectedGeneration)) {
                     connection.rollback();
-                    return false;
+                    return new DroppedMappingRetirement(MappingRetirementState.FENCE_CHANGED, 0);
                 }
-                retireAllObservedMappings(connection, indexId, loadAllMappings(connection, indexId));
+                List<IndexFileMapping> mappings = loadDroppedMappingPage(connection, indexId, limit);
+                retireAllObservedMappings(connection, indexId, mappings);
+                MappingRetirementState state = hasRemainingMappings(connection, indexId)
+                        ? MappingRetirementState.MORE_MAPPINGS : MappingRetirementState.DRAINED;
                 connection.commit();
-                return true;
+                return new DroppedMappingRetirement(state, mappings.size());
             } catch (SQLException | RuntimeException failure) {
                 rollbackAfterFailure(connection, failure);
                 throw failure;
@@ -1107,11 +1114,12 @@ final class JdbcIndexDescriptorStore extends JdbcIndexMetadataStoreBase {
         }
     }
 
-    private static List<IndexFileMapping> loadAllMappings(Connection connection, String indexId)
-            throws SQLException {
+    private static List<IndexFileMapping> loadDroppedMappingPage(Connection connection, String indexId,
+            int limit) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT * FROM index_file_mappings WHERE index_id=? ORDER BY generation,data_file_path")) {
+                "SELECT * FROM index_file_mappings WHERE index_id=? ORDER BY generation,data_file_path LIMIT ?")) {
             statement.setString(1, indexId);
+            statement.setInt(2, limit);
             try (ResultSet rows = statement.executeQuery()) {
                 return IndexMetadataMapper.mapMappingList(rows);
             }

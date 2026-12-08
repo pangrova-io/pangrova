@@ -16,7 +16,7 @@ import java.util.OptionalLong;
  * <p>Descriptor-only tasks reserve their memory through both budgets. For
  * canonical tasks, Native memory is a growth limit; the Native allocation
  * callback accounts for actual bytes through both budgets. Serialized buffers
- * are still exact up-front reservations.</p>
+ * and qualified JVM compaction are still exact up-front reservations.</p>
  */
 public final class TaskMemoryRequestor {
 
@@ -47,8 +47,13 @@ public final class TaskMemoryRequestor {
         this.nodeMemoryPool = pool;
     }
 
-    /** Reserves descriptor-only memory; canonical Native capacity grows on demand. */
+    /** Reserves descriptor or JVM compaction memory; canonical Native capacity grows on demand. */
     public void requestMemoryForTask(TaskMemoryAccount info) {
+        long jvmReservation = info.requestedJvmHeapReservationBytes();
+        if (jvmReservation > 0) {
+            requestCompactionHeap(info, jvmReservation);
+            return;
+        }
         long requested = info.requestedNativeMemoryBytes();
         if (requested <= 0) {
             return;
@@ -98,6 +103,34 @@ public final class TaskMemoryRequestor {
         }
         LOG.debug("event=task_memory_allocated taskId={} allocated={} requested={} nodePoolEnforced={}",
                 info.taskId(), allocated, requested, nodePool != null);
+    }
+
+    /**
+     * Charge the complete granted working set through the already installed node and
+     * arbitrator budgets. Maintenance does not preempt foreground work to obtain a grant;
+     * its reserved allowance is not measured Native memory usage.
+     */
+    private void requestCompactionHeap(TaskMemoryAccount info, long requested) {
+        NodeMemoryPool nodePool = this.nodeMemoryPool;
+        long nodeReserved = reserveFromNodePool(nodePool, info, requested);
+        long allocated;
+        try {
+            allocated = arbitrator.requestMemory(info.jvmReservationKey(), requested);
+        } catch (RuntimeException | Error failure) {
+            try {
+                releaseNodePool(nodePool, nodeReserved);
+            } catch (RuntimeException | Error cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+        if (allocated != requested) {
+            arbitrator.release(info.jvmReservationKey(), allocated);
+            releaseNodePool(nodePool, nodeReserved);
+            throw new PangrovaException(PangrovaErrorCode.RESOURCE_MEMORY_EXCEEDED,
+                    "Compaction task requires its complete JVM heap grant: " + info.taskId());
+        }
+        info.setReservedJvmHeap(allocated);
     }
 
     private long allocateWithSpill(TaskMemoryAccount info, long requested) {
@@ -200,6 +233,11 @@ public final class TaskMemoryRequestor {
 
     /** Releases the task memory previously reserved for the given task. */
     public void releaseTaskMemory(TaskMemoryAccount info) {
+        long heap = info.takeReservedJvmHeap();
+        if (heap > 0) {
+            arbitrator.release(info.jvmReservationKey(), heap);
+            releaseNodePool(this.nodeMemoryPool, heap);
+        }
         long allocated = info.allocatedMemory();
         if (allocated > 0) {
             info.setAllocatedMemory(0); // Claim-and-reset for idempotent release

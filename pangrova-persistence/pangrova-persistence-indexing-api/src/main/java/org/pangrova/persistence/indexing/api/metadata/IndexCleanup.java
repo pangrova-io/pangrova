@@ -13,9 +13,25 @@ public interface IndexCleanup {
     /** Permanently deletes a dropped descriptor only after mappings and pending retirements have drained. */
     void purgeIndex(String indexId);
 
-    /** Atomically retires all observed files under the exact dropped descriptor fence. */
-    default boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
+    /** Retires one bounded page under the exact dropped descriptor fence. */
+    default DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
         throw new UnsupportedOperationException("Durable dropped index mapping retirement is required");
+    }
+
+    enum MappingRetirementState {
+        FENCE_CHANGED,
+        MORE_MAPPINGS,
+        DRAINED
+    }
+
+    record DroppedMappingRetirement(MappingRetirementState state, int retiredCount) {
+        public DroppedMappingRetirement {
+            java.util.Objects.requireNonNull(state, "state");
+            if (retiredCount < 0 || (state == MappingRetirementState.FENCE_CHANGED && retiredCount != 0)) {
+                throw new IllegalArgumentException("Invalid dropped mapping retirement");
+            }
+        }
     }
 
     /** Removes a single file mapping. */

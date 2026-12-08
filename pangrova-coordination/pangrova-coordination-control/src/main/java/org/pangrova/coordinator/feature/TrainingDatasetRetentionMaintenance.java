@@ -34,6 +34,7 @@ public final class TrainingDatasetRetentionMaintenance {
     private final Function<Version, GenerationManifest> manifest;
     private final Reclaimer reclaimer;
     private final Clock clock;
+    private boolean preferIntake = true;
 
     @FunctionalInterface
     public interface Reclaimer {
@@ -58,7 +59,7 @@ public final class TrainingDatasetRetentionMaintenance {
         var due = lifecycle.retentionCandidates(VERSION_LIMIT, now);
         boolean more = due.size() == VERSION_LIMIT;
         try {
-            more |= advancePhysicalIntakes(now);
+            more |= advancePhysicalManifests(now);
         } catch (RuntimeException failure) {
             LOG.warn("event=training_dataset_physical_intake_reclaim_retry reason={}", failure.getMessage());
         }
@@ -96,13 +97,21 @@ public final class TrainingDatasetRetentionMaintenance {
         return more;
     }
 
-    /** Bound one pass by elapsed budget and independent small database transactions. */
-    private boolean advancePhysicalIntakes(java.time.Instant now) {
+    /** Share one bounded pass fairly between private intakes and reader-drained published metadata. */
+    private boolean advancePhysicalManifests(java.time.Instant now) {
         long start = System.nanoTime();
+        boolean intakePending = true;
+        boolean retiredPending = true;
         for (int step = 0; step < INTAKE_RECLAIM_LIMIT; step++) {
-            if (lifecycle.reclaimExpiredPhysicalManifestIntakes(1, now) == 0) return false;
+            if ((preferIntake && intakePending) || !retiredPending) {
+                intakePending = lifecycle.reclaimExpiredPhysicalManifestIntakes(1, now) > 0;
+            } else {
+                retiredPending = lifecycle.reclaimRetiredPhysicalManifests(1) > 0;
+            }
+            preferIntake = !preferIntake;
+            if (!intakePending && !retiredPending) return false;
             if (System.nanoTime() - start >= INTAKE_RECLAIM_NANOS) break;
         }
-        return true;
+        return intakePending || retiredPending;
     }
 }

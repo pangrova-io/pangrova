@@ -1,6 +1,15 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.pangrova.worker.task.memory.TaskMemoryRequestor;
 import org.pangrova.worker.memory.NativeMemoryCoordinator;
@@ -15,6 +24,8 @@ import org.junit.jupiter.api.Test;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -195,6 +206,53 @@ class UnifiedMemoryAccountingTest {
         assertThat(allocator.getArbitrator()).isSameAs(arbitrator);
     }
 
+    @Test
+    void compactionHeapUsesUnifiedBudgetAndRemainsSeparateFromNativeStats() {
+        long grant = 8L * 1024 * 1024;
+        var arbitrator = new MemoryArbitrator(3 * grant, 0);
+        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        var node = new org.pangrova.worker.resource.memory.RootMemoryPool("compact-root", 3 * grant)
+                .createNodePool("compact-node", 3 * grant);
+        requestor.setNodeMemoryPool(node);
+        var first = buildCompactionTaskInfo(grant);
+        var second = buildCompactionTaskInfo(grant);
+        requestor.requestMemoryForTask(first.memoryAccount());
+        requestor.requestMemoryForTask(second.memoryAccount());
+        assertThat(first.memoryAccount().reservedJvmHeap()).isEqualTo(grant);
+        assertThat(second.memoryAccount().reservedJvmHeap()).isEqualTo(grant);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(2 * grant);
+        assertThat(node.getUsedBytes()).isEqualTo(2 * grant);
+        assertThat(new TaskMemoryAllocator(arbitrator).resolvePeakMemoryUsage(first.memoryAccount())).isZero();
+        requestor.releaseTaskMemory(first.memoryAccount());
+        requestor.releaseTaskMemory(first.memoryAccount());
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(grant);
+        requestor.releaseTaskMemory(second.memoryAccount());
+        assertThat(arbitrator.getUsedMemory()).isZero();
+        assertThat(node.getUsedBytes()).isZero();
+    }
+
+    @Test
+    void compactionWaitsForItsCompleteWorkingSetWithoutPartialReservation() {
+        long grant = 8L * 1024 * 1024;
+        var arbitrator = new MemoryArbitrator(grant, 0);
+        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        var node = new org.pangrova.worker.resource.memory.RootMemoryPool("compact-root", 2 * grant)
+                .createNodePool("compact-node", 2 * grant);
+        requestor.setNodeMemoryPool(node);
+        var fixture = buildCompactionTaskInfo(grant);
+        assertThat(arbitrator.requestMemory("foreground", grant / 2)).isEqualTo(grant / 2);
+        assertThatThrownBy(() -> requestor.requestMemoryForTask(fixture.memoryAccount()))
+                .hasMessageContaining("complete JVM heap grant");
+        assertThat(fixture.memoryAccount().reservedJvmHeap()).isZero();
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(grant / 2);
+        assertThat(node.getUsedBytes()).isZero();
+        arbitrator.release("foreground", grant / 2);
+        requestor.requestMemoryForTask(fixture.memoryAccount());
+        requestor.releaseTaskMemory(fixture.memoryAccount());
+        assertThat(node.getUsedBytes()).isZero();
+        assertThat(arbitrator.getUsedMemory()).isZero();
+    }
+
     // --- Helpers ---
 
     private TaskInfo buildTaskInfo(long memoryBytes) {
@@ -230,6 +288,40 @@ class UnifiedMemoryAccountingTest {
                 .setExecutionOptions(org.pangrova.protocol.v2.TaskExecutionOptions
                         .newBuilder().setShuffle(shuffle));
         return new TaskInfo(taskId, SubmitTaskRequest.from(canonical.build()), Instant.now());
+    }
+
+    private static TaskInfo buildCompactionTaskInfo(long grant) {
+        String digest = "a".repeat(64);
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, "1");
+        var table = new TableIdentity("fixture", "physical", "warehouse", digest);
+        var plan = new CompactionPlan(run, table, new TableVersionToken("fixture", "1"), digest,
+                new CompactionPlan.Budget(1, 65536, 4, 4096, grant, 4, 4096));
+        var group = new CompactionPlan.Group(0, new CompactionPlan.Scope(digest, digest, OptionalInt.of(0)),
+                digest, "exact-input", 2, 4096, grant);
+        var stage = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
+        var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
+                .setCatalogName("catalog").setConnectorProvider("fixture")
+                .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)
+                .setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[]{1}))
+                .build(), "schema", "table", 0, stage);
+        var taskId = "compact-" + stage.attemptId();
+        var request = org.pangrova.protocol.v2.TaskRequest.newBuilder()
+                .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
+                .setAttempt(org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setTaskId(taskId)
+                        .setQueryOrJobId(run.runId().toString()).setPlanEpoch(1).setControlEpoch(1).setFencingToken(1)
+                        .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                                .setOwnerId("leader").setOwnerIncarnation("instance").setFencingToken(1))
+                        .setWorkerExecutionIdentity(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                                .setAdmissionDomainId(UUID.randomUUID().toString())
+                                .setIncarnationId(UUID.randomUUID().toString())))
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId(taskId + ":grant").setCpuSlots(1)
+                        .setJvmHeapBytes(grant).setObjectStoreReadBytes(4096).setObjectStoreWriteBytes(4096))
+                .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder()
+                        .setTenantId("tenant").setPrincipal("actor"))
+                .setCompactionStage(CompactionStageCodec.encode(work))
+                .setDeadlineEpochMs(Instant.now().plusSeconds(60).toEpochMilli()).build();
+        return new TaskInfo(taskId, SubmitTaskRequest.from(request), Instant.now());
     }
 
     private static final class TestPlanFragment implements PlanFragment {

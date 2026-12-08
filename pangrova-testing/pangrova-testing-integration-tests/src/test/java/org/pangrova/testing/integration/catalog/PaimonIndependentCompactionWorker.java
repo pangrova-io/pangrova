@@ -30,6 +30,7 @@ import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
 import org.pangrova.worker.task.TaskLifecycleMetrics;
 import org.pangrova.worker.task.TaskManager;
 import org.pangrova.worker.task.TaskManagerContext;
+import org.pangrova.worker.task.TenantExecutionQuotaEnforcer;
 import org.pangrova.worker.task.TransportRefs;
 import org.pangrova.worker.task.memory.MemoryRefs;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
@@ -60,7 +61,7 @@ import static org.awaitility.Awaitility.await;
 /** Real independent Worker JVM; the fixture owns its PG and TLS identities, not a Native registration. */
 final class PaimonIndependentCompactionWorker implements AutoCloseable {
     private static final String WORKER_ID = "paimon-compact-worker";
-    private static final long NODE_BYTES = 64L * 1024 * 1024;
+    private static final long JVM_HEADROOM = 512L * 1024 * 1024;
     private static final long FILE_LIMIT = 16_000_000L;
     private static final long SPOOL_LIMIT = 128_000_000L;
     private static final Duration START_TIMEOUT = Duration.ofSeconds(30);
@@ -88,8 +89,8 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
         this.endpoint = endpoint;
     }
 
-    static PaimonIndependentCompactionWorker start(DataSource db, Path directory, Path trust, StorageType provider)
-            throws Exception {
+    static PaimonIndependentCompactionWorker start(DataSource db, Path directory, Path trust, StorageType provider,
+            long stageHeapBytes) throws Exception {
         Files.createDirectory(directory);
         String secret = UUID.randomUUID().toString();
         var reports = new CopyOnWriteArrayList<TaskStatusReport>();
@@ -137,9 +138,11 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var trustStore = PaimonCompactionControlTls.workerTrust(directory);
             String tls = "-Djavax.net.ssl.trustStore=" + quote(trustStore.toString()) + "\n"
                     + "-Djavax.net.ssl.trustStoreType=JKS\n-Djavax.net.ssl.trustStorePassword=test-fixture\n";
-            Files.writeString(args, tls + "-Xmx1g\n-cp\n" + quote(cp) + "\n" + WorkerProcess.class.getName() + "\n"
-                    + quote(directory.toString()) + "\n" + collector.getAddress().getPort() + "\n"
-                    + stageControl.transport().address().getPort() + "\n");
+            long jvmCapacity = Math.addExact(stageHeapBytes, JVM_HEADROOM);
+            Files.writeString(args, tls + "-Xmx" + jvmCapacity + "\n-cp\n" + quote(cp) + "\n"
+                    + WorkerProcess.class.getName() + "\n" + quote(directory.toString()) + "\n"
+                    + collector.getAddress().getPort() + "\n"
+                    + stageControl.transport().address().getPort() + "\n" + stageHeapBytes + "\n");
             var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "@" + args).redirectErrorStream(true).redirectOutput(directory.resolve("worker.log").toFile());
             builder.environment().put("PANGROVA_TEST_STAGE_CREDENTIAL", stageCredential);
@@ -288,8 +291,14 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var resolved = catalogs.compactionResources(org.pangrova.protocol.catalog.PaimonCatalogFormat.class,
                     (declaration, tenant) -> stages.access(declaration),
                     Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT);
-            var node = new RootMemoryPool("paimon", NODE_BYTES).createNodePool(WORKER_ID, NODE_BYTES);
-            var resources = new ResourceManager(new MemoryArbitrator(NODE_BYTES, 0, new TenantResourceTracker()),
+            long stageHeapBytes = Long.parseLong(args[3]);
+            if (stageHeapBytes <= 0 || Runtime.getRuntime().maxMemory() <= stageHeapBytes) {
+                throw new IllegalStateException("Fixture Worker JVM does not own the configured stage capacity");
+            }
+            var node = new RootMemoryPool("paimon", stageHeapBytes).createNodePool(WORKER_ID, stageHeapBytes);
+            var tenants = new TenantResourceTracker();
+            var arbitrator = new MemoryArbitrator(stageHeapBytes, 0, tenants);
+            var resources = new ResourceManager(arbitrator,
                     new ThreadBudgetTracker(8, 4, 2), new SpillManager());
             var incarnation = ProcessIncarnationStore.open(directory.resolve("worker-admission"));
             var backend = new WorkerCompactionTaskBackend(List.of(resolved), 1, 1, stages::close);
@@ -301,6 +310,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                     new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
                     Executors.newSingleThreadExecutor()), WORKER_ID, 0.0, incarnation,
                     TaskLifecycleMetrics.disabled());
+            manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
             manager.requireControlEpochHandshake();
             manager.observeControlEpoch(1);
             var server = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(0, "127.0.0.1", 0, secret)
@@ -316,6 +326,9 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             } finally {
                 server.stop();
                 incarnation.closeAfterDrain(manager::close);
+                assertThat(node.getUsedBytes()).isZero();
+                assertThat(arbitrator.getUsedMemory()).isZero();
+                assertThat(tenants.getMemoryUsage("tenant")).isZero();
                 reporter.close();
                 catalogs.close();
             }

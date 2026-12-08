@@ -21,6 +21,9 @@ public final class IndexLifecycleMetrics {
     private final LongCounter gcMappingPagesVisited;
     private final LongCounter gcMappingRowsVisited;
     private final LongCounter gcDroppedPagesVisited;
+    private final LongCounter gcDroppedMappingsRetired;
+    private final LongCounter gcDroppedDeferred;
+    private final LongCounter gcDroppedFailed;
     private final LongCounter gcPurgedIndexes;
 
     // Commit handler metrics
@@ -56,6 +59,15 @@ public final class IndexLifecycleMetrics {
         this.gcDroppedPagesVisited = metricsProvider.createCounter(
                 "pangrova.index.gc.dropped_pages_visited",
                 "Bounded dropped descriptor pages visited by GC", "pages");
+        this.gcDroppedMappingsRetired = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_mappings_retired",
+                "Dropped descriptor mappings durably retired before physical reclaim", "mappings");
+        this.gcDroppedDeferred = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_deferred",
+                "Dropped descriptor attempts awaiting remaining lifecycle work", "attempts");
+        this.gcDroppedFailed = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_failed",
+                "Dropped descriptor attempts reporting an execution failure", "attempts");
         this.gcPurgedIndexes = metricsProvider.createCounter(
                 "pangrova.index.gc.purged_indexes",
                 "DROPPED indexes fully purged by GC", "indexes");
@@ -116,6 +128,12 @@ public final class IndexLifecycleMetrics {
         if (mappingPages > 0) gcMappingPagesVisited.add(mappingPages);
         if (mappingRows > 0) gcMappingRowsVisited.add(mappingRows);
         if (droppedPages > 0) gcDroppedPagesVisited.add(droppedPages);
+    }
+
+    public void recordDroppedRetirement(int retired, int deferred, int failed) {
+        if (retired > 0) gcDroppedMappingsRetired.add(retired);
+        if (deferred > 0) gcDroppedDeferred.add(deferred);
+        if (failed > 0) gcDroppedFailed.add(failed);
     }
 
     // Commit recording

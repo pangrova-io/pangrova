@@ -9,6 +9,7 @@
 #include "pangrova/protocol/v2/result.pb.h"
 
 namespace arrow { class Schema; class MemoryPool; }
+namespace pangrova::protocol::v2 { class LanceBlobStageInputRequest; }
 
 namespace pangrova::lance {
 class LanceBlobInputSchema;
@@ -60,25 +61,30 @@ std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
 // recorded every member's actual provider acknowledgement.
 protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
     const std::vector<RetainedBlobInputMember>& retained,
-    const protocol::v2::OriginalArrowInputTaskBinding& issued);
+    const protocol::v2::OriginalArrowInputTaskIssuance& issued);
 
 // One task, one process. Never serialize a pointer or a private spill path.
 class LanceBlobStageTransfer final {
  public:
   LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options);
-  // Only the original, already authorized Worker input receipts and logical
-  // Arrow schema are accepted. The caller retains its task owner until the
-  // SDK consumes the entire stream. No remote RPC takes local paths or payload.
-  static std::unique_ptr<LanceBlobStageTransfer> fromRetainedArrowInput(
-      const std::vector<protocol::v2::ArtifactObject>& originals,
-      const protocol::v2::ArtifactStorageAuthority& authority,
-      const std::string& workerStorageBinding,
-      const LanceBlobInputSchema& logicalSchema,
-      const LanceCBlobStageOptions& options,
-      uint64_t expectedRows, uint64_t maximumInputObjectBytes,
+  // Read the exact ordered V269 cohort reopened by the publisher. Each
+  // producer retains its independent immutable storage scope. The Worker
+  // host supplies its own catalog, tenant, resource grant and private spill
+  // directory; the request contains neither credentials nor local paths.
+  static std::unique_ptr<LanceBlobStageTransfer> fromElectedArrowInput(
+      const protocol::v2::LanceBlobStageInputRequest& request,
+      const protocol::v2::CatalogExecutionBinding& catalog,
+      const std::string& tenant,
+      const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
+      const LanceCBlobStageOptions& localGrant,
       std::shared_ptr<arrow::MemoryPool> pool,
       std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
       std::function<bool()> stopped);
+  // Metadata and schema preflight of the complete bounded elected cohort.
+  // Does not open objects, resolve storage credentials or grant a stage.
+  static LanceBlobInputSchema requireElectedInput(
+      const protocol::v2::LanceBlobStageInputRequest& request,
+      const protocol::v2::CatalogExecutionBinding& catalog, arrow::MemoryPool* pool);
   const LanceCBlobStageInfo& inventory() const noexcept { return info_; }
   // Canonical cross-process observation of the sealed SDK output. Independent
   // verification and the original issuer are both required before any storage operation.

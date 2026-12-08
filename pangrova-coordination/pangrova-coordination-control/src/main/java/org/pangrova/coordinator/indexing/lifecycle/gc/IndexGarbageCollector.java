@@ -5,6 +5,7 @@ import org.pangrova.coordinator.indexing.lifecycle.IndexLifecycleMetrics;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappedArtifactRetirement;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappingRetirementState;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
 import org.pangrova.indexing.storage.IndexStorageLayout;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -42,6 +43,7 @@ public final class IndexGarbageCollector implements AutoCloseable {
     static final int MAPPING_PAGE_SIZE = 1024;
     static final int MAX_MAPPING_PAGES_PER_RUN = 16;
     private static final int DROPPED_PAGE_SIZE = 100;
+    static final int DROPPED_MAPPING_PAGE_SIZE = 256;
     static final int MAX_DROPPED_PAGES_PER_RUN = 16;
 
     private final IndexGcContext deps;
@@ -108,12 +110,16 @@ public final class IndexGarbageCollector implements AutoCloseable {
                         result.artifactsReclaimed(), result.purgedCount());
                 lifecycleMetrics.recordGcSweep(result.mappingPagesVisited(),
                         result.mappingRowsVisited(), result.droppedPagesVisited());
+                lifecycleMetrics.recordDroppedRetirement(result.dropped().mappingsRetired(),
+                        result.dropped().deferredCount(), result.dropped().failedCount());
             }
             LOG.info("action=gc_completed retiredMappings={} scalarReclaimed={} mappedReclaimed={} "
-                            + "purgedIndexes={} mappingPagesVisited={} mappingRowsVisited={} droppedPagesVisited={}",
+                            + "purgedIndexes={} mappingPagesVisited={} mappingRowsVisited={} droppedPagesVisited={} "
+                            + "droppedMappingsRetired={} droppedDeferred={} droppedFailed={}",
                     result.orphanedCount(), result.scalarArtifactsReclaimed(), result.mappedArtifactsReclaimed(),
                     result.purgedCount(), result.mappingPagesVisited(), result.mappingRowsVisited(),
-                    result.droppedPagesVisited());
+                    result.droppedPagesVisited(), result.dropped().mappingsRetired(),
+                    result.dropped().deferredCount(), result.dropped().failedCount());
         } catch (Exception e) {
             LOG.error("action=gc_failed error={}", e.getMessage(), e);
         }
@@ -134,9 +140,9 @@ public final class IndexGarbageCollector implements AutoCloseable {
         int scalarArtifactsReclaimed = cleanScalarArtifacts();
         MappingProgress mapping = cleanOrphans();
         int mappedArtifactsReclaimed = cleanMappedArtifacts();
-        PurgeProgress purge = purgeDropped();
-        return new GcResult(true, mapping.removed(), purge.purged(), scalarArtifactsReclaimed,
-                mappedArtifactsReclaimed, mapping.pagesVisited(), mapping.rowsVisited(), purge.pagesVisited());
+        var purge = purgeDropped();
+        return new GcResult(true, mapping.removed(), scalarArtifactsReclaimed, mappedArtifactsReclaimed,
+                mapping.pagesVisited(), mapping.rowsVisited(), purge);
     }
 
     /** Reclaims only exact, drained pre-mapping scalar writes, never expired writer heartbeats alone. */
@@ -276,70 +282,81 @@ public final class IndexGarbageCollector implements AutoCloseable {
         return false;
     }
 
-    private record PurgeProgress(int purged, int pagesVisited) {}
+    private enum PurgeState { SKIPPED, DEFERRED, PURGED, FAILED }
 
-    private PurgeProgress purgeDropped() {
+    private record PurgeAttempt(PurgeState state, int mappingsRetired) {}
+
+    private GcResult.DroppedProgress purgeDropped() {
         IndexMetadataStore store = deps.metadataStore();
         long gracePeriodMs = TimeUnit.MINUTES.toMillis(deps.config().gcGracePeriodMinutes());
-        long cutoffMs = System.currentTimeMillis() - gracePeriodMs;
-        Instant cutoff = Instant.ofEpochMilli(cutoffMs);
+        Instant cutoff = Instant.ofEpochMilli(System.currentTimeMillis() - gracePeriodMs);
         int purgedCount = 0;
-
-        // Preserve the durable cursor after each page; a large backlog resumes next invocation.
+        int deferredCount = 0;
+        int failedCount = 0;
+        int mappingsRetired = 0;
         int pagesVisited = 0;
+
+        // Preserve the durable descriptor cursor after each page. Each candidate
+        // gets at most one bounded mapping retirement page per invocation.
         while (pagesVisited < MAX_DROPPED_PAGES_PER_RUN
                 && (leaderElection == null || leaderElection.tryAcquireOrRenew())) {
             var page = store.loadMaintenancePage(IndexState.DROPPED, cutoff, DROPPED_PAGE_SIZE);
             pagesVisited++;
             for (IndexDescriptor descriptor : page.candidates()) {
-                if (purgeDroppedIndex(store, descriptor, cutoff)) purgedCount++;
+                PurgeAttempt attempt = purgeDroppedIndex(store, descriptor, cutoff);
+                mappingsRetired += attempt.mappingsRetired();
+                if (attempt.state() == PurgeState.PURGED) purgedCount++;
+                if (attempt.state() == PurgeState.DEFERRED) deferredCount++;
+                if (attempt.state() == PurgeState.FAILED) failedCount++;
             }
             if (!store.completeMaintenancePage(page) || page.exhausted()) break;
         }
-        return new PurgeProgress(purgedCount, pagesVisited);
+        return new GcResult.DroppedProgress(purgedCount, pagesVisited, mappingsRetired, deferredCount, failedCount);
     }
 
-    private boolean purgeDroppedIndex(IndexMetadataStore store, IndexDescriptor descriptor, Instant cutoff) {
+    private PurgeAttempt purgeDroppedIndex(IndexMetadataStore store, IndexDescriptor descriptor, Instant cutoff) {
         try {
-            boolean[] purged = {false};
+            PurgeAttempt[] attempt = {new PurgeAttempt(PurgeState.SKIPPED, 0)};
             store.withIndexLifecycleLock(descriptor.indexId(), () -> {
                 IndexDescriptor current = store.findIndex(descriptor.indexId()).orElse(null);
                 if (current != null && current.state() == IndexState.DROPPED
                         && current.updatedAt() != null && current.updatedAt().isBefore(cutoff)) {
-                    purgeIndex(current);
-                    purged[0] = true;
+                    attempt[0] = purgeIndex(current);
                 }
             });
-            return purged[0];
+            return attempt[0];
         } catch (RuntimeException failure) {
-            LOG.error("action=index_purge_deferred indexId={} error={}",
+            LOG.error("action=index_purge_failed indexId={} error={}",
                     descriptor.indexId(), failure.getMessage(), failure);
-            return false;
+            return new PurgeAttempt(PurgeState.FAILED, 0);
         }
     }
 
-    private void purgeIndex(IndexDescriptor descriptor) {
+    private PurgeAttempt purgeIndex(IndexDescriptor descriptor) {
         IndexMetadataStore store = deps.metadataStore();
-        if (store.hasScalarArtifactIntents(descriptor.indexId())) {
-            throw new IllegalStateException("Scalar artifact intents remain; retaining dropped index "
-                    + descriptor.indexId());
-        }
-        if (store.hasPendingMappedArtifactRetirements(descriptor.indexId())) {
-            throw new IllegalStateException("Mapped artifact retirements remain; retaining dropped index "
-                    + descriptor.indexId());
+        String indexId = descriptor.indexId();
+        if (store.hasScalarArtifactIntents(indexId) || store.hasPendingMappedArtifactRetirements(indexId)) {
+            return new PurgeAttempt(PurgeState.DEFERRED, 0);
         }
         // Keep the durable descriptor for a later retry if the snapshot ref cannot be released.
         unpinSnapshot(descriptor);
-        if (!store.retireDroppedIndexMappings(
-                descriptor.indexId(), descriptor.updatedAt(), descriptor.generation())) {
-            throw new IllegalStateException("Dropped index mapping retirement lost its descriptor fence");
+        var retirement = store.retireDroppedIndexMappingPage(indexId, descriptor.updatedAt(),
+                descriptor.generation(), DROPPED_MAPPING_PAGE_SIZE);
+        int retired = retirement.retiredCount();
+        if (retirement.state() != MappingRetirementState.DRAINED) {
+            return new PurgeAttempt(PurgeState.DEFERRED, retired);
         }
-        if (store.hasPendingMappedArtifactRetirements(descriptor.indexId())) {
-            throw new IllegalStateException("Mapped artifact retirements remain; retaining dropped index "
-                    + descriptor.indexId());
+        try {
+            if (store.hasPendingMappedArtifactRetirements(indexId)) {
+                return new PurgeAttempt(PurgeState.DEFERRED, retired);
+            }
+            store.purgeIndex(indexId);
+            LOG.info("action=index_purged indexId={} indexName={}", indexId, descriptor.indexName());
+            return new PurgeAttempt(PurgeState.PURGED, retired);
+        } catch (RuntimeException failure) {
+            LOG.error("action=index_purge_failed indexId={} error={}", indexId, failure.getMessage(), failure);
+            return new PurgeAttempt(PurgeState.FAILED, retired);
         }
-        store.purgeIndex(descriptor.indexId());
-        LOG.info("action=index_purged indexId={} indexName={}", descriptor.indexId(), descriptor.indexName());
     }
 
     /**

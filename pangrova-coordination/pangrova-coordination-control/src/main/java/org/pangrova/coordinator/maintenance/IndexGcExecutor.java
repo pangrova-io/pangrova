@@ -35,6 +35,6 @@ public final class IndexGcExecutor implements PhysicalGcExecutor {
     @Override
     public Result collectExact(ExactGcContext context) {
         GcResult result = delegate.runGc();
-        return new Result(result.orphanedCount(), result.purgedCount(), 0);
+        return new Result(result.orphanedCount(), result.purgedCount(), result.dropped().failedCount());
     }
 }

@@ -68,7 +68,7 @@ final class PaimonRetainedCompactionStageProbe {
     static PaimonRetainedPublication execute(DataSource db, PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, Path drafts, PaimonIndependentCompactionWorker worker,
-            Issuer issuer) throws Exception {
+            CompactionPlan.Budget budget, Issuer issuer) throws Exception {
         var admitted = recorded.admission();
         var root = admitted.publication().root();
         assertThat(location.revisionScopeSha256()).isEqualTo(root.scope().namespaceId());
@@ -93,8 +93,7 @@ final class PaimonRetainedCompactionStageProbe {
             assertThat(metadata.requiresQualifiedWorkerCompaction(session, tableHandle)).isTrue();
             var planner = metadata.compactionMaintenance(session, tableHandle, admitted.run()).orElseThrow();
             var plan = planner.plan(admitted.run(), metadata.getTableIdentity(session, tableHandle).orElseThrow(),
-                    new CompactionPlan.Budget(1, 65_536, 16, 16_000_000,
-                            16_000_000_000L, 8, 16_000_000), () -> {});
+                    budget, () -> {});
             var page = planner.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
             assertThat(page.groups()).hasSize(1);
             assertThat(page.groups().get(0).inputFiles()).isGreaterThanOrEqualTo(2);

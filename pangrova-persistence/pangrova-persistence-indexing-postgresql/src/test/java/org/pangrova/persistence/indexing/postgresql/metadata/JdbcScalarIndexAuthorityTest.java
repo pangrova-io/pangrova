@@ -233,8 +233,11 @@ class JdbcScalarIndexAuthorityTest extends ContainerTestBase {
         assertThatThrownBy(() -> indexes.purgeIndex(descriptor.indexId()))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("remaining mappings");
         var dropped = indexes.findIndex(descriptor.indexId()).orElseThrow();
-        assertThat(indexes.retireDroppedIndexMappings(dropped.indexId(), dropped.updatedAt(), dropped.generation()))
-                .isTrue();
+        var retired = indexes.retireDroppedIndexMappingPage(
+                dropped.indexId(), dropped.updatedAt(), dropped.generation(), 256);
+        assertThat(retired.state()).isEqualTo(
+                org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappingRetirementState.DRAINED);
+        assertThat(retired.retiredCount()).isEqualTo(1);
         assertThat(indexes.getIndexFileMappings(descriptor.indexId())).isEmpty();
         var retirement = indexes.pollMappedArtifactRetirements(10).get(0);
         assertThatThrownBy(() -> indexes.purgeIndex(descriptor.indexId()))

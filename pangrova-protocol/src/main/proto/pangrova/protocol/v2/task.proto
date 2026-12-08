@@ -329,7 +329,7 @@ message LanceWriteBinding {
   // Private managed original-input producer companion. The ordinary Dataset
   // writer does not consume it or gain capability merely from its presence.
   OriginalArrowInputAllocation original_input_allocation = 13;
-  OriginalArrowInputTaskBinding original_input_task = 14;
+  OriginalArrowInputTaskIssuance original_input_task = 14;
 }
 
 // Private original Arrow producer allocation. The ordinary LanceWriteBinding
@@ -350,7 +350,7 @@ message OriginalArrowInputAllocation {
 
 // One attempt's fixed, originally reserved immutable object slots. The
 // producer may fill an ordered prefix; unused slots retain their issuance.
-message OriginalArrowInputTaskBinding {
+message OriginalArrowInputTaskIssuance {
   TaskAttemptId task_attempt = 1;
   Checksum logical_allocation_sha256 = 2;
   ArtifactStorageAuthority storage_authority = 3;

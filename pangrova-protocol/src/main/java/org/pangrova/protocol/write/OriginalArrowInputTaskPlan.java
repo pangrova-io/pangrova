@@ -8,7 +8,7 @@ import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.OriginalArrowInputAllocation;
-import org.pangrova.protocol.v2.OriginalArrowInputTaskBinding;
+import org.pangrova.protocol.v2.OriginalArrowInputTaskIssuance;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -50,7 +50,7 @@ public final class OriginalArrowInputTaskPlan {
         }
         var prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), attempt);
         var bound = lance.toBuilder().setTransactionStagingPrefix(prefix).setOriginalInputAllocation(allocation);
-        var task = OriginalArrowInputTaskBinding.newBuilder().setTaskAttempt(attempt)
+        var task = OriginalArrowInputTaskIssuance.newBuilder().setTaskAttempt(attempt)
                 .setLogicalAllocationSha256(ProtocolChecksums.sha256(allocation.toByteArray()))
                 .setStorageAuthority(authority);
         validateAllocation(bound.build(), allocation);
@@ -65,7 +65,7 @@ public final class OriginalArrowInputTaskPlan {
      * Reconstruct the metadata binding only, from the original journal allocation and
      * actual producer's retained issuance. The caller still joins its V156 event.
      */
-    public static LanceWriteBinding reopen(LanceWriteBinding original, OriginalArrowInputTaskBinding issued) {
+    public static LanceWriteBinding reopen(LanceWriteBinding original, OriginalArrowInputTaskIssuance issued) {
         if (!original.hasOriginalInputAllocation() || original.hasOriginalInputTask()) {
             throw new IllegalArgumentException("Original journal requires its unbound logical input allocation");
         }
@@ -78,7 +78,7 @@ public final class OriginalArrowInputTaskPlan {
     }
 
     /** Reopens the exact immutable allocation for V156 task issuance, not provider access. */
-    public static OriginalArrowInputTaskBinding require(TaskRequest request) {
+    public static OriginalArrowInputTaskIssuance require(TaskRequest request) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (request.getTaskKind() != TaskKind.TASK_KIND_WRITE || !output.hasLance()
                 || !output.getLance().hasOriginalInputAllocation() || !output.getLance().hasOriginalInputTask()) {

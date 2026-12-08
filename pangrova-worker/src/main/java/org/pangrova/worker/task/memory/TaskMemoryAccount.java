@@ -11,8 +11,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * Per-task JVM reservation ledger and immutable memory demand.
  *
  * <p>Canonical Native capacity is a growth limit, while descriptor-only memory
- * and serialized buffers are admission reservations. This account owns their
- * two counters; the task lifecycle still owns admission and resource-release
+ * and serialized buffers are admission reservations, as is qualified JVM
+ * compaction. This account owns the counters; the task lifecycle owns admission and resource-release
  * sequencing. Native handles, execution state and release receipts are not
  * part of this memory owner.</p>
  */
@@ -24,6 +24,7 @@ public final class TaskMemoryAccount {
     private final TaskDescriptor descriptor;
     private final String taskType;
     private final AtomicLong allocatedMemory = new AtomicLong(0);
+    private final AtomicLong reservedJvmHeap = new AtomicLong();
     private final AtomicLong allocatedBufferMemory = new AtomicLong(0);
 
     /** Creates one task's reservation ledger; memory demand is resolved when allocation is requested. */
@@ -72,6 +73,23 @@ public final class TaskMemoryAccount {
         TaskResourceLimit limit = desc.resourceLimit();
         return (limit != null) ? limit.maxMemoryBytes() : 0;
     }
+
+    /** Qualified JVM compaction uses a complete up-front working-set reservation, not Native growth. */
+    public long requestedJvmHeapReservationBytes() {
+        if (request != null && request.taskRequest().getTaskKind()
+                == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE) {
+            return request.taskRequest().getResourceGrant().getJvmHeapBytes();
+        }
+        return 0;
+    }
+
+    public long reservedJvmHeap() { return reservedJvmHeap.get(); }
+
+    void setReservedJvmHeap(long bytes) { reservedJvmHeap.set(bytes); }
+
+    long takeReservedJvmHeap() { return reservedJvmHeap.getAndSet(0); }
+
+    String jvmReservationKey() { return "compact-heap:" + taskId; }
 
     public long allocatedMemory() { return allocatedMemory.get(); }
 

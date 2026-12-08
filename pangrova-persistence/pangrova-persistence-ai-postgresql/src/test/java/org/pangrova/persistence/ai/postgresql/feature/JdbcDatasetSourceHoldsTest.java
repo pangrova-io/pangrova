@@ -246,20 +246,47 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 .contains(new org.pangrova.ai.control.feature.DatasetPhysicalManifest.LocatedPage(second, true));
         assertThat(reopened.physicalManifests().seal(key, intent, header,
                 visitor -> List.of(first, second).forEach(visitor), NOW)).isEqualTo(header);
+        // Use the actual durable execution anchor and transaction fence, as ordinary readers do.
+        // This local test does not dispatch Native tasks; the exact owner retires its empty execution.
+        String readId = "physical-manifest-reader";
+        var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+        var anchor = anchors.tryAcquire(readId, "reader-coordinator", "reader-instance",
+                java.time.Duration.ofMinutes(5)).orElseThrow();
+        var reader = store(db, new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        var request = TrainingDatasetLifecycleStore.ReadRequest.snapshot(key, manifest, "owner", readId,
+                definition.columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                NOW.plusSeconds(30));
+        reader.prepareRead(request, intent, NOW);
+        assertThat(reader.activateRead(request, NOW)).isTrue();
         reopened.retire(key, NOW);
+        assertThat(reopened.reclaimRetiredPhysicalManifests(1)).isZero();
         Instant expired = NOW.plusSeconds(61);
+        assertThat(reopened.claimSourceReleases(key, expired)).isEmpty();
+        reader.requestClose(key.id().tenantId(), readId, "owner", expired);
+        assertThat(reopened.claimSourceReleases(key, expired)).isEmpty();
+        assertThat(reopened.reclaimRetiredPhysicalManifests(1)).isZero();
+        assertThat(privateInventory(db).pages()).isEqualTo(2);
+        assertThat(reader.reconcileSnapshotRead(request, expired)).isFalse();
+        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+        assertThat(reader.reconcileSnapshotRead(request, expired)).isTrue();
         var claim = reopened.claimSourceReleases(key, expired).get(0);
+        assertThat(reopened.reclaimRetiredPhysicalManifests(1)).isZero();
         try (var c = db.getConnection(); var statement = c.createStatement();
                 var result = statement.executeQuery("SELECT count(*) FROM dataset_physical_split_pages")) {
             assertThat(result.next()).isTrue();
             assertThat(result.getLong(1)).isEqualTo(2);
         }
         assertThat(reopened.acknowledgeSourceRelease(claim, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
-        try (var c = db.getConnection(); var statement = c.createStatement();
-                var result = statement.executeQuery("SELECT count(*) FROM dataset_physical_split_pages")) {
-            assertThat(result.next()).isTrue();
-            assertThat(result.getLong(1)).isZero();
+        assertThat(privateInventory(db).pages()).isEqualTo(2);
+        try (var connection = db.getConnection()) {
+            assertThat(JdbcDatasetPhysicalManifests.page(connection, key, planSha, "")).isEmpty();
         }
+        assertThat(reopened.reclaimRetiredPhysicalManifests(1)).isOne();
+        assertThat(privateInventory(db).pages()).isOne();
+        assertThat(reopened.reclaimRetiredPhysicalManifests(1)).isOne();
+        assertThat(privateInventory(db).pages()).isZero();
+        assertThat(reopened.reclaimRetiredPhysicalManifests(1)).isZero();
+
     }
 
     @Test
@@ -462,8 +489,14 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 .isEqualTo(TrainingDatasetState.RETIRED);
         // Retirement must not synchronously cascade a potentially huge private intake.
         assertThat(privateInventory(db).members()).isEqualTo(pendingAfterSeal);
+        // Reader-drained publication pages survive the release transaction and are independently reclaimed.
+        assertThat(privateInventory(db).pages()).isEqualTo(pages);
+        assertThat(store.reclaimRetiredPhysicalManifests(1)).isOne();
+        assertThat(privateInventory(db).pages()).isEqualTo(pages - 1);
         drainPrivateIntakes(store, expired);
         assertEmptyPhysicalIntake(db);
+        drainRetiredManifests(store);
+        assertThat(privateInventory(db).pages()).isZero();
         org.slf4j.LoggerFactory.getLogger(JdbcDatasetSourceHoldsTest.class).info(
                 "streamed Dataset members={} pages={} descriptorBytes={} sampledHeapBefore={} "
                         + "sampledHeapPeak={} heapLimit={}",
@@ -484,6 +517,13 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
             if (!rows.next()) throw new AssertionError("Missing test intake inventory");
             return new PrivateInventory(rows.getLong(1), rows.getLong(2), rows.getLong(3), rows.getBoolean(4));
         }
+    }
+
+    private static void drainRetiredManifests(JdbcTrainingDatasetLifecycleStore store) {
+        for (int iteration = 0; iteration < 500_001; iteration++) {
+            if (store.reclaimRetiredPhysicalManifests(2) == 0) return;
+        }
+        throw new AssertionError("Bounded retired-manifest reclamation did not drain");
     }
 
     private static void drainPrivateIntakes(JdbcTrainingDatasetLifecycleStore store, Instant now) {
@@ -792,6 +832,11 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     }
 
     private static JdbcTrainingDatasetLifecycleStore store(DataSource db) {
+        return store(db, (c, id, owner, incarnation, fence) -> { throw new AssertionError("No read execution"); });
+    }
+
+    private static JdbcTrainingDatasetLifecycleStore store(DataSource db,
+            org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence executionFence) {
         var authority = new GenerationTransactionAuthority() {
             @Override public AuthorizedDispatch authorize(java.sql.Connection c, String tenant, String job) {
                 throw new AssertionError("No generic job");
@@ -808,6 +853,6 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         };
         return new JdbcTrainingDatasetLifecycleStore(db, (c, job, dispatch, pages) -> {
             throw new AssertionError("No export");
-        }, authority, (c, id, owner, incarnation, fence) -> { throw new AssertionError("No read execution"); });
+        }, authority, executionFence);
     }
 }

@@ -421,8 +421,9 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
-        return descriptorStore.retireDroppedIndexMappings(indexId, expectedUpdatedAt, expectedGeneration);
+    public DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
+        return descriptorStore.retireDroppedIndexMappingPage(indexId, expectedUpdatedAt, expectedGeneration, limit);
     }
 
     @Override

@@ -545,6 +545,12 @@ public final class JdbcTrainingDatasetLifecycleStore
         return transaction(connection -> JdbcDatasetPhysicalManifestIntakes.reclaimExpired(connection, limit, now));
     }
 
+    @Override
+    public int reclaimRetiredPhysicalManifests(int limit) {
+        if (limit <= 0 || limit > 32) throw new IllegalArgumentException("Invalid retired physical reclaim limit");
+        return transaction(connection -> JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit));
+    }
+
     private record PhysicalManifestSelection(Version version, Optional<DatasetPhysicalManifest.Header> header) {}
 
     @Override
