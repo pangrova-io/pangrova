@@ -1,7 +1,6 @@
 package org.pangrova.persistence.table.postgresql.maintenance;
 
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
@@ -31,17 +30,25 @@ import java.util.UUID;
 @ThreadSafe
 public final class JdbcCompactionPageAuthority implements CompactionPageAuthority {
 
-    private static final String LOAD_PAGE = """
-            SELECT page_content, settled_at
-            FROM compaction_pages WHERE run_id=? AND page_ordinal=?
-            """;
-
-    private static final String LOAD_ATTEMPTS = """
-            SELECT group_ordinal, attempt_id, input_inventory_sha256, input_reference,
-                   receipt_reference, output_inventory_sha256, output_file_count, output_bytes
-            FROM compaction_group_attempts
-            WHERE run_id=? AND page_ordinal=?
-            ORDER BY group_ordinal
+    // Transfer the potentially large page document exactly once, followed by its ordered bounded
+    // group rows. A flat join would repeat the complete page document for every attempt.
+    private static final String LOAD_STATE = """
+            WITH target_page AS MATERIALIZED (
+                SELECT run_id,page_ordinal,page_content,settled_at
+                FROM compaction_pages WHERE run_id=? AND page_ordinal=?
+            )
+            SELECT 0 AS row_kind, p.page_content::text AS page_content,
+                p.settled_at IS NOT NULL AS page_settled, NULL::bigint AS group_ordinal,
+                NULL::uuid AS attempt_id, NULL::text AS receipt_reference,
+                NULL::text AS output_inventory_sha256, NULL::int AS output_file_count,
+                NULL::bigint AS output_bytes
+            FROM target_page p
+            UNION ALL
+            SELECT 1, NULL::text, NULL::boolean, g.group_ordinal, g.attempt_id,
+                g.receipt_reference, g.output_inventory_sha256::text, g.output_file_count, g.output_bytes
+            FROM target_page p JOIN compaction_group_attempts g
+                ON (g.run_id,g.page_ordinal)=(p.run_id,p.page_ordinal)
+            ORDER BY row_kind, group_ordinal
             """;
 
     private static final String INSERT_PAGE = """
@@ -201,84 +208,44 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         }
     }
 
-    private record StoredPage(CompactionPlanPage page, boolean settled) {
-    }
-
     private static Optional<State> loadState(Connection conn, UUID runId, long pageOrdinal) throws SQLException {
-        var stored = loadPage(conn, runId, pageOrdinal);
-        if (stored == null) {
-            return Optional.empty();
-        }
-        List<CompactionStage.Attempt> attempts = loadAttempts(conn, stored.page());
-        Optional<List<CompactionStage.Receipt>> settled = stored.settled()
-                ? loadSettledReceipts(conn, stored.page(), attempts) : Optional.empty();
-        if (stored.settled() && settled.isEmpty()) {
-            throw new IllegalStateException("Settled page lacks its receipts");
-        }
-        return Optional.of(new State(new Issued(stored.page(), attempts), settled));
-    }
-
-    private static StoredPage loadPage(Connection conn, UUID runId, long pageOrdinal)
-            throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(LOAD_PAGE)) {
+        try (PreparedStatement ps = conn.prepareStatement(LOAD_STATE)) {
             ps.setObject(1, runId);
             ps.setLong(2, pageOrdinal);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    return null;
-                }
-                return new StoredPage(CompactionPlanPageCodec.fromJson(rs.getString("page_content")),
-                        rs.getTimestamp("settled_at") != null);
-            }
-        }
-    }
-
-    private static List<CompactionStage.Attempt> loadAttempts(Connection conn, CompactionPlanPage page)
-            throws SQLException {
-        var plan = page.cursor().plan();
-        try (PreparedStatement ps = conn.prepareStatement(LOAD_ATTEMPTS)) {
-            ps.setObject(1, plan.run().runId());
-            ps.setLong(2, page.cursor().ordinal());
-            try (ResultSet rs = ps.executeQuery()) {
-                var attempts = new ArrayList<CompactionStage.Attempt>();
+                if (!rs.next()) return Optional.empty();
+                var page = CompactionPlanPageCodec.fromJson(rs.getString("page_content"));
+                boolean settled = rs.getBoolean("page_settled");
+                var groups = page.groups();
+                var attempts = new ArrayList<CompactionStage.Attempt>(groups.size());
+                var receipts = new ArrayList<CompactionStage.Receipt>(settled ? groups.size() : 0);
                 while (rs.next()) {
-                    long groupOrdinal = rs.getLong("group_ordinal");
-                    var group = findGroup(page, groupOrdinal);
-                    UUID attemptId = rs.getObject("attempt_id", UUID.class);
-                    attempts.add(CompactionPlanPageCodec.reconstructAttempt(plan, group, attemptId));
-                }
-                return attempts;
-            }
-        }
-    }
-
-    private static Optional<List<CompactionStage.Receipt>> loadSettledReceipts(Connection conn,
-            CompactionPlanPage page, List<CompactionStage.Attempt> attempts) throws SQLException {
-        if (attempts.isEmpty()) {
-            return Optional.of(List.of());
-        }
-        var plan = page.cursor().plan();
-        try (PreparedStatement ps = conn.prepareStatement(LOAD_ATTEMPTS)) {
-            ps.setObject(1, plan.run().runId());
-            ps.setLong(2, page.cursor().ordinal());
-            try (ResultSet rs = ps.executeQuery()) {
-                var receipts = new ArrayList<CompactionStage.Receipt>();
-                while (rs.next()) {
-                    String receiptRef = rs.getString("receipt_reference");
-                    if (receiptRef == null) {
-                        return Optional.empty();
+                    long ordinal = rs.getLong("group_ordinal");
+                    // The persisted page and SQL rows both use canonical group order. No per-group
+                    // linear search or duplicate receipt/attempt query is needed on replay.
+                    int index = attempts.size();
+                    if (index >= groups.size() || groups.get(index).ordinal() != ordinal) {
+                        throw new IllegalStateException("Persisted compaction group ordinal differs from page: "
+                                + ordinal);
                     }
-                    long groupOrdinal = rs.getLong("group_ordinal");
-                    var group = findGroup(page, groupOrdinal);
-                    UUID attemptId = rs.getObject("attempt_id", UUID.class);
-                    var attempt = CompactionPlanPageCodec.reconstructAttempt(plan, group, attemptId);
-                    receipts.add(CompactionPlanPageCodec.reconstructReceipt(attempt,
-                            rs.getString("output_inventory_sha256"), receiptRef,
-                            rs.getInt("output_file_count"), rs.getLong("output_bytes")));
+                    var attempt = CompactionPlanPageCodec.reconstructAttempt(page.cursor().plan(),
+                            groups.get(index), rs.getObject("attempt_id", UUID.class));
+                    attempts.add(attempt);
+                    if (settled) receipts.add(readReceipt(rs, attempt));
                 }
-                return Optional.of(receipts);
+                return Optional.of(new State(new Issued(page, attempts),
+                        settled ? Optional.of(receipts) : Optional.empty()));
             }
         }
+    }
+
+    private static CompactionStage.Receipt readReceipt(ResultSet rs, CompactionStage.Attempt attempt)
+            throws SQLException {
+        String reference = rs.getString("receipt_reference");
+        if (reference == null) throw new IllegalStateException("Settled page lacks its receipts");
+        return CompactionPlanPageCodec.reconstructReceipt(attempt,
+                rs.getString("output_inventory_sha256"), reference,
+                rs.getInt("output_file_count"), rs.getLong("output_bytes"));
     }
 
     private static void insertPage(Connection conn, CompactionPlanPage page) throws SQLException {
@@ -347,12 +314,4 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         }
     }
 
-    private static CompactionPlan.Group findGroup(CompactionPlanPage page, long ordinal) {
-        for (var group : page.groups()) {
-            if (group.ordinal() == ordinal) {
-                return group;
-            }
-        }
-        throw new IllegalStateException("Persisted compaction group ordinal not found in page: " + ordinal);
-    }
 }

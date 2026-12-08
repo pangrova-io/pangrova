@@ -77,6 +77,10 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
     @EnumSource(value = MaintenanceOperation.class, names = {"COMPACT", "OPTIMIZE"})
     void originalTaskJournalAndSeparateJoinedDrainSurviveAuthorityReopen(MaintenanceOperation operation)
             throws Exception {
+        verifyOriginalWorkerPage(dataSource, operation);
+    }
+
+    static void verifyOriginalWorkerPage(DataSource dataSource, MaintenanceOperation operation) throws Exception {
         var source = new TableVersionToken("fixture", "1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
         new JdbcTableControlMaintenanceStore(dataSource).createRun(new TableMaintenanceRun(run.runId(), run.tableId(),
@@ -91,7 +95,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
         var pages = new JdbcCompactionPageAuthority(dataSource);
         var issued = pages.issue(page).issued();
-        assertTrue(unstartedEvidence(run.runId()));
+        assertTrue(unstartedEvidence(dataSource, run.runId()));
         var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
                 .setCatalogName("catalog").setConnectorProvider("fixture")
                 .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)
@@ -102,7 +106,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         var worker = WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(UUID.randomUUID().toString())
                 .setIncarnationId(UUID.randomUUID().toString()).build();
         String workerId = UUID.randomUUID().toString();
-        registerWorker(workerId, worker);
+        registerWorker(dataSource, workerId, worker);
         var request = request(work, worker, anchor.fencingToken());
         var seal = CanonicalTaskAdmissionSeals.create(request);
         String attemptSha = Sha256Digests.sha256Hex(seal.getAttempt().toByteArray());
@@ -129,7 +133,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             assertThrows(TableControlException.class, () -> authority.enroll(unmatchedEndpoint, request.toByteArray()));
             assertTrue(authority.original(run.runId(), 0, 0, work.attempt().attemptId()).isEmpty());
             assertTrue(authority.enroll(event, request.toByteArray()));
-            assertFalse(unstartedEvidence(run.runId()));
+            assertFalse(unstartedEvidence(dataSource, run.runId()));
             var original = authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow();
             assertTrue(original.rowId() > 0);
             assertEquals(event, original.issuance().orElseThrow());
@@ -142,7 +146,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             var enrolled = authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow();
             assertTrue(enrolled.bound());
             assertFalse(enrolled.drained());
-            assertPageObservation(run, new WorkerCompactionStatus.Page(0, 1, 1, 0, 0, false));
+            assertPageObservation(dataSource, run, new WorkerCompactionStatus.Page(0, 1, 1, 0, 0, false));
             assertThrows(TableControlException.class, () -> pages.settleAfterDrains(issued, List.of(stageReceipt)));
             assertTrue(pages.load(page.cursor()).orElseThrow().settled().isEmpty());
 
@@ -178,18 +182,19 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
                     "coordinator-incarnation", anchor.fencingToken(), attemptSha, compact);
             assertFalse(new JdbcCompactionWorkerAuthority(dataSource).enroll(event, request.toByteArray()));
             assertTrue(authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow().drained());
-            assertPageObservation(run, new WorkerCompactionStatus.Page(0, 1, 1, 1, 0, false));
+            assertPageObservation(dataSource, run, new WorkerCompactionStatus.Page(0, 1, 1, 1, 0, false));
             var settled = new JdbcCompactionPageAuthority(dataSource).settleAfterDrains(issued, List.of(stageReceipt));
             assertEquals(Optional.of(List.of(stageReceipt)), settled.settled());
             assertEquals(settled, pages.load(page.cursor()).orElseThrow());
-            assertPageObservation(run, new WorkerCompactionStatus.Page(0, 1, 1, 1, 1, true));
+            assertEquals(settled, new JdbcCompactionPageAuthority(dataSource).load(page.cursor()).orElseThrow());
+            assertPageObservation(dataSource, run, new WorkerCompactionStatus.Page(0, 1, 1, 1, 1, true));
             journal.appendTaskEventSync(terminal);
             assertEquals(retained, authority.stageEvidence(run.runId(), 0, 0, work.attempt().attemptId())
                     .orElseThrow());
         }
     }
 
-    private boolean unstartedEvidence(UUID runId) throws Exception {
+    private static boolean unstartedEvidence(DataSource dataSource, UUID runId) throws Exception {
         try (var connection = dataSource.getConnection();
                 var query = connection.prepareStatement("SELECT unstarted_worker_compaction_evidence(?)")) {
             query.setObject(1, runId);
@@ -200,7 +205,8 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         }
     }
 
-    private void assertPageObservation(ConnectorMaintenanceRun run, WorkerCompactionStatus.Page expected) {
+    private static void assertPageObservation(DataSource dataSource, ConnectorMaintenanceRun run,
+            WorkerCompactionStatus.Page expected) {
         var status = new JdbcTableControlMaintenanceStore(dataSource)
                 .findWorkerCompactionStatus(run.tableId(), "tenant", Optional.of(run.runId())).orElseThrow();
         // This existing protocol/journal fixture verifies only observation of durable evidence.
@@ -208,7 +214,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         assertEquals(Optional.of(expected), status.observation().orElseThrow().latestPage());
     }
 
-    private void registerWorker(String workerId, WorkerExecutionIdentity worker) throws Exception {
+    private static void registerWorker(DataSource dataSource, String workerId, WorkerExecutionIdentity worker) throws Exception {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 INSERT INTO worker_registry(worker_id,host,http_port,transport_port,last_heartbeat_ms,registered_at_ms,
                     admission_domain_id,incarnation_id,capability_inventory_proto) VALUES (?,'worker',8081,8082,?,?,?,?,?)

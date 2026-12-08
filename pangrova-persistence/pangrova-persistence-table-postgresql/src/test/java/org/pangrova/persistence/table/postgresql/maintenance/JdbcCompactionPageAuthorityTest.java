@@ -3,6 +3,7 @@ package org.pangrova.persistence.table.postgresql.maintenance;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -16,6 +17,10 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
@@ -87,7 +92,62 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
         assertEquals(state, authority.load(page.cursor()).orElseThrow());
     }
 
+    @Test
+    void reopensOnePageAndItsOrderedAttemptsWithOneQuery() {
+        verifySingleQueryReopen(dataSource);
+    }
+
+    static void verifySingleQueryReopen(DataSource source) {
+        var store = new JdbcCompactionPageAuthority(source);
+        var empty = createPage(source);
+        var pending = store.issue(empty);
+        requireOneQuery(source, pending);
+        var settled = store.settleAfterDrains(pending.issued(), List.of());
+        requireOneQuery(source, settled);
+
+        var cursor = createPage(source).cursor();
+        var scope = new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), OptionalInt.empty());
+        var groups = java.util.stream.IntStream.range(0, 16).mapToObj(index -> new CompactionPlan.Group(index,
+                scope, Sha256Digests.sha256Hex("inventory-" + index), "inventory-" + index, 1, 10, 10)).toList();
+        var next = new CompactionPlanPage.Cursor(cursor.plan(), groups.size(), Optional.of("next"));
+        var page = new CompactionPlanPage(cursor, groups, Optional.of(next));
+        var issued = store.issue(page);
+        requireOneQuery(source, issued);
+        assertEquals(issued, store.issue(page));
+    }
+
+    private static void requireOneQuery(DataSource source,
+            org.pangrova.table.api.maintenance.CompactionPageAuthority.State expected) {
+        var calls = new AtomicInteger();
+        var observed = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
+                new Class<?>[] {DataSource.class}, (proxy, method, args) -> {
+                    var result = invoke(source, method, args);
+                    if (!(result instanceof Connection connection)) return result;
+                    return Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                            new Class<?>[] {Connection.class}, (jdbc, operation, values) -> {
+                                if ("prepareStatement".equals(operation.getName())) calls.incrementAndGet();
+                                return invoke(connection, operation, values);
+                            });
+                });
+        var cursor = expected.issued().page().cursor();
+        assertEquals(expected, new JdbcCompactionPageAuthority(observed).load(cursor).orElseThrow());
+        assertEquals(1, calls.get());
+    }
+
+    private static Object invoke(Object target, java.lang.reflect.Method method, Object[] arguments)
+            throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+        }
+    }
+
     private CompactionPlanPage createPage() {
+        return createPage(dataSource);
+    }
+
+    private static CompactionPlanPage createPage(DataSource dataSource) {
         var source = TableVersionToken.of("ICEBERG", "uuid", "v1", "seq1", "schema1", "spec1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "holder", 1L, source.token());
         new JdbcTableControlMaintenanceStore(dataSource).createRun(new TableMaintenanceRun(run.runId(), run.tableId(),
