@@ -63,6 +63,7 @@ import org.pangrova.materialization.usecase.MaterializationOutcome;
 import org.pangrova.materialization.usecase.MaterializationService;
 import org.pangrova.materialization.usecase.RedefineMaterialization;
 import org.pangrova.materialization.usecase.RefreshMaterialization;
+import org.pangrova.materialization.usecase.SetRefreshMode;
 
 class MaterializationServiceIncrementalTest {
 
@@ -134,6 +135,29 @@ class MaterializationServiceIncrementalTest {
         assertThat(repository.findReaderPins(base.id())).isEmpty();
         assertThat(repository.findAttempt(capability(1).attempt()).orElseThrow().state())
                 .isEqualTo(AttemptState.PUBLISHED);
+    }
+
+    @Test
+    void explicitCdcConfigurationIsNotSubstitutedWithAvailableAppendStrategy() {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        assertThatThrownBy(() -> service().create(command(RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.CDC), "create-cdc")))
+                .isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("does not support configured strategy CDC");
+        assertThat(repository.findObject(OBJECT)).isEmpty();
+        assertThat(execution.requests).isEmpty();
+
+        MaterializationOutcome created = service().create(command(RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.APPEND_ONLY), "create-append"));
+        assertThat(created.object().incrementalStrategy()).contains(StrategyId.APPEND_ONLY);
+        assertThatThrownBy(() -> service().setRefreshMode(new SetRefreshMode(OBJECT,
+                MaterializationTestFixtures.REQUESTER, RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.CDC), new CommandId("alter-cdc"))))
+                .isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("does not support configured strategy CDC");
+        assertThat(repository.findObject(OBJECT)).contains(created.object());
+        assertThat(execution.requests).singleElement().satisfies(request ->
+                assertThat(request.attempt().refreshKind()).isEqualTo(RefreshKind.FULL));
     }
 
     @Test
