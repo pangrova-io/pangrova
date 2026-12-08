@@ -263,7 +263,8 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             long sizeBytes, String contentType) {
         var target = requireReservedMultipartTarget(location, path, sizeBytes);
         String key = target.objectKey();
-        String uploadId = acknowledgedUploadId(key, initiateMultipart(key, contentType));
+        String uploadId = OssMultipartAcknowledgement.uploadId(
+                profile.bucket(), key, initiateMultipart(key, contentType));
         try {
             return new ReservedMultipartUpload(target, uploadId);
         } catch (IllegalArgumentException failure) {
@@ -274,19 +275,9 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public MultipartUpload beginMultipart(ObjectLocation location, String path, String contentType) {
         String key = objectKey(location, path);
-        String uploadId = acknowledgedUploadId(key, initiateMultipart(key, contentType));
+        String uploadId = OssMultipartAcknowledgement.uploadId(
+                profile.bucket(), key, initiateMultipart(key, contentType));
         return new MultipartUpload(uploadId, location, path);
-    }
-
-    /** Both ordinary and reserved writes use the original SDK response to bind their upload handle. */
-    private String acknowledgedUploadId(String key, InitiateMultipartUploadResult result) {
-        var acknowledged = result.initiateMultipartUpload();
-        if (result.statusCode() != SUCCESS || acknowledged == null
-                || !profile.bucket().equals(acknowledged.bucket()) || !key.equals(acknowledged.key())
-                || acknowledged.uploadId() == null || acknowledged.uploadId().isBlank()) {
-            throw unavailable("OSS multipart initiation did not acknowledge its target and upload id", null);
-        }
-        return acknowledged.uploadId();
     }
 
     private InitiateMultipartUploadResult initiateMultipart(String key, String contentType) {
@@ -324,10 +315,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                     .uploadId(upload.uploadId()).partNumber((long) partNumber).contentLength(size)
                     .body(BinaryData.fromStream(input, size)).build(), ONCE);
             input.requireConsumed();
-            if (result.statusCode() != SUCCESS || result.eTag() == null || result.eTag().isBlank()) {
-                throw unavailable("OSS multipart part did not acknowledge successful storage and ETag", null);
-            }
-            return new UploadedPart(partNumber, result.eTag(), size);
+            return new UploadedPart(partNumber, OssMultipartAcknowledgement.partEtag(result), size);
         } catch (RuntimeException failure) {
             throw translate("OSS multipart part unacknowledged", failure);
         }
@@ -346,7 +334,8 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             // A vanished upload or provider failure is not evidence of the exact authored version.
             throw unavailable("OSS reserved multipart completion ACK unavailable", failure);
         }
-        acknowledgedCompletionEtag(key, result);
+        OssMultipartAcknowledgement.completionEtag(
+                profile.bucket(), key, encryption.algorithm(), result);
         // Persist this original provider version before a separately authorized stat/readback.
         // Specific KMS key identity is checked by statReservedRevision, not inferred from this ACK.
         try {
@@ -371,20 +360,9 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         String key = objectKey(upload.location(), upload.path());
         var manifest = MultipartPartManifest.of(parts);
         var result = completeMultipartOnce(upload, key, manifest);
-        String etag = acknowledgedCompletionEtag(key, result);
+        String etag = OssMultipartAcknowledgement.completionEtag(
+                profile.bucket(), key, encryption.algorithm(), result);
         return committed(upload.location(), upload.path(), result.versionId(), etag, manifest.sizeBytes());
-    }
-
-    /** The provider's completion acknowledgement is independent of any later exact HEAD. */
-    private String acknowledgedCompletionEtag(String key, CompleteMultipartUploadResult result) {
-        var completed = result.completeMultipartUpload();
-        if (result.statusCode() != SUCCESS || completed == null
-                || !profile.bucket().equals(completed.bucket()) || !key.equals(completed.key())
-                || completed.eTag() == null || completed.eTag().isBlank()
-                || !encryption.algorithm().equals(result.headers().get("x-oss-server-side-encryption"))) {
-            throw unavailable("OSS multipart completion did not acknowledge its exact target", null);
-        }
-        return completed.eTag();
     }
 
     private CompleteMultipartUploadResult completeMultipartOnce(MultipartUpload upload, String key,

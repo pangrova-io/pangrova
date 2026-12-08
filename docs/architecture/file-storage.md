@@ -162,6 +162,24 @@ CNAME until its pinned format SDK supports and qualifies the corresponding route
 No Native public execution, catalog dispatch, data retention or write/GC gate is
 opened by this component qualification.
 
+The dedicated never-versioned OSS content-addressed BlobStorage path uses the
+official Java V2 SDK for both single immutable publication and larger
+multipart blobs. It creates a private disk snapshot and computes one original
+SHA-256 plus per-part Content-MD5 in that same bounded pass. Ordinary parts
+start at 16 MiB and adapt to the provider's 10,000-part and 5 GiB per-part
+limits. The borrowed stream windows are bounded to 64 KiB. Both multipart
+initiation and completion request no overwrite; the dedicated bucket's
+never-versioned state is checked before each of those operations. Known
+incomplete upload sessions are aborted and independently observed absent;
+a definitive existing-object conflict must still verify the actual stored
+winner. This follows Alibaba's [InitiateMultipartUpload](https://www.alibabacloud.com/help/en/oss/developer-reference/initiatemultipartupload),
+[UploadPart](https://www.alibabacloud.com/help/en/oss/developer-reference/uploadpart)
+and [CompleteMultipartUpload](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+contracts. Ambiguous initiation without an upload ID or a process loss still
+requires the deployment's incomplete-upload lifecycle policy. This does not
+enable managed/COPY publication, versioned object retention or any additional
+Native OSS capability.
+
 ## Private exact Worker source qualification
 
 The private ordinary Iceberg exact-file reader accepts a Worker-enriched

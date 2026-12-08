@@ -6,36 +6,45 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.HexFormat;
 
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 
 /** Private upload snapshot; SHA-256 binds identity, MD5 is only the OSS Content-MD5 transport checksum. */
-record OssPublicationDraft(Path path, String contentMd5) implements AutoCloseable {
+record OssPublicationDraft(Path path, List<String> partChecksums) implements AutoCloseable {
     private static final int BUFFER_SIZE = 8192;
 
-    static OssPublicationDraft copy(BlobObjectId object, Path source) throws IOException {
+    static OssPublicationDraft copy(BlobObjectId object, Path source, OssBlobPartPlan plan) throws IOException {
+        if (plan.length() != object.size()) throw new IllegalArgumentException("OSS draft length differs from plan");
         Path draft = Files.createTempFile("pangrova-oss-publish-", ".draft");
         try {
             MessageDigest sha256 = digest("SHA-256");
-            MessageDigest md5 = digest("MD5");
-            long count = 0;
+            var checksums = new ArrayList<String>(plan.partCount());
             try (var input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
                  var output = Files.newOutputStream(draft, LinkOption.NOFOLLOW_LINKS)) {
                 byte[] buffer = new byte[BUFFER_SIZE];
-                for (int read; (read = input.read(buffer)) != -1;) {
-                    if (read > object.size() - count) throw new IOException("OSS staging exceeds object size");
-                    output.write(buffer, 0, read);
-                    sha256.update(buffer, 0, read);
-                    md5.update(buffer, 0, read);
-                    count += read;
+                for (int part = 0; part < plan.partCount(); part++) {
+                    long remaining = plan.partLength(part);
+                    MessageDigest md5 = digest("MD5");
+                    while (remaining > 0) {
+                        int count = input.read(buffer, 0, (int) Math.min(remaining, buffer.length));
+                        if (count < 1) throw new IOException("OSS staging ended before its exact length");
+                        output.write(buffer, 0, count);
+                        sha256.update(buffer, 0, count);
+                        md5.update(buffer, 0, count);
+                        remaining -= count;
+                    }
+                    checksums.add(Base64.getEncoder().encodeToString(md5.digest()));
                 }
+                if (input.read() != -1) throw new IOException("OSS staging exceeds object size");
             }
-            if (count != object.size() || !HexFormat.of().formatHex(sha256.digest()).equals(object.checksum())) {
+            if (!HexFormat.of().formatHex(sha256.digest()).equals(object.checksum())) {
                 throw new IOException("OSS staging does not match object size/SHA-256");
             }
-            return new OssPublicationDraft(draft, Base64.getEncoder().encodeToString(md5.digest()));
+            return new OssPublicationDraft(draft, List.copyOf(checksums));
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 Files.delete(draft);

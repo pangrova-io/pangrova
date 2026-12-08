@@ -25,10 +25,10 @@ import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.BlobStorage;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
+import org.pangrova.filesystem.api.object.ExactUploadStream;
 
 /** Alibaba OSS publication in a dedicated, never-versioned bucket; not a COPY managed/source adapter. */
 public final class OssBlobStorage implements BlobStorage {
-    private static final long MAX_PUT_BYTES = 5L * 1024 * 1024 * 1024;
     private static final int BUFFER_SIZE = 8192;
     private static final int CONFLICT_STATUS = 409;
     private static final OperationOptions ONCE = OperationOptions.newBuilder().retryMaxAttempts(1).build();
@@ -52,29 +52,13 @@ public final class OssBlobStorage implements BlobStorage {
     @Override
     public void publish(BlobObjectId object, Path stagedContent) throws IOException {
         Objects.requireNonNull(object, "object");
-        if (object.size() > MAX_PUT_BYTES) throw new IOException("OSS single-object publication exceeds 5 GiB");
-        try (var draft = OssPublicationDraft.copy(object, stagedContent)) {
-            requireNeverVersionedBucket();
-            boolean existing = false;
-            try (var input = Files.newInputStream(draft.path())) {
-                var request = PutObjectRequest.newBuilder().bucket(settings.bucket()).key(key(object))
-                        .forbidOverwrite(true).contentType("application/octet-stream")
-                        .contentMd5(draft.contentMd5()).metadata(metadata(object))
-                        .serverSideEncryption(settings.encryption().algorithm())
-                        .body(BinaryData.fromStream(input, object.size()));
-                if (!settings.encryption().kmsKeyId().isEmpty()) {
-                    request.serverSideEncryptionKeyId(settings.encryption().kmsKeyId());
-                }
-                try {
-                    var result = client.putObject(request.build(), ONCE);
-                    requireUnversionedObject(result.versionId());
-                } catch (RuntimeException failure) {
-                    ServiceException service = ServiceException.asCause(failure);
-                    if (service == null || service.statusCode() != CONFLICT_STATUS
-                            || !"FileAlreadyExists".equals(service.errorCode())) throw failure;
-                    existing = true;
-                }
-            }
+        var plan = OssBlobPartPlan.forLength(object.size());
+        try (var draft = OssPublicationDraft.copy(object, stagedContent, plan)) {
+            requireNeverVersionedBucket(client, settings.bucket());
+            boolean existing = plan.multipart()
+                    ? new OssBlobMultipartPublication(client, settings)
+                            .publish(key(object), metadata(object), draft, plan)
+                    : publishSingle(object, draft);
             var head = client.headObject(HeadObjectRequest.newBuilder()
                     .bucket(settings.bucket()).key(key(object)).build(), ONCE);
             verify(object, head.contentLength(), head.metadata(), head.serverSideEncryption(),
@@ -88,6 +72,35 @@ public final class OssBlobStorage implements BlobStorage {
         } catch (RuntimeException failure) {
             throw new IOException("OSS blob publication failed", failure);
         }
+    }
+
+    private boolean publishSingle(BlobObjectId object, OssPublicationDraft draft) throws IOException {
+        try (var input = Files.newInputStream(draft.path())) {
+            var exact = new ExactUploadStream(input, object.size());
+            var request = PutObjectRequest.newBuilder().bucket(settings.bucket()).key(key(object))
+                    .forbidOverwrite(true).contentType("application/octet-stream")
+                    .contentMd5(draft.partChecksums().get(0)).metadata(metadata(object))
+                    .serverSideEncryption(settings.encryption().algorithm())
+                    .body(BinaryData.fromStream(exact, object.size()));
+            if (!settings.encryption().kmsKeyId().isEmpty()) {
+                request.serverSideEncryptionKeyId(settings.encryption().kmsKeyId());
+            }
+            try {
+                var result = client.putObject(request.build(), ONCE);
+                exact.requireConsumed();
+                requireUnversionedObject(result.versionId());
+                return false;
+            } catch (RuntimeException failure) {
+                if (existingObjectConflict(failure)) return true;
+                throw failure;
+            }
+        }
+    }
+
+    static boolean existingObjectConflict(RuntimeException failure) {
+        ServiceException service = ServiceException.asCause(failure);
+        return service != null && service.statusCode() == CONFLICT_STATUS
+                && "FileAlreadyExists".equals(service.errorCode());
     }
 
     @Override
@@ -114,9 +127,9 @@ public final class OssBlobStorage implements BlobStorage {
         }
     }
 
-    private void requireNeverVersionedBucket() throws IOException {
+    static void requireNeverVersionedBucket(OSSClient client, String bucket) throws IOException {
         var result = client.getBucketVersioning(GetBucketVersioningRequest.newBuilder()
-                .bucket(settings.bucket()).build(), ONCE);
+                .bucket(bucket).build(), ONCE);
         // OSS ignores forbid-overwrite when versioning is enabled OR suspended.
         if (result.versioningConfiguration() == null || result.versioningConfiguration().status() != null) {
             throw new IOException("OSS publication requires a never-versioned bucket");
@@ -137,7 +150,7 @@ public final class OssBlobStorage implements BlobStorage {
         }
     }
 
-    private static void requireUnversionedObject(String version) throws IOException {
+    static void requireUnversionedObject(String version) throws IOException {
         if (version != null) throw new IOException("OSS object unexpectedly has a version id");
     }
 

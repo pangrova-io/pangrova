@@ -116,6 +116,83 @@ class OssBlobStorageHttpTest {
     }
 
     @Test
+    void multipartBlobUsesOfficialConditionalPublicationAndSettlesTheDuplicateUpload() throws Exception {
+        http.blobMultipartMode = true;
+        int size = 16 * 1024 * 1024 + 137;
+        var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+        byte[] buffer = new byte[64 * 1024];
+        for (int i = 0; i < buffer.length; i++) buffer[i] = (byte) (i % 251);
+        Path draft = directory.resolve("multipart-blob");
+        try (var output = Files.newOutputStream(draft)) {
+            for (int offset = 0; offset < size; offset += buffer.length) {
+                int count = Math.min(buffer.length, size - offset);
+                output.write(buffer, 0, count);
+                digest.update(buffer, 0, count);
+            }
+        }
+        var identity = new BlobObjectId("a".repeat(64), HexFormat.of().formatHex(digest.digest()), size);
+        OssHttpFixture.Stored original;
+        try (var storage = storage(AES)) {
+            storage.publish(identity, draft);
+            original = http.objects.get(key(identity));
+            assertThat(original.length()).isEqualTo(size);
+            assertThat(http.puts).hasValue(0);
+            assertThat(http.multipartInitiations).hasValue(1);
+            assertThat(http.multipartParts).hasValue(2);
+            assertThat(http.multipartCompletions).hasValue(1);
+            assertThat(http.multipart).isEmpty();
+            assertThat(http.versions).hasValue(2);
+            assertThat(http.lastCompletionBody).contains("<PartNumber>1</PartNumber>", "<PartNumber>2</PartNumber>");
+        }
+        try (var independent = storage(AES)) {
+            independent.publish(identity, draft);
+            assertThat(http.objects.get(key(identity))).isSameAs(original);
+            assertThat(http.multipart).isEmpty();
+            assertThat(http.multipartInitiations).hasValue(2);
+            assertThat(http.multipartParts).hasValue(4);
+            assertThat(http.multipartCompletions).hasValue(2);
+            assertThat(http.abortedUploads).hasValue(1);
+            assertThat(http.multipartProbes).hasValue(1);
+            assertThat(http.gets).hasValue(1); // Re-read actual original winner, not latest upload.
+            long count = 0;
+            var observed = org.pangrova.common.crypto.Sha256Digests.sha256();
+            try (var input = independent.open(identity)) {
+                for (int length; (length = input.read(buffer)) != -1;) {
+                    observed.update(buffer, 0, length);
+                    count += length;
+                }
+            }
+            assertThat(count).isEqualTo(size);
+            assertThat(HexFormat.of().formatHex(observed.digest())).isEqualTo(identity.checksum());
+        }
+    }
+
+    @Test
+    void ordinarySecondPartServiceFailureSettlesIncompleteUploadBeforeASeparatePublish() throws Exception {
+        http.blobMultipartMode = true;
+        byte[] bytes = new byte[16 * 1024 * 1024 + 17];
+        BlobObjectId identity = object(bytes);
+        Path draft = Files.write(directory.resolve("multipart-second-part"), bytes);
+        http.multipartPartFailureNumber = 2;
+        try (var storage = storage(AES)) {
+            assertThatThrownBy(() -> storage.publish(identity, draft)).isInstanceOf(IOException.class);
+            assertThat(http.multipartInitiations).hasValue(1);
+            assertThat(http.multipartParts).hasValue(2);
+            assertThat(http.multipartCompletions).hasValue(0);
+            assertThat(http.abortedUploads).hasValue(1);
+            assertThat(http.multipartProbes).hasValue(1);
+            assertThat(http.objects).isEmpty();
+            assertThat(http.multipart).isEmpty();
+            http.multipartPartFailureNumber = 0;
+            storage.publish(identity, draft);
+            assertThat(http.multipartInitiations).hasValue(2);
+            assertThat(http.multipartCompletions).hasValue(1);
+            assertThat(java.util.Arrays.equals(http.objects.get(key(identity)).bytes(), bytes)).isTrue();
+            assertThat(http.multipart).isEmpty();
+        }
+    }
+
+    @Test
     void emptyContentHasOneImmutableIdentityAndItsStreamObeysEofAndClose() throws Exception {
         BlobObjectId empty = object(new byte[0]);
         try (var storage = storage(AES)) {

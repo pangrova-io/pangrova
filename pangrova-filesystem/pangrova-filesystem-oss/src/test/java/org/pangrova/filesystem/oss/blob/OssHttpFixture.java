@@ -43,6 +43,7 @@ final class OssHttpFixture implements AutoCloseable {
     final AtomicInteger deletes = new AtomicInteger();
     volatile boolean versionedMode;
     volatile boolean filePlaneMode;
+    volatile boolean blobMultipartMode;
     volatile boolean forgedRangeStatus;
     volatile boolean ignoreExactDelete;
     volatile boolean absentDeleteMarker;
@@ -60,6 +61,7 @@ final class OssHttpFixture implements AutoCloseable {
     final AtomicInteger abortRequests = new AtomicInteger();
     final AtomicInteger multipartProbes = new AtomicInteger();
     volatile int multipartAbortStatus = 204;
+    volatile int multipartPartFailureNumber;
     volatile String multipartAbortCode;
     volatile boolean retainMultipart;
     volatile boolean loseAbortResponse;
@@ -71,7 +73,9 @@ final class OssHttpFixture implements AutoCloseable {
     volatile int exactDeleteStatus = 204;
     volatile String exactDeleteCode;
     volatile boolean loseExactDeleteResponse;
+
     record ExactGet(String version, String range) {}
+
     final ConcurrentLinkedQueue<ExactGet> exactGets = new ConcurrentLinkedQueue<>();
     final AtomicInteger exactGetRequests = new AtomicInteger();
     volatile String lastExactGetVersion;
@@ -137,6 +141,7 @@ final class OssHttpFixture implements AutoCloseable {
         deletes.set(0);
         versionedMode = false;
         filePlaneMode = false;
+        blobMultipartMode = false;
         forgedRangeStatus = false;
         ignoreExactDelete = false;
         absentDeleteMarker = false;
@@ -154,6 +159,7 @@ final class OssHttpFixture implements AutoCloseable {
         abortRequests.set(0);
         multipartProbes.set(0);
         multipartAbortStatus = 204;
+        multipartPartFailureNumber = 0;
         multipartAbortCode = null;
         retainMultipart = false;
         loseAbortResponse = false;
@@ -207,7 +213,7 @@ final class OssHttpFixture implements AutoCloseable {
             }
             String key = exchange.getRequestURI().getRawPath();
             String query = exchange.getRequestURI().getRawQuery();
-            if (filePlaneMode && serveFileControl(exchange, key, query)) return;
+            if ((filePlaneMode || blobMultipartMode) && serveFileControl(exchange, key, query)) return;
             if ("PUT".equals(exchange.getRequestMethod())) {
                 put(exchange, key);
                 return;
@@ -403,15 +409,7 @@ final class OssHttpFixture implements AutoCloseable {
             params.put(pair[0], pair.length == 2 ? java.net.URLDecoder.decode(pair[1], StandardCharsets.UTF_8) : "");
         }
         if (params.containsKey("uploads") && "POST".equals(method)) {
-            String id = UUID.randomUUID().toString();
-            multipart.put(id, new ConcurrentHashMap<>());
-            multipartInitiations.incrementAndGet();
-            var headers = exchange.getRequestHeaders();
-            multipartAdmissions.put(id, new MultipartAdmission(key,
-                    headers.getFirst("x-oss-server-side-encryption"),
-                    headers.getFirst("x-oss-server-side-encryption-key-id")));
-            send(exchange, 200, "<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>"
-                    + multipartObjectKey(key) + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
+            initiateMultipart(exchange, key);
             return true;
         }
         if (params.containsKey("uploadId")) {
@@ -436,14 +434,7 @@ final class OssHttpFixture implements AutoCloseable {
                 return true;
             }
             if ("PUT".equals(method)) {
-                multipartParts.incrementAndGet();
-                byte[] bytes = exchange.getRequestBody().readAllBytes();
-                parts.put(Integer.parseInt(params.get("partNumber")), bytes);
-                exchange.getResponseHeaders().set("ETag", etag(bytes));
-                var crc = new CRC64();
-                crc.update(bytes, 0, bytes.length);
-                exchange.getResponseHeaders().set("x-oss-hash-crc64ecma", Long.toUnsignedString(crc.getValue()));
-                exchange.sendResponseHeaders(200, -1);
+                uploadMultipartPart(exchange, parts, Integer.parseInt(params.get("partNumber")));
             } else {
                 completeFileMultipart(exchange, key, id, parts, admitted);
             }
@@ -465,7 +456,49 @@ final class OssHttpFixture implements AutoCloseable {
         return false;
     }
 
-    private record MultipartAdmission(String key, String encryption, String kmsKey) {}
+    private void initiateMultipart(HttpExchange exchange, String key) throws IOException {
+        var headers = exchange.getRequestHeaders();
+        if (blobMultipartMode && !"true".equals(headers.getFirst("x-oss-forbid-overwrite"))) {
+            error(exchange, 400, "InvalidArgument");
+            return;
+        }
+        String id = UUID.randomUUID().toString();
+        multipart.put(id, new ConcurrentHashMap<>());
+        multipartInitiations.incrementAndGet();
+        multipartAdmissions.put(id, new MultipartAdmission(key,
+                headers.getFirst("x-oss-server-side-encryption"),
+                headers.getFirst("x-oss-server-side-encryption-key-id"),
+                blobMultipartMode ? Map.of("sha256", headers.getFirst("x-oss-meta-sha256"),
+                        "size", headers.getFirst("x-oss-meta-size")) : Map.of()));
+        send(exchange, 200, "<InitiateMultipartUploadResult><Bucket>test-bucket</Bucket><Key>"
+                + multipartObjectKey(key) + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
+    }
+
+    private void uploadMultipartPart(HttpExchange exchange, Map<Integer, byte[]> parts, int number) throws IOException {
+        multipartParts.incrementAndGet();
+        byte[] bytes = exchange.getRequestBody().readAllBytes();
+        if (blobMultipartMode) {
+            String expectedMd5 = Base64.getEncoder().encodeToString(
+                    OssPublicationDraft.digest("MD5").digest(bytes));
+            if (!expectedMd5.equals(exchange.getRequestHeaders().getFirst("Content-MD5"))) {
+                error(exchange, 400, "InvalidDigest");
+                return;
+            }
+        }
+        if (number == multipartPartFailureNumber) {
+            error(exchange, 503, "ServiceUnavailable");
+            return;
+        }
+        parts.put(number, bytes);
+        exchange.getResponseHeaders().set("ETag", etag(bytes));
+        var crc = new CRC64();
+        crc.update(bytes, 0, bytes.length);
+        exchange.getResponseHeaders().set("x-oss-hash-crc64ecma", Long.toUnsignedString(crc.getValue()));
+        exchange.sendResponseHeaders(200, -1);
+    }
+
+    private record MultipartAdmission(String key, String encryption, String kmsKey,
+                                      Map<String, String> metadata) {}
 
     private static String multipartObjectKey(String key) {
         return URI.create(key).getPath().substring("/test-bucket/".length())
@@ -476,13 +509,31 @@ final class OssHttpFixture implements AutoCloseable {
             Map<Integer, byte[]> parts, MultipartAdmission admitted) throws IOException {
         lastCompletedUpload = id;
         lastCompletionBody = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+        if (blobMultipartMode && !"true".equals(exchange.getRequestHeaders().getFirst("x-oss-forbid-overwrite"))) {
+            error(exchange, 400, "InvalidArgument");
+            return;
+        }
         var buffer = new java.io.ByteArrayOutputStream();
-        for (var part : new java.util.TreeMap<>(parts).values()) buffer.write(part);
+        for (var part : new java.util.TreeMap<>(parts).entrySet()) {
+            if (blobMultipartMode && (!lastCompletionBody.contains("<PartNumber>" + part.getKey() + "</PartNumber>")
+                    || !lastCompletionBody.contains(etag(part.getValue())))) {
+                error(exchange, 400, "InvalidPart");
+                return;
+            }
+            buffer.write(part.getValue());
+        }
         byte[] data = buffer.toByteArray();
-        var stored = new Stored(data, data.length, Map.of(), admitted.encryption(),
+        var stored = new Stored(data, data.length, admitted.metadata(), admitted.encryption(),
                 wrongStoredKmsKey ? "wrong-key" : admitted.kmsKey(), putVersion);
-        objects.put(key, stored);
-        immutableVersions.put(key + "#" + putVersion, stored);
+        if (blobMultipartMode) {
+            if (objects.putIfAbsent(key, stored) != null) {
+                error(exchange, 409, "FileAlreadyExists");
+                return;
+            }
+        } else {
+            objects.put(key, stored);
+            immutableVersions.put(key + "#" + putVersion, stored);
+        }
         multipart.remove(id);
         multipartAdmissions.remove(id);
         if (loseMultipartCompletionResponse) return;
