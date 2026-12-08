@@ -39,7 +39,18 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         void defer(ExecutionAnchor claim);
     }
 
+    /** CDC completion uses committed source progress and the original joined cohort, not SQL evidence. */
+    enum CdcVisit { OTHER, RETIRED, RETRY, DEFERRED }
+
+    private volatile java.util.function.Function<ExecutionAnchor, CdcVisit> cdcRecovery;
     private volatile CompactionRecovery compactionRecovery;
+
+    synchronized void installCdcRecovery(java.util.function.Function<ExecutionAnchor, CdcVisit> recovery) {
+        if (closed || scheduler != null || cdcRecovery != null) {
+            throw new IllegalStateException("CDC recovery must be installed before the HA drain owner starts");
+        }
+        cdcRecovery = java.util.Objects.requireNonNull(recovery);
+    }
 
     synchronized void installCompactionRecovery(CompactionRecovery recovery) {
         if (closed || scheduler != null || compactionRecovery != null) {
@@ -157,6 +168,22 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         boolean submitted = false;
         CoordinatorCallbackLifetime.Operation continuation = null;
         try {
+            var cdc = cdcRecovery;
+            if (cdc != null) {
+                switch (cdc.apply(current.claim())) {
+                    case RETIRED, DEFERRED -> {
+                        submitted = true;
+                        complete(current, null);
+                        return;
+                    }
+                    case RETRY -> {
+                        submitted = true;
+                        complete(current, current.delayed(retryNanos));
+                        return;
+                    }
+                    case OTHER -> { }
+                }
+            }
             var compaction = compactionRecovery;
             if (compaction != null && compaction.owns(current.claim())) {
                 switch (compaction.visit(current.claim())) {

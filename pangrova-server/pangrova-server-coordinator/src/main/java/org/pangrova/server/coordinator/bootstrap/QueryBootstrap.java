@@ -426,6 +426,12 @@ final class QueryBootstrap {
             recoveredTaskDrains = new RecoveredTaskDrainPoll(drainJournal, remoteTaskDispatcher::recoverTaskDrain,
                     this::releaseDrainedRecovery, shuffleCleanupExecutor, config.workerHealthCheckIntervalMs(),
                     trainingDatasetReads == null ? ignored -> { } : trainingDatasetReads::recoveredDrained);
+            if (metadataDataSource != null && coordinationService != null) {
+                var cdcRecovery = new CdcPreparedRecoveryRuntime(coordinationService,
+                        new org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore(
+                                metadataDataSource));
+                recoveredTaskDrains.installCdcRecovery(cdcRecovery::visit);
+            }
         }
         if (readerPinLeases != null) {
             readerPinRenewalExecutor = ManagedExecutorFactory.newBoundedThreadPool(

@@ -1,4 +1,4 @@
-package org.pangrova.testing.integration.e2e.streaming;
+package org.pangrova.server.coordinator.bootstrap;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
@@ -10,6 +10,8 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.query.task.report.CanonicalTaskReportValidator;
 import org.pangrova.coordinator.query.task.write.WriteAllocationIntent;
 import org.pangrova.coordinator.streaming.CdcStreamExecution;
@@ -18,7 +20,9 @@ import org.pangrova.coordinator.streaming.CdcTaskPlanner;
 import org.pangrova.coordinator.streaming.CdcWriteAuthority;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
@@ -81,9 +85,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /** Actual JVM Worker drain and PostgreSQL receipt lifecycle with a local component source/sink. */
 class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
@@ -97,7 +106,20 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
         verify(MigratedPostgres.create(), directory);
     }
 
+    @Test
+    void successorRetiresOnlyAfterOrdinaryCheckpointAcknowledgement(@TempDir Path directory) throws Exception {
+        verifyRecovery(MigratedPostgres.create(), directory);
+    }
+
     static void verify(DataSource db, Path directory) throws Exception {
+        verify(db, directory, false);
+    }
+
+    static void verifyRecovery(DataSource db, Path directory) throws Exception {
+        verify(db, directory, true);
+    }
+
+    private static void verify(DataSource db, Path directory, boolean recover) throws Exception {
         var stream = new StreamState("stream-" + UUID.randomUUID(), "tenant", "checkpoint-" + UUID.randomUUID(),
                 StreamLifecycleState.RUNNING, "fixture.schema.events", "fixture", Map.of("topic", "orders"),
                 "fixture", Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT"),
@@ -110,8 +132,8 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
         assertThat(offsets.freezeObservedPositions(stream, INVENTORY,
                 Map.of(PARTITION, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 2, 0))))
                 .isEqualTo(Map.of(PARTITION, 0L));
-        assertThat(new JdbcDistributedLease(db).tryAcquire("coordinator_leader", "coordinator",
-                Duration.ofMinutes(5))).isPresent();
+        var leases = new JdbcDistributedLease(db);
+        var leader = leases.tryAcquire("coordinator_leader", "coordinator", Duration.ofMinutes(5)).orElseThrow();
         var anchor = anchors.tryAcquire("cdc-" + UUID.randomUUID(), "coordinator",
                 UUID.randomUUID().toString(), Duration.ofMinutes(5)).orElseThrow();
         var attempt = TaskAttemptId.newBuilder().setTaskId(anchor.executionId() + "-task")
@@ -136,6 +158,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
         try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 100));
                 var backend = new CdcWorkerTaskBackend(request -> resources(staged, closed),
                         new CdcWorkerTaskOptions(10, Duration.ofMillis(1), Duration.ofSeconds(2)))) {
+            var publishedIntent = new AtomicReference<WriteCommitEntry>();
             var execution = new CdcStreamExecution(request -> {
                 var issued = request.toBuilder().setAttempt(request.getAttempt().toBuilder()
                         .setWorkerExecutionIdentity(workerId.toProto())).build();
@@ -175,19 +198,35 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
                 assertReceipt(db, intent.queryId(), intent.commitFingerprint());
                 try {
                     Files.move(staged, published);
+                    publishedIntent.set(intent);
                 } catch (IOException failure) {
                     throw new UncheckedIOException(failure);
                 }
-            }, (source, fingerprint) -> assertThat(offsets.acknowledgeCommitted(stream, fingerprint))
-                    .isEqualTo(Map.of(PARTITION, 2L)), Duration.ofSeconds(10), Optional.empty(), prepared::record);
-            var intent = execution.execute(plan, writePlan(), stream, new Session(), 1,
+            }, (source, fingerprint) -> {
+                if (recover) throw new IllegalStateException("fixture interrupted before checkpoint acknowledgement");
+                assertThat(offsets.acknowledgeCommitted(stream, fingerprint)).isEqualTo(Map.of(PARTITION, 2L));
+            }, Duration.ofSeconds(10), Optional.empty(), prepared::record);
+            Supplier<WriteCommitEntry> run = () -> execution.execute(plan, writePlan(), stream, new Session(), 1,
                     System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
                     () -> INVENTORY);
+            if (recover) {
+                assertThatThrownBy(run::get).hasMessageContaining("fixture interrupted before checkpoint");
+            } else {
+                assertThat(run.get()).isEqualTo(publishedIntent.get());
+            }
+            var intent = publishedIntent.get();
+            assertThat(intent).isNotNull();
             assertThat(Files.readAllLines(published)).containsExactly("0", "1");
             assertReceipt(db, intent.queryId(), intent.commitFingerprint());
             assertThat(writes.isCommitted(intent.queryId())).isTrue();
             writes.acknowledgeNoDeferredWork(intent.commitFingerprint());
-            assertThat(taskJournal.durableRetirement().orElseThrow().test(anchor)).isTrue();
+            if (recover) {
+                assertThat(anchors.yield(anchor)).isTrue();
+                leases.release(leader.leaseKey(), leader.holderId(), leader.epoch());
+                recoverPrepared(db, anchors, taskJournal, prepared, offsets, stream, anchor, intent);
+            } else {
+                assertThat(taskJournal.durableRetirement().orElseThrow().test(anchor)).isTrue();
+            }
             assertThat(anchors.isQueryRetired(anchor.executionId())).isTrue();
             try (var connection = db.getConnection(); var statement = connection.prepareStatement(
                     "SELECT count(*) FROM cdc_prepared_worker_execution WHERE execution_id=?")) {
@@ -198,7 +237,54 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
                 }
             }
             assertThat(writes.getReceipt(intent.queryId())).isPresent();
+            assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(PARTITION, 2L));
+            assertThat(Files.readAllLines(published)).containsExactly("0", "1");
         }
+    }
+
+    private static void recoverPrepared(DataSource db, JdbcExecutionAnchorStore anchors,
+            JdbcQueryStateJournal journal, JdbcCdcPreparedExecutionStore prepared, JdbcStreamOffsetStore offsets,
+            StreamState stream, ExecutionAnchor original, WriteCommitEntry intent) {
+        assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(PARTITION, 0L));
+        try (var authority = new CoordinatorExecutionAuthority(anchors, "successor", UUID.randomUUID().toString(),
+                    Duration.ofMinutes(1));
+                var ha = new HighAvailabilityCoordinationService(new JdbcDistributedLease(db), anchors)) {
+            ha.bindExecutionAuthority(authority);
+            ha.start("successor");
+            assertThat(ha.isLeader("successor")).isTrue();
+            var runtime = new CdcPreparedRecoveryRuntime(ha, prepared);
+            var first = claim(ha, original.executionId());
+            assertThat(runtime.visit(first)).isEqualTo(RecoveredTaskDrainPoll.CdcVisit.DEFERRED);
+            assertThat(anchors.isQueryRetired(original.executionId())).isFalse();
+            assertThat(prepared.observe(original.executionId())).hasSize(1);
+
+            // The actual replacement stream owner runs the normal checkpoint transaction.
+            var replacement = stream.withReacquisition("successor");
+            new JdbcStreamStateStore(db).saveStateIfEpoch(replacement, stream.epoch());
+            assertThat(offsets.acknowledgeCommitted(replacement, intent.commitFingerprint()))
+                    .isEqualTo(Map.of(PARTITION, 2L));
+            var next = claim(ha, original.executionId());
+            var scheduler = Executors.newSingleThreadScheduledExecutor();
+            var executor = Executors.newSingleThreadExecutor();
+            try (var poll = new RecoveredTaskDrainPoll(journal, event -> {
+                throw new AssertionError("Retained joined Worker must not be dispatched again");
+            }, ignored -> {
+                throw new AssertionError("CDC must not enter generic SQL retirement");
+            }, executor, 25)) {
+                poll.installCdcRecovery(runtime::visit);
+                poll.start(scheduler);
+                poll.track(List.of(next));
+                await().atMost(Duration.ofSeconds(5)).until(() -> anchors.isQueryRetired(original.executionId()));
+            } finally {
+                scheduler.shutdownNow();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    private static ExecutionAnchor claim(HighAvailabilityCoordinationService ha, String id) {
+        return ha.claimExpiredExecutions(8).stream().filter(anchor -> id.equals(anchor.executionId()))
+                .findFirst().orElseThrow();
     }
 
     private static void assertReceipt(DataSource db, String executionId, String fingerprint) {
