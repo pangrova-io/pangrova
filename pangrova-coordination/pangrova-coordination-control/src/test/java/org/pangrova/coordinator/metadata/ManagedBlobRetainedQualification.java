@@ -47,9 +47,20 @@ public final class ManagedBlobRetainedQualification {
         var cell = worker.openRetainedBlobCell(session, key, owner, snapshot, descriptor, 0, 0, fieldId);
         if (cell.isNull()) throw new IllegalStateException("Published fixture Blob is null");
         var digest = Sha256Digests.sha256();
+        long prefixSize = Math.min(cell.size(), WINDOW_BYTES);
+        if (cell.transfer(session, 0, prefixSize, WINDOW_BYTES, OutputStream.nullOutputStream()) != prefixSize) {
+            throw new IllegalStateException("Retained Blob pushed prefix differs");
+        }
+        // A prefix consumer can close without materializing or draining the rest of the media.
+        if (cell.size() > 0) {
+            try (var prefix = cell.openStream(session, 0, cell.size(), WINDOW_BYTES)) {
+                if (prefix.read() < 0) throw new IllegalStateException("Retained Blob prefix differs");
+            }
+        }
         long copied;
-        try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
-            copied = cell.transfer(session, 0, cell.size(), WINDOW_BYTES, sink);
+        try (var stream = cell.openStream(session, 0, cell.size(), WINDOW_BYTES);
+             var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            copied = stream.transferTo(sink);
             if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
         }
         return new Read(copied, HexFormat.of().formatHex(digest.digest()));

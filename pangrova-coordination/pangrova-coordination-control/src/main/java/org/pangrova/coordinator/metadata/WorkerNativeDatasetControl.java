@@ -454,6 +454,35 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
         }
 
+        /**
+         * Lazy pull-based range stream; its operation retains the original pin owner until
+         * EOF, early close or a failed read. Each entered Native range still checks its own fence.
+         */
+        java.io.InputStream openStream(ConnectorSession session, long offset, long length, int windowBytes) {
+            var query = session.getQueryAuthority().orElseThrow();
+            var operation = query.enterOperation();
+            try {
+                Runnable checkpoint = () -> {
+                    if (Thread.currentThread().isInterrupted() || query.isClosed()) {
+                        throw new IllegalStateException("Blob stream operation was cancelled");
+                    }
+                    if (!query.queryId().equals(executionId) || !security(session).equals(originalPrincipal)) {
+                        throw new IllegalStateException("Blob stream differs from its original current owner");
+                    }
+                };
+                checkpoint.run();
+                return RetainedBlobTransfer.open(size(), offset, length, windowBytes,
+                        (position, count) -> read(session, position, count), checkpoint, operation::close);
+            } catch (RuntimeException | Error failure) {
+                try {
+                    operation.close();
+                } catch (RuntimeException | Error closing) {
+                    failure.addSuppressed(closing);
+                }
+                throw failure;
+            }
+        }
+
         /** One exact bounded page, consumed before requesting the next. No whole Blob collection. */
         LanceBlobReadResult read(ConnectorSession session, long offset, int length) {
             var query = session.getQueryAuthority().orElseThrow();
