@@ -9,17 +9,23 @@ final class FileEndpointOperations {
     private final AtomicBoolean closing = new AtomicBoolean();
     private boolean retired;
 
-    Lease enter() {
+    <T, E extends Exception> T call(Operation<T, E> operation) throws E {
         requireOpen();
         var lock = lifecycle.readLock();
         lock.lock();
         try {
             requireOpen();
-            return new Lease(lock);
-        } catch (RuntimeException | Error failure) {
+            return operation.execute();
+        } finally {
             lock.unlock();
-            throw failure;
         }
+    }
+
+    void run(Runnable operation) {
+        call(() -> {
+            operation.run();
+            return null;
+        });
     }
 
     private void requireOpen() {
@@ -44,16 +50,8 @@ final class FileEndpointOperations {
         }
     }
 
-    static final class Lease implements AutoCloseable {
-        private final ReentrantReadWriteLock.ReadLock lock;
-        private boolean returned;
-
-        Lease(ReentrantReadWriteLock.ReadLock lock) { this.lock = lock; }
-
-        @Override public void close() {
-            if (returned) return;
-            returned = true;
-            lock.unlock();
-        }
+    @FunctionalInterface
+    interface Operation<T, E extends Exception> {
+        T execute() throws E;
     }
 }

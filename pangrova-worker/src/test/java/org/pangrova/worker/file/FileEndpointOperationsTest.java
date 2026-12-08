@@ -2,6 +2,7 @@ package org.pangrova.worker.file;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -42,7 +43,7 @@ class FileEndpointOperationsTest {
             second.get(5, TimeUnit.SECONDS);
             close.get(5, TimeUnit.SECONDS);
             assertThat(retired).hasValue(1);
-            assertThatThrownBy(operations::enter).hasMessageContaining("closing");
+            assertThatThrownBy(() -> operations.call(() -> null)).hasMessageContaining("closing");
             operations.closeAfterDrain(retired::incrementAndGet);
             assertThat(retired).hasValue(1);
         } finally {
@@ -53,12 +54,43 @@ class FileEndpointOperationsTest {
         }
     }
 
+    @Test
+    void synchronousFileOperationsReturnValuesAndReleaseAfterCheckedFailure() throws IOException {
+        var operations = new FileEndpointOperations();
+        var completed = new AtomicInteger();
+        var retired = new AtomicInteger();
+        assertThat(operations.call(() -> "ready")).isEqualTo("ready");
+        operations.run(completed::incrementAndGet);
+        var failure = new IOException("file write failed");
+        assertThatThrownBy(() -> operations.call(() -> { throw failure; })).isSameAs(failure);
+        assertThat(operations.call(completed::incrementAndGet)).isEqualTo(2);
+        operations.closeAfterDrain(retired::incrementAndGet);
+        operations.closeAfterDrain(retired::incrementAndGet);
+        assertThat(retired).hasValue(1);
+        assertThatThrownBy(() -> operations.call(completed::incrementAndGet)).hasMessageContaining("closing");
+        assertThat(completed).hasValue(2);
+    }
+
+    @Test
+    void retirementCanBeRetriedAfterCleanupFailure() {
+        var operations = new FileEndpointOperations();
+        var retired = new AtomicInteger();
+        var failure = new IllegalStateException("provider cleanup failed");
+        assertThatThrownBy(() -> operations.closeAfterDrain(() -> { throw failure; })).isSameAs(failure);
+        operations.closeAfterDrain(retired::incrementAndGet);
+        operations.closeAfterDrain(retired::incrementAndGet);
+        assertThat(retired).hasValue(1);
+    }
+
     private static void transfer(FileEndpointOperations operations, CountDownLatch entered,
             CountDownLatch exit, AtomicInteger completed) {
-        try (var lease = operations.enter()) {
-            entered.countDown();
-            assertThat(exit.await(5, TimeUnit.SECONDS)).isTrue();
-            completed.incrementAndGet();
+        try {
+            operations.call(() -> {
+                entered.countDown();
+                assertThat(exit.await(5, TimeUnit.SECONDS)).isTrue();
+                completed.incrementAndGet();
+                return null;
+            });
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(interrupted);
