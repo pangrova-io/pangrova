@@ -3,15 +3,19 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
 
 /** Immutable lookup inside an already-authorized transaction; grants no access to either readers or writers. */
@@ -182,9 +186,7 @@ final class JdbcPaimonAcceptedRequests {
                     if (rows.getLong("ordinal") != start + result.size()) {
                         throw new IllegalStateException("Paimon member ordinal changed");
                     }
-                    result.add(new CatalogObjectMembership.Receipt(expected.root().scope().namespaceId(),
-                            rows.getString("uri"), rows.getString("object_version"), rows.getLong("bytes"),
-                            HexFormat.of().formatHex(rows.getBytes("sha256"))));
+                    result.add(member(expected, rows));
                 }
             }
         }
@@ -192,5 +194,43 @@ final class JdbcPaimonAcceptedRequests {
             throw new IllegalStateException("Incomplete accepted Paimon membership");
         }
         return List.copyOf(result);
+    }
+
+    /** Bounded sparse ordinal lookup for the already admitted immutable SDK-selected cohort. */
+    static Map<Long, CatalogObjectMembership.Receipt> selectedMembers(Connection c,
+            PaimonRetainedPublication expected, Set<Long> ordinals) throws SQLException {
+        if (ordinals.isEmpty() || ordinals.size() > PaimonRetainedFileRead.MAX_BATCH) {
+            throw new IllegalArgumentException("Paimon selected membership must be a bounded ordinal cohort");
+        }
+        var result = new HashMap<Long, CatalogObjectMembership.Receipt>();
+        var requested = c.createArrayOf("int8", ordinals.toArray(Long[]::new));
+        try (var query = c.prepareStatement("""
+                SELECT ordinal,uri,object_version,bytes,sha256 FROM paimon_catalog_members
+                WHERE fingerprint=? AND ordinal=ANY(?)
+                """)) {
+            query.setString(1, expected.fingerprint());
+            query.setArray(2, requested);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    long ordinal = rows.getLong("ordinal");
+                    if (!ordinals.contains(ordinal) || result.putIfAbsent(ordinal, member(expected, rows)) != null) {
+                        throw new IllegalStateException("Paimon selected membership differs from requested ordinals");
+                    }
+                }
+            }
+        } finally {
+            requested.free();
+        }
+        if (result.size() != ordinals.size()) {
+            throw new IllegalStateException("Incomplete selected accepted Paimon membership");
+        }
+        return Map.copyOf(result);
+    }
+
+    private static CatalogObjectMembership.Receipt member(PaimonRetainedPublication expected, ResultSet row)
+            throws SQLException {
+        return new CatalogObjectMembership.Receipt(expected.root().scope().namespaceId(), row.getString("uri"),
+                row.getString("object_version"), row.getLong("bytes"),
+                HexFormat.of().formatHex(row.getBytes("sha256")));
     }
 }

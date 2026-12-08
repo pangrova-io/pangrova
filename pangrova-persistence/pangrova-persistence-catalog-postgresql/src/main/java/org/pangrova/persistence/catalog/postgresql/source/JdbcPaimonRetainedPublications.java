@@ -118,22 +118,39 @@ public final class JdbcPaimonRetainedPublications implements PaimonTaskReadAcces
         });
     }
 
-    /** Confirm the SDK-selected immutable receipt at its canonical ordinal under the retained owner. */
+    /** Confirm one SDK-selected immutable receipt through the same bounded cohort transaction. */
     public PaimonRetainedFileRead requireFile(PaimonRetainedPublication expected, SnapshotPinOwner owner,
             PaimonRetainedFileRead.Candidate candidate) {
-        if (candidate.ordinal() >= expected.memberCount()) {
-            throw new IllegalArgumentException("Paimon selected file ordinal is outside the accepted publication");
+        return requireFiles(expected, owner, List.of(candidate)).get(0);
+    }
+
+    /** Confirm every exact selected ordinal under one current declaration and retained owner transaction. */
+    public List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication expected, SnapshotPinOwner owner,
+            List<PaimonRetainedFileRead.Candidate> candidates) {
+        var batch = List.copyOf(candidates);
+        if (batch.isEmpty() || batch.size() > PaimonRetainedFileRead.MAX_BATCH) {
+            throw new IllegalArgumentException("Paimon selected file batch exceeds its bounded membership lookup");
+        }
+        var ordinals = new java.util.HashSet<Long>();
+        for (var candidate : batch) {
+            if (candidate.ordinal() >= expected.memberCount() || !ordinals.add(candidate.ordinal())) {
+                throw new IllegalArgumentException(
+                        "Paimon selected file ordinal is outside or repeats the publication");
+            }
         }
         return transaction(c -> {
             requireReadable(c, expected, owner);
             var declaration = JdbcCatalogWriteGuard.currentDeclaration(c, expected.root().deployment());
-            if (!CatalogDeploymentFingerprint.matches(candidate.descriptor().getCatalog().getConfigurationFingerprint(),
-                    declaration)) {
-                throw new SecurityException(
-                        "Paimon selected file differs from the current retained catalog declaration");
+            for (var candidate : batch) {
+                var fingerprint = candidate.descriptor().getCatalog().getConfigurationFingerprint();
+                if (!CatalogDeploymentFingerprint.matches(fingerprint, declaration)) {
+                    throw new SecurityException(
+                            "Paimon selected file differs from the current retained catalog declaration");
+                }
             }
-            var member = JdbcPaimonAcceptedRequests.members(c, expected, candidate.ordinal(), 1).get(0);
-            return new PaimonRetainedFileRead(expected, candidate, member);
+            var members = JdbcPaimonAcceptedRequests.selectedMembers(c, expected, ordinals);
+            return batch.stream().map(candidate ->
+                    new PaimonRetainedFileRead(expected, candidate, members.get(candidate.ordinal()))).toList();
         });
     }
 

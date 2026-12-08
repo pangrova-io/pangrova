@@ -46,10 +46,20 @@ final class PaimonSdkRetainedWorkerReads {
         var anchor = anchors.tryAcquireLimitedQuery(UUID.randomUUID().toString(), "worker-proof", "process",
                 Duration.ofMinutes(2), publication.root().tenant(), 4).orElseThrow().anchor();
         try {
-            for (var split : reader.splits()) {
-                var candidate = reader.nativeCandidate(split, declaration);
-                var file = retained.store().requireFile(publication, retained.owner(), candidate);
-                verifyRange(task(anchor, declaration, file, location), file, retained, objects);
+            var candidates = reader.splits().stream()
+                    .map(split -> reader.nativeCandidate(split, declaration)).toList();
+            // Exercise consecutive real PG batches against SDK-produced distinct file membership.
+            // Reverse each cohort so the durable sparse ordinal query cannot accidentally impose its own order.
+            for (int start = 0; start < candidates.size(); start += 2) {
+                var batch = new java.util.ArrayList<>(candidates.subList(start, Math.min(start + 2, candidates.size())));
+                java.util.Collections.reverse(batch);
+                var resolved = retained.store().requireFiles(publication, retained.owner(), batch);
+                assertThat(resolved.stream().map(PaimonRetainedFileRead::candidate)).containsExactlyElementsOf(batch);
+                for (var file : resolved) {
+                    assertThat(file).isEqualTo(retained.store().requireFile(publication, retained.owner(),
+                            file.candidate()));
+                    verifyRange(task(anchor, declaration, file, location), file, retained, objects);
+                }
             }
             verifyMembershipRejections(retained, publication, reader, declaration);
         } finally {

@@ -386,14 +386,11 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     @Override public ConnectorReadSelection inspect(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             SourceCatalogDeclaration declaration, Consumer<PaimonRetainedPublication> requireOwner,
-            Runnable checkpoint, Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception {
+            Runnable checkpoint, Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
         try (var scan = retainedScan(accepted, members, resolvedCatalog, requireOwner, checkpoint)) {
             checkpoint.run();
             var selection = scan.readSelection();
-            for (var split : scan.splits()) {
-                checkpoint.run();
-                visitor.accept(scan.nativeCandidate(split, declaration));
-            }
+            scan.visitNativeCandidates(declaration, checkpoint, visitor);
             checkpoint.run();
             return selection;
         }

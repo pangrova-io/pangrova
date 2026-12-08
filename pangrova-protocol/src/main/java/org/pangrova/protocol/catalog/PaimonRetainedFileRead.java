@@ -19,6 +19,9 @@ import java.util.Objects;
 public record PaimonRetainedFileRead(PaimonRetainedPublication publication, Candidate candidate,
         CatalogObjectMembership.Receipt member) {
 
+    /** One exact membership transaction and one SDK metadata callback at most. */
+    public static final int MAX_BATCH = 256;
+
     /** Prepared by the retained SDK file scan, not by a mutable name or client-supplied locator. */
     public record Candidate(long ordinal, DataSplit descriptor) {
         public Candidate {

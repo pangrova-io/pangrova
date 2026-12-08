@@ -590,9 +590,12 @@ public final class PaimonAuthoritativeCatalogFactory {
             var selection = format.inspect(input.accepted(), callbacks.iterator(input.members().iterator()),
                     input.resolvedCatalog(), input.declaration(),
                     callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.checkpoint(checkpoint),
-                    callbacks.consumer(candidate -> {
+                    callbacks.consumer(candidates -> {
                         checkpoint.run();
-                        visitor.accept(retained.requireFile(publication, owner, candidate));
+                        for (var file : retained.requireFiles(publication, owner, candidates)) {
+                            checkpoint.run();
+                            visitor.accept(file);
+                        }
                     }));
             checkpoint.run();
             requireComplete(input, owner);

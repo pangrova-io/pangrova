@@ -124,12 +124,13 @@ public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompa
 
     /**
      * Exact retained schema and already admitted physical file candidates, not an ordinary task or row read.
-     * The host must confirm each emitted ordinal against the same publication owner and only use a complete result.
+     * Each callback is a bounded immutable cohort. The host must confirm every emitted ordinal
+     * against the same publication owner and only use a complete result.
      */
     ConnectorReadSelection inspect(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
-            Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception;
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception;
 
     /** Complete immutable file scan; the caller's retained owner is checked by the actual SDK session. */
     void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,

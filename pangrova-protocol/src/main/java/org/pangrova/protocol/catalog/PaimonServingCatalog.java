@@ -25,6 +25,7 @@ public interface PaimonServingCatalog {
     PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication publication, SnapshotPinOwner owner);
     List<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication publication, SnapshotPinOwner owner,
             long start, int limit);
-    PaimonRetainedFileRead requireFile(PaimonRetainedPublication publication, SnapshotPinOwner owner,
-            PaimonRetainedFileRead.Candidate candidate);
+    /** Resolve one bounded original SDK candidate cohort in its original order. */
+    List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication publication, SnapshotPinOwner owner,
+            List<PaimonRetainedFileRead.Candidate> candidates);
 }

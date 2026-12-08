@@ -64,6 +64,8 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     }
     @Override public List<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication p,
             SnapshotPinOwner owner, long start, int limit) { return retained.members(scoped(p), owner, start, limit); }
-    @Override public PaimonRetainedFileRead requireFile(PaimonRetainedPublication p, SnapshotPinOwner owner,
-            PaimonRetainedFileRead.Candidate candidate) { return retained.requireFile(scoped(p), owner, candidate); }
+    @Override public List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication p, SnapshotPinOwner owner,
+            List<PaimonRetainedFileRead.Candidate> candidates) {
+        return retained.requireFiles(scoped(p), owner, candidates);
+    }
 }
