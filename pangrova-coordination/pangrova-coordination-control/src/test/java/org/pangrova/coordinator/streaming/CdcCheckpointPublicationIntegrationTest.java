@@ -346,17 +346,22 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                     .isPresent();
             var anchors = new JdbcExecutionAnchorStore(db);
             var journal = new JdbcWriteCommitJournal(db);
-            Optional<TopicPartitionOffset> cursor = Optional.empty();
+            var source = new CdcTaskPlanner.SourceOffsets(observed);
+            var firstRound = new HashSet<TopicPartitionOffset>();
             List<String> expectedRows = new ArrayList<>(List.of("1:x:4", "2:x:8", "3:x:6"));
             for (int batch = 0; batch < 6; batch++) {
-                var selected = keys.get(batch % keys.size());
+                // Reopen the persisted scheduling hint before every real catalog publication.
+                var priority = new JdbcStreamOffsetStore(db).partitionAdvanceOrder(stream);
+                var cursor = source.startAfterOldestPending(durable, priority).orElseThrow();
+                var selected = keys.get((keys.indexOf(cursor) + 1) % keys.size());
+                if (batch < keys.size()) assertThat(firstRound.add(selected)).isTrue();
                 long start = durable.get(selected);
                 int id = 4 + batch;
                 Staged staged;
                 try (var reader = new FixtureReader(selected, start, start + 1, List.of(boundedInsert(id)),
                         Optional.of(observed))) {
                     staged = stageObserved(metadata, sinks, stream, anchors, name + "-" + batch, durable,
-                            Optional.of(enrollment), reader, 1L, new CdcTaskPlanner.BatchWindow(1, cursor));
+                            Optional.of(enrollment), reader, 1L, new CdcTaskPlanner.BatchWindow(1, Optional.of(cursor)));
                 }
                 assertThat(staged.plan().endOffsets()).containsExactlyEntriesOf(Map.of(selected, start + 1));
                 assertThat(staged.intent().cdcSource().ranges()).containsExactly(
@@ -372,8 +377,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         }).commit(staged.intent());
                 durable = new JdbcStreamOffsetStore(db).loadOffsets(name);
                 assertThat(durable).isEqualTo(expected);
-                cursor = staged.plan().nextStartAfter();
-                assertThat(cursor).contains(selected);
+                assertThat(staged.plan().nextStartAfter()).contains(selected);
                 var watermark = offsetStore.watermarkSnapshot(stream).orElseThrow();
                 if (batch < keys.size() - 1) {
                     assertThat(watermark.state()).isEqualTo(CdcWatermarkState.INITIALIZING);

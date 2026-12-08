@@ -132,6 +132,59 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void newOwnerUsesActualAdvancementOrderAcrossCommittedReceiptReplay() throws Exception {
+        verifyDurablePartitionFairness(MigratedPostgres.create());
+    }
+
+    static void verifyDurablePartitionFairness(DataSource db) {
+        var states = new JdbcStreamStateStore(db);
+        var current = stream();
+        assertThat(states.createState(current)).isTrue();
+        var extents = List.of(new PartitionExtent("orders", 0, 0, 100),
+                new PartitionExtent("orders", 1, 0, 100), new PartitionExtent("orders", 2, 0, 100));
+        var observed = new CdcTaskPlanner.SourceOffsets(
+                CoordinatorWriteReceiptFixtures.fixtureInventory(current, extents));
+        var keys = List.of(FIRST, SECOND, OTHER);
+        CoordinatorWriteReceiptFixtures.initializeFixtureSource(db, current, extents.toArray(PartitionExtent[]::new));
+        var visited = new java.util.HashSet<TopicPartitionOffset>();
+        for (int batch = 0; batch < 6; batch++) {
+            // New persistence objects simulate re-opening after each actual
+            // owner reacquisition; no in-process placement cursor is retained.
+            var offsets = new JdbcStreamOffsetStore(db);
+            var starts = offsets.loadOffsets(current.streamName());
+            var priority = offsets.partitionAdvanceOrder(current);
+            assertThat(priority).containsExactlyInAnyOrderElementsOf(keys);
+            var previous = observed.startAfterOldestPending(starts, priority).orElseThrow();
+            var selected = keys.get((keys.indexOf(previous) + 1) % keys.size());
+            assertThat(selected).isEqualTo(priority.get(0));
+            assertThat(visited.add(selected)).isTrue();
+            if (visited.size() == keys.size()) visited.clear();
+
+            long start = starts.get(selected);
+            String receipt = CoordinatorWriteReceiptFixtures.committedCdc(db, current,
+                    List.of(new CdcSourceCommitIdentity.OffsetRange(
+                            selected.topic(), selected.partition(), start, start + 1)));
+            offsets.acknowledgeCommitted(current, receipt);
+            var advanced = offsets.partitionAdvanceOrder(current);
+            assertThat(advanced).containsExactlyElementsOf(
+                    java.util.stream.Stream.concat(priority.stream().skip(1), java.util.stream.Stream.of(selected))
+                            .toList());
+
+            var replacement = current.withReacquisition("replacement-" + batch);
+            states.saveStateIfEpoch(replacement, current.epoch());
+            var reloaded = new JdbcStreamOffsetStore(db);
+            var old = current;
+            assertThatThrownBy(() -> reloaded.partitionAdvanceOrder(old)).isInstanceOf(StaleEpochException.class);
+            assertThat(reloaded.partitionAdvanceOrder(replacement)).isEqualTo(advanced);
+            // Exact committed replay must not reset that actual progress timestamp.
+            reloaded.acknowledgeCommitted(replacement, receipt);
+            assertThat(reloaded.partitionAdvanceOrder(replacement)).isEqualTo(advanced);
+            current = replacement;
+        }
+        assertThat(new JdbcStreamOffsetStore(db).loadOffsets(current.streamName()).values()).containsOnly(2L);
+    }
+
+    @Test
     void initialPositionIsFrozenBeforePlanningAndNeverReplacesTheNextOffset() throws Exception {
         verifyInitialPositions(MigratedPostgres.create());
     }

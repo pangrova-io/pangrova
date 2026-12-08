@@ -334,6 +334,13 @@ and observes that its source is caught up, later passes with identical source of
 the same maintenance term and stream revision skip checkpoint and committed-offset reads.
 Changed source offsets, a new stream revision or term, and failures invalidate the idle
 observation. New work reloads the durable checkpoint and offsets before admission.
+The next bounded batch starts with the oldest pending partition, selected from
+the current checkpoint's persisted offset advancement order; an idle partition
+does not consume a scheduling window. Actual committed acknowledgements update
+the advancement timestamp together with the offsets, while a replay that
+advances no offset leaves that timestamp unchanged. A new Coordinator reopens
+this scheduling hint without any process-local continuation. The hint does not
+establish offsets, source identity, watermark evidence, or publication authority.
 
 Both paths use the same write journal and connector publication context.
 Independent process tests exercise Kafka offsets with Paimon and Iceberg,
