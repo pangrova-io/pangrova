@@ -186,6 +186,14 @@ connectors before releasing the loaders. A Worker close with an active lease
 reports the owner still in use. Release that lease and retry shutdown. Standalone
 constructs independent inventories through the two role entry points.
 
+Worker's bounded access-ordered catalog cache retires only idle connector owners.
+If an idle retirement returns a retryable runtime failure, a later cache miss
+may claim one joined retry of that same owner outside the cache lock. No new
+connector is admitted until that retirement actually succeeds; an in-flight
+retirement is not entered again or counted as released. Existing catalog leases
+continue to use their own retained connectors. Fatal errors and process shutdown
+retain the existing explicit drain semantics.
+
 ### 2.4 CatalogRegistry Implementation
 
 

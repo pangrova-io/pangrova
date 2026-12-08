@@ -30,6 +30,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     private final CatalogDeploymentClient deployments;
     private final ConnectorPluginInventory plugins;
     private final SecretResolver secrets;
+    private final int maxCachedCatalogRevisions;
     private final Object catalogLock = new Object();
 
     /** Access-ordered cache; all accesses are guarded by catalogLock. */
@@ -48,9 +49,16 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             CatalogDeploymentClient deployments,
             ConnectorPluginInventory plugins,
             SecretResolver secrets) {
+        this(deployments, plugins, secrets, MAX_CACHED_CATALOG_REVISIONS);
+    }
+
+    WorkerCatalogRegistry(CatalogDeploymentClient deployments, ConnectorPluginInventory plugins,
+            SecretResolver secrets, int maxCachedCatalogRevisions) {
         this.deployments = java.util.Objects.requireNonNull(deployments, "deployments");
         this.plugins = plugins;
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
+        if (maxCachedCatalogRevisions <= 0) throw new IllegalArgumentException("Invalid catalog cache bound");
+        this.maxCachedCatalogRevisions = maxCachedCatalogRevisions;
         if (plugins.registry().names().isEmpty()) {
             throw new IllegalStateException("No Worker connector plugins are installed");
         }
@@ -119,28 +127,62 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         CatalogRevisionKey key = CatalogRevisionKey.from(binding, tenantId);
         CatalogEntry entry;
         CatalogEntry evicted = null;
-        boolean created = false;
-        synchronized (catalogLock) {
-            requireOpen();
-            entry = catalogs.get(key);
-            if (entry == null) {
-                if (!retiringCatalogs.isEmpty()) {
-                    throw new IllegalStateException(
-                            "Worker catalog shutdown requires retry before new admission");
+        boolean retried = false;
+        while (true) {
+            CatalogEntry retry;
+            synchronized (catalogLock) {
+                requireOpen();
+                entry = catalogs.get(key);
+                if (entry != null) {
+                    entry.leases++;
+                    return entry;
                 }
-                if (catalogs.size() >= MAX_CACHED_CATALOG_REVISIONS) {
-                    evicted = evictIdleCatalog();
+                if (retiringCatalogs.isEmpty()) {
+                    if (catalogs.size() >= maxCachedCatalogRevisions) {
+                        evicted = evictIdleCatalog();
+                    }
+                    entry = new CatalogEntry();
+                    entry.leases++;
+                    catalogs.put(key, entry);
+                    break;
                 }
-                entry = new CatalogEntry();
-                catalogs.put(key, entry);
-                created = true;
+                // Only one subsequent miss may claim the failed idle owner's retry.
+                // A retirement still in progress or a second retry in this call cannot
+                // make room for another connector until the actual drain has settled.
+                retry = retried ? null : claimRetirementRetry();
+                if (retry == null) {
+                    throw new IllegalStateException("Worker catalog shutdown requires retry before new admission");
+                }
             }
-            entry.leases++;
+            retireCatalog(retry);
+            retried = true;
         }
-        if (created) {
-            initializeCatalog(key, entry, evicted, binding, tenantId);
-        }
+        initializeCatalog(key, entry, evicted, binding, tenantId);
         return entry;
+    }
+
+    /** Called only under catalogLock; an in-flight retirement cannot be claimed. */
+    private CatalogEntry claimRetirementRetry() {
+        for (CatalogEntry candidate : retiringCatalogs) {
+            if (candidate.retirementRetryable) {
+                candidate.retirementRetryable = false;
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** The same retired connector remains owned until its actual plugin shutdown succeeds. */
+    private void retireCatalog(CatalogEntry entry) {
+        try {
+            entry.shutdown.shutdown();
+            removeClosedEntry(entry);
+        } catch (RuntimeException failure) {
+            synchronized (catalogLock) {
+                if (retiringCatalogs.contains(entry)) entry.retirementRetryable = true;
+            }
+            throw failure;
+        }
     }
 
     /** Removes the least-recently-used unleased entry without closing it under the lock. */
@@ -165,8 +207,7 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             String tenantId) {
         try {
             if (evicted != null) {
-                evicted.shutdown.shutdown();
-                removeClosedEntry(evicted);
+                retireCatalog(evicted);
             }
             CatalogRuntime runtime = loadCatalog(entry, binding, tenantId);
             entry.shutdown.initializationComplete();
@@ -358,6 +399,8 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         private final CompletableFuture<CatalogRuntime> ready = new CompletableFuture<>();
         private final CatalogShutdownOwner shutdown = new CatalogShutdownOwner();
         private int leases;
+        // Guarded by catalogLock. Set only after an actual failed idle retirement.
+        private boolean retirementRetryable;
     }
 
     private static final class WorkerConnectorContext implements ConnectorContext {
