@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import com.aliyun.sdk.service.oss2.utils.Md5Utils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
@@ -19,11 +20,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Verifies the independent-process fixture's actual Java SDK replacement and retained history locally. */
 class OssMaterializedFixtureSdkTest {
     @Test
+    void officialTransportChecksumMatchesContentMd5Contract() {
+        assertThat(Md5Utils.md5AsBase64(new byte[0])).isEqualTo("1B2M2Y8AsgTpgAmY7PhCfg==");
+        assertThat(Md5Utils.md5AsBase64(new byte[]{97, 98, 99})).isEqualTo("kAFQmDzST7DWlj99KOF/cg==");
+    }
+
+    @Test
     void nativeArtifactFixturePreservesEarlierVersionOnAnOfficialSdkReplacement(@TempDir Path scratch)
             throws Exception {
         try (var ca = new TestTlsAuthority(scratch);
                 var wire = OssVersionedObjectFixture.nativeArtifacts(TestHttpsEndpoint.serverContext(
-                        ca.root(), ca.issue("dataset-oss", "localhost", false)), OssMaterializedFixtureSdkTest::crc64);
+                        ca.root(), ca.issue("dataset-oss", "localhost", false)), OssMaterializedFixtureSdkTest::crc64, Md5Utils::md5AsBase64);
                 var provider = new OssObjectStoreAccessorProvider(
                         new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
                         TestHttpsEndpoint.trustContext(ca.root()))) {

@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.e2e.speculation;
 
+import com.aliyun.sdk.service.oss2.utils.Md5Utils;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -50,7 +51,7 @@ class IndependentOssMaterializedDatasetE2ETest extends ContainerTestBase {
         try (var ca = new TestTlsAuthority(workspace);
                 var wire = OssVersionedObjectFixture.nativeArtifacts(TestHttpsEndpoint.serverContext(
                         ca.root(), ca.issue("dataset-oss", "localhost", false)),
-                        IndependentOssMaterializedDatasetE2ETest::crc64);
+                        IndependentOssMaterializedDatasetE2ETest::crc64, Md5Utils::md5AsBase64);
                 var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             Path directory = processes.enableOssMaterializedDatasetQualification(ROOT, ca.root());
             try {
