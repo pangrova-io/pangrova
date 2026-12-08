@@ -6,7 +6,6 @@ import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
@@ -19,6 +18,8 @@ import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
 
@@ -37,8 +38,8 @@ final class DatasetNativePartitionPlan {
             TrainingDatasetLifecycleStore lifecycle, Clock clock) {
         var source = read.version().definition().source();
         var fence = read.session().snapshotReadFence().orElseThrow();
-        if (DatasetPhysicalLocator.domainFor(ConnectorFormat.fromFormatName(source.format()))
-                    != DatasetPhysicalLocator.Domain.MANIFEST_PARTITION
+        if (ExactSourceReadContract.locatorKind(source.format())
+                    != ExactSourceReadContract.LocatorKind.MANIFEST_PARTITION
                 || read.members().size() != 1) {
             throw new IllegalArgumentException("Native partition inventory requires one retained Lance source");
         }
@@ -67,7 +68,8 @@ final class DatasetNativePartitionPlan {
                     read.session(), scan.catalogName(), scan.schemaName());
             var accepted = retention.requirePartitionPublication(read.version(), read.members().get(0),
                     scan.readBinding().orElseThrow(), session);
-            DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(), accepted);
+            DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(),
+                    SourceSnapshotCodec.publication(accepted));
             var manifest = DatasetStoredManifest.openOrSeal(context, lifecycle.physicalManifests(),
                     read.version().definition().key(), read.intent(), clock, visitor ->
                             DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),

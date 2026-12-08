@@ -129,6 +129,17 @@ public final class ExactSourceReadContract {
         return publicationScope(split).map(PublicationScope::tableRoot);
     }
 
+    /** Physical descriptor identity only; this is not a connector admission or reader capability. */
+    public enum LocatorKind { OBJECT_REVISION, MANIFEST_PARTITION }
+
+    /** Interpret the canonical selected format at the protocol boundary. */
+    public static LocatorKind locatorKind(String format) {
+        return switch (ConnectorFormat.fromFormatName(format)) {
+            case ICEBERG, PAIMON -> LocatorKind.OBJECT_REVISION;
+            case LANCE -> LocatorKind.MANIFEST_PARTITION;
+        };
+    }
+
     /**
      * The exact whole-Parquet row domains supported by the private locator candidate.
      * These are protocol shapes, not connector SDK implementations or public serving grants.

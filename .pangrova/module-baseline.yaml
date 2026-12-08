@@ -119,7 +119,6 @@ artifacts:
       main:
         - pangrova-ai-api
         - pangrova-common
-        - pangrova-connector-api
         - pangrova-generation-api
         - pangrova-protocol
         - pangrova-security-api
@@ -2457,7 +2456,6 @@ artifacts:
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-jdbc-support
         - pangrova-persistence-security-postgresql
-        - pangrova-protocol
         - pangrova-security-api
         - pangrova-security-codec
       test:

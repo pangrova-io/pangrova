@@ -26,6 +26,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.FileFormat;
@@ -115,7 +116,7 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
                 "_pangrova/prepared/" + MEMBERSHIP + ".manifest", HexFormat.of().parseHex(MANIFEST),
                 HexFormat.of().parseHex(SCHEMA), 1024, "V2", MEMBERSHIP, 1, SCOPE);
         // The original source scope is independently observed even for zero descriptor members.
-        DatasetPhysicalLocator.requireAcceptedPublication(version, SCOPE, accepted);
+        DatasetPhysicalLocator.requireAcceptedPublication(version, SCOPE, SourceSnapshotCodec.publication(accepted));
         var header = store.sealMembers(key, intent, SCOPE, visitor -> {
             // One accepted manifest, independently identified partitions, shuffled enumeration.
             for (int partition = partitions - 1; partition >= 0; partition--) {
@@ -135,7 +136,7 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
             pages++;
             for (var member : located.page().members()) {
                 var locator = (DatasetPhysicalLocator.ManifestPartition) verifier.require(member);
-                assertThat(locator.identity().domain()).isEqualTo(DatasetPhysicalLocator.Domain.MANIFEST_PARTITION);
+                assertThat(locator.identity().domain()).isEqualTo(ExactSourceReadContract.LocatorKind.MANIFEST_PARTITION);
                 assertThat(locator.publication().membershipId()).isEqualTo(MEMBERSHIP);
                 assertThat(locator.physicalRows()).isEqualTo(locator.partitionId() + 1);
                 assertThat(encountered.add(locator.partitionId())).isTrue();

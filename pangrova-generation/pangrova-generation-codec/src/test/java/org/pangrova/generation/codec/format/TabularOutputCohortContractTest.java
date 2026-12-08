@@ -143,6 +143,8 @@ class TabularOutputCohortContractTest {
                                     .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())))
                     .setArtifactWork(work).build().toByteArray();
             String digest = Sha256Digests.sha256Hex(bytes);
+            assertThat(GenerationArtifactReportEvidence.verifyOrderedReport(bytes, digest, identity,
+                    target.getStorageAuthority().toByteArray()).outputs()).containsExactly(typed ? persisted : legacy);
             assertThat(contract.admitReportEvidence(bytes, digest, identity, List.of(typed ? persisted : legacy)))
                     .containsExactly(persisted);
             contract.requireReportEvidence(bytes, digest, identity, List.of(persisted));
@@ -189,6 +191,8 @@ class TabularOutputCohortContractTest {
                                 .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())))
                 .setArtifactWork(work).build().toByteArray();
         String digest = Sha256Digests.sha256Hex(bytes);
+        assertThat(GenerationArtifactReportEvidence.verifyOrderedReport(bytes, digest, identity,
+                authority.toByteArray()).outputs()).containsExactly(projected);
         assertThat(contract.admitReportEvidence(bytes, digest, identity, List.of(projected)))
                 .containsExactly(projected);
         contract.requireReportEvidence(bytes, digest, identity, List.of(projected));

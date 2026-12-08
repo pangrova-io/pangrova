@@ -272,10 +272,8 @@ public final class TabularOutputCohortContract {
     private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected) {
         requireReportBytes(bytes.length);
-        var verified = ArtifactStorageAuthorityContract.isOssCandidate(authority)
-                ? GenerationArtifactReportEvidence.verifyQualifiedOrderedReport(
-                        bytes, reportSha256, expected, authority)
-                : GenerationArtifactReportEvidence.verify(bytes, reportSha256, expected);
+        var verified = GenerationArtifactReportEvidence.verifyOrderedReport(
+                bytes, reportSha256, expected, authority);
         requireReportSchema(verified.tabularOutputSchemaSha256());
         var reported = verified.outputs();
         requireOutputs(expected.pageId(), reported);

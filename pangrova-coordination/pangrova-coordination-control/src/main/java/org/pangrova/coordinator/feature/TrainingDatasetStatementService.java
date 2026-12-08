@@ -813,10 +813,9 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    static org.pangrova.ai.control.feature.DatasetPhysicalLocator.Domain locatorDomain(SnapshotRead read) {
-        var format = org.pangrova.connector.api.enums.ConnectorFormat.fromFormatName(
+    static org.pangrova.protocol.source.ExactSourceReadContract.LocatorKind locatorDomain(SnapshotRead read) {
+        return org.pangrova.protocol.source.ExactSourceReadContract.locatorKind(
                 read.version().definition().source().format());
-        return org.pangrova.ai.control.feature.DatasetPhysicalLocator.domainFor(format);
     }
 
     /** The read service already owns the guarded compilation and its durable read lease. */

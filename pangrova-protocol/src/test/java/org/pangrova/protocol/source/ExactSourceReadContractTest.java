@@ -54,6 +54,33 @@ class ExactSourceReadContractTest {
         assertScope(lance, ConnectorFormat.LANCE, ExactSourceReadContract.LANCE_REVISION_PROFILE);
     }
 
+    @Test
+    void neutralLocatorKindsAndAcceptedPublicationKeepCanonicalIdentity() {
+        assertThat(ExactSourceReadContract.locatorKind("ICEBERG"))
+                .isEqualTo(ExactSourceReadContract.LocatorKind.OBJECT_REVISION);
+        assertThat(ExactSourceReadContract.locatorKind("PAIMON"))
+                .isEqualTo(ExactSourceReadContract.LocatorKind.OBJECT_REVISION);
+        assertThat(ExactSourceReadContract.locatorKind("LANCE"))
+                .isEqualTo(ExactSourceReadContract.LocatorKind.MANIFEST_PARTITION);
+        var split = lanceSplit();
+        var catalog = split.getCatalog();
+        String member = "b".repeat(64);
+        var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
+                new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", "instance", 1),
+                "tenant", "table-5", 1, split.getOpaqueLocation(), 5,
+                "_pangrova/prepared/" + member + ".manifest",
+                new byte[32], new byte[32], 1024, "V2", member, 1, SCOPE);
+        var direct = SourceSnapshotCodec.publication(accepted);
+        var wire = SourceSnapshotCodec.publication(SourceSnapshotCodec.encode(accepted, catalog), catalog);
+        assertThat(wire).isEqualTo(direct);
+        assertThat(wire.tenant()).isEqualTo("tenant");
+        assertThat(wire.tableId()).isEqualTo("table-5");
+        assertThat(wire.datasetUri()).isEqualTo(split.getOpaqueLocation());
+        assertThat(wire.exactRevisionScopeSha256()).isEqualTo(SCOPE);
+        assertThat(wire.identity()).isEqualTo(new SourceSnapshotCodec.PublicationIdentity(
+                5, member, "0".repeat(64), "0".repeat(64)));
+    }
+
     private static void assertScope(DataSplit split, ConnectorFormat format, String profile) {
         var scope = ExactSourceReadContract.publicationScope(split).orElseThrow();
         assertThat(scope.format()).isEqualTo(format);

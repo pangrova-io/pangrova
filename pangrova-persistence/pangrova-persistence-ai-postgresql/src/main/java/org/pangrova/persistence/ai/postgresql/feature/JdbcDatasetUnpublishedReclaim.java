@@ -67,12 +67,9 @@ final class JdbcDatasetUnpublishedReclaim {
                 var identity = new GenerationArtifactReportEvidence.Identity(execution, page, export.generation(),
                         source.id(), source.snapshot(), rows.getLong("fencing_token"),
                         rows.getLong("owner_epoch"), owner);
-                var authority = authority(export.storageAuthorityBase64());
-                var report = org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.isOssCandidate(authority)
-                        ? GenerationArtifactReportEvidence.verifyQualifiedOrderedReport(rows.getBytes("report_bytes"),
-                                rows.getString("report_sha256"), identity, authority)
-                        : GenerationArtifactReportEvidence.verify(rows.getBytes("report_bytes"),
-                                rows.getString("report_sha256"), identity);
+                var report = GenerationArtifactReportEvidence.verifyOrderedReport(rows.getBytes("report_bytes"),
+                        rows.getString("report_sha256"), identity,
+                        Base64.getDecoder().decode(export.storageAuthorityBase64()));
                 report.requirePageCoordinates(rows.getInt("stage_id"), rows.getInt("partition_id"),
                         rows.getInt("attempt_id"));
                 if (report.outputs().size() > TabularOutputCohortContract.MAX_CHUNKS_PER_PAGE) {
@@ -82,12 +79,4 @@ final class JdbcDatasetUnpublishedReclaim {
             }
         }
     }
-    private static org.pangrova.protocol.v2.ArtifactStorageAuthority authority(String stored) {
-        try {
-            return org.pangrova.protocol.v2.ArtifactStorageAuthority.parseFrom(Base64.getDecoder().decode(stored));
-        } catch (com.google.protobuf.InvalidProtocolBufferException invalid) {
-            throw new IllegalStateException("Dataset reclaim lost its frozen storage authority", invalid);
-        }
-    }
-
 }

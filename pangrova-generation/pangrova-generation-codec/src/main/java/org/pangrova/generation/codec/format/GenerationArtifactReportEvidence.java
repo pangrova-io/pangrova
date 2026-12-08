@@ -57,12 +57,25 @@ public final class GenerationArtifactReportEvidence {
         return verify(bytes, reportSha256, expected, GenerationArtifactReportEvidence::output);
     }
 
-    /** Only a frozen, server-owned ordered authority can select this retained report projection. */
+    /** Replay an ordered report under its frozen storage authority without exposing a wire type to persistence. */
     @org.pangrova.common.api.annotation.Internal
-    public static VerifiedReport verifyQualifiedOrderedReport(byte[] bytes, String reportSha256, Identity expected,
+    public static VerifiedReport verifyOrderedReport(byte[] bytes, String reportSha256, Identity expected,
+            byte[] storedAuthority) {
+        try {
+            return verifyOrderedReport(bytes, reportSha256, expected,
+                    ArtifactStorageAuthority.parseFrom(storedAuthority));
+        } catch (InvalidProtocolBufferException invalidAuthority) {
+            throw new IllegalArgumentException("Invalid frozen artifact storage authority", invalidAuthority);
+        }
+    }
+
+    /** Shared codec-owned projection for the originally admitted ordered output. */
+    static VerifiedReport verifyOrderedReport(byte[] bytes, String reportSha256, Identity expected,
             ArtifactStorageAuthority authority) {
-        return verify(bytes, reportSha256, expected, object -> output(object,
-                ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object)));
+        return ArtifactStorageAuthorityContract.isOssCandidate(authority)
+                ? verify(bytes, reportSha256, expected, object -> output(object,
+                        ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object)))
+                : verify(bytes, reportSha256, expected);
     }
 
     private static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected,
