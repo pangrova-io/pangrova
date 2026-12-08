@@ -371,8 +371,8 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 Map<TopicPartitionOffset, Long> expected = new java.util.HashMap<>(durable);
                 expected.put(selected, start + 1L);
                 new CdcWriteCommitCoordinator(journal, intent -> publish(metadata, journal, staged, intent),
-                        (source, fingerprint) -> {
-                            staged.plan().requireCommittedSource(source);
+                        (src, fingerprint) -> {
+                            staged.plan().requireCommittedSource(src);
                             assertThat(offsetStore.acknowledgeCommitted(stream, fingerprint)).isEqualTo(expected);
                         }).commit(staged.intent());
                 durable = new JdbcStreamOffsetStore(db).loadOffsets(name);
