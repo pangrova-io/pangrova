@@ -100,6 +100,56 @@ automatically retry or advance application checkpoints. An ordered checkpoint
 also stores its canonical source version vector and uses encoding version 2;
 it can be restored only for the exact saved publication and range.
 
+## Apache Arrow Dataset Scanner integration
+
+The repository example [arrow_dataset_scanner.py](https://github.com/pangrova-io/pangrova/blob/main/examples/python/arrow_dataset_scanner.py)
+uses the official Apache Arrow Dataset Scanner from the installed Arrow extra.
+It consumes the existing public Dataset streaming contracts, without creating
+another storage connector or loading the full Dataset into a Table.
+
+Run it against a published, retained logical snapshot:
+
+```sh
+ACERO_ALIGNMENT_HANDLING=reallocate python examples/python/arrow_dataset_scanner.py \
+  --dataset lake.analytics.samples --version 1 --column id --batch-rows 8192
+```
+
+It keeps one bounded Flight input batch at a time and gives only that batch
+to Scanner, with batch and fragment read-ahead disabled. Application-side
+projection and filtering do **not** push additional selection into Pangrova's
+Native engine. Define the desired SQL projection/filter in the Dataset first,
+or choose the server-side projection when preparing an ordered range. The
+optional application Scanner can further process the resulting Arrow batch.
+
+Set the official Arrow 20 Acero option ACERO_ALIGNMENT_HANDLING=reallocate
+before starting the external process. Flight data buffers can have different
+alignment from Acero input requirements. The option reallocates only buffers
+that require alignment; do not suppress the warning using the ignore option.
+The example's standalone process supplies this default, but importing the
+example does not mutate an application's global Arrow settings.
+
+For an explicitly ordered materialized range, the same example provides
+scan_ordered_range. Supply the original DatasetRangeRequest, an independently
+restored DatasetRangeCheckpoint, a bounded input-batch budget and an
+application-owned transaction context manager. The context manager receives
+the exact preceding and candidate raw checkpoints and yields a sink for
+each projected Scanner output. The application must commit all outputs and
+the candidate checkpoint together on successful exit, alongside the
+application's own transformation/processing revision; the SDK checkpoint
+binds the exact *input* projection and range, not a trainer's mutable code.
+Even an input batch
+entirely eliminated by filtering advances the *raw* interval once committed.
+No new filtered row ordinals are invented. An interrupted or completed range
+can be reopened from the exact durable checkpoint; a completed range opens no
+new Flight read. Snapshot streams still do not have a row-order or resumable
+ordinal contract.
+
+Local qualification runs the official Arrow Scanner over real loopback REST
+and Flight streams carrying mixed-source manifest metadata, and verifies the
+ordered consumer's atomic output/checkpoint commits using SQLite. These
+fixtures do not prove deployed mixed-format Native execution, trainer
+throughput, or physical object-store read performance.
+
 ## Logical retained snapshot
 
 ```python
