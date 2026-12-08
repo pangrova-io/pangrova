@@ -7,6 +7,9 @@
     <description>Process and embedded entry points for the execution worker</description>
     <properties><module.name>org.pangrova.server.worker</module.name></properties>
     <dependencies>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-common</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-transport-http</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-testing-kit</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-access</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-secret-env</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-filesystem-local</artifactId><scope>runtime</scope></dependency>
@@ -53,6 +56,28 @@
         <dependency><groupId>org.assertj</groupId><artifactId>assertj-core</artifactId><scope>test</scope></dependency>
     </dependencies>
     <build><plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>worker-process-test-fixtures</id>
+                        <phase>test-compile</phase>
+                        <goals><goal>test-jar</goal></goals>
+                        <configuration>
+                            <classifier>process-fixtures</classifier>
+                            <includes>
+                                <include>org/pangrova/server/worker/bootstrap/OssMaterializedQualificationWorkerMain*.class</include>
+                            </includes>
+                            <archive>
+                                <manifestEntries>
+                                    <Automatic-Module-Name>org.pangrova.testing.workerprocess</Automatic-Module-Name>
+                                </manifestEntries>
+                            </archive>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-dependency-plugin</artifactId>

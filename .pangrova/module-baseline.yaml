@@ -119,6 +119,7 @@ artifacts:
       main:
         - pangrova-ai-api
         - pangrova-common
+        - pangrova-connector-api
         - pangrova-generation-api
         - pangrova-protocol
         - pangrova-security-api
@@ -2440,7 +2441,9 @@ artifacts:
       pangrova-generation-codec: compile
       pangrova-persistence-jdbc-api: compile
       pangrova-persistence-jdbc-support: compile
+      pangrova-persistence-query-postgresql: test
       pangrova-persistence-security-postgresql: compile
+      pangrova-protocol: test
       pangrova-security-api: compile
       pangrova-security-codec: compile
       pangrova-testing-kit: test
@@ -2454,6 +2457,7 @@ artifacts:
         - pangrova-persistence-jdbc-api
         - pangrova-persistence-jdbc-support
         - pangrova-persistence-security-postgresql
+        - pangrova-protocol
         - pangrova-security-api
         - pangrova-security-codec
       test:
@@ -2463,6 +2467,7 @@ artifacts:
         - pangrova-connector-api
         - pangrova-generation-api
         - pangrova-persistence-jdbc-api
+        - pangrova-persistence-query-postgresql
         - pangrova-persistence-security-postgresql
         - pangrova-protocol
         - pangrova-security-api
@@ -2538,6 +2543,7 @@ artifacts:
       pangrova-persistence-security-postgresql: compile
       pangrova-persistence-workflow-api: compile
       pangrova-protocol: compile
+      pangrova-query: test
       pangrova-security-api: compile
       pangrova-security-codec: compile
       pangrova-testing-kit: test
@@ -2557,6 +2563,7 @@ artifacts:
         - pangrova-persistence-security-postgresql
         - pangrova-persistence-workflow-api
         - pangrova-protocol
+        - pangrova-query
         - pangrova-security-api
         - pangrova-security-codec
       test:
@@ -4371,6 +4378,7 @@ artifacts:
       pangrova-coordination-control: compile
       pangrova-coordination-zookeeper: runtime
       pangrova-execution-api: compile
+      pangrova-execution-context: compile
       pangrova-file: compile
       pangrova-filesystem-api: compile
       pangrova-filesystem-oss: runtime
@@ -4453,6 +4461,7 @@ artifacts:
       pangrova-streaming-formats-builtin: runtime
       pangrova-streaming-pipeline: compile
       pangrova-streaming-source-kafka: runtime
+      pangrova-streaming-worker: test
       pangrova-table: compile
       pangrova-testing-kit: test
       pangrova-transport-client: test
@@ -4467,6 +4476,7 @@ artifacts:
         - pangrova-common
         - pangrova-config
         - pangrova-connector-api
+        - pangrova-connector-runtime
         - pangrova-coordination-api
         - pangrova-coordination-control
         - pangrova-execution-api
@@ -4552,6 +4562,7 @@ artifacts:
         - pangrova-execution-api
         - pangrova-file
         - pangrova-filesystem-api
+        - pangrova-filesystem-oss
         - pangrova-generation-api
         - pangrova-generation-codec
         - pangrova-generation-workflow
@@ -4589,6 +4600,7 @@ artifacts:
         - pangrova-persistence-streaming-postgresql
         - pangrova-persistence-table-api
         - pangrova-persistence-table-postgresql
+        - pangrova-persistence-workflow-api
         - pangrova-persistence-workflow-postgresql
         - pangrova-planner
         - pangrova-protocol
@@ -4610,6 +4622,7 @@ artifacts:
         - pangrova-streaming-api
         - pangrova-streaming-formats-builtin
         - pangrova-streaming-pipeline
+        - pangrova-streaming-worker
         - pangrova-table
         - pangrova-testing-kit
         - pangrova-transport-client
@@ -4631,7 +4644,8 @@ artifacts:
       - org.pangrova.server.coordinator.sql.security
       - org.pangrova.server.coordinator.sql.tenant
     providers:
-      {}
+      "org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeploymentFactory":
+        - org.pangrova.server.coordinator.bootstrap.PaimonCompactionDeploymentFactory
   pangrova-server-worker:
     path: pangrova-server/pangrova-server-worker
     mainPackages:
@@ -4641,6 +4655,7 @@ artifacts:
       pangrova-ai-openai: runtime
       pangrova-ai-qwen: runtime
       pangrova-ai-worker: runtime
+      pangrova-common: compile
       pangrova-config: compile
       pangrova-connector-iceberg: runtime
       pangrova-connector-lance: runtime
@@ -4661,6 +4676,8 @@ artifacts:
       pangrova-streaming-pipeline: compile
       pangrova-streaming-source-kafka: runtime
       pangrova-streaming-worker: compile
+      pangrova-testing-kit: test
+      pangrova-transport-http: compile
       pangrova-worker: compile
     imports:
       main:
@@ -4673,6 +4690,7 @@ artifacts:
         - pangrova-shuffle-api
         - pangrova-streaming-pipeline
         - pangrova-streaming-worker
+        - pangrova-transport-http
         - pangrova-worker
       test:
         - pangrova-config
@@ -4682,8 +4700,10 @@ artifacts:
         - pangrova-server-bootstrap
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
+        - pangrova-testing-kit
         - pangrova-worker
     exportedPackages:
+      - org.pangrova.server.worker.bootstrap
       - org.pangrova.server.worker.embedding
     providers:
       {}
@@ -5330,6 +5350,7 @@ artifacts:
         - pangrova-security-secret-file
         - pangrova-security-secrets
         - pangrova-server-coordinator
+        - pangrova-server-worker
         - pangrova-shuffle-api
         - pangrova-shuffle-exchange
         - pangrova-shuffle-native
@@ -5628,6 +5649,7 @@ artifacts:
         - pangrova-common
         - pangrova-config
         - pangrova-connector-api
+        - pangrova-connector-runtime
         - pangrova-execution-api
         - pangrova-file
         - pangrova-filesystem-api

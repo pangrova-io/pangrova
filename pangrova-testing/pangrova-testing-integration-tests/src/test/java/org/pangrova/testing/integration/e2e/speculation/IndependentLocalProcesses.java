@@ -90,7 +90,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private String qualifiedArtifactRoot;
     private Path ossQualificationCa;
 
-    private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory) { }
+    private record CoordinatorQualification(Class<?> launcher, String directoryProperty, Path directory,
+            List<Class<?>> supportingFixtures) { }
 
     IndependentLocalProcesses() throws Exception {
         this(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT);
@@ -269,14 +270,15 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     /** Dedicated trusted fixture entry only; packaged role jars retain their verified classpath and precedence. */
-    Path enableCoordinatorQualification(Class<?> launcher, String directoryProperty, String directoryName)
-            throws IOException {
+    Path enableCoordinatorQualification(Class<?> launcher, String directoryProperty, String directoryName,
+            Class<?>... supportingFixtures) throws IOException {
         if (coordinator != null || coordinatorQualification != null
                 || !directoryProperty.startsWith("pangrova.test.") || !directoryName.matches("[a-z-]+")) {
             throw new IllegalStateException("Configure the test-only qualification before starting Coordinator");
         }
         Path directory = Files.createDirectory(workspace.resolve(directoryName));
-        coordinatorQualification = new CoordinatorQualification(launcher, directoryProperty, directory);
+        coordinatorQualification = new CoordinatorQualification(launcher, directoryProperty, directory,
+                List.of(supportingFixtures));
         return directory;
     }
 
@@ -361,11 +363,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String main = "org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain";
         if (coordinatorQualification != null) {
             var fixture = coordinatorQualification.launcher();
-            Path fixtureClasses = Path.of(fixture.getProtectionDomain().getCodeSource().getLocation().toURI());
-            if (!Files.isDirectory(fixtureClasses)) {
-                throw new IllegalStateException("Expected separate compiled qualification test classes");
-            }
-            classpath += java.io.File.pathSeparator + fixtureClasses;
+            var fixtures = new ArrayList<Class<?>>();
+            fixtures.add(fixture);
+            fixtures.addAll(coordinatorQualification.supportingFixtures());
+            classpath = ProcessFixtureClasspath.append(classpath, fixtures);
             main = fixture.getName();
         }
         coordinator = launch("coordinator", classpath, main,
@@ -466,11 +467,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         String mainClass = "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain";
         if (ossQualificationCa != null) {
             var fixture = org.pangrova.server.worker.bootstrap.OssMaterializedQualificationWorkerMain.class;
-            Path fixtureClasses = Path.of(fixture.getProtectionDomain().getCodeSource().getLocation().toURI());
-            if (!Files.isDirectory(fixtureClasses)) {
-                throw new IllegalStateException("Expected separate compiled qualification Worker classes");
-            }
-            classpath += java.io.File.pathSeparator + fixtureClasses;
+            classpath = ProcessFixtureClasspath.append(classpath, List.of(fixture));
             mainClass = fixture.getName();
         }
         OwnedProcess process = launch(id, classpath, mainClass,

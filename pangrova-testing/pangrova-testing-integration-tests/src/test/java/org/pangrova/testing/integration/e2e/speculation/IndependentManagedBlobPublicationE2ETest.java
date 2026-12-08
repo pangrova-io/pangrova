@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
@@ -53,7 +54,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 try {
                     processes.allowCatalog(CATALOG, "default");
                     var directory = processes.enableCoordinatorQualification(ManagedBlobQualificationMain.class,
-                            ManagedBlobQualificationMain.DIRECTORY_PROPERTY, "managed-blob");
+                            ManagedBlobQualificationMain.DIRECTORY_PROPERTY, "managed-blob",
+                            ManagedBlobRetainedQualification.class);
                     processes.startCoordinatorAndFirstWorker();
                     processes.startSecondWorker();
                     processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"

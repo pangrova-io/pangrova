@@ -103,6 +103,22 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-coordinator</artifactId><scope>test</scope></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-server-coordinator</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>process-fixtures</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-server-worker</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>process-fixtures</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-ai-api</artifactId>
             <scope>test</scope>
         </dependency>

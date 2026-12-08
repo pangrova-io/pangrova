@@ -168,7 +168,10 @@ public final class PaimonPreparedRecoveryProcess {
     }
 
     private static String diagnostic(Path log) {
-        try { return Files.readString(log); }
-        catch (java.io.IOException failure) { return failure.toString(); }
+        try {
+            return Files.readString(log);
+        } catch (java.io.IOException failure) {
+            return failure.toString();
+        }
     }
 }
