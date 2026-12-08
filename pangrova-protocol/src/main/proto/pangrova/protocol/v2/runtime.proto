@@ -106,6 +106,11 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION = 27;
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN = 28;
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ = 29;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE = 30;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE = 31;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE = 32;
+  // JNI-only shutdown of the process-local stage owner; not an HTTP operation.
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL = 33;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -825,6 +830,33 @@ message LanceBlobStageInputRequest {
   repeated LanceOriginalArrowInputFragment winners = 7;
   uint64 rows = 8;
   uint64 input_object_bytes = 9;
+}
+
+// Private control of an already-issued V269 stage. PREPARE alone includes
+// the original input; OBSERVE and RETIRE never reopen the original producers.
+message LanceBlobStageControlRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  string invocation_id = 7;
+  bytes request_sha256 = 8;
+  bytes publication_intent_sha256 = 9;
+  LanceBlobStageInputRequest input = 10;
+}
+message LanceBlobStageControlResult {
+  enum State {
+    UNSPECIFIED = 0;
+    PRESENT = 1;
+    ABSENT = 2;
+    RETIRED = 3;
+  }
+  string invocation_id = 1;
+  bytes request_sha256 = 2;
+  State state = 3;
+  LanceBlobStageInventory inventory = 4;
 }
 
 message LanceBlobStageInventory {

@@ -4911,6 +4911,33 @@ file {
     field { name: "input_object_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputObjectBytes" }
   }
   message_type {
+    name: "LanceBlobStageControlRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "invocation_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
+    field { name: "request_sha256" number: 8 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "publication_intent_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
+    field { name: "input" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInputRequest" json_name: "input" }
+  }
+  message_type {
+    name: "LanceBlobStageControlResult"
+    field { name: "invocation_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "invocationId" }
+    field { name: "request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "requestSha256" }
+    field { name: "state" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBlobStageControlResult.State" json_name: "state" }
+    field { name: "inventory" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobStageInventory" json_name: "inventory" }
+    enum_type {
+      name: "State"
+      value { name: "UNSPECIFIED" number: 0 }
+      value { name: "PRESENT" number: 1 }
+      value { name: "ABSENT" number: 2 }
+      value { name: "RETIRED" number: 3 }
+    }
+  }
+  message_type {
     name: "LanceBlobStageInventory"
     field { name: "publication_intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
     field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionUuid" }
@@ -4972,6 +4999,10 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION" number: 27 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN" number: 28 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ" number: 29 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE" number: 30 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE" number: 31 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE" number: 32 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL" number: 33 }
   }
   enum_type {
     name: "ExecutorCreationState"

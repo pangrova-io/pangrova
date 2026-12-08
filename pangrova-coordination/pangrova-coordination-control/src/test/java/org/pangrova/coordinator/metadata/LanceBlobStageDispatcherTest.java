@@ -1,0 +1,184 @@
+package org.pangrova.coordinator.metadata;
+
+import com.google.protobuf.Any;
+import com.google.protobuf.ByteString;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ErrorClass;
+import org.pangrova.protocol.v2.ExecutionError;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
+import org.pangrova.protocol.v2.LanceBlobStageControlResult;
+import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
+import org.pangrova.protocol.v2.RuntimeCommand;
+import org.pangrova.protocol.v2.RuntimeCommandResponse;
+import org.pangrova.protocol.v2.RuntimeCommandType;
+import org.pangrova.protocol.v2.SecurityContext;
+
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Real loopback metadata transport; the authority/SDK inventory are recording fixtures, not Native execution. */
+class LanceBlobStageDispatcherTest {
+    private static final String INTENT = "4a".repeat(32);
+    private static final String MANIFEST = "_pangrova/prepared/" + INTENT + ".manifest";
+    private static final UUID TX = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
+    private static final LanceBlobStageEvidence.Expected GRANT = new LanceBlobStageEvidence.Expected(
+            TX, 1234567, 65536, 65536);
+
+    @Test
+    void originalDispatchReopensSameWorkerAfterUnknownOutcomeAndPersistsExactlyOneInventory() throws Exception {
+        var authority = new RecordingAuthority();
+        var calls = java.util.Collections.synchronizedList(new ArrayList<RuntimeCommandType>());
+        var requests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobStageControlRequest>());
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/native-dataset/control", exchange -> {
+            try (exchange) {
+                var command = RuntimeCommand.parseFrom(exchange.getRequestBody().readAllBytes());
+                var request = command.getPayload().unpack(LanceBlobStageControlRequest.class);
+                LanceBlobStageControlCodec.requireRequest(command.getCommandType(), request);
+                calls.add(command.getCommandType());
+                requests.add(request);
+                var response = RuntimeCommandResponse.newBuilder();
+                int status;
+                if (calls.size() == 1) {
+                    // The original stage may have finished but its response is
+                    // not confirmed. Recovery will only observe the same SDK owner.
+                    status = 500;
+                    response.setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
+                            .setMessage("original response unavailable"));
+                } else {
+                    status = 200;
+                    response.setSuccess(true).setPayload(Any.pack(LanceBlobStageControlResult.newBuilder()
+                            .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
+                            .setState(LanceBlobStageControlResult.State.PRESENT).setInventory(inventory()).build()));
+                }
+                byte[] bytes = response.build().toByteArray();
+                exchange.sendResponseHeaders(status, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
+        server.start();
+        try (var client = new NativeDatasetControlClient("fixture-internal-credential")) {
+            var dispatcher = new LanceBlobStageDispatcher(authority, client);
+            var reservation = reservation();
+            var execution = new LanceBlobStageDispatcher.Execution(
+                    CatalogExecutionBinding.newBuilder().setCatalogName("warehouse").build(),
+                    SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("writer").build(),
+                    ExecutionOwnerIdentity.newBuilder().setOwnerId("owner").setOwnerIncarnation("incarnation")
+                            .setFencingToken(1).build(), 1, System.currentTimeMillis() + 30_000);
+            var endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/native-dataset/control");
+            var first = dispatcher.prepare(reservation, GRANT, execution, () -> endpoint, () -> {});
+            assertThat(first).isEmpty();
+            assertThat(authority.issues).isEqualTo(1);
+            var second = dispatcher.prepare(reservation, GRANT, execution,
+                    () -> { throw new AssertionError("original Worker must be reused"); }, () -> {});
+            assertThat(second.orElseThrow().evidence().inventory()).isEqualTo(inventory());
+            assertThat(authority.observations).isEqualTo(1);
+            assertThat(dispatcher.prepare(reservation, GRANT, execution,
+                    () -> { throw new AssertionError("durable stage inventory must be reopened"); }, () -> {}))
+                    .isPresent();
+            assertThat(calls).containsExactly(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE,
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE);
+            assertThat(requests.get(0).hasInput()).isTrue();
+            assertThat(requests.get(1).hasInput()).isFalse();
+            assertThat(requests.get(0).getInvocationId()).isEqualTo(requests.get(1).getInvocationId());
+            assertThat(requests.get(0).getRequestSha256()).isEqualTo(requests.get(1).getRequestSha256());
+            assertThat(authority.issues).isEqualTo(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static SourcePublicationReservation reservation() {
+        var state = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("db", "media")), "id",
+                "s3://bucket/warehouse/set", 1, 1, 0, 0, bytes("ab".repeat(32)).toByteArray(), new byte[]{1});
+        return new SourcePublicationReservation(state, "ordinary", INTENT, MANIFEST, Optional.empty(), "11".repeat(32));
+    }
+
+    private static LanceBlobStageInventory inventory() {
+        return LanceBlobStageInventory.newBuilder().setPublicationIntentSha256(bytes(INTENT))
+                .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
+                .setVersion(1).setRows(4).setBlobFieldId(0).setTotalBytes(40)
+                .setInventorySha256(bytes("c6d3d6904d0519156ec59bba8dffb051d67bc5f9e55342cb162e479aef61242e"))
+                .setPhysicalSchemaSha256(bytes("ab".repeat(32))).setSemanticSchemaSha256(bytes("ef".repeat(32)))
+                .addMembers(member(Member.Role.MEDIA, "_blobs/media", "hello media"))
+                .addMembers(member(Member.Role.MANIFEST, MANIFEST, "manifest"))
+                .addMembers(member(Member.Role.TRANSACTION, "_transactions/0-" + TX + ".txn", "transaction"))
+                .addMembers(member(Member.Role.DATA, "data/part.lance", "lance data")).build();
+    }
+
+    private static Member member(Member.Role role, String path, String data) {
+        byte[] payload = data.getBytes(StandardCharsets.UTF_8);
+        return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(payload.length)
+                .setSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(payload))).build();
+    }
+
+    private static ByteString bytes(String hex) { return ByteString.copyFrom(HexFormat.of().parseHex(hex)); }
+
+    private static final class RecordingAuthority implements LanceBlobStageAuthority {
+        private StageGrant original;
+        private LanceBlobStageEvidence evidence;
+        private int issues;
+        private int observations;
+
+        @Override public LanceBlobStageInputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
+                LanceBlobStageEvidence.Expected expected) {
+            return LanceBlobStageInputRequest.newBuilder().setPublicationIntentSha256(bytes(INTENT))
+                    .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
+                    .setStageBytes(expected.stageBytes()).setMetadataBytes(expected.metadataBytes()).setRows(4).build();
+        }
+        @Override public StageGrant issueBlobStage(SourcePublicationReservation reservation,
+                LanceBlobStageEvidence.Expected expected, String endpoint, byte[] digest) {
+            issues++;
+            original = new StageGrant(new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
+                    "12".repeat(16), 0, "", endpoint, digest), expected, true);
+            return original;
+        }
+        @Override public Optional<StageGrant> reopenBlobStage(SourcePublicationReservation reservation) {
+            return Optional.ofNullable(original).map(value -> new StageGrant(value.invocation(), value.expected(), false));
+        }
+        @Override public LanceBlobStageEvidence observeBlobStage(SourcePublicationReservation reservation,
+                SourcePrepareInvocation invocation, byte[] response) {
+            assertThat(invocation.invocationId()).isEqualTo(original.invocation().invocationId());
+            observations++;
+            evidence = LanceBlobStageEvidence.verify(reservation, original.expected(), response);
+            return evidence;
+        }
+        @Override public Optional<LanceBlobStageEvidence> reopenBlobInventory(SourcePublicationReservation reservation) {
+            return Optional.ofNullable(evidence);
+        }
+        @Override public void startBlobMember(SourcePublicationReservation reservation, int ordinal) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public void acknowledgeBlobMember(SourcePublicationReservation reservation, int ordinal,
+                ExactObjectRevision revision) { throw new UnsupportedOperationException(); }
+        @Override public Optional<ExactObjectRevision> acknowledgedBlobMember(SourcePublicationReservation reservation,
+                int ordinal) { throw new UnsupportedOperationException(); }
+        @Override public LanceBlobStageAuthority.Member confirmBlobMember(SourcePublicationReservation reservation,
+                int ordinal, ExactObjectRevision revision, String digest) { throw new UnsupportedOperationException(); }
+        @Override public LanceBlobStageEvidence.StageReceipts verifiedBlobStage(SourcePublicationReservation reservation) {
+            throw new UnsupportedOperationException();
+        }
+    }
+}

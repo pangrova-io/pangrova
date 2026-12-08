@@ -1,6 +1,9 @@
 #include "lance/NativeDatasetControl.h"
 
 #include <stdexcept>
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -15,6 +18,8 @@
 #include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "lance/LanceStorageContext.h"
+#include "lance/LanceBlobStageOwner.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 #include "lance/LanceDatasetPublication.h"
 #include "pangrova/protocol/v2/runtime.pb.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
@@ -231,6 +236,93 @@ proto::RuntimeCommandResponse NativeDatasetControl::readBlob(const proto::Runtim
     return success(lance::LanceDatasetPublication::readBlob(request, storage));
   } catch (const std::invalid_argument& error) { return failure(error, true); }
     catch (const std::exception& error) { return failure(error, false); }
+}
+
+proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
+    const proto::RuntimeCommand& command, velox::VeloxMemoryGovernor* governor) {
+  try {
+    const auto request = unpack<proto::LanceBlobStageControlRequest>(command);
+    const auto now = [] {
+      return std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::system_clock::now().time_since_epoch()).count();
+    };
+    const auto type = command.command_type();
+    if (request.execution_id().empty() || request.invocation_id().size() != 32 ||
+        request.request_sha256().size() != 32 || request.publication_intent_sha256().size() != 32 ||
+        request.security().tenant_id().empty() || request.control_epoch() == 0 ||
+        !request.has_execution_owner() || request.deadline_epoch_ms() <= static_cast<uint64_t>(now()) ||
+        request.has_input() != (type == proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE)) {
+      throw std::invalid_argument("Blob stage requires its original issued control request");
+    }
+    auto& owner = lance::LanceBlobStageOwner::instance();
+    const lance::LanceBlobStageInvocation invocation{request.execution_id(), request.invocation_id(),
+        request.request_sha256(), request.security().tenant_id(), request.catalog().SerializeAsString()};
+    proto::LanceBlobStageControlResult result;
+    result.set_invocation_id(request.invocation_id());
+    result.set_request_sha256(request.request_sha256());
+    std::optional<std::string> inventory;
+    switch (type) {
+      case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE: {
+        const auto& input = request.input();
+        const auto& allocation = input.allocation();
+        if (!governor || !governor->spillEnabled() || governor->spillDirectory().empty() ||
+            !std::filesystem::path(governor->spillDirectory()).is_absolute() ||
+            (governor->maxSpillBytes() > 0 &&
+             input.stage_bytes() > static_cast<uint64_t>(governor->maxSpillBytes())) ||
+            input.publication_intent_sha256() != request.publication_intent_sha256() ||
+            input.transaction_uuid().size() != 16 || input.input_object_bytes() == 0 ||
+            allocation.maximum_total_bytes() == 0 || allocation.maximum_total_bytes() > 256ULL * 1024 * 1024 ||
+            input.metadata_bytes() > 8ULL * 1024 * 1024 || input.stage_bytes() > 256ULL * 1024 * 1024) {
+          throw std::invalid_argument("Original Blob stage requires its configured Native spill and bounded grant");
+        }
+        LanceCBlobStageOptions local{};
+        local.spill_directory = governor->spillDirectory().c_str();
+        std::copy_n(input.publication_intent_sha256().begin(), sizeof(local.intent_sha256), local.intent_sha256);
+        std::copy_n(input.transaction_uuid().begin(), sizeof(local.transaction_uuid), local.transaction_uuid);
+        local.timestamp_nanos = input.timestamp_nanos();
+        local.input_bytes = allocation.maximum_total_bytes();
+        local.stage_bytes = input.stage_bytes();
+        local.metadata_bytes = input.metadata_bytes();
+        auto pool = governor->veloxMemoryManager()->addLeafPool("original-lance-blob-stage");
+        auto arrowPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
+        auto budget = std::make_shared<resource::TaskObjectReadBudget>(input.input_object_bytes());
+        const auto deadline = request.deadline_epoch_ms();
+        inventory = owner.prepare(invocation, input, request.catalog(), request.security().tenant_id(),
+            command.worker_local_storage_bindings(), local, std::move(arrowPool), budget,
+            [now, deadline] { return deadline <= static_cast<uint64_t>(now()); });
+        break;
+      }
+      case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE:
+        inventory = owner.observe(invocation);
+        break;
+      case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE:
+        result.set_state(owner.retire(invocation)
+            ? proto::LanceBlobStageControlResult::RETIRED : proto::LanceBlobStageControlResult::ABSENT);
+        return success(result);
+      default:
+        throw std::invalid_argument("Unsupported original Blob stage control operation");
+    }
+    result.set_state(inventory ? proto::LanceBlobStageControlResult::PRESENT : proto::LanceBlobStageControlResult::ABSENT);
+    if (inventory && !result.mutable_inventory()->ParseFromString(*inventory)) {
+      throw std::runtime_error("Original Blob stage did not return its sealed inventory");
+    }
+    return success(result);
+  } catch (const std::invalid_argument& error) {
+    return failure(error, true);
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
+}
+
+proto::RuntimeCommandResponse NativeDatasetControl::drainBlobStage() {
+  try {
+    lance::LanceBlobStageOwner::instance().drain();
+    proto::RuntimeCommandResponse result;
+    result.set_success(true);
+    return result;
+  } catch (const std::exception& error) {
+    return failure(error, false);
+  }
 }
 
 }  // namespace pangrova::jni

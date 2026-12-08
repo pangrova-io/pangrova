@@ -675,6 +675,23 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return request;
     }
 
+    /** Private managed Blob stage host; ordinary public CREATE remains gated until the full member path is proven. */
+    Optional<LanceBlobStageDispatcher.Prepared> prepareOriginalBlobStage(ConnectorSession session,
+            SourcePublicationReservation reservation,
+            org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected grant) {
+        if (!(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority authority)) {
+            throw new IllegalStateException("Durable managed Blob stage authority is unavailable");
+        }
+        var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Blob stage requires durable ownership");
+        var anchor = fencer.currentAnchor(reservation.executionId());
+        var current = ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
+                .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
+        var execution = new LanceBlobStageDispatcher.Execution(catalogBinding(), security(session), current,
+                dependencies.controlEpoch().getAsLong(), Math.min(deadline(), anchor.expiresAt().toEpochMilli()));
+        return new LanceBlobStageDispatcher(authority, client).prepare(reservation, grant, execution, this::endpoint,
+                () -> requireOwner(fencer, anchor, reservation.executionId()));
+    }
+
     /** Private preparation host: preserve the original issued request and do not invent a new retry. */
     SourceSchemaMutationAuthority.Issued issueSchemaMutation(ConnectorSession session,
             SourceSchemaEvolutionIntent change, LanceMutationIntent intent, byte[] authorizationScope) {
