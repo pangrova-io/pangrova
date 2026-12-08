@@ -90,16 +90,19 @@ final class LanceSnapshotResolver {
         return new Selection(historical, selection.publication(), Optional.of(page));
     }
 
-    private static void requireFirstPage(LanceTableHandle table,
+    static void requireFirstPage(LanceTableHandle table,
             org.pangrova.connector.api.metadata.NativeDatasetScanPage page) {
         long total = page.totalPartitions();
         int count = page.partitions().size();
         if (count != Math.min(1, total) || page.nextAfter().isPresent() != (total > 1)) {
             throw new IllegalStateException("Lance initial manifest page differs from exact partition count");
         }
-        long rows = count == 0 ? 0 : page.partitions().get(0).physicalRows();
+        var first = count == 0 ? null : page.partitions().get(0);
+        long rows = first == null ? 0 : first.visibleRows().orElse(first.physicalRows());
         if (rows > table.rowCount() || (total <= 1 && rows != table.rowCount())) {
-            throw new IllegalStateException("Lance initial manifest page differs from accepted physical rows");
+            throw new IllegalStateException(first != null && first.visibleRows().isPresent()
+                    ? "Lance initial manifest page differs from accepted visible rows"
+                    : "Lance initial manifest page differs from accepted physical rows");
         }
     }
 

@@ -24,7 +24,10 @@ import static org.pangrova.connector.lance.LanceScanTestSupport.control;
 class LancePartitionSplitSourceTest {
     private static final byte[] MANIFEST = java.util.HexFormat.of().parseHex("aa".repeat(32));
     private static final byte[] SCHEMA = java.util.HexFormat.of().parseHex("bb".repeat(32));
-    private static final byte[] CATALOG = {1, 2, 3};
+    private static final byte[] CATALOG = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+            .setCatalogName("lake").setConnectorProvider("lance").setCatalogIncarnationId("deployment")
+            .setCatalogRevision(1).setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums
+                    .sha256(new byte[] {1})).build().toByteArray();
     private static final String MEMBERSHIP = "c".repeat(64);
     private static final String URI = "/warehouse/table.lance";
     private static final AcceptedSourceSnapshot SNAPSHOT = new AcceptedSourceSnapshot(
@@ -54,6 +57,63 @@ class LancePartitionSplitSourceTest {
             source.close();
         }
         assertThat(calls).containsExactly(OptionalLong.empty(), OptionalLong.of(4));
+    }
+
+    @Test
+    void manifestVisibleCountsValidateAcceptedCardinalityWithoutShrinkingPhysicalSplitBounds() {
+        var first = page(3, OptionalLong.of(4), new Partition(4, 8, OptionalLong.of(3)));
+        LanceSnapshotResolver.requireFirstPage(table(5), first);
+        var selection = new LanceSnapshotResolver.Selection(table(5), Optional.of(SNAPSHOT), Optional.of(first));
+        var source = new LancePartitionSplitSource(selection, session(),
+                Optional.of(control((snapshot, after, size) -> {
+                    assertThat(after).isEqualTo(OptionalLong.of(4));
+                    return page(3, OptionalLong.empty(),
+                            new Partition(17, 4, OptionalLong.of(2)), new Partition(92, 9, OptionalLong.of(0)));
+                })), org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
+        try {
+            assertThat(source.getNextBatch(1)).singleElement().satisfies(split ->
+                    assertPhysicalSplitRows((LanceDataSplit) split, 8));
+            assertThat(source.getNextBatch(2)).map(split -> physicalSplitRows((LanceDataSplit) split))
+                    .containsExactly(4L, 9L);
+            assertThat(source.isFinished()).isTrue();
+        } finally {
+            source.close();
+        }
+    }
+
+    @Test
+    void terminalProbeRequiresExactVisibleRowsOrConservativePhysicalCoverage() {
+        LanceSnapshotResolver.requireFirstPage(table(2),
+                page(1, OptionalLong.empty(), new Partition(4, 7, OptionalLong.of(2))));
+        assertThatThrownBy(() -> LanceSnapshotResolver.requireFirstPage(table(2),
+                page(1, OptionalLong.empty(), new Partition(4, 7)))).hasMessageContaining("accepted physical rows");
+        assertThatThrownBy(() -> LanceSnapshotResolver.requireFirstPage(table(2),
+                page(1, OptionalLong.empty(), new Partition(4, 7, OptionalLong.of(1)))))
+                .hasMessageContaining("accepted visible rows");
+        reject(2, 1, page(1, OptionalLong.empty(), new Partition(4, 7)), "physical row count");
+    }
+
+    @Test
+    void exactVisibleCoverageCannotMixMissingEvidenceOrOmitLogicalRows() {
+        reject(3, 2, page(2, OptionalLong.empty(), new Partition(4, 5, OptionalLong.of(2)),
+                new Partition(17, 1)), "visibility evidence changed");
+        reject(3, 2, page(2, OptionalLong.empty(), new Partition(4, 5, OptionalLong.of(2)),
+                new Partition(17, 4, OptionalLong.of(0))), "omit accepted visible rows");
+        reject(3, 2, page(2, OptionalLong.empty(), new Partition(4, 5, OptionalLong.of(2)),
+                new Partition(17, 4, OptionalLong.of(2))), "visible row count");
+
+        var pages = new ArrayDeque<>(List.of(page(2, OptionalLong.of(4), new Partition(4, 5, OptionalLong.of(2))),
+                page(2, OptionalLong.empty(), new Partition(17, 1))));
+        var source = new LancePartitionSplitSource(table(3), session(),
+                Optional.of(control((snapshot, after, size) -> pages.removeFirst())), SNAPSHOT);
+        try {
+            assertThat(source.getNextBatch(1)).hasSize(1);
+            assertThatThrownBy(() -> source.getNextBatch(1)).hasMessageContaining("visibility evidence changed");
+        } finally {
+            source.close();
+        }
+        assertThatThrownBy(() -> new Partition(4, 5, OptionalLong.of(6)))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -181,6 +241,16 @@ class LancePartitionSplitSourceTest {
         } finally {
             source.close();
         }
+    }
+
+    private static void assertPhysicalSplitRows(LanceDataSplit split, long expected) {
+        assertThat(split.partition().physicalRows()).isEqualTo(expected);
+        assertThat(physicalSplitRows(split)).isEqualTo(expected);
+    }
+
+    private static long physicalSplitRows(LanceDataSplit split) {
+        return org.pangrova.protocol.source.DataSplitProtoCodec.fileDetail(split.toDataSplit())
+                .getScanPartition().getPhysicalRows();
     }
 
     private static void reject(long rows, int limit, NativeDatasetScanPage page, String reason) {
