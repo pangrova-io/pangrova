@@ -59,7 +59,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -85,7 +84,8 @@ class CoordinatorTableMaintenanceTest {
         metadata.create("default", "paimon_tbl", "uuid-paimon", "PAIMON");
         ConnectorHandleFactory factory = descriptor ->
                 new ConnectorCatalogHandle(descriptor, new TestConnector(metadata));
-        control = new TableControlService(new InMemoryTableControlStore(), name -> registry.requireCurrentCatalogIdentity(name),
+        control = new TableControlService(new InMemoryTableControlStore(),
+                name -> registry.requireCurrentCatalogIdentity(name),
                 new TableControlSettings(true, true, Set.of()), clock);
         registry = new TestCatalogRegistry(memoryTableStores(), new EmptyCatalogDeployments(), factory, null, null);
         registry.register(new CatalogDescriptor(
@@ -96,16 +96,18 @@ class CoordinatorTableMaintenanceTest {
                 new InMemoryTableControlMaintenanceStore(), clock);
         lease = new TestLease();
         var executor = new ControlledTableMaintenance(
-                registry, policies, lease, "coordinator-1", Duration.ofMinutes(5), clock, new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                registry, policies, lease, "coordinator-1", Duration.ofMinutes(5), clock,
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
         spi = new CoordinatorTableMaintenance(
-                registry, policies, executor, MaintenanceConfig.defaults(), clock, new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                registry, policies, executor, MaintenanceConfig.defaults(), clock,
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
     }
 
     @Test
     void managedTableRunsEveryPolicyOperationAutomatically() {
         TableControlRecord record = managed("orders");
 
-        assertThat(spi.runScheduledMaintenanceAsync("test_cat.default.orders").join())
+        assertThat(spi.runScheduledMaintenance("test_cat.default.orders", () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.COMPACTION_COMPLETED);
 
         List<TableMaintenanceRun> runs = policies.listRuns(record.tableId(), 10);
@@ -131,8 +133,8 @@ class CoordinatorTableMaintenanceTest {
         metadata.maintenanceOperations = Set.of("EXPIRE_SNAPSHOTS", "REMOVE_ORPHAN_FILES");
 
         assertThat(spi.isScheduledMaintenanceDue(name)).isTrue();
-        assertThat(spi.compactAsync(name).join().outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
-        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+        assertThat(spi.compact(name, () -> { }).outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(spi.runScheduledMaintenance(name, () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
         assertThat(metadata.procedures()).containsExactly("expire_snapshots", "remove_orphan_files");
         assertThat(policies.listRuns(record.tableId(), 10)).extracting(TableMaintenanceRun::operation)
@@ -143,7 +145,7 @@ class CoordinatorTableMaintenanceTest {
         clock.advance(Duration.ofDays(14));
         metadata.maintenanceOperations = Set.of();
         assertThat(spi.isScheduledMaintenanceDue(name)).isFalse();
-        assertThat(spi.runScheduledMaintenanceAsync(name).join()).isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
+        assertThat(spi.runScheduledMaintenance(name, () -> { })).isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
         assertThat(metadata.procedures()).hasSize(2);
     }
 
@@ -154,8 +156,8 @@ class CoordinatorTableMaintenanceTest {
         metadata.workerOnlyCompaction = true;
         metadata.maintenanceOperations = Set.of("COMPACT", "EXPIRE_SNAPSHOTS");
         assertThat(spi.isScheduledMaintenanceDue(name)).isTrue();
-        assertThat(spi.compactAsync(name).join().outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
-        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+        assertThat(spi.compact(name, () -> { }).outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(spi.runScheduledMaintenance(name, () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
         assertThat(metadata.procedures()).containsExactly("expire_snapshots");
         assertThat(policies.listRuns(record.tableId(), 10)).extracting(TableMaintenanceRun::operation)
@@ -168,7 +170,7 @@ class CoordinatorTableMaintenanceTest {
         var record = managed("orders");
         metadata.maintenanceOperations = Set.of("COMPACT", "EXPIRE_SNAPSHOTS");
         metadata.afterProcedure = () -> metadata.maintenanceOperations = Set.of("COMPACT");
-        assertThat(spi.runScheduledMaintenanceAsync(record.qualifiedName()).join())
+        assertThat(spi.runScheduledMaintenance(record.qualifiedName(), () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.COMPACTION_COMPLETED);
         assertThat(metadata.procedures()).containsExactly("compact");
         assertThat(policies.listRuns(record.tableId(), 10)).extracting(TableMaintenanceRun::operation)
@@ -180,7 +182,7 @@ class CoordinatorTableMaintenanceTest {
         var record = managed("orders");
         metadata.maintenanceOperations = Set.of("EXPIRE_SNAPSHOTS");
         metadata.resultRows = List.of();
-        assertThat(spi.runScheduledMaintenanceAsync(record.qualifiedName()).join())
+        assertThat(spi.runScheduledMaintenance(record.qualifiedName(), () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
         assertThat(metadata.procedures()).containsExactly("expire_snapshots");
     }
@@ -191,7 +193,7 @@ class CoordinatorTableMaintenanceTest {
         String name = "test_cat.default.orders";
 
         assertThat(spi.isScheduledMaintenanceDue(name)).isTrue();
-        spi.runScheduledMaintenanceAsync(name).join();
+        spi.runScheduledMaintenance(name, () -> { });
         assertThat(spi.isScheduledMaintenanceDue(name)).isFalse();
 
         clock.advance(Duration.ofHours(2));
@@ -219,14 +221,14 @@ class CoordinatorTableMaintenanceTest {
         assertThat(status.lastSnapshotExpireAttemptTime()).isEqualTo(NOW);
         assertThat(status.lastOrphanCleanupAttemptTime()).isEqualTo(NOW);
         assertThat(spi.isScheduledMaintenanceDue(name)).isFalse();
-        assertThat(spi.runScheduledMaintenanceAsync(name).join()).isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
+        assertThat(spi.runScheduledMaintenance(name, () -> { })).isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
         assertThat(metadata.procedures()).isEmpty();
 
         // At the actual policy boundary, only the due retention action is issued.
         metadata.maintenanceOperations = Set.of("REMOVE_ORPHAN_FILES");
         clock.advance(Duration.ofHours(6).minusSeconds(125));
         assertThat(spi.isScheduledMaintenanceDue(name)).isTrue();
-        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+        assertThat(spi.runScheduledMaintenance(name, () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
         assertThat(metadata.procedures()).containsExactly("remove_orphan_files");
     }
@@ -235,7 +237,7 @@ class CoordinatorTableMaintenanceTest {
     void uncontrolledTableIsInvisibleToTheScheduler() {
         assertThat(spi.isScheduledMaintenanceDue("test_cat.default.orders")).isFalse();
 
-        assertThat(spi.runScheduledMaintenanceAsync("test_cat.default.orders").join())
+        assertThat(spi.runScheduledMaintenance("test_cat.default.orders", () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
 
         assertThat(metadata.procedures()).isEmpty();
@@ -244,7 +246,7 @@ class CoordinatorTableMaintenanceTest {
 
     @Test
     void writeTriggeredCompactionForUncontrolledTableReportsSkippedWithoutMetrics() {
-        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        CompactionResult result = spi.compact("test_cat.default.orders", () -> { });
 
         assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
         assertThat(result.filesCompacted()).isEmpty();
@@ -278,7 +280,7 @@ class CoordinatorTableMaintenanceTest {
     @Test
     void completedProcedureWithoutCountersDoesNotInventZeroOrFail() {
         TableControlRecord record = managed("orders");
-        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        CompactionResult result = spi.compact("test_cat.default.orders", () -> { });
         assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
         assertThat(result.filesCompacted()).isEmpty();
         assertThat(result.filesProduced()).isEmpty();
@@ -294,7 +296,7 @@ class CoordinatorTableMaintenanceTest {
                 .putLong("files_compacted", 0L)
                 .putLong("files_produced", (long) Integer.MAX_VALUE + 1)
                 .putLong("bytes_rewritten", Long.MAX_VALUE).build());
-        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        CompactionResult result = spi.compact("test_cat.default.orders", () -> { });
         assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
         assertThat(result.filesCompacted()).hasValue(0L);
         assertThat(result.filesProduced()).hasValue((long) Integer.MAX_VALUE + 1);
@@ -308,7 +310,7 @@ class CoordinatorTableMaintenanceTest {
                 .putLong("files_compacted", -1L)
                 .putRaw("files_produced", 2.5)
                 .putString("bytes_rewritten", "unknown").build());
-        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        CompactionResult result = spi.compact("test_cat.default.orders", () -> { });
         assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
         assertThat(result.filesCompacted()).isEmpty();
         assertThat(result.filesProduced()).isEmpty();
@@ -321,13 +323,13 @@ class CoordinatorTableMaintenanceTest {
         policies.applyAdoptionProperties(record,
                 Map.of("maintenance_operations", "EXPIRE_SNAPSHOTS"), "alice");
         String name = "test_cat.default.paimon_tbl";
-        assertThat(spi.compactAsync(name).join().outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
-        assertThat(spi.cleanOrphansAsync(name, Duration.ofDays(7)).join().outcome())
+        assertThat(spi.compact(name, () -> { }).outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(spi.cleanOrphans(name, Duration.ofDays(7), () -> { }).outcome())
                 .isEqualTo(MaintenanceOutcome.SKIPPED);
         metadata.resultRows = List.of(TypedRow.builder().putLong("expired_snapshots", 0L).build());
-        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+        assertThat(spi.runScheduledMaintenance(name, () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
-        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+        assertThat(spi.runScheduledMaintenance(name, () -> { }))
                 .isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
         assertThat(metadata.procedures()).containsExactly("expire_snapshots");
     }
@@ -337,11 +339,11 @@ class CoordinatorTableMaintenanceTest {
         managed("orders");
         String name = "test_cat.default.orders";
         metadata.resultRows = List.of(TypedRow.builder().putInt("expired_snapshots", 0).build());
-        var expired = spi.expireSnapshotsAsync(name, Duration.ofDays(7)).join();
+        var expired = spi.expireSnapshots(name, Duration.ofDays(7), () -> { });
         assertThat(expired.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
         assertThat(expired.snapshotsExpired()).hasValue(0L);
         metadata.resultRows = List.of(TypedRow.builder().putLong("deleted_bytes", 0L).build());
-        var cleanup = spi.cleanOrphansAsync(name, Duration.ofDays(7)).join();
+        var cleanup = spi.cleanOrphans(name, Duration.ofDays(7), () -> { });
         assertThat(cleanup.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
         assertThat(cleanup.filesRemoved()).isEmpty();
         assertThat(cleanup.bytesReclaimed()).hasValue(0L);
@@ -353,7 +355,7 @@ class CoordinatorTableMaintenanceTest {
         metadata.resultRows = List.of(
                 TypedRow.builder().putLong("files_compacted", 1L).build(),
                 TypedRow.builder().putLong("files_compacted", 2L).build());
-        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        CompactionResult result = spi.compact("test_cat.default.orders", () -> { });
         assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.COMPLETED);
         assertThat(result.filesCompacted()).isEmpty();
     }
@@ -362,7 +364,7 @@ class CoordinatorTableMaintenanceTest {
     void procedureWithoutSummaryRowReportsNoWorkInsteadOfACompletedRewrite() {
         managed("orders");
         metadata.resultRows = List.of();
-        CompactionResult result = spi.compactAsync("test_cat.default.orders").join();
+        CompactionResult result = spi.compact("test_cat.default.orders", () -> { });
         assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
         assertThat(result.filesCompacted()).isEmpty();
         assertThat(result.filesProduced()).isEmpty();
@@ -373,7 +375,7 @@ class CoordinatorTableMaintenanceTest {
     void cleanupWithoutSummaryRowReportsNoWorkInsteadOfACompletedRewrite() {
         managed("orders");
         metadata.resultRows = List.of();
-        var cleanup = spi.cleanOrphansAsync("test_cat.default.orders", Duration.ofDays(7)).join();
+        var cleanup = spi.cleanOrphans("test_cat.default.orders", Duration.ofDays(7), () -> { });
         assertThat(cleanup.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
         assertThat(cleanup.filesRemoved()).isEmpty();
     }
@@ -382,12 +384,25 @@ class CoordinatorTableMaintenanceTest {
     void issuedProcedureWithLostAuthorityRemainsExceptionalInsteadOfSkipped() {
         TableControlRecord record = managed("orders");
         metadata.afterProcedure = () -> lease.renewAllowed = false;
-        assertThatThrownBy(() -> spi.compactAsync("test_cat.default.orders").join())
-                .isInstanceOf(CompletionException.class)
+        assertThatThrownBy(() -> spi.compact("test_cat.default.orders", () -> { }))
                 .hasMessageContaining("Maintenance lease lost");
         assertThat(metadata.procedures()).containsExactly("compact");
         assertThat(policies.listRuns(record.tableId(), 10))
                 .extracting(TableMaintenanceRun::state).containsExactly(MaintenanceRunState.FAILED);
+    }
+
+    @Test
+    void scheduledStopPreservesAlreadyCompletedCompactionAndDoesNotStartNextPolicyAction() {
+        var record = managed("orders");
+        var stop = new java.util.concurrent.atomic.AtomicBoolean();
+        metadata.afterProcedure = () -> stop.set(true);
+        assertThatThrownBy(() -> spi.runScheduledMaintenance("test_cat.default.orders", () -> {
+            if (stop.get()) throw new IllegalStateException("maintenance term ended");
+        })).hasMessageContaining("maintenance term ended");
+        assertThat(metadata.procedures()).containsExactly("compact");
+        assertThat(policies.listRuns(record.tableId(), 10))
+                .extracting(TableMaintenanceRun::state).containsExactly(MaintenanceRunState.SUCCEEDED);
+        assertThat(lease.released).isTrue();
     }
 
     @Test
@@ -396,7 +411,7 @@ class CoordinatorTableMaintenanceTest {
         policies.applyAdoptionProperties(record,
                 Map.of("maintenance_operations", "COMPACT"), "alice");
 
-        spi.runScheduledMaintenanceAsync("test_cat.default.paimon_tbl").join();
+        spi.runScheduledMaintenance("test_cat.default.paimon_tbl", () -> { });
 
         assertThat(metadata.procedures()).containsExactly("compact");
         assertThat(policies.listRuns(record.tableId(), 10)).hasSize(1);
@@ -406,7 +421,7 @@ class CoordinatorTableMaintenanceTest {
     void icebergExpirationUsesRetainCountAndTimeHorizon() {
         managed("orders");
 
-        spi.runScheduledMaintenanceAsync("test_cat.default.orders").join();
+        spi.runScheduledMaintenance("test_cat.default.orders", () -> { });
 
         Map<String, String> args = metadata.arguments("expire_snapshots");
         assertThat(args).containsEntry("arg1", "10");
@@ -421,7 +436,7 @@ class CoordinatorTableMaintenanceTest {
         policies.applyAdoptionProperties(record,
                 Map.of("maintenance_operations", "EXPIRE_SNAPSHOTS"), "alice");
 
-        spi.runScheduledMaintenanceAsync("test_cat.default.paimon_tbl").join();
+        spi.runScheduledMaintenance("test_cat.default.paimon_tbl", () -> { });
 
         Map<String, String> args = metadata.arguments("expire_snapshots");
         assertThat(args).containsEntry("arg1", "10");
@@ -434,9 +449,8 @@ class CoordinatorTableMaintenanceTest {
         TableControlRecord record = managed("orders");
         lease.busy = true;
 
-        assertThatThrownBy(() -> spi.runScheduledMaintenanceAsync(
-                "test_cat.default.orders").join())
-                .isInstanceOf(CompletionException.class)
+        assertThatThrownBy(() -> spi.runScheduledMaintenance(
+                "test_cat.default.orders", () -> { }))
                 .hasMessageContaining("already in progress");
 
         assertThat(metadata.procedures()).isEmpty();
@@ -684,8 +698,12 @@ class CoordinatorTableMaintenanceTest {
         private final Map<String, CatalogDescriptor> descriptors = new LinkedHashMap<>();
 
         @Override public void saveCatalogDescriptor(CatalogDescriptor d) { descriptors.put(d.name(), d); }
-        @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String n) { return Optional.ofNullable(descriptors.get(n)); }
-        @Override public boolean deleteCatalogDescriptor(CatalogDeploymentIdentity expected) { return descriptors.entrySet().removeIf(entry -> entry.getValue().identity().equals(expected)); }
+        @Override public Optional<CatalogDescriptor> getCatalogDescriptor(String n) {
+            return Optional.ofNullable(descriptors.get(n));
+        }
+        @Override public boolean deleteCatalogDescriptor(CatalogDeploymentIdentity expected) {
+            return descriptors.entrySet().removeIf(entry -> entry.getValue().identity().equals(expected));
+        }
         @Override public List<CatalogDescriptor> listAllCatalogDescriptors() { return List.of(); }
 
     }

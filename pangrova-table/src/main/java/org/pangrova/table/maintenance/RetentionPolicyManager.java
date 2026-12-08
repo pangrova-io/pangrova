@@ -16,7 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * Per-table data retention policy manager.
  *
- * <p>Delegates snapshot expiration to {@link TableMaintenance#expireSnapshotsAsync}
+ * <p>Delegates snapshot expiration to {@link TableMaintenance#expireSnapshots}
  * for each table that has a registered {@link RetentionPolicy}.</p>
  *
  * <p>Thread safety: all mutable state is in a {@link ConcurrentHashMap};
@@ -53,7 +53,7 @@ public class RetentionPolicyManager {
      * Enforce retention for a single table. Idempotent — safe to call repeatedly.
      *
      * <p>If no policy is registered for the table, this is a no-op.
-     * Calls {@link TableMaintenance#expireSnapshotsAsync} with the policy's
+     * Calls {@link TableMaintenance#expireSnapshots} with the policy's
      * retention period and logs the outcome.</p>
      *
      * @return future that completes with the expiration result, or a completed
@@ -69,8 +69,14 @@ public class RetentionPolicyManager {
         LOG.info("event=retention_enforce_start table={} action={} period={}",
             tableName, policy.action(), policy.retentionPeriod());
 
-        return maintenance.expireSnapshotsAsync(tableName, policy.retentionPeriod())
-            .whenComplete((result, error) -> {
+        CompletableFuture<SnapshotExpirationResult> completed;
+        try {
+            completed = CompletableFuture.completedFuture(
+                    maintenance.expireSnapshots(tableName, policy.retentionPeriod(), () -> { }));
+        } catch (RuntimeException failure) {
+            completed = CompletableFuture.failedFuture(failure);
+        }
+        return completed.whenComplete((result, error) -> {
                 if (error != null) {
                     LOG.warn("event=retention_enforce_failed table={} error={}",
                         tableName, error.getMessage(), error);

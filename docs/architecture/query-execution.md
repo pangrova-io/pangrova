@@ -2329,17 +2329,20 @@ reads. Timestamp-based time travel is not available through this syntax.
 
 
 
-The authoritative internal `TableMaintenance` contract belongs to Table; [streaming.md §2.9](./streaming.md) describes it. The interface returns futures, but the current Coordinator adapter executes connector
-procedures synchronously before completing them. Physical cancellation and recovery
-require independent qualification. The interface provides:
+The authoritative internal `TableMaintenance` contract belongs to Table;
+[streaming.md §2.9](./streaming.md) describes it. The scheduler owns one actual
+execution call and passes its deadline/stop check through the Coordinator to
+new maintenance actions. A timeout requests interruption without freeing the
+slot or inferring physical Worker drain. Shutdown joins the automatic table
+visitors before closing their query, connector or HA dependencies. The interface provides:
 
 | Method | Return Type | Description |
 |--------|-------------|-------------|
-| `compactAsync(tableName)` | `CompletableFuture<CompactionResult>` | Merge small files and equality delete files |
-| `cleanOrphansAsync(tableName, olderThan)` | `CompletableFuture<OrphanCleanupResult>` | Remove files not referenced by any snapshot |
-| `expireSnapshotsAsync(tableName, olderThan)` | `CompletableFuture<SnapshotExpirationResult>` | Expire old snapshots |
+| `compact(tableName, requireActive)` | `CompactionResult` | Merge small files and equality delete files |
+| `cleanOrphans(tableName, olderThan, requireActive)` | `OrphanCleanupResult` | Remove files not referenced by any snapshot |
+| `expireSnapshots(tableName, olderThan, requireActive)` | `SnapshotExpirationResult` | Expire old snapshots |
 | `getMaintenanceStatus(tableName)` | `MaintenanceStatus` | Get explicitly available maintenance metrics and terminal attempt history (synchronous) |
-| `runScheduledMaintenanceAsync(tableName)` | `CompletableFuture<ScheduledMaintenanceOutcome>` | Distinguish compaction completion, other completed operations and a skipped cycle |
+| `runScheduledMaintenance(tableName, requireActive)` | `ScheduledMaintenanceOutcome` | Distinguish compaction completion, other completed operations and a skipped cycle |
 
 Coordinator composition supplies `CoordinatorTableMaintenance` to the Table-owned
 `MaintenanceScheduler`; SQL maintenance continues through the existing

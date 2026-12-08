@@ -472,7 +472,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                 try {
                     var confirmed = history.confirmedTerminal(admission);
                     if (confirmed.isPresent()) return confirmedOutcome(confirmed.orElseThrow());
-                    if (isClosed() || expired()) yieldOwnership();
+                    if (isClosed() || expired() || Thread.currentThread().isInterrupted()) yieldOwnership();
                 } catch (RuntimeException reconciliationFailure) {
                     if (reconciliationFailure != failure) failure.addSuppressed(reconciliationFailure);
                 }

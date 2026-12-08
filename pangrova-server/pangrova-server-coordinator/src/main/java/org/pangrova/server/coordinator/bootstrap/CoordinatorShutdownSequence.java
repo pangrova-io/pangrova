@@ -68,6 +68,11 @@ final class CoordinatorShutdownSequence {
         ResourceCloser.closeAll(null,
                 () -> lifecycle.step("maintenance",
                         present(owners.maintenanceLeadership(), MaintenanceLeadershipBootstrap::close)),
+                () -> lifecycle.step("table-maintenance-drain",
+                        present(owners.moduleBootstrap(), ModuleIntegrationBootstrap::drainTableMaintenance)));
+        // The table visitor can still own a Worker compaction run, connector or HA grant.
+        // Its unconfirmed local exit blocks draining those shared owners.
+        ResourceCloser.closeAll(null,
                 () -> lifecycle.step("branch",
                         present(owners.branchTtlCleanupTask(), CoordinatorShutdownSequence::closeBranchCleanup)),
                 () -> lifecycle.step("cdc-runtime",

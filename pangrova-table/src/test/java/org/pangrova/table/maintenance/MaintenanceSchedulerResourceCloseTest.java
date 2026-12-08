@@ -8,7 +8,6 @@ import org.pangrova.table.api.maintenance.TableMaintenance;
 
 import org.junit.jupiter.api.Test;
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
 
 /**
  * Tests for the actual {@link MaintenanceScheduler#close()} owner lifecycle.
@@ -34,18 +33,18 @@ class MaintenanceSchedulerResourceCloseTest {
 
     static final class NoOpMaintenance implements TableMaintenance {
         @Override
-        public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0));
+        public CompactionResult compact(String t, Runnable requireActive) {
+            return CompactionResult.completed(t, 0, 0, 0);
         }
 
         @Override
-        public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0));
+        public OrphanCleanupResult cleanOrphans(String t, Duration d, Runnable requireActive) {
+            return OrphanCleanupResult.completed(t, 0, 0);
         }
 
         @Override
-        public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
+        public SnapshotExpirationResult expireSnapshots(String t, Duration d, Runnable requireActive) {
+            return SnapshotExpirationResult.completed(t, 0);
         }
 
         @Override

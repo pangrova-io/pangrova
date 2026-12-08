@@ -521,9 +521,9 @@ Query-B (snapshot 102) → CacheKey{file1, 0, 64MB, 102, "def"} → Cache Entry 
 
 **Integration with MaintenanceScheduler** ([streaming.md §2.10](./streaming.md)):
 
-`MaintenanceScheduler.expireSnapshotsAsync()` is the trigger source for snapshot expiry. After MaintenanceScheduler completes snapshot expiration, it must notify the Cache layer to clean up the corresponding cache entries. Interaction flow (design target — `CacheEvictionNotifier` and the Worker-side `POST /v1/cache/expire-snapshots` endpoint are not yet implemented; until they land, snapshot-bound entries are reclaimed by the eviction policy):
+The controlled maintenance policy uses `TableMaintenance.expireSnapshots()` for snapshot expiry. After MaintenanceScheduler completes snapshot expiration, it must notify the Cache layer to clean up the corresponding cache entries. Interaction flow (design target — `CacheEvictionNotifier` and the Worker-side `POST /v1/cache/expire-snapshots` endpoint are not yet implemented; until they land, snapshot-bound entries are reclaimed by the eviction policy):
 
-![MaintenanceScheduler.expireSnapshotsAsync(tableName)](../../website/static/img/diagrams/generated/caching-11-28f515a1bf.svg)
+![Snapshot maintenance and cache expiry (design target)](../../website/static/img/diagrams/generated/caching-11-28f515a1bf.svg)
 
 `CacheEvictionNotifier` is the planned bridge interface between MaintenanceScheduler and CacheManager:
 

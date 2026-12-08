@@ -30,6 +30,12 @@ final class WorkerCompactionStatement {
 
     static Optional<WorkerCompactionRunHost.Target> bind(CatalogRegistry catalogs, TableControlService control,
             Source source, MaintenanceOperation operation, String mode) {
+        return bind(catalogs, control, source, operation, mode, () -> { });
+    }
+
+    static Optional<WorkerCompactionRunHost.Target> bind(CatalogRegistry catalogs, TableControlService control,
+            Source source, MaintenanceOperation operation, String mode, Runnable requireActive) {
+        requireActive.run();
         var session = source.session();
         var metadata = source.metadata();
         var ref = source.name();
@@ -51,6 +57,7 @@ final class WorkerCompactionStatement {
                 source.record(), operation, mode, version, physical.orElseThrow(),
                 CatalogExecutionBindingFactory.from(descriptor), security,
                 run -> metadata.compactionMaintenance(session, source.handle(), run), () -> {
+                    requireActive.run();
                     var fresh = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
                     control.requireActiveIdentity(
                             source.record(), metadata.getTableIdentity(session, fresh), operation.name());

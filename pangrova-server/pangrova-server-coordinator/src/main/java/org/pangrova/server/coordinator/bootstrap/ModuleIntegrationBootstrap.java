@@ -221,6 +221,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         }
     }
 
+    /** Join the actual automatic table visitors before their query or catalog owners close. */
+    void drainTableMaintenance() {
+        var scheduler = maintenanceScheduler;
+        if (scheduler != null) scheduler.close();
+    }
+
     private static CdcRegistrationStore createCdcRegistrationStore(DataSource dataSource) {
         if (dataSource == null) {
             return new InMemoryCdcRegistrationStore();

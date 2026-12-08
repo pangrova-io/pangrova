@@ -422,7 +422,7 @@ a separate qualification step. See
 
 ### 2.9 TableMaintenance
 
-Table owns this internal asynchronous interface in `org.pangrova.table.api.maintenance`
+Table owns this internal synchronous, execution-owner interface in `org.pangrova.table.api.maintenance`
 and the periodic scheduler in `org.pangrova.table.maintenance`. Coordinator composition
 supplies `CoordinatorTableMaintenance` through the existing controlled-table policy
 and lease path; catalog-qualified `CALL` maintenance uses the same authority. The
@@ -435,39 +435,17 @@ A unified table maintenance interface supporting compaction, orphan cleanup, and
 
 ```java
 /**
- * Table Maintenance SPI - unified interface for table maintenance operations.
- * Future-based operation results; the current Coordinator adapter performs
- * connector procedures synchronously before returning the future.
+ * Table Maintenance SPI — the caller owns the actual execution until return.
+ * requireActive checks the admitted scheduler deadline/stop request before
+ * starting new physical work. It does not establish physical drain.
  */
 public interface TableMaintenance {
-
-    /**
-     * Execute compaction asynchronously.
-     * Merges small files and equality delete files into larger data files.
-     */
-    CompletableFuture<CompactionResult> compactAsync(String tableName);
-
-    /**
-     * Clean orphan files asynchronously.
-     * Removes files not referenced by any snapshot.
-     */
-    CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan);
-
-    /**
-     * Expire old snapshots asynchronously.
-     */
-    CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan);
-
-    /**
-     * Get current maintenance status for a table.
-     */
+    CompactionResult compact(String tableName, Runnable requireActive);
+    OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan, Runnable requireActive);
+    SnapshotExpirationResult expireSnapshots(String tableName, Duration olderThan, Runnable requireActive);
     MaintenanceStatus getMaintenanceStatus(String tableName);
-
-    CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName);
+    ScheduledMaintenanceOutcome runScheduledMaintenance(String tableName, Runnable requireActive);
 }
-
-
-
 
 public record MaintenanceStatus(
     String tableName,
@@ -985,7 +963,7 @@ See [14 §7](./observability.md) for structured logging format.
 > source acknowledgement, with a failure window between the two operations.
 
 
-> **TableMaintenance Authoritative Definition**: The authoritative source is Table's internal `org.pangrova.table.api.maintenance.TableMaintenance`; §2.9 describes its async interface. All references in [00 §5.1](./overview.md) and [02 §13.2](./query-execution.md) have been updated to match the async signatures here. Method names use `*Async` suffix with `CompletableFuture<*>` return types.
+> **TableMaintenance authoritative definition:** Table's internal `org.pangrova.table.api.maintenance.TableMaintenance` is a caller-owned synchronous execution contract. [Query execution §13.2](./query-execution.md) describes the same contract. A scheduler deadline requests cooperative stop and interrupts the original local owner, but keeps its slot until that actual call exits; it does not prove independent Worker drain or format publication.
 
 
 > **Watermark State Machine (§5, design only)**:

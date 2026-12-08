@@ -41,7 +41,6 @@ import java.util.EnumSet;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 
 /**
  * Connector-backed maintenance SPI for truly owned tables.
@@ -88,35 +87,6 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
     }
 
     @Override
-    public CompletableFuture<CompactionResult> compactAsync(String tableName) {
-        try {
-            return CompletableFuture.completedFuture(compact(tableName));
-        } catch (RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
-    }
-
-    @Override
-    public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(
-            String tableName, Duration olderThan) {
-        try {
-            return CompletableFuture.completedFuture(cleanOrphans(tableName, olderThan));
-        } catch (RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
-    }
-
-    @Override
-    public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(
-            String tableName, Duration olderThan) {
-        try {
-            return CompletableFuture.completedFuture(expireSnapshots(tableName));
-        } catch (RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
-    }
-
-    @Override
     public MaintenanceStatus getMaintenanceStatus(String tableName) {
         QualifiedTableName ref = parse(tableName);
         Optional<TableControlRecord> record = controlled(ref);
@@ -128,7 +98,8 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
         OptionalLong dataSize = nonNegativeMetric(statistics.dataSize());
         // Scan work units can be splits/fragments instead of physical files.
         // The connector has not reported the remaining maintenance metrics.
-        var attempts = policies.latestTerminalAttempts(record.orElseThrow().tableId(), Set.copyOf(SCHEDULED_OPERATIONS));
+        var attempts = policies.latestTerminalAttempts(
+                record.orElseThrow().tableId(), Set.copyOf(SCHEDULED_OPERATIONS));
         return new MaintenanceStatus(tableName, unknown, unknown,
                 dataSize, unknown, unknown, unknown, unknown,
                 attempts.get(MaintenanceOperation.COMPACT),
@@ -164,15 +135,8 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
     }
 
     @Override
-    public CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName) {
-        try {
-            return CompletableFuture.completedFuture(runScheduled(tableName));
-        } catch (RuntimeException failure) {
-            return CompletableFuture.failedFuture(failure);
-        }
-    }
-
-    private ScheduledMaintenanceOutcome runScheduled(String tableName) {
+    public ScheduledMaintenanceOutcome runScheduledMaintenance(String tableName, Runnable requireActive) {
+        requireActive.run();
         QualifiedTableName ref = parse(tableName);
         Optional<TableControlRecord> found = controlled(ref);
         if (found.isEmpty()) {
@@ -185,7 +149,8 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
             if (!available.contains(operation)) continue;
             // Let failed or ambiguous issued attempts remain failures. An authority
             // exception may happen after the connector call; it is not skip proof.
-            var result = executor.executeAutomatic(operation, ref);
+            requireActive.run();
+            var result = executor.executeAutomatic(operation, ref, requireActive);
             if (operation == MaintenanceOperation.COMPACT) {
                 if (!performedNoWork(result)) outcome = ScheduledMaintenanceOutcome.COMPACTION_COMPLETED;
             } else if (!performedNoWork(result) && outcome == ScheduledMaintenanceOutcome.SKIPPED) {
@@ -195,14 +160,16 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
         return outcome;
     }
 
-    private CompactionResult compact(String tableName) {
+    @Override
+    public CompactionResult compact(String tableName, Runnable requireActive) {
+        requireActive.run();
         QualifiedTableName ref = parse(tableName);
         Optional<TableControlRecord> found = controlled(ref);
         if (found.isEmpty()
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.COMPACT)) {
             return CompactionResult.skipped(tableName);
         }
-        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.COMPACT, ref);
+        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.COMPACT, ref, requireActive);
         if (performedNoWork(rows)) {
             return CompactionResult.skipped(tableName);
         }
@@ -213,14 +180,16 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                 metricValue(row, "bytes_rewritten"));
     }
 
-    private OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan) {
+    @Override
+    public OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan, Runnable requireActive) {
+        requireActive.run();
         QualifiedTableName ref = parse(tableName);
         Optional<TableControlRecord> found = controlled(ref);
         if (found.isEmpty()
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.REMOVE_ORPHAN_FILES)) {
             return OrphanCleanupResult.skipped(tableName);
         }
-        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.REMOVE_ORPHAN_FILES, ref);
+        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.REMOVE_ORPHAN_FILES, ref, requireActive);
         if (performedNoWork(rows)) {
             return OrphanCleanupResult.skipped(tableName);
         }
@@ -230,14 +199,16 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
                 metricValue(row, "deleted_bytes"));
     }
 
-    private SnapshotExpirationResult expireSnapshots(String tableName) {
+    @Override
+    public SnapshotExpirationResult expireSnapshots(String tableName, Duration olderThan, Runnable requireActive) {
+        requireActive.run();
         QualifiedTableName ref = parse(tableName);
         Optional<TableControlRecord> found = controlled(ref);
         if (found.isEmpty()
                 || !policies.policyFor(found.orElseThrow()).allows(MaintenanceOperation.EXPIRE_SNAPSHOTS)) {
             return SnapshotExpirationResult.skipped(tableName);
         }
-        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref);
+        List<TypedRow> rows = executor.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref, requireActive);
         if (performedNoWork(rows)) {
             return SnapshotExpirationResult.skipped(tableName);
         }

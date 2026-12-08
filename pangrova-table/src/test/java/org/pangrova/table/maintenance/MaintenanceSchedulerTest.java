@@ -19,7 +19,6 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -470,13 +469,15 @@ class MaintenanceSchedulerTest {
             2, 2, 4, Duration.ofSeconds(5));
         MaintenanceScheduler leaderGated = new MaintenanceScheduler(spi, longScan);
         try {
-            leaderGated.startPeriodicScan((after, limit) -> new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
+            leaderGated.startPeriodicScan((after, limit) ->
+                    new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
             assertThat(leaderGated.isPeriodicScanRunning()).isTrue();
 
             leaderGated.stopPeriodicScan();
             assertThat(leaderGated.isPeriodicScanRunning()).isFalse();
 
-            leaderGated.startPeriodicScan((after, limit) -> new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
+            leaderGated.startPeriodicScan((after, limit) ->
+                    new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
             assertThat(leaderGated.isPeriodicScanRunning()).isTrue();
         } finally {
             leaderGated.close();
@@ -516,7 +517,8 @@ class MaintenanceSchedulerTest {
         private volatile boolean skipCompaction;
         private final AtomicInteger compactionCalls = new AtomicInteger();
         private final ConcurrentHashMap<String, AtomicInteger> callsByTable = new ConcurrentHashMap<>();
-        private volatile ScheduledMaintenanceOutcome cycleOutcome = ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED;
+        private volatile ScheduledMaintenanceOutcome cycleOutcome =
+                ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED;
 
         void blockCompaction() {
             compactionGate = new CountDownLatch(1);
@@ -539,37 +541,34 @@ class MaintenanceSchedulerTest {
         }
 
         @Override
-        public CompletableFuture<CompactionResult> compactAsync(String tableName) {
+        public CompactionResult compact(String tableName, Runnable requireActive) {
             compactionCalls.incrementAndGet();
             callsByTable.computeIfAbsent(tableName, ignored -> new AtomicInteger()).incrementAndGet();
             if (skipCompaction) {
-                return CompletableFuture.completedFuture(CompactionResult.skipped(tableName));
+                return CompactionResult.skipped(tableName);
             }
             CountDownLatch gate = compactionGate;
             if (gate != null) {
-                return CompletableFuture.supplyAsync(() -> {
-                    try {
-                        gate.await();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                    return CompactionResult.completed(tableName, 5, 1, 1000L);
-                });
+                try {
+                    gate.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+                requireActive.run();
+                return CompactionResult.completed(tableName, 5, 1, 1000L);
             }
-            return CompletableFuture.completedFuture(
-                CompactionResult.completed(tableName, 5, 1, 1000L));
+            return CompactionResult.completed(tableName, 5, 1, 1000L);
         }
 
         @Override
-        public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(
-                OrphanCleanupResult.completed(tableName, 0, 0L));
+        public OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan, Runnable requireActive) {
+            return OrphanCleanupResult.completed(tableName, 0, 0L);
         }
 
         @Override
-        public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(
-                SnapshotExpirationResult.completed(tableName, 0));
+        public SnapshotExpirationResult expireSnapshots(String tableName, Duration olderThan, Runnable requireActive) {
+            return SnapshotExpirationResult.completed(tableName, 0);
         }
 
         @Override
@@ -583,12 +582,12 @@ class MaintenanceSchedulerTest {
         }
 
         @Override
-        public CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName) {
+        public ScheduledMaintenanceOutcome runScheduledMaintenance(String tableName, Runnable requireActive) {
             if (!scheduledDue) {
-                return TableMaintenance.super.runScheduledMaintenanceAsync(tableName);
+                return TableMaintenance.super.runScheduledMaintenance(tableName, requireActive);
             }
             scheduledCycle.countDown();
-            return CompletableFuture.completedFuture(cycleOutcome);
+            return cycleOutcome;
         }
     }
 }

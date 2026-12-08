@@ -420,7 +420,13 @@ public final class ControlledTableMaintenance {
      */
     public List<TypedRow> executeAutomatic(MaintenanceOperation operation,
             QualifiedTableName ref) {
-        return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of());
+        return executeAutomatic(operation, ref, () -> { });
+    }
+
+    /** Scheduled producer retains its actual deadline/stop check through every new physical action. */
+    public List<TypedRow> executeAutomatic(MaintenanceOperation operation, QualifiedTableName ref,
+            Runnable requireActive) {
+        return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of(), requireActive);
     }
 
     /**
@@ -477,6 +483,12 @@ public final class ControlledTableMaintenance {
 
     private List<TypedRow> execute(MaintenanceOperation operation, QualifiedTableName ref,
             QuerySession context, String mode, Map<String, String> arguments) {
+        return execute(operation, ref, context, mode, arguments, () -> { });
+    }
+
+    private List<TypedRow> execute(MaintenanceOperation operation, QualifiedTableName ref,
+            QuerySession context, String mode, Map<String, String> arguments, Runnable requireActive) {
+        requireActive.run();
         TableControlService control = catalogs.tableControl();
         TableControlRecord record = requireControlled(control, ref, operation);
         TableMaintenancePolicy policy = policyService.policyFor(record);
@@ -503,9 +515,10 @@ public final class ControlledTableMaintenance {
                 ref, metadata, session, handle, operation, policy, arguments);
         String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
         var host = workerCompaction;
+        requireActive.run();
         if (operation.isCompaction() && host != null) {
             var distributed = executeWorkerCompaction(host, operation, mode, context, ref, record,
-                    policy, metadata, session, handle, control);
+                    policy, metadata, session, handle, control, requireActive);
             if (distributed.isPresent()) return distributed.orElseThrow();
         }
         if (automatic && operation.isCompaction()
@@ -524,6 +537,7 @@ public final class ControlledTableMaintenance {
                     operation + " requires a qualified independent Worker deployment for " + ref);
         }
 
+        requireActive.run();
         String leaseKey = "table-maintenance:" + record.tableId();
         if (lease == null) {
             throw new AccessDeniedException(operation + " requires a distributed lease; "
@@ -566,11 +580,15 @@ public final class ControlledTableMaintenance {
                 control.requireActiveIdentity(record, admittedIdentity, operation.name());
                 ownership.requireHeld();
 
+                requireActive.run();
                 executionStarted = true;
                 var selectedRun = new ConnectorMaintenanceRun(record.tableId(), run.runId(), held.holderId(),
                         held.epoch(), versionBefore);
                 rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun, handle,
-                        admittedIdentity.orElseThrow(), ownership::requireHeld);
+                        admittedIdentity.orElseThrow(), () -> {
+                            requireActive.run();
+                            ownership.requireHeld();
+                        });
                 if (operation.isCompaction()) {
                     durable = policyService.confirmedTerminal(run).orElse(null);
                 }
@@ -641,9 +659,11 @@ public final class ControlledTableMaintenance {
     private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompactionRunHost host,
             MaintenanceOperation operation, String mode, QuerySession context, QualifiedTableName ref,
             TableControlRecord record, TableMaintenancePolicy policy, ConnectorMetadata metadata,
-            ConnectorSession session, ConnectorTableHandle handle, TableControlService control) {
+            ConnectorSession session, ConnectorTableHandle handle, TableControlService control,
+            Runnable requireActive) {
         var target = WorkerCompactionStatement.bind(catalogs, control,
-                new WorkerCompactionStatement.Source(ref, record, metadata, session, handle), operation, mode);
+                new WorkerCompactionStatement.Source(ref, record, metadata, session, handle), operation, mode,
+                requireActive);
         if (target.isEmpty()) {
             requireNoPendingWorkerCompaction(record);
             return Optional.empty();
@@ -811,6 +831,7 @@ public final class ControlledTableMaintenance {
     private List<TypedRow> executeConnector(ConnectorMetadata metadata, ConnectorSession session,
             MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run,
             ConnectorTableHandle handle, TableIdentity admittedIdentity, Runnable requireAuthority) {
+        requireAuthority.run();
         List<TypedRow> rows;
         if (operation.isCompaction()) {
             var authority = this.compactionAuthority;
