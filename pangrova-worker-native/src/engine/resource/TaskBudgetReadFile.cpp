@@ -1,6 +1,6 @@
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
-#include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/TaskBudgetFileRanges.h"
 #include "engine/resource/TaskReadBuffer.h"
 
 #include <array>
@@ -90,13 +90,9 @@ void TaskBudgetReadFile::verifySha256(std::string_view expected, uint64_t declar
   // Verification either admits the complete original length or performs no
   // backend read. This owner stays through the final digest; only actual
   // joined ranges report returned bytes and calls. No nested pread admission.
-  auto verification = budget_->begin(declaredLength);
-  copyExactFileRanges(identity, buffer,
+  copyAdmittedFileRanges(identity, buffer, *budget_,
       [&](uint64_t offset, std::span<char> window) {
-        verification.startCall();
-        const auto bytes = input_->pread(offset, window.size(), window.data(), s3_context ? *s3_context : context);
-        verification.completeCall(bytes.size());
-        return bytes;
+        return input_->pread(offset, window.size(), window.data(), s3_context ? *s3_context : context);
       }, [](std::string_view) {}, [&] { checkpoint(cancellation_, *budget_); });
   checkpoint(cancellation_, *budget_);
 }

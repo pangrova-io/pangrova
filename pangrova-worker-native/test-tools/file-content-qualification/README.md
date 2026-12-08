@@ -12,10 +12,14 @@ and keeps the original task drain owner through local verification and output.
 It verifies cancellation after a joined read, after the final consumed range,
 and during warm verification, without treating cancellation as corrupt content.
 
-The same range helper verifies a real 128 KiB + 17 byte staged file with a
-prospective whole-file grant. A grant that previously read one prefix window
-now performs zero reads; success, cancellation and a genuine truncated response
-retain the original reservation and actual joined-call accounting. Run
+The common admitted-range helper used by scoped artifact materialization and
+task-file verification reserves the entire original payload once. The 96 MiB
+component test also materializes a versioned Native artifact through its
+production scoped storage SPI into a second actual disk file, verifies its
+digest and counts every joined physical range. The small 128 KiB + 17 byte
+verification exercises the same whole-file reservation: success, cancellation
+and a genuine truncated response retain the original reservation and actual
+joined-call accounting. Run
 `./run.sh whole-verification` for only this small fixture.
 
 This is a local component qualification, not a provider write/commit,

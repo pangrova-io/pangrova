@@ -172,9 +172,13 @@ and actual provider. Its owner still supplies the admitted shared byte budget
 and task fence. The absolute task deadline is checked before metadata and each
 bounded range, including after provider acquisition, after reservation and
 before publishing the output position. This does not claim interruption of an
-already-entered provider transport before its own bounded timeout. Provider
-closure joins the synchronous reader and preserves the original cleanup failure
-on repeated close, rather than reporting a false successful drain. S3 and OSS
+already-entered provider transport before its own bounded timeout. Whole-file
+Native artifact materialization and task-file digest verification reserve the
+original complete payload in one shared read-budget owner; each joined range
+reports its actual returned bytes, and the owner remains active through private
+output consumption and the final digest checkpoint. Provider closure joins the
+synchronous reader and preserves the original cleanup failure on repeated close,
+rather than reporting a false successful drain. S3 and OSS
 historical reads, including the OSS CNAME TLS route, are exercised through the
 same private task entry; this does not install a Native DWIO adapter or qualify
 actual cloud throughput or public scan admission.

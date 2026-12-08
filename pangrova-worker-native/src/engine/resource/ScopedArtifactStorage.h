@@ -12,7 +12,7 @@
 #include "engine/resource/ArtifactObjectDraft.h"
 #include "engine/resource/ArtifactObjectRevision.h"
 #include "engine/resource/ExactRangePlan.h"
-#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/TaskBudgetFileRanges.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
 
@@ -58,23 +58,19 @@ class ScopedArtifactStorage {
     readOriginalVersionRange(original, offset, count, destination);
   }
 
-  // Materialize a retained original version to caller-owned private output,
-  // using bounded scratch and exactly one charge per backend window. The
-  // caller retains its original task/credential/cache lifecycle owner until
-  // the output and any failure cleanup have completed.
+  // Materialize a retained original version to caller-owned private output.
+  // Reserve the complete immutable payload once, before any range request.
+  // Each joined provider call reports actual returned bytes; the common owner
+  // remains active through output consumption and final digest verification.
   void copyVersionedFile(const ArtifactObjectRevision& original, std::span<char> scratch,
       TaskObjectReadBudget& budget, const std::function<void(std::string_view)>& consume,
       const std::function<void()>& checkpoint) {
     if (original.provider() != provider() || scratch.empty() || scratch.size() > kExactReadRangeBytes) {
       throw std::invalid_argument("Invalid scoped artifact materialization");
     }
-    copyExactFileRanges({original.sha256(), original.size()}, scratch,
+    copyAdmittedFileRanges({original.sha256(), original.size()}, scratch, budget,
         [&](uint64_t offset, std::span<char> window) -> std::string_view {
-          auto attempt = budget.begin(window.size());
-          checkpoint();
-          attempt.startCall();
           readVersionRange(original, offset, window.size(), window.data());
-          attempt.completeCall(window.size());
           return {window.data(), window.size()};
         }, consume, checkpoint);
   }

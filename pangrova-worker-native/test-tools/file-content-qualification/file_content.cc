@@ -1,6 +1,7 @@
 // Real bounded local file and OpenSSL identity component; no provider SDK.
 #include "engine/resource/FileContentIdentity.h"
-#include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/ScopedArtifactStorage.h"
+#include "engine/resource/TaskBudgetFileRanges.h"
 
 #include <array>
 #include <algorithm>
@@ -348,18 +349,21 @@ void wholeFileVerification(const std::filesystem::path& path) {
   // read and checkpoint callbacks hold actual range evidence, not a mock provider.
   const auto verify = [&](std::ifstream& input, const std::shared_ptr<TaskObjectReadBudget>& budget,
                           bool stopAfterFirst, uint64_t& calls) {
-    auto verification = budget->begin(identity.size);
-    copyExactFileRanges(identity, scratch, [&](uint64_t offset, std::span<char> window) {
+    bool preflight = true;
+    copyAdmittedFileRanges(identity, scratch, *budget, [&](uint64_t offset, std::span<char> window) {
       require(budget->activeReads() == 1 && budget->requestedBytes() == identity.size,
           "Whole verification lost or duplicated its prospective reservation");
-      verification.startCall();
       const auto bytes = localRange(input, offset, window);
-      verification.completeCall(bytes.size());
       ++calls;
       if (stopAfterFirst && calls == 1) budget->requestCancel();
       return bytes;
     }, [](std::string_view) {}, [&] {
-      require(budget->activeReads() == 1, "Whole digest lost its owner before completion");
+      if (preflight) {
+        preflight = false;
+        require(budget->activeReads() == 0, "Whole verification claimed a reservation before preflight");
+      } else {
+        require(budget->activeReads() == 1, "Whole digest lost its owner before completion");
+      }
       if (budget->stopped()) throw ReadStopped("Whole verification cancelled");
     });
   };
@@ -437,6 +441,70 @@ void wholeFileVerification(const std::filesystem::path& path) {
                "whole admission=0; complete/cancelled/short/changed outcomes retain exact original ownership\n";
 }
 
+// Exercises the production scoped storage copy against a physical local file,
+// without pretending to qualify a remote SDK. The ranges, scratch and output
+// use actual disk I/O; only the provider-specific source is replaced.
+class DiskArtifactStorage final : public ScopedArtifactStorage {
+ public:
+  explicit DiskArtifactStorage(const std::filesystem::path& source)
+      : input_(source, std::ios::binary) {
+    require(static_cast<bool>(input_), "Cannot open actual native artifact fixture");
+  }
+
+  ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::OSS; }
+  uint64_t calls() const noexcept { return calls_; }
+  uint64_t bytes() const noexcept { return bytes_; }
+
+ private:
+  void readOriginalVersionRange(const ArtifactObjectRevision& original, uint64_t offset,
+      uint64_t count, char* destination) override {
+    require(original.version() == "disk-fixture-v1", "Native artifact changed its original fixture version");
+    const auto returned = localRange(input_, offset, {destination, static_cast<size_t>(count)});
+    require(returned.size() == count, "Actual local artifact range differs from requested count");
+    ++calls_;
+    bytes_ += count;
+  }
+
+  ArtifactObjectRevision putPreparedVersion(std::istream&, const ArtifactObjectDraft&,
+      facebook::velox::memory::MemoryPool*) override {
+    throw std::logic_error("Local read-only component fixture does not publish remote objects");
+  }
+
+  std::ifstream input_;
+  uint64_t calls_ = 0;
+  uint64_t bytes_ = 0;
+};
+
+void scopedArtifactMaterialization(const std::filesystem::path& path,
+    const FileContentIdentity& identity, std::span<char> scratch) {
+  DiskArtifactStorage storage(path);
+  const ArtifactObjectRevision original(storage.provider(), "oss://fixture-bucket/original/artifact.bin",
+      "disk-fixture-v1", identity.size, identity.sha256);
+  auto budget = std::make_shared<TaskObjectReadBudget>(identity.size);
+  const auto restored = path.string() + ".restored";
+  {
+    std::ofstream output(restored, std::ios::binary);
+    require(static_cast<bool>(output), "Cannot open private Native artifact output");
+    storage.copyVersionedFile(original, scratch, *budget, [&](std::string_view chunk) {
+      require(budget->activeReads() == 1 && budget->requestedBytes() == identity.size
+          && chunk.size() <= scratch.size(), "Native artifact lost its whole-file owner or bounded window");
+      output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+      require(static_cast<bool>(output), "Native private artifact write failed");
+    }, [] {});
+    output.flush();
+    require(static_cast<bool>(output), "Native private artifact flush failed");
+  }
+  const auto count = budget->snapshot();
+  require(storage.bytes() == identity.size && count.requested_bytes == identity.size
+      && count.returned_bytes == identity.size && count.payload_calls == storage.calls()
+      && count.failed_calls == 0 && budget->activeReads() == 0,
+      "Native scoped materialization did not account for its real joined reads");
+  std::ifstream observed(restored, std::ios::binary);
+  require(inspectFileContent(observed, scratch) == identity, "Native private artifact differs from the real input");
+  std::cout << "PASS scoped Native artifact whole-file reservation through " << storage.calls()
+            << " bounded disk ranges and private output" << '\n';
+}
+
 void boundedLargeFile(const std::filesystem::path& path) {
   constexpr size_t chunkBytes = 64 * 1024;
   constexpr uint64_t chunks = 1536;  // 96 MiB of actual local file bytes.
@@ -464,6 +532,7 @@ void boundedLargeFile(const std::filesystem::path& path) {
   });
   require(calls == chunks && consumed.finish() == identity, "Bounded large-file copy differs");
   boundedRangeMaterialization(path, identity, scratch);
+  scopedArtifactMaterialization(path, identity, scratch);
   struct rusage usage{};
   require(getrusage(RUSAGE_SELF, &usage) == 0, "Cannot measure qualification RSS");
   std::cout << "PASS 96 MiB actual local file, 64 KiB scratch, SHA-256=" << hex(identity.sha256)
