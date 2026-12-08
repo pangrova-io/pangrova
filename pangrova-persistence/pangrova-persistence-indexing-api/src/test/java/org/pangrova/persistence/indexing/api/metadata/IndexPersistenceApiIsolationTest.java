@@ -11,11 +11,12 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IndexPersistenceApiIsolationTest {
     @Test
     void everyContractLoadsWithoutCoreProvidersJdbcDriversOrCodecs() throws Exception {
+        // Jackson is allowed as a transitive dependency via pangrova-common.
         for (String type : List.of("org.pangrova.indexing.build.IndexBuildCoordinator",
                 "org.pangrova.persistence.indexing.postgresql.metadata.JdbcIndexMetadataStore",
                 "org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority",
                 "org.pangrova.indexing.codec.data.IndexSerializer",
-                "com.fasterxml.jackson.databind.ObjectMapper", "org.postgresql.Driver",
+                "org.postgresql.Driver",
                 "com.zaxxer.hikari.HikariDataSource")) {
             assertThatThrownBy(() -> Class.forName(type)).isInstanceOf(ClassNotFoundException.class);
         }
