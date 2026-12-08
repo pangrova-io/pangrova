@@ -244,8 +244,18 @@ versions independently of unselected carriers, while retaining the same
 logical partition identity. It neither persists the projection-specific
 carrier subset nor advances consumer checkpoints. Empty partition inventory
 requires separate accepted-scope observation before qualification; no
-provider route is inferred from an empty enumeration. The public stable-cursor
-gate and actual Native admission remain unchanged.
+provider route is inferred from an empty enumeration.
+
+The internal partition read now uses the same normal admitted query owner,
+durable PREPARING lease, Worker issuance journal and cancellation/retirement
+owner as the whole-object read. The page resolves the already bound Native
+receipt authority, qualifies the live grant against the selected manifest
+and object bytes, submits a normal read-only direct-result task, and activates
+the original lease only after its actual Flight endpoint acknowledgement.
+Closing or losing the endpoint preserves the retained source until ordinary
+query retirement proves drain. No application-consumed position is inferred
+from issuance, acknowledgement or retirement. No public route or stable-cursor
+capability is enabled by this internal execution path.
 
 V253 binds descriptor pages and their immutable manifest header to the original
 published scalar Dataset row, logical manifest and durable source owner. Page

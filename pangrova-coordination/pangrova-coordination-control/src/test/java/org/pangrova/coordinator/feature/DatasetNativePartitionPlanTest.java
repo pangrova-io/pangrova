@@ -80,6 +80,42 @@ class DatasetNativePartitionPlanTest {
         assertThat(raw.getFileDetail().getScanPartition().hasExactReadReceipts()).isFalse();
     }
 
+    @Test
+    void partitionPageBuildsTheExistingExactTaskOwnerAndDirectFlightPlan() {
+        var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
+        byte[] page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records"))
+                .page(checkpoint.confirmedPosition(), 16);
+        var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, split(7), route,
+                session(), new ReceiptFixture(route, accepted));
+        Instant now = Instant.parse("2026-01-01T00:00:00Z");
+        var query = querySession();
+        var key = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(
+                new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
+                        "tenant", "lake", "db", "training"), 1);
+        var lease = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
+                key, "d".repeat(64), "trainer", query.queryId(), List.of("key"),
+                "coordinator", "instance", 3, now.plusSeconds(60));
+        var grant = org.pangrova.protocol.v2.StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
+                .setNativeMemoryBytes(64L * 1024 * 1024).setShuffleBufferBytes(1024 * 1024)
+                .setObjectStoreReadBytes(prepared.exactObjectBytes()).build();
+        var exact = DatasetReadPageTasks.nativePartition(
+                query, prepared, grant, lease, List.of(), now);
+        // The ordinary dispatcher seals the current control term before its admission validation.
+        var task = org.pangrova.execution.context.TaskDispatchAuthority.bind(exact, () -> 7, null).taskRequest();
+        assertThat(task.getSplitsList()).containsExactly(prepared.split());
+        assertThat(task.getAttempt().getQueryOrJobId()).isEqualTo(lease.readId());
+        assertThat(task.getAttempt().getExecutionOwner().getOwnerId()).isEqualTo(lease.ownerId());
+        assertThat(task.getAttempt().getExecutionOwner().getOwnerIncarnation()).isEqualTo(lease.ownerIncarnation());
+        assertThat(task.getAttempt().getExecutionOwner().getFencingToken()).isEqualTo(lease.ownerFence());
+        assertThat(task.getDeadlineEpochMs()).isEqualTo(lease.expiresAt().toEpochMilli());
+        assertThat(task.getResourceGrant().getObjectStoreReadBytes()).isEqualTo(prepared.exactObjectBytes());
+        assertThat(task.getResourceGrant().getObjectStoreWriteBytes()).isZero();
+        assertThat(task.getExecutionOptions().getDirectResultOutput()).isTrue();
+        assertThat(task.getTaskKind()).isEqualTo(org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ);
+        assertThat(task.getSubstraitPlan().toByteArray()).isEqualTo(page);
+        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(task);
+    }
+
     private DataSplit split(long id) {
         var reference = SourceSnapshotCodec.encode(accepted, catalog);
         var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
@@ -92,11 +128,14 @@ class DatasetNativePartitionPlanTest {
     }
 
     private static ConnectorSession session() {
-        var query = new org.pangrova.query.api.session.QuerySession("test-read", Map.of(),
+        return SessionContextConverter.toConnectorSession(querySession(), "lake", "db");
+    }
+
+    private static org.pangrova.query.api.session.QuerySession querySession() {
+        return new org.pangrova.query.api.session.QuerySession("test-read", Map.of(),
                 new org.pangrova.security.api.identity.UserIdentity("trainer", Set.of(), Map.of(), Instant.EPOCH),
                 "tenant", Optional.empty(),
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
-        return SessionContextConverter.toConnectorSession(query, "lake", "db");
     }
 
     private static byte[] protectedPlan() {

@@ -724,8 +724,13 @@ public final class TrainingDatasetStatementService {
     @org.pangrova.common.api.annotation.Internal
     DatasetNativePartitionPlan.Stored preparePartitionManifest(Key key, String manifestSha256, QuerySession caller) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-            return partitionManifestPlanner.prepare(snapshotRead(key, caller, manifestSha256), clock);
+            return preparePartitionManifest(snapshotRead(key, caller, manifestSha256));
         }
+    }
+
+    /** The private page dispatch already holds its admitted read operation and durable lease. */
+    DatasetNativePartitionPlan.Stored preparePartitionManifest(SnapshotRead read) {
+        return partitionManifestPlanner.prepare(read, clock);
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

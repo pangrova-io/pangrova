@@ -28,8 +28,8 @@ import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.StageResourceGrant;
-import org.pangrova.protocol.v2.ResultColumnLogicalType;
-import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.ExecutionDrainState;
@@ -72,6 +72,7 @@ public final class TrainingDatasetReadService {
     private final ReadSubmitter submitRead;
     private final Consumer<String> cancelRead;
     private final SnapshotDispatcher dispatchSnapshot;
+    private final Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> nativeReadReceipts;
     private final java.util.function.Predicate<String> queryRetired;
     private final Function<String, QueryOperation> enterReadOperation;
     private final Supplier<WorkerSelector> workerPlacement;
@@ -101,6 +102,13 @@ public final class TrainingDatasetReadService {
                 TrainingDatasetStatementService.SnapshotRead read, ReadRequest request);
     }
 
+    @FunctionalInterface
+    private interface PhysicalPageDispatcher {
+        CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state,
+                TrainingDatasetStatementService.SnapshotRead read, ReadRequest request,
+                DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> scope);
+    }
+
     private static final class PendingRead {
         private final ReadRequest request;
         private boolean drained;
@@ -123,6 +131,7 @@ public final class TrainingDatasetReadService {
         submitRead = queryOwner::submitAdmittedRead;
         cancelRead = queryOwner::cancelQuery;
         dispatchSnapshot = executionOwner::dispatchAsync;
+        nativeReadReceipts = executionOwner::nativeReadReceipts;
         queryRetired = executionOwner::isQueryRetired;
         enterReadOperation = taskOwner::enterQueryOperation;
         workerPlacement = executionOwner::workerSelector;
@@ -294,13 +303,27 @@ public final class TrainingDatasetReadService {
      */
     public CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller) {
+        return openPhysicalPage(key, manifestSha256, from, maxRows, caller,
+                "DATASET PHYSICAL PAGE", this::dispatchPhysicalPage);
+    }
+
+    /** Internal Lance partition qualification; no public stable-cursor route is registered here. */
+    CompletionStage<OpenedPhysicalPage> openNativePartitionPage(Key key, String manifestSha256,
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller) {
+        return openPhysicalPage(key, manifestSha256, from, maxRows, caller,
+                "DATASET NATIVE PARTITION PAGE", this::dispatchNativePartitionPage);
+    }
+
+    private CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller,
+            String label, PhysicalPageDispatcher dispatch) {
         Objects.requireNonNull(from);
         if (from.exhausted() || maxRows <= 0 || maxRows > PhysicalLocatorPagePlan.MAX_PAGE_ROWS) {
             throw new IllegalArgumentException("Invalid physical Dataset page bounds");
         }
         var scope = new AtomicReference<PhysicalPageScope>();
-        return openRetainedSnapshot(key, manifestSha256, caller, "DATASET PHYSICAL PAGE",
-                (state, read, request) -> dispatchPhysicalPage(state, read, request, from, maxRows, value -> {
+        return openRetainedSnapshot(key, manifestSha256, caller, label,
+                (state, read, request) -> dispatch.dispatch(state, read, request, from, maxRows, value -> {
                     if (!scope.compareAndSet(null, value)) {
                         throw new IllegalStateException("Physical page preparation repeated");
                     }
@@ -333,6 +356,18 @@ public final class TrainingDatasetReadService {
             java.util.Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint, QuerySession caller) {
         Objects.requireNonNull(checkpoint);
         return discoverPhysicalMetadata(key, manifestSha256, caller, plan -> {
+            var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
+            return new PhysicalMember(manifestSha256, plan.sha256(),
+                    next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
+        });
+    }
+
+    /** Private Native metadata discovery; the ordinary metadata operation still owns the query. */
+    CompletionStage<PhysicalMember> discoverNativePartitionMember(Key key, String manifestSha256,
+            Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint, QuerySession caller) {
+        Objects.requireNonNull(checkpoint);
+        return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET NATIVE PARTITION MEMBER", session -> {
+            var plan = statements.preparePartitionManifest(key, manifestSha256, session);
             var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
             return new PhysicalMember(manifestSha256, plan.sha256(),
                     next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
@@ -381,18 +416,23 @@ public final class TrainingDatasetReadService {
 
     private <T> CompletionStage<T> discoverPhysicalMetadata(Key key, String manifestSha256, QuerySession caller,
             Function<DatasetPhysicalSplitManifest.StoredPlan, T> discover) {
+        return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET PHYSICAL MEMBER",
+                session -> discover.apply(statements.preparePhysicalManifest(key, manifestSha256, session)));
+    }
+
+    private <T> CompletionStage<T> discoverRetainedMetadata(Key key, String manifestSha256, QuerySession caller,
+            String label, Function<QuerySession, T> discover) {
         requireSnapshotIdentity(key, manifestSha256, caller);
         String queryId = UUID.randomUUID().toString();
         var discovered = new AtomicReference<T>();
-        return submitRead.submit(queryId, "DATASET PHYSICAL MEMBER", caller.withQueryId(queryId), (state, session) -> {
+        return submitRead.submit(queryId, label, caller.withQueryId(queryId), (state, session) -> {
             try (var operation = enterReadOperation.apply(session.queryId())) {
                 if (!state.hasJournalOwnership() || state.journalGrant() == null
                         || !state.journalGrant().executionId().equals(session.queryId())) {
                     throw new IllegalStateException("Physical Dataset discovery requires an admitted query owner");
                 }
                 if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-                var plan = statements.preparePhysicalManifest(key, manifestSha256, session);
-                discovered.set(Objects.requireNonNull(discover.apply(plan)));
+                discovered.set(Objects.requireNonNull(discover.apply(session)));
                 state.markNoResult();
                 state.toFinisher().run();
                 return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
@@ -493,7 +533,29 @@ public final class TrainingDatasetReadService {
         var worker = placement.worker();
         var grant = placement.grant();
         var logicalTypes = read.relation().stageGraph().stages().get(0).resultColumnTypes();
-        var exact = physicalPageTask(read.session(), page, grant, lease, logicalTypes, clock.instant());
+        var exact = DatasetReadPageTasks.wholeObject(read.session(), page, grant, lease, logicalTypes, clock.instant());
+        return issuePhysicalPage(state, lease, worker, exact);
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchNativePartitionPage(QueryStateMachine state,
+            TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> admittedScope) {
+        if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
+        var plan = statements.preparePartitionManifest(read);
+        var page = plan.preparePage(from, maxRows, nativeReadReceipts);
+        admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
+                page.from(), maxRows));
+        var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
+        var placement = selectPageWorker(selector, read.session().tenantId(),
+                page.exactObjectBytes(), PhysicalLocatorPagePlan::supportsPage);
+        var logicalTypes = read.relation().stageGraph().stages().get(0).resultColumnTypes();
+        var exact = DatasetReadPageTasks.nativePartition(read.session(), page, placement.grant(),
+                lease, logicalTypes, clock.instant());
+        return issuePhysicalPage(state, lease, placement.worker(), exact);
+    }
+
+    private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
+            ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact) {
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
         state.markReadOnlyTaskExecution();
         var dispatcher = taskDispatch.get();
@@ -518,32 +580,6 @@ public final class TrainingDatasetReadService {
             }
             return QueryDispatchOutcome.stream(ack.resultEndpoint());
         });
-    }
-
-    static SubmitTaskRequest physicalPageTask(QuerySession session, DatasetPhysicalSplitPlan.PreparedPage page,
-            StageResourceGrant grant, ReadRequest lease, List<ResultColumnLogicalType> originalTypes, Instant now) {
-        var split = page.member().file().descriptor();
-        var revision = ExactSourceReadContract.require(split);
-        if (!fitsPage(grant, revision.sizeBytes()) || grant.getObjectStoreWriteBytes() != 0) {
-            throw new IllegalArgumentException("Physical Dataset object exceeds the admitted Worker resource grant");
-        }
-        if (lease.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
-                || !lease.readId().equals(session.queryId()) || !lease.key().id().tenantId().equals(session.tenantId())
-                || !lease.principal().equals(session.userIdentity().principal())) {
-            throw new IllegalStateException("Physical Dataset task differs from its retained read lease");
-        }
-        // The prepended physical row position shifts any original logical vector result by one column.
-        var types = originalTypes.stream().map(type -> type.toBuilder()
-                .setColumnIndex(Math.addExact(type.getColumnIndex(), 1)).build()).toList();
-        var request = TaskRequestFactory.buildLeafTaskRequest(new TaskRequestFactory.LeafTask(
-                new StageExecutionContext.Live(session), new TaskRequestFactory.FrozenStagePlan(page.planBytes()),
-                new TaskStage(0, TaskPurpose.OUTPUT), 0, grant, List.of(), null, List.of(split),
-                new StageTaskDeadline(lease.expiresAt().toEpochMilli(), now), TaskAttemptDescriptor.of(1, 0),
-                List.of(), null, types));
-        var canonical = request.taskRequest();
-        return request.withBoundTask(canonical.toBuilder().setAttempt(canonical.getAttempt().toBuilder()
-                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(lease.ownerId())
-                        .setOwnerIncarnation(lease.ownerIncarnation()).setFencingToken(lease.ownerFence()))).build());
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatch(Range range, QueryStateMachine state, QuerySession session) {
@@ -651,7 +687,7 @@ public final class TrainingDatasetReadService {
         var worker = selector.selectMatching(tenant, candidate -> {
             if (!supportsPage.test(candidate.capabilityInventory())) return false;
             try {
-                return fitsPage(selector.computeResourceLimit(1, 1, candidate), objectBytes);
+                return DatasetReadPageTasks.fitsPage(selector.computeResourceLimit(1, 1, candidate), objectBytes);
             } catch (NoAvailableWorkerException departed) {
                 // The active-worker listing and live grant are separate observations.
                 return false;
@@ -659,15 +695,10 @@ public final class TrainingDatasetReadService {
         });
         // Filtering is not a reservation. Recheck the exact selected incarnation before issuing work.
         var grant = selector.computeResourceLimit(1, 1, worker);
-        if (!fitsPage(grant, objectBytes)) {
+        if (!DatasetReadPageTasks.fitsPage(grant, objectBytes)) {
             throw new NoAvailableWorkerException("Dataset page no longer fits the selected Worker's resource grant");
         }
         return new PageWorker(worker, grant.toBuilder().setCpuSlots(1).setObjectStoreWriteBytes(0).build());
-    }
-
-    static boolean fitsPage(StageResourceGrant grant, long objectBytes) {
-        return objectBytes >= 0 && grant.getCpuSlots() > 0 && grant.getNativeMemoryBytes() > 0
-                && grant.getShuffleBufferBytes() > 0 && grant.getObjectStoreReadBytes() >= objectBytes;
     }
 
     static boolean canReadPage(CapabilityInventory inventory, long requiredBytes) {

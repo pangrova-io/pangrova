@@ -13,6 +13,7 @@ import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
@@ -25,6 +26,7 @@ import java.time.Clock;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.function.Function;
 
 /** Private candidate for a retained Native manifest partition; does not admit a Worker or a public cursor. */
 final class DatasetNativePartitionPlan {
@@ -77,7 +79,7 @@ final class DatasetNativePartitionPlan {
             if (manifest.count() == 0) {
                 throw new IllegalStateException("Empty partition inventory lacks an exact scope observation");
             }
-            return new Stored(read, context, route, manifest);
+            return new Stored(read, context, route, manifest, descriptor);
         });
     }
 
@@ -119,13 +121,15 @@ final class DatasetNativePartitionPlan {
         private final DatasetPhysicalSplitPlan.Context context;
         private final ObjectLocation route;
         private final DatasetStoredManifest<Partition> manifest;
+        private final CatalogDescriptor catalog;
 
         private Stored(TrainingDatasetStatementService.SnapshotRead read, DatasetPhysicalSplitPlan.Context context,
-                ObjectLocation route, DatasetStoredManifest<Partition> manifest) {
+                ObjectLocation route, DatasetStoredManifest<Partition> manifest, CatalogDescriptor catalog) {
             this.read = read;
             this.context = context;
             this.route = route;
             this.manifest = manifest;
+            this.catalog = catalog;
         }
 
         String sha256() { return manifest.sha256(); }
@@ -144,8 +148,10 @@ final class DatasetNativePartitionPlan {
         }
 
         PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows,
-                NativeDatasetReadReceiptPort receipts) {
+                Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
             return owned(read, () -> {
+                var receipts = authorities.apply(catalog).orElseThrow(() ->
+                        new IllegalStateException("Original Native partition receipt authority is unavailable"));
                 var partition = manifest.requireCheckpoint(checkpoint).descriptor();
                 DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
                 if (checkpoint.exhausted() || checkpoint.confirmedPosition() >= partition.locator().physicalRows()) {
@@ -161,11 +167,19 @@ final class DatasetNativePartitionPlan {
         }
     }
 
-    /** Candidate for future independently qualified Native dispatch; no reader receipt or checkpoint advancement. */
+    /** Private page candidate; independently admitted execution, not a consumer checkpoint advancement. */
     record PreparedPage(DatasetPhysicalSplitPlan.Checkpoint from, byte[] planBytes, DataSplit split,
             long exactObjectBytes, int exactObjectCount) {
         PreparedPage { planBytes = planBytes.clone(); }
         @Override public byte[] planBytes() { return planBytes.clone(); }
+    }
+
+    static long selectedObjectBytes(NativeDatasetReadReceiptCodec.SelectedReadReceipts selection) {
+        long bytes = selection.manifest().revision().sizeBytes();
+        for (var receipt : selection.objects()) {
+            bytes = Math.addExact(bytes, receipt.revision().sizeBytes());
+        }
+        return bytes;
     }
 
     /** Reuse the actual projection/receipt transport; count exactly the original selected objects. */
@@ -178,12 +192,11 @@ final class DatasetNativePartitionPlan {
             var partition = planned.getFileDetail().getScanPartition();
             var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
             route.requireRevisionPath(StorageType.S3, selection.manifest().revision());
-            long bytes = selection.manifest().revision().sizeBytes();
             for (var receipt : selection.objects()) {
                 route.requireRevisionPath(StorageType.S3, receipt.revision());
-                bytes = Math.addExact(bytes, receipt.revision().sizeBytes());
             }
-            return new PreparedPage(checkpoint, page, planned, bytes, Math.addExact(1, selection.objects().size()));
+            return new PreparedPage(checkpoint, page, planned, selectedObjectBytes(selection),
+                    Math.addExact(1, selection.objects().size()));
         } catch (InvalidProtocolBufferException failure) {
             throw new IllegalArgumentException("Invalid protected partition page plan", failure);
         }

@@ -3,6 +3,7 @@ package org.pangrova.persistence.ai.postgresql.feature;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
@@ -21,6 +22,8 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -39,6 +42,7 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import java.sql.Connection;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.HashSet;
@@ -131,6 +135,31 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
         assertThat(reopened.sourceHolds(key)).singleElement().satisfies(member ->
                 assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
         assertThat(reopened.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHED);
+        verifyReadLifetime(db, reopened, definition, intent, manifest);
+    }
+
+    /** The same original owner and real PostgreSQL execution anchor surround the private page lifecycle. */
+    private static void verifyReadLifetime(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            Definition definition, Intent intent, String manifest) {
+        var key = definition.key();
+        var anchors = new JdbcExecutionAnchorStore(db);
+        String readId = "partition-page";
+        var anchor = anchors.tryAcquire(readId, "coordinator", "instance", Duration.ofMinutes(5)).orElseThrow();
+        var request = TrainingDatasetLifecycleStore.ReadRequest.snapshot(key, manifest, intent.principal(), readId,
+                definition.columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                NOW.plusSeconds(30));
+        assertThat(store.prepareRead(request, intent, NOW).state()).isEqualTo(TrainingDatasetReadState.PREPARING);
+        assertThat(store.activateRead(request, NOW)).isTrue();
+        assertThat(store.findReadByExecution(readId).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.ACTIVE);
+        assertThat(store.requestClose(key.id().tenantId(), readId, intent.principal(), NOW).orElseThrow().state())
+                .isEqualTo(TrainingDatasetReadState.CLOSING);
+        assertThat(store.reconcileSnapshotRead(request, NOW)).isFalse();
+        assertThat(store.sourceHolds(key)).singleElement().satisfies(member ->
+                assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
+        // This direct store test has no dispatched Worker. Its actual anchor retirement establishes metadata drain.
+        assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+        assertThat(store.reconcileSnapshotRead(request, NOW)).isTrue();
+        assertThat(store.findReadByExecution(readId).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.DRAINED);
     }
 
     private static org.pangrova.protocol.v2.DataSplit partition(CatalogExecutionBinding catalog,
@@ -175,8 +204,6 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
         };
         return new JdbcTrainingDatasetLifecycleStore(db, (connection, job, dispatch, pages) -> {
             throw new AssertionError("No export");
-        }, authority, (connection, query, owner, incarnation, fence) -> {
-            throw new AssertionError("No read execution");
-        });
+        }, authority, new JdbcExecutionTransactionFence());
     }
 }

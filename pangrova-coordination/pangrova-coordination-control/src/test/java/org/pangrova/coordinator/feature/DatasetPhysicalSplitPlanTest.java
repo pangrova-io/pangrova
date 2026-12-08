@@ -417,7 +417,7 @@ class DatasetPhysicalSplitPlanTest {
         var grant = org.pangrova.protocol.v2.StageResourceGrant.newBuilder().setGrantId("grant")
                 .setCpuSlots(1).setNativeMemoryBytes(64 * 1024 * 1024).setShuffleBufferBytes(1024 * 1024)
                 .setObjectStoreReadBytes(1024).build();
-        var request = TrainingDatasetReadService.physicalPageTask(session, page, grant, lease, List.of(), now)
+        var request = DatasetReadPageTasks.wholeObject(session, page, grant, lease, List.of(), now)
                 .taskRequest();
         assertThat(request.getSplitsList()).containsExactly(split);
         assertThat(request.getAttempt().getQueryOrJobId()).isEqualTo(lease.readId());

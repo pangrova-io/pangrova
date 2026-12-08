@@ -72,6 +72,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     private final DefaultWorkerSelector workerSelector;
     private final WriteAuthorityResolver writeAuthorityResolver;
     private final ShuffleLifecycleManager shuffleLifecycleManager;
+    private final org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceipts;
 
     public QueryDispatcher(QueryDispatcherContext deps,
                            StatementDispatcher preBuiltDispatcher) {
@@ -99,6 +100,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         this.taskTracker = deps.taskTracker();
         this.dispatcher = deps.dispatcher();
         this.shuffleLifecycleManager = deps.shuffleLifecycleManager();
+        this.nativeReadReceipts = deps.nativeReadReceiptPorts();
 
         var securityApplier = createSecurityApplier(deps);
         var queryTracer = tracingProvider != null
@@ -402,6 +404,12 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
 
     /** Returns the dispatcher used for task transport. */
     public TaskDispatcher taskDispatcher() { return dispatcher; }
+
+    /** Borrows the same exact Native receipt authority as ordinary dispatched reads. */
+    public Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> nativeReadReceipts(
+            org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {
+        return nativeReadReceipts == null ? Optional.empty() : nativeReadReceipts.forCatalog(catalog);
+    }
 
     /** Returns the write authority resolver fixed for this dispatcher lifetime. */
     public WriteAuthorityResolver writeAuthorityResolver() { return writeAuthorityResolver; }

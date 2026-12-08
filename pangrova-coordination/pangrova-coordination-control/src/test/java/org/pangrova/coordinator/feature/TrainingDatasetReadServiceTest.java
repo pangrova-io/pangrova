@@ -88,11 +88,11 @@ class TrainingDatasetReadServiceTest {
     void pageFitRequiresARealCpuSlotBothMemoryPoolsAndEnoughReadBudget() {
         var grant = StageResourceGrant.newBuilder().setCpuSlots(1).setNativeMemoryBytes(1).setShuffleBufferBytes(1)
                 .setObjectStoreReadBytes(7);
-        assertThat(TrainingDatasetReadService.fitsPage(grant.build(), 7)).isTrue();
-        assertThat(TrainingDatasetReadService.fitsPage(grant.build(), 8)).isFalse();
-        assertThat(TrainingDatasetReadService.fitsPage(grant.clone().clearCpuSlots().build(), 7)).isFalse();
-        assertThat(TrainingDatasetReadService.fitsPage(grant.clone().clearNativeMemoryBytes().build(), 7)).isFalse();
-        assertThat(TrainingDatasetReadService.fitsPage(grant.clone().clearShuffleBufferBytes().build(), 7)).isFalse();
+        assertThat(DatasetReadPageTasks.fitsPage(grant.build(), 7)).isTrue();
+        assertThat(DatasetReadPageTasks.fitsPage(grant.build(), 8)).isFalse();
+        assertThat(DatasetReadPageTasks.fitsPage(grant.clone().clearCpuSlots().build(), 7)).isFalse();
+        assertThat(DatasetReadPageTasks.fitsPage(grant.clone().clearNativeMemoryBytes().build(), 7)).isFalse();
+        assertThat(DatasetReadPageTasks.fitsPage(grant.clone().clearShuffleBufferBytes().build(), 7)).isFalse();
     }
 
     @Test
