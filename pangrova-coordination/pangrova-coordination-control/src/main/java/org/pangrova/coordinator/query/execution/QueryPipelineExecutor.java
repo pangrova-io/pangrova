@@ -3,6 +3,7 @@ package org.pangrova.coordinator.query.execution;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
+import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 
@@ -362,6 +363,21 @@ final class QueryPipelineExecutor {
         var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
         return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
                 materialization.map(admission -> admission.prepare(session, prepared.plan(), compiler)));
+    }
+
+    CompletionStage<DispatchResult> startOriginalInputInsert(QueryStateMachine sm, Statement stmt,
+            QuerySession session, OriginalInputInsertAdmission admission) {
+        if (!(stmt instanceof org.pangrova.parser.api.ast.InsertStatement)
+                && !(stmt instanceof org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement insert
+                        && !insert.overwrite())) {
+            throw new IllegalArgumentException("Original input admission requires a plain INSERT");
+        }
+        SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
+                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
+                session.publicationRevision());
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
+                java.util.Optional.empty(), java.util.Optional.of(admission));
     }
 
     record ProtectedDml(PlannedQuery plan, DispatchQueryContext context) {}

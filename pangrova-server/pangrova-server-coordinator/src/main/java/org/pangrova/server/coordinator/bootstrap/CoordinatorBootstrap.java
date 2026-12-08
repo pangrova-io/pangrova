@@ -648,6 +648,13 @@ public final class CoordinatorBootstrap {
     public AiInfrastructureStores getAiInfrastructureStores() {
         return dataCatalog.legacyView();
     }
+    /** Internal embedding seam for explicit original-input qualification, not an HTTP endpoint. */
+    org.pangrova.coordinator.query.execution.QueryDispatcher originalInputQualificationDispatcher() {
+        if (!lifecycle.isRunning() || query == null) {
+            throw new IllegalStateException("Original input qualification requires the running query owner");
+        }
+        return query.queryDispatcher();
+    }
     DataSource metadataDataSource() { return metadataDataSource; }
     QueryBootstrap.DatasetQualificationServices datasetQualificationServices() {
         return query.datasetQualificationServices();

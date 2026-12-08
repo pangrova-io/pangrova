@@ -13,6 +13,7 @@
  */
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.execution.authority.MaterializationScanScope;
 import java.util.Optional;
@@ -118,6 +119,13 @@ final class QuerySchedulingEngine {
     CompletionStage<DispatchResult> startQuery(QueryStateMachine sm, QuerySession session,
             PlannedQuery plannedQuery, DispatchQueryContext ctx, Statement statement,
             Optional<MaterializationInsertAdmission.Prepared> materialization) {
+        return startQuery(sm, session, plannedQuery, ctx, statement, materialization, Optional.empty());
+    }
+
+    CompletionStage<DispatchResult> startQuery(QueryStateMachine sm, QuerySession session,
+            PlannedQuery plannedQuery, DispatchQueryContext ctx, Statement statement,
+            Optional<MaterializationInsertAdmission.Prepared> materialization,
+            Optional<OriginalInputInsertAdmission> originalInput) {
         LOG.info("event=dispatch_query queryId={} user={} sql_preview={}",
                 session.queryId(),
                 session.userIdentity() != null
@@ -130,7 +138,8 @@ final class QuerySchedulingEngine {
         effectiveCtx = enricher.enrichWithReranker(
                 plannedQuery::splitSources, effectiveCtx, statement, session.queryId(), session.tenantId());
         return dispatchToWorker(
-                sm, withPolicyContext(session, plannedQuery), plannedQuery, effectiveCtx, materialization);
+                sm, withPolicyContext(session, plannedQuery), plannedQuery, effectiveCtx,
+                materialization, originalInput);
     }
 
     private static QuerySession withPolicyContext(
@@ -147,7 +156,8 @@ final class QuerySchedulingEngine {
 
     private CompletionStage<DispatchResult> dispatchToWorker(QueryStateMachine sm,
             QuerySession session, PlannedQuery plannedQuery, DispatchQueryContext ctx,
-            Optional<MaterializationInsertAdmission.Prepared> materialization) {
+            Optional<MaterializationInsertAdmission.Prepared> materialization,
+            Optional<OriginalInputInsertAdmission> originalInput) {
         if (!sm.tryTransition(QueryState.SCHEDULING)) {
             return CompletableFuture.completedFuture(null);
         }
@@ -155,12 +165,21 @@ final class QuerySchedulingEngine {
             if (materialization.isPresent()) {
                 throw new IllegalStateException("Materialization admission must belong to the actual protected INSERT");
             }
+            if (originalInput.isPresent()) {
+                throw new IllegalStateException("Original input admission must belong to the actual protected INSERT");
+            }
             return dispatchByTopology(sm, session, plannedQuery, ctx, Optional.empty());
         }
-        if (materialization.isPresent() && (ctx.rerankerPlan().isPresent() || ctx.vectorSearchNode().isPresent())) {
-            throw new IllegalStateException("Qualified materialization requires ordinary relational execution");
+        if (ctx.rerankerPlan().isPresent() || ctx.vectorSearchNode().isPresent()) {
+            if (materialization.isPresent()) {
+                throw new IllegalStateException("Qualified materialization requires ordinary relational execution");
+            }
+            if (originalInput.isPresent()) {
+                throw new IllegalStateException("Original input requires ordinary relational execution");
+            }
         }
-        var admitted = ensureWriteContextRegistered(session, ctx.dmlWriteContext().orElseThrow(), materialization);
+        var admitted = ensureWriteContextRegistered(
+                session, ctx.dmlWriteContext().orElseThrow(), materialization, originalInput);
         return dispatchByTopology(sm, session, plannedQuery, ctx, admitted).thenCompose(result -> {
             var commit = requireWriteCompletion(sm, session.queryId(), result.taskId());
             deps.dagEngine().armDeadline(commit, deps.dagDispatchTimeoutMs(), () -> new PangrovaException(
@@ -186,10 +205,21 @@ final class QuerySchedulingEngine {
     /** The same reservation path owns both ordinary and qualified internal writes. */
     Optional<MaterializationScanScope> ensureWriteContextRegistered(QuerySession session, DmlWriteContext dmlCtx,
             Optional<MaterializationInsertAdmission.Prepared> materialization) {
+        return ensureWriteContextRegistered(session, dmlCtx, materialization, Optional.empty());
+    }
+
+    private Optional<MaterializationScanScope> ensureWriteContextRegistered(QuerySession session,
+            DmlWriteContext dmlCtx, Optional<MaterializationInsertAdmission.Prepared> materialization,
+            Optional<OriginalInputInsertAdmission> originalInput) {
         if (materialization.isPresent() && (!session.internalMaterializationExecution()
                 || !"INSERT".equals(dmlCtx.writeMode()) || session.stageImportWrite().isPresent())) {
             throw new IllegalArgumentException("Materialization admission requires its actual internal INSERT");
         }
+        if (originalInput.isPresent() && materialization.isPresent()) {
+            throw new IllegalArgumentException("Original input and materialization admissions are distinct");
+        }
+        originalInput.ifPresent(admission -> admission.require(
+                session, dmlCtx.targetTable(), dmlCtx.writeMode(), dmlCtx.partitionSpec()));
         String queryId = session.queryId();
         requireWritePrerequisites(session);
         var observation = dmlCtx.policyObservation().orElseThrow(() ->
@@ -235,6 +265,10 @@ final class QuerySchedulingEngine {
                     throw new IllegalStateException(
                             "Existing write context cannot grant another materialization dispatch");
                 }
+                if (originalInput.isPresent()) {
+                    throw new IllegalStateException(
+                            "Existing write context cannot grant another original input dispatch");
+                }
                 var existing = reservation.awaitResult();
                 requireSameAdmittedWrite(existing, connectorSession, deferredAuthority, allocationIntent);
                 session.stageImportWrite().ifPresent(permit -> requireStageAllocation(permit, existing.outputHandle()));
@@ -242,7 +276,7 @@ final class QuerySchedulingEngine {
             }
             var admitted = allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession,
                     metadata, tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
-                    session.stageImportWrite(), materialization));
+                    session.stageImportWrite(), materialization, originalInput));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
             return admitted;
@@ -261,16 +295,26 @@ final class QuerySchedulingEngine {
             org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority,
             WriteAllocationIntent intent,
             java.util.Optional<org.pangrova.query.api.session.StageImportWritePermit> stagePermit,
-            Optional<MaterializationInsertAdmission.Prepared> materialization) {}
+            Optional<MaterializationInsertAdmission.Prepared> materialization,
+            Optional<OriginalInputInsertAdmission> originalInput) {}
 
     private Optional<MaterializationScanScope> allocateReservedWrite(
             NativeWriteCommitTracker.WriteReservation reservation, WriteAdmission admission) {
         ConnectorOutputTableHandle outputHandle = null;
         try {
             reservation.beginAllocation();
-            outputHandle = beginWrite(admission.metadata(), admission.session(),
-                    admission.table(), admission.context());
+            outputHandle = admission.originalInput().isPresent()
+                    ? admission.metadata().beginOriginalInputInsert(admission.session(), admission.table(),
+                            admission.originalInput().orElseThrow().limits())
+                    : beginWrite(admission.metadata(), admission.session(), admission.table(), admission.context());
             var allocated = outputHandle;
+            admission.originalInput().ifPresent(original -> {
+                var exact = allocated.nativeOriginalArrowInputAllocation().orElseThrow(() ->
+                        new IllegalStateException("Connector did not allocate its explicit original input"));
+                if (!exact.limits().equals(original.limits())) {
+                    throw new IllegalStateException("Connector original input differs from its admitted bounds");
+                }
+            });
             admission.stagePermit().ifPresent(permit -> requireStageAllocation(permit, allocated));
             var issued = ConnectorWriteBindingFactory.create(admission.catalogHandle(), allocated);
             byte[] binding = issued.toByteArray();

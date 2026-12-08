@@ -31,6 +31,22 @@ public interface ConnectorWriteMetadata {
         throw new UnsupportedOperationException("beginInsert not supported");
     }
 
+    /** Internal metadata definition for an explicitly qualified original-input producer.
+     * Public DDL and capability discovery never select this entry. */
+    @org.pangrova.common.api.annotation.Experimental
+    default ConnectorOutputTableHandle createOriginalInputTable(ConnectorSession session,
+            ConnectorTableMetadata metadata, NativeOriginalInputLimits limits) {
+        throw new UnsupportedOperationException("Original input table definition is unavailable");
+    }
+
+    /** Internal first-write allocation for the connector's original durable declaration.
+     * Only the server-authored admitted write path supplies this bounded envelope. */
+    @org.pangrova.common.api.annotation.Experimental
+    default ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
+            ConnectorTableHandle table, NativeOriginalInputLimits limits) {
+        throw new UnsupportedOperationException("Original input INSERT is unavailable");
+    }
+
     /** Begins a delete operation on an existing table. */
     default ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
         throw new UnsupportedOperationException("beginDelete not supported");

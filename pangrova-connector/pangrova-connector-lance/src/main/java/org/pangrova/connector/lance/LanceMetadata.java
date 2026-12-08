@@ -224,6 +224,25 @@ public final class LanceMetadata implements ConnectorMetadata {
         store.get().create(table);
         return allocate(table, NativeWriteOperation.CREATE, "INSERT");
     }
+    @Override public ConnectorOutputTableHandle createOriginalInputTable(ConnectorSession session,
+            ConnectorTableMetadata metadata, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
+        return createPrivateBlobDefinition(session, metadata, limits.maximumRows(), limits.maximumObjectBytes(),
+                limits.maximumTotalBytes(), limits.maximumObjects());
+    }
+
+    @Override public ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
+            ConnectorTableHandle table, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
+        var requested = requireTable(session, table);
+        var current = store.get().load(requested.catalog(), requested.tenantId(), requested.table());
+        LanceSnapshotResolver.requireExactEmptyDefinition(current, requested);
+        var declared = LanceManagedBlobDeclaration.column(current);
+        var observed = nativeControl().managedBlobInputSchema(session,
+                current.columns().stream().map(LanceColumn::metadata).toList(), declared);
+        var output = newOutput(current, NativeWriteOperation.CREATE, "INSERT");
+        return output.withOriginalInput(LanceManagedBlobDeclaration.allocate(output, observed, limits.maximumRows(),
+                limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
+    }
+
     /** Private deployment fixture and future qualified producer entry; not a public DDL route. */
     LanceOutputHandle createPrivateBlobDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
             long rows, long objectBytes, long totalBytes, int objects) {
