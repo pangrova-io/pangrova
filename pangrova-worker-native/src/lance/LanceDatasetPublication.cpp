@@ -387,18 +387,6 @@ void validateStorageVector(const proto::LogicalType& logical) {
   require(has_dimension && has_element, "Dataset VECTOR dimension or element constraint is missing");
 }
 
-std::string schemaEvolutionOperationName(proto::SchemaEvolutionOperation operation) {
-  switch (operation) {
-    case proto::SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN:
-      return "DROP_COLUMN";
-    case proto::SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN:
-      return "RENAME_COLUMN";
-    case proto::SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN:
-      return "ADD_NULL_COLUMN";
-    default:
-      return "UNSPECIFIED";
-  }
-}
 }  // namespace
 
 void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFingerprintRequest& request) {
