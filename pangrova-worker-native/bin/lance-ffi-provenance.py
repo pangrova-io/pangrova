@@ -27,6 +27,9 @@ def inputs(root):
     transport = native / "filesystem-transport"
     files += [native / "bin/build-lance-ffi.sh", native / "bin/lance-ffi-provenance.py",
               transport / "Cargo.toml"]
+    # build.rs uses skip_protoc_run(): prost consumes these bytes, not the
+    # .proto sources. Bind both sides before Cargo and at configure/link time.
+    files.append(root / ".pangrova/scripts/proto-descriptors/canonical-v2.descriptor")
     for directory in (crate / "src", crate / "include", transport / "src",
                       root / "pangrova-protocol/src/main/proto",
                       root / "pangrova-protocol/src/main/proto-imports"):

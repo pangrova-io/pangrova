@@ -7,11 +7,16 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -58,6 +63,70 @@ class LanceBlobStageEvidenceTest {
         var other = new LanceBlobStageEvidence.Expected(UUID.randomUUID(), 1234567, 65536, 65536);
         assertThatThrownBy(() -> LanceBlobStageEvidence.verify(reservation(), other, original().toByteArray()))
                 .hasMessageContaining("original CREATE");
+    }
+
+    @Test
+    void joinsEveryDurableOrdinalAndSealsOnlyDataAndMedia() {
+        var evidence = verify(original());
+        var receipts = receipts(evidence);
+        var result = evidence.verifyReceipts(receipts.iterator());
+        var scope = new CatalogObjectMembership.Scope(reservation().exactRevisionScopeSha256(),
+                reservation().base().datasetUri());
+        assertThat(result.manifest()).isEqualTo(receipts.get(1));
+        assertThat(result.transaction()).isEqualTo(receipts.get(2));
+        assertThat(result.dataAndMedia()).containsExactly(receipts.get(0), receipts.get(3));
+        var keys = List.of(new Required(receipts.get(0).uri(), 11), new Required(receipts.get(3).uri(), 10));
+        var seal = CatalogObjectMembership.verifyExact(scope, keys.iterator(), result.dataAndMedia().iterator());
+        assertThat(result.membership().digest(scope)).isEqualTo(seal.digest(scope));
+        assertThat(result.membership().objectCount(scope)).isEqualTo(2);
+        receipts.clear();
+        assertThat(result.dataAndMedia()).hasSize(2);
+    }
+
+    @Test
+    void requiresEntireOriginalInventoryIncludingTheTransactionAtItsOrdinal() {
+        var evidence = verify(original());
+        var receipts = receipts(evidence);
+        var transaction = receipts.remove(2);
+        assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                .isInstanceOf(IllegalArgumentException.class);
+        receipts.add(transaction);
+        assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                .isInstanceOf(IllegalArgumentException.class);
+        Collections.swap(receipts, 2, 3);
+        receipts.add(transaction);
+        assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void checksContentAndExactTargetsForMetadataAndPayloadAlike() {
+        var evidence = verify(original());
+        for (int i = 0; i < evidence.inventory().getMembersCount(); i++) {
+            var receipts = receipts(evidence);
+            var expected = receipts.get(i);
+            receipts.set(i, new ExactReceipt(expected.uri(), expected.revision(), ID));
+            assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var other = receipts.get((i + 1) % receipts.size());
+            receipts.set(i, new ExactReceipt(expected.uri(), other.revision(), expected.sha256()));
+            assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            receipts.set(i, new ExactReceipt(other.uri(), expected.revision(), expected.sha256()));
+            assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {
+        var receipts = new ArrayList<ExactReceipt>();
+        for (var member : evidence.inventory().getMembersList()) {
+            int ordinal = receipts.size();
+            receipts.add(new ExactReceipt(reservation().base().datasetUri() + "/" + member.getRelativePath(),
+                    evidence.target(ordinal).acknowledged("opaque-version-" + ordinal),
+                    HexFormat.of().formatHex(member.getSha256().toByteArray())));
+        }
+        return receipts;
     }
 
     private static LanceBlobStageEvidence verify(LanceBlobStageInventory report) {

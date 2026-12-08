@@ -50,6 +50,10 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.protocol = self.root / "pangrova-protocol/src/main/proto/common.proto"
         self.write(self.protocol, "message TaskAttemptId {}")
         self.write(self.root / "pangrova-protocol/src/main/proto-imports/imported.proto", "import")
+        descriptor_path = Path(".pangrova/scripts/proto-descriptors/canonical-v2.descriptor")
+        self.descriptor = self.root / descriptor_path
+        self.descriptor.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPT.parents[2] / descriptor_path, self.descriptor)
         self.archive = Path(self.directory.name) / "liblance_c_ffi.a"
         self.write(self.archive, "compiled archive")
         self.capture = Path(self.directory.name) / "capture.json"
@@ -128,6 +132,21 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed during compilation"):
             self.seal()
         self.assertFalse(Path(str(self.archive) + ".provenance.json").exists())
+
+    def test_changed_codegen_descriptor_prevents_sealing(self):
+        self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])
+        self.descriptor.write_bytes(self.descriptor.read_bytes()[:-1])
+        with self.assertRaisesRegex(ValueError, "changed during compilation"):
+            self.seal()
+        self.assertFalse(Path(str(self.archive) + ".provenance.json").exists())
+
+    def test_installed_archive_tracks_actual_codegen_descriptor(self):
+        self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])
+        self.seal()
+        self.verify()
+        self.descriptor.write_bytes(self.descriptor.read_bytes()[:-1])
+        with self.assertRaisesRegex(ValueError, "provenance differs"):
+            self.verify()
 
     def test_header_source_is_part_of_the_native_archive_receipt(self):
         self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])

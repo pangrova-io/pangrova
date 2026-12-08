@@ -7,6 +7,8 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
 
@@ -16,8 +18,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Objects;
 import java.util.UUID;
 
 /**
@@ -32,10 +36,13 @@ public final class LanceBlobStageEvidence {
     private static final long MIB = 1024 * 1024L;
     private final LanceBlobStageInventory inventory;
     private final List<ExactObjectRevision.Target> targets;
+    private final CatalogObjectMembership.Scope scope;
 
-    private LanceBlobStageEvidence(LanceBlobStageInventory inventory, List<ExactObjectRevision.Target> targets) {
+    private LanceBlobStageEvidence(LanceBlobStageInventory inventory, List<ExactObjectRevision.Target> targets,
+            CatalogObjectMembership.Scope scope) {
         this.inventory = inventory;
         this.targets = List.copyOf(targets);
+        this.scope = scope;
     }
 
     public LanceBlobStageInventory inventory() {
@@ -43,6 +50,61 @@ public final class LanceBlobStageEvidence {
     }
     public ExactObjectRevision.Target target(int ordinal) {
         return targets.get(ordinal);
+    }
+
+    /**
+     * Verified stage receipts, not an accepted source snapshot. Metadata receipts are retained separately:
+     * neither the manifest itself nor its transaction is a data member in the read closure.
+     */
+    public record StageReceipts(ExactReceipt manifest, ExactReceipt transaction, List<ExactReceipt> dataAndMedia,
+            CatalogObjectMembership membership) {
+        public StageReceipts {
+            Objects.requireNonNull(manifest);
+            Objects.requireNonNull(transaction);
+            dataAndMedia = List.copyOf(dataAndMedia);
+            Objects.requireNonNull(membership);
+        }
+    }
+
+    /**
+     * Join the independently read-back, durable owner's ordered receipts with the original sealed SDK inventory.
+     * Does not issue a write, infer provider versions, or replace an independent SDK manifest observation.
+     */
+    public StageReceipts verifyReceipts(Iterator<ExactReceipt> receipts) {
+        Objects.requireNonNull(receipts);
+        ExactReceipt manifest = null;
+        ExactReceipt transaction = null;
+        var selected = new ArrayList<Required>();
+        var dataAndMedia = new ArrayList<ExactReceipt>();
+        // Consume each receipt once, in the original SDK ordinal order. The sealed inventory is bounded.
+        for (int ordinal = 0; ordinal < targets.size(); ordinal++) {
+            if (!receipts.hasNext()) {
+                throw new IllegalArgumentException("Missing durable staged member receipt");
+            }
+            var receipt = receipts.next();
+            var member = inventory.getMembers(ordinal);
+            var target = targets.get(ordinal);
+            String uri = scope.tableRoot() + "/" + member.getRelativePath();
+            if (!uri.equals(receipt.uri()) || !target.acknowledged(receipt.revision().versionId())
+                    .equals(receipt.revision()) || !Sha256Digests.equalSha256(
+                        HexFormat.of().formatHex(member.getSha256().toByteArray()), receipt.sha256())) {
+                throw new IllegalArgumentException("Durable receipt differs from the original staged member");
+            }
+            switch (member.getRole()) {
+                case MANIFEST -> manifest = receipt;
+                case TRANSACTION -> transaction = receipt;
+                case DATA, MEDIA -> {
+                    selected.add(new Required(uri, target.sizeBytes()));
+                    dataAndMedia.add(receipt);
+                }
+                default -> throw new IllegalStateException("Unverified staged member role");
+            }
+        }
+        if (receipts.hasNext()) {
+            throw new IllegalArgumentException("Unexpected durable staged member receipt");
+        }
+        var membership = CatalogObjectMembership.verifyExact(scope, selected.iterator(), dataAndMedia.iterator());
+        return new StageReceipts(manifest, transaction, dataAndMedia, membership);
     }
 
     /** Immutable identity and bounds of the actual Native invocation; never derived from its response. */
@@ -143,7 +205,8 @@ public final class LanceBlobStageEvidence {
                 || !MessageDigest.isEqual(digest.digest(), report.getInventorySha256().toByteArray())) {
             throw new IllegalArgumentException("Incomplete or inconsistent original staged Blob inventory");
         }
-        return new LanceBlobStageEvidence(report, targets);
+        return new LanceBlobStageEvidence(report, targets,
+                new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(), root));
     }
 
     private static boolean matches(Member member, SourcePublicationReservation reservation, Expected expected) {
