@@ -5,7 +5,7 @@ import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.persistence.query.postgresql.state.JdbcStatementAdmission;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
@@ -195,7 +195,7 @@ public final class JdbcPaimonCatalogAuthority {
             try {
                 AuthorizationTransactionGate.lockMutation(connection);
                 fence(connection, owner);
-                JdbcQueryStateJournal.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
+                JdbcStatementAdmission.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
                 guard.requireCatalog(connection, root.tenant());
                 JdbcTenantStore.requireTableTenant(connection, actor.principal(), root.tenant(),
                         new QualifiedTableName(deployment.catalog(), root.schema(), root.table()));
@@ -210,7 +210,7 @@ public final class JdbcPaimonCatalogAuthority {
                 JdbcPaimonInitialSchemas.create(connection, root, revision, seed);
                 registration.register(connection, root, actor);
                 fence(connection, owner);
-                JdbcQueryStateJournal.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
+                JdbcStatementAdmission.requireLiveStatement(connection, owner, root.tenant(), actor.principal(), sql);
                 connection.commit();
                 return revision;
             } catch (RuntimeException | SQLException | Error failure) {
