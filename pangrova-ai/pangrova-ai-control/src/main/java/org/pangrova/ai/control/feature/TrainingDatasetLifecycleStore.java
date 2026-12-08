@@ -425,6 +425,9 @@ public interface TrainingDatasetLifecycleStore {
         throw new UnsupportedOperationException("Physical Dataset manifests are unavailable");
     }
 
+    /** Bounded reclamation of expired, unpublished physical manifest intakes. */
+    default int reclaimExpiredPhysicalManifestIntakes(int limit, Instant now) { return 0; }
+
     default SnapshotQualifications snapshotQualifications() {
         throw new UnsupportedOperationException("Dataset snapshot qualification unavailable");
     }

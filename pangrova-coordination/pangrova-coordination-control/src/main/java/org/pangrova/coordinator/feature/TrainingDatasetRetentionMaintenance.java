@@ -24,6 +24,7 @@ public final class TrainingDatasetRetentionMaintenance {
     private static final Logger LOG = LoggerFactory.getLogger(TrainingDatasetRetentionMaintenance.class);
     private static final int VERSION_LIMIT = 32;
     private static final int PAGE_SIZE = 4;
+    private static final int INTAKE_RECLAIM_LIMIT = 2;
     private static final long RETRY_BACKOFF_SECONDS = 900;
     private final TrainingDatasetLifecycleStore lifecycle;
     private final GenerationJobStore jobs;
@@ -54,6 +55,12 @@ public final class TrainingDatasetRetentionMaintenance {
         var now = clock.instant();
         var due = lifecycle.retentionCandidates(VERSION_LIMIT, now);
         boolean more = due.size() == VERSION_LIMIT;
+        try {
+            more |= lifecycle.reclaimExpiredPhysicalManifestIntakes(INTAKE_RECLAIM_LIMIT, now)
+                    == INTAKE_RECLAIM_LIMIT;
+        } catch (RuntimeException failure) {
+            LOG.warn("event=training_dataset_physical_intake_reclaim_retry reason={}", failure.getMessage());
+        }
         for (Key key : due) {
             try {
                 Version version = lifecycle.retire(key, now);

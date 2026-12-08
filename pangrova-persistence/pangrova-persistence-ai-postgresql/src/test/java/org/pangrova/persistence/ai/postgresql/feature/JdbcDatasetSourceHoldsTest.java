@@ -296,7 +296,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         var source = new Source("lake.raw.source", "42", "ICEBERG", "uuid", root, "schema");
         var base = definition(key, source);
         var definition = new Definition(key, source, base.columns(), base.outputSchemaBase64(),
-                base.outputSchemaSha256(), base.retentionUntil(), base.pinOwner(), base.strategy(), catalogSha);
+                base.outputSchemaSha256(), NOW.plusSeconds(600), base.pinOwner(), base.strategy(), catalogSha);
         var hold = new DatasetSourceHold(source, catalogSha, "exact-owner-selection", definition.pinOwner());
         var logical = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
         var authScope = new DeferredAuthorizationScope(List.of(new TablePermission(
@@ -318,12 +318,28 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         java.util.function.IntFunction<org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member> member =
                 index -> streamedMember(index, payloadBytes, catalog, root, source, manifest, storageScope);
 
-        // A failed original source visit cannot commit a partial manifest or a surviving temporary table.
+        // A failed original source visit cannot commit a partial manifest or an abandoned intake.
         assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
             visitor.accept(member.apply(0));
             throw new IllegalStateException("Simulated original source visit interruption");
         }, clock)).hasMessageContaining("interruption");
         assertThat(store.physicalManifests().find(key, intent, NOW)).isEmpty();
+
+        // At least one segment must commit before the duplicate is encountered. Neither that
+        // valid segment nor the failed successor may leave a readable partial physical manifest.
+        assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
+            for (int index = 0; index < 256; index++) {
+                visitor.accept(member.apply(index));
+            }
+            visitor.accept(member.apply(0));
+        }, clock)).isInstanceOf(RuntimeException.class);
+        assertThat(store.physicalManifests().find(key, intent, NOW)).isEmpty();
+        assertEmptyPhysicalIntake(db);
+
+        // Simulate a coordinator that stopped after committing an independent intake segment.
+        var resumedAt = NOW.plusSeconds(301);
+        verifyAbandonedPhysicalIntake(db, store, key, definition, intent, storageScope, member.apply(0), resumedAt);
+        var resumedClock = java.time.Clock.fixed(resumedAt, java.time.ZoneOffset.UTC);
 
         // Independent expectation retains only digests, not the canonical descriptor payloads.
         var expectedCosts = new java.util.TreeMap<String, Long>();
@@ -378,19 +394,19 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 emitted.incrementAndGet();
                 if ((index & 63) == 0) sampled.accumulateAndGet(memory.getHeapMemoryUsage().getUsed(), Math::max);
             }
-        }, clock);
+        }, resumedClock);
         assertThat(emitted.get()).isEqualTo(memberCount);
         assertThat(header.memberCount()).isEqualTo(memberCount);
         assertThat(header.planSha256()).isEqualTo(java.util.HexFormat.of().formatHex(plan.digest()));
         // A second request uses the original immutable seal, not another connector enumeration.
         var reopened = store(db).physicalManifests();
         assertThat(reopened.sealMembers(key, intent, storageScope,
-                visitor -> { throw new AssertionError("Sealed manifest was re-enumerated"); }, clock)).isEqualTo(header);
+                visitor -> { throw new AssertionError("Sealed manifest was re-enumerated"); }, resumedClock)).isEqualTo(header);
         int next = 0;
         int pages = 0;
         String previous = "";
         while (next < memberCount) {
-            var located = reopened.page(key, intent, header.planSha256(), previous, NOW).orElseThrow();
+            var located = reopened.page(key, intent, header.planSha256(), previous, resumedAt).orElseThrow();
             var page = located.page();
             assertThat(page.ordinal()).isEqualTo(pages);
             assertThat(page.lastMemberId()).isEqualTo(pageEnds.get(pages++));
@@ -400,23 +416,87 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
             assertThat(located.finalPage()).isEqualTo(next == memberCount);
             previous = page.lastMemberId();
         }
-        assertThat(reopened.page(key, intent, header.planSha256(), previous, NOW)).isEmpty();
+        assertThat(reopened.page(key, intent, header.planSha256(), previous, resumedAt)).isEmpty();
         assertThat(pages).isEqualTo(pageEnds.size());
-        try (var c = db.getConnection(); var statement = c.createStatement();
-                var rows = statement.executeQuery("""
-                        SELECT count(*) FROM pg_class WHERE relname='dataset_physical_member_staging'
-                        """)) {
-            assertThat(rows.next()).isTrue();
-            assertThat(rows.getLong(1)).isZero();
-        }
-        store.retire(key, NOW);
-        Instant expired = NOW.plusSeconds(61);
+        assertEmptyPhysicalIntake(db);
+        store.retire(key, resumedAt);
+        Instant expired = definition.retentionUntil().plusSeconds(1);
         assertThat(store.acknowledgeSourceRelease(store.claimSourceReleases(key, expired).get(0), expired).state())
                 .isEqualTo(TrainingDatasetState.RETIRED);
         org.slf4j.LoggerFactory.getLogger(JdbcDatasetSourceHoldsTest.class).info(
                 "streamed Dataset members={} pages={} descriptorBytes={} sampledHeapBefore={} "
                         + "sampledHeapPeak={} heapLimit={}",
                 memberCount, pages, inputBytes, before, sampled.get(), memory.getHeapMemoryUsage().getMax());
+    }
+
+    private static void assertEmptyPhysicalIntake(DataSource db) throws SQLException {
+        try (var connection = db.getConnection();
+                var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT (SELECT count(*) FROM dataset_physical_manifest_intakes)
+                             + (SELECT count(*) FROM dataset_physical_manifest_intake_members)
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getLong(1)).isZero();
+        }
+    }
+
+    private static void verifyAbandonedPhysicalIntake(DataSource db, JdbcTrainingDatasetLifecycleStore store,
+            Key key, Definition definition, Intent intent, String scope,
+            org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member member, Instant resumedAt) throws SQLException {
+        var version = store.find(key).orElseThrow();
+        var manifestVerifier = new org.pangrova.ai.control.feature.DatasetPhysicalManifest.MemberVerifier(
+                version, scope);
+        var claim = JdbcTrainingDatasetLifecycleStore.transaction(db, connection ->
+                JdbcDatasetPhysicalManifestIntakes.open(connection,
+                        JdbcTrainingDatasetLifecycleStore.require(connection, key, true), scope, NOW));
+        var writer = new JdbcDatasetPhysicalManifestIntakes.Writer(manifestVerifier,
+                segment -> JdbcTrainingDatasetLifecycleStore.transaction(db, connection -> {
+                    JdbcDatasetPhysicalManifestIntakes.append(connection, claim, segment, NOW);
+                    return null;
+                }));
+        writer.accept(member);
+        var progress = writer.finish();
+        JdbcTrainingDatasetLifecycleStore.transaction(db, connection -> {
+            JdbcDatasetPhysicalManifestIntakes.freeze(connection, claim, progress, NOW);
+            return null;
+        });
+        // A new transaction can inspect committed-but-private rows; public read still requires V253 header.
+        try (var connection = db.getConnection();
+                var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT frozen,member_count FROM dataset_physical_manifest_intakes
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getBoolean(1)).isTrue();
+            assertThat(rows.getInt(2)).isOne();
+        }
+        assertThat(store.physicalManifests().find(key, intent, NOW)).isEmpty();
+        var clock = java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC);
+        assertThatThrownBy(() -> store.physicalManifests().sealMembers(
+                key, intent, scope, visitor -> visitor.accept(member), clock))
+                .hasMessageContaining("already active");
+        assertThat(store.reclaimExpiredPhysicalManifestIntakes(1, NOW)).isZero();
+        assertThat(store.reclaimExpiredPhysicalManifestIntakes(1, resumedAt)).isOne();
+        assertEmptyPhysicalIntake(db);
+
+        // Starting a new build after expiry is independent of cleanup by the previous process.
+        var replacement = JdbcTrainingDatasetLifecycleStore.transaction(db, connection ->
+                JdbcDatasetPhysicalManifestIntakes.open(connection,
+                        JdbcTrainingDatasetLifecycleStore.require(connection, key, true), scope, resumedAt));
+        JdbcTrainingDatasetLifecycleStore.transaction(db, connection -> {
+            JdbcDatasetPhysicalManifestIntakes.discard(connection, claim);
+            return null;
+        });
+        JdbcTrainingDatasetLifecycleStore.transaction(db, connection -> {
+            JdbcDatasetPhysicalManifestIntakes.freeze(connection, replacement,
+                    JdbcDatasetPhysicalManifestIntakes.Progress.empty(), resumedAt);
+            JdbcDatasetPhysicalManifestIntakes.discard(connection, replacement);
+            return null;
+        });
+        assertEmptyPhysicalIntake(db);
+        assertThat(store.find(key).orElseThrow().definition()).isEqualTo(definition);
+        assertThat(store.find(key).orElseThrow().pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
     }
 
     static org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member streamedMember(int index,

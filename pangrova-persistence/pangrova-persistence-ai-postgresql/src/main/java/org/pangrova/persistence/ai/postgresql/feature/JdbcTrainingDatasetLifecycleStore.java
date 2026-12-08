@@ -441,21 +441,66 @@ public final class JdbcTrainingDatasetLifecycleStore
         var verifier = new DatasetPhysicalManifest.MemberVerifier(selection.version(), storageScopeSha256);
         try (var spool = DatasetPhysicalMemberSpool.open()) {
             spool.capture(members, verifier);
-            // The spool is not authority. A fresh transaction must still prove the same
-            // retained publication, lifecycle owner, intent and every exact object member.
+            // The spool is not an authority. The claim, each independent durable segment and the
+            // final seal all revalidate the same immutable retained logical publication.
+            return stagePhysicalManifest(key, intent, storageScopeSha256, clock, selection.version(), spool, verifier);
+        }
+    }
+
+    private DatasetPhysicalManifest.Header stagePhysicalManifest(Key key, Intent intent, String scope,
+            java.time.Clock clock, Version selected, DatasetPhysicalMemberSpool spool,
+            DatasetPhysicalManifest.MemberVerifier verifier) {
+        var claim = transaction(connection -> {
+            var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
+            return JdbcDatasetPhysicalManifestIntakes.open(connection, version, scope, clock.instant());
+        });
+        try {
+            var writer = new JdbcDatasetPhysicalManifestIntakes.Writer(verifier, segment -> transaction(connection -> {
+                requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
+                JdbcDatasetPhysicalManifestIntakes.append(connection, claim, segment, clock.instant());
+                return null;
+            }));
+            spool.visit(writer::accept);
+            var progress = writer.finish();
+            transaction(connection -> {
+                requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
+                JdbcDatasetPhysicalManifestIntakes.freeze(connection, claim, progress, clock.instant());
+                return null;
+            });
             return transaction(connection -> {
-                var version = requirePhysicalManifestOwner(connection, key, intent, clock.instant());
-                if (!version.definition().equals(selection.version().definition())
-                        || !version.snapshot().equals(selection.version().snapshot())) {
-                    throw new IllegalStateException("Physical Dataset publication changed during member enumeration");
-                }
-                var result = JdbcDatasetPhysicalManifestSeal.seal(
-                        connection, version, storageScopeSha256, spool::visit, clock);
+                var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
+                var header = JdbcDatasetPhysicalManifestSeal.seal(connection, version, claim, progress, clock);
                 requireUnexpired(version, clock.instant());
                 authorize(connection, key, intent);
-                return result;
+                JdbcDatasetPhysicalManifestIntakes.discard(connection, claim);
+                return header;
             });
+        } catch (RuntimeException | Error failure) {
+            try {
+                transaction(connection -> {
+                    JdbcDatasetPhysicalManifestIntakes.discard(connection, claim);
+                    return null;
+                });
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
         }
+    }
+
+    private Version requireSamePhysicalOwner(Connection connection, Key key, Intent intent, Version selected,
+            Instant now) throws SQLException {
+        var version = requirePhysicalManifestOwner(connection, key, intent, now);
+        if (!version.definition().equals(selected.definition()) || !version.snapshot().equals(selected.snapshot())) {
+            throw new IllegalStateException("Physical Dataset publication changed during member enumeration");
+        }
+        return version;
+    }
+
+    @Override
+    public int reclaimExpiredPhysicalManifestIntakes(int limit, Instant now) {
+        if (limit <= 0 || limit > 32) throw new IllegalArgumentException("Invalid physical manifest reclaim limit");
+        return transaction(connection -> JdbcDatasetPhysicalManifestIntakes.reclaimExpired(connection, limit, now));
     }
 
     private record PhysicalManifestSelection(Version version, Optional<DatasetPhysicalManifest.Header> header) {}

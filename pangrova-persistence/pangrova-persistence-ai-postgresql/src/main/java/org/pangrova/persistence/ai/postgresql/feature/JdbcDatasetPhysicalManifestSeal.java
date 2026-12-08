@@ -13,12 +13,10 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Objects;
 
 /**
- * A transaction-private external member sort: one bounded JDBC input batch, a skinny ordered
- * digest scan, and one bounded descriptor output page. The temporary rows never become user
- * metadata or a read grant; only the existing immutable V253 seal commits.
+ * Publish the complete frozen intake in one lifecycle transaction. Each descriptor segment was
+ * staged independently; only the existing immutable V253 page/header seal becomes readable.
  */
 final class JdbcDatasetPhysicalManifestSeal {
     private static final int DIGEST_FETCH = 256;
@@ -26,10 +24,11 @@ final class JdbcDatasetPhysicalManifestSeal {
     private JdbcDatasetPhysicalManifestSeal() {}
 
     static DatasetPhysicalManifest.Header seal(Connection connection, Version version,
-            String storageScopeSha256, DatasetPhysicalManifest.Members source, Clock clock) throws SQLException {
-        Objects.requireNonNull(source);
+            JdbcDatasetPhysicalManifestIntakes.Claim claim, JdbcDatasetPhysicalManifestIntakes.Progress progress,
+            Clock clock) throws SQLException {
+        String storageScopeSha256 = claim.storageScopeSha256();
+        JdbcDatasetPhysicalManifestIntakes.requireFrozen(connection, claim, progress, clock.instant());
         var key = version.definition().key();
-        var verifier = new DatasetPhysicalManifest.MemberVerifier(version, storageScopeSha256);
         var logical = JdbcDatasetDefinitions.requireLogical(connection, key);
         var identity = DatasetPhysicalManifest.PlanIdentity.forVersion(
                 version, logical.normalizedPlanSha256(), storageScopeSha256);
@@ -43,21 +42,10 @@ final class JdbcDatasetPhysicalManifestSeal {
             // Same row lock serializes first publication; a concurrent opener reuses the seal.
             return header;
         }
-        createStaging(connection);
-        int count;
-        try (var insert = connection.prepareStatement("""
-                INSERT INTO pg_temp.dataset_physical_member_staging(member_id,object_key,object_version,
-                    data_object_id,split_base64,split_sha256,retained_bytes)
-                VALUES(?,?,?,?,?,?,?)
-                """)) {
-            var intake = new Intake(insert, verifier);
-            source.visit(intake::accept);
-            count = intake.finish();
-        }
         var header = new DatasetPhysicalManifest.Header(
-                digest(connection, identity, count), identity.logicalManifestSha256(),
-                identity.storageScopeSha256(), count);
-        int pages = writePages(connection, version, header);
+                digest(connection, identity, claim.buildId(), progress), identity.logicalManifestSha256(),
+                identity.storageScopeSha256(), progress.members());
+        int pages = writePages(connection, version, header, claim.buildId());
         var sealedAt = clock.instant();
         if (!version.definition().retentionUntil().isAfter(sealedAt)) {
             throw new IllegalStateException("Physical Dataset retention expired during manifest preparation");
@@ -66,106 +54,27 @@ final class JdbcDatasetPhysicalManifestSeal {
         return header;
     }
 
-    private static void createStaging(Connection connection) throws SQLException {
-        try (var statement = connection.createStatement()) {
-            statement.executeUpdate("""
-                    CREATE TEMP TABLE dataset_physical_member_staging (
-                        member_id VARCHAR(64) COLLATE "C" PRIMARY KEY,
-                        object_key TEXT COLLATE "C" NOT NULL,
-                        object_version TEXT COLLATE "C" NOT NULL,
-                        data_object_id TEXT NOT NULL, split_base64 TEXT NOT NULL,
-                        split_sha256 VARCHAR(64) NOT NULL, retained_bytes BIGINT NOT NULL,
-                        UNIQUE(object_key,object_version)
-                    ) ON COMMIT DROP
-                    """);
-        }
-    }
-
-    /** Bound the driver's queued parameters by both descriptor count and actual retained bytes. */
-    private static final class Intake {
-        private final PreparedStatement insert;
-        private final DatasetPhysicalManifest.MemberVerifier verifier;
-        private long bytes;
-        private long pendingBytes;
-        private int count;
-        private int pendingCount;
-        private boolean failed;
-
-        Intake(PreparedStatement insert, DatasetPhysicalManifest.MemberVerifier verifier) {
-            this.insert = insert;
-            this.verifier = verifier;
-        }
-
-        void accept(DatasetPhysicalManifest.Member member) {
-            if (failed) throw new IllegalStateException("Physical Dataset member staging is aborted");
-            try {
-                var revision = verifier.require(member);
-                long cost = DatasetPhysicalManifest.retainedBytes(revision, member.split());
-                if (count >= DatasetPhysicalManifest.MAX_MEMBERS
-                        || cost > DatasetPhysicalManifest.MAX_PLAN_BYTES - bytes
-                        || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES) {
-                    throw new IllegalStateException("Physical Dataset member staging exceeds its configured budget");
-                }
-                if (pendingCount == DatasetPhysicalManifest.MAX_PAGE_MEMBERS
-                        || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES - pendingBytes) {
-                    flush();
-                }
-                insert.setString(1, member.memberId());
-                insert.setString(2, revision.objectKey());
-                insert.setString(3, revision.versionId());
-                insert.setString(4, member.split().dataObjectId());
-                insert.setString(5, member.split().canonicalSplitBase64());
-                insert.setString(6, member.split().splitSha256());
-                insert.setLong(7, cost);
-                insert.addBatch();
-                bytes += cost;
-                pendingBytes += cost;
-                count++;
-                pendingCount++;
-            } catch (SQLException failure) {
-                failed = true;
-                throw new IllegalStateException("Cannot stage exact physical Dataset member", failure);
-            } catch (RuntimeException | Error failure) {
-                failed = true;
-                throw failure;
-            }
-        }
-
-        private void flush() throws SQLException {
-            if (pendingCount == 0) return;
-            var updated = insert.executeBatch();
-            if (updated.length != pendingCount) {
-                throw new IllegalStateException("Physical Dataset staged member count differs from its batch");
-            }
-            insert.clearBatch();
-            pendingCount = 0;
-            pendingBytes = 0;
-        }
-
-        int finish() throws SQLException {
-            if (failed) throw new IllegalStateException("Physical Dataset member staging is aborted");
-            flush();
-            return count;
-        }
-    }
-
     /** The complete seal hash uses the original version and ordered member IDs, not descriptor heap state. */
     private static String digest(Connection connection, DatasetPhysicalManifest.PlanIdentity identity,
-            int count) throws SQLException {
-        var hash = identity.begin(count);
+            String buildId, JdbcDatasetPhysicalManifestIntakes.Progress progress) throws SQLException {
+        var hash = identity.begin(progress.members());
         int actual = 0;
+        long retainedBytes = 0;
         try (var statement = connection.prepareStatement("""
-                SELECT member_id FROM pg_temp.dataset_physical_member_staging ORDER BY member_id
+                SELECT member_id,retained_bytes FROM dataset_physical_manifest_intake_members
+                WHERE build_id=? ORDER BY member_id
                 """)) {
+            statement.setString(1, buildId);
             statement.setFetchSize(DIGEST_FETCH);
             try (var rows = statement.executeQuery()) {
                 while (rows.next()) {
                     Sha256Digests.updateUtf8Frame(hash, rows.getString(1));
                     actual++;
+                    retainedBytes += rows.getLong(2);
                 }
             }
         }
-        if (actual != count) {
+        if (actual != progress.members() || retainedBytes != progress.retainedBytes()) {
             throw new IllegalStateException("Physical Dataset staging count differs from its complete commitment");
         }
         return HexFormat.of().formatHex(hash.digest());
@@ -174,25 +83,27 @@ final class JdbcDatasetPhysicalManifestSeal {
     /**
      * Determine the next actual page using a skinny ordered scan before fetching descriptor payloads.
      * The payload query is bounded by the page's exact member count and retained bytes, independently
-     * of aggregate manifest size and descriptor-size skew. The temporary table is transaction-private.
+     * of aggregate manifest size and descriptor-size skew. The exact frozen intake is locked.
      */
-    private static int writePages(Connection connection, Version version, DatasetPhysicalManifest.Header header)
-            throws SQLException {
+    private static int writePages(Connection connection, Version version, DatasetPhysicalManifest.Header header,
+            String buildId) throws SQLException {
         var key = version.definition().key();
         int ordinal = 0;
         int count = 0;
         String previous = "";
         try (var keys = connection.prepareStatement("""
                 SELECT member_id,retained_bytes
-                FROM pg_temp.dataset_physical_member_staging
-                WHERE member_id>? ORDER BY member_id LIMIT ?
+                FROM dataset_physical_manifest_intake_members
+                WHERE build_id=? AND member_id>? ORDER BY member_id LIMIT ?
                 """);
                 var payload = connection.prepareStatement("""
                 SELECT member_id,data_object_id,split_base64,split_sha256,retained_bytes
-                FROM pg_temp.dataset_physical_member_staging
-                WHERE member_id>? AND member_id<=? ORDER BY member_id LIMIT ?
+                FROM dataset_physical_manifest_intake_members
+                WHERE build_id=? AND member_id>? AND member_id<=? ORDER BY member_id LIMIT ?
                 """)) {
-            keys.setInt(2, DatasetPhysicalManifest.MAX_PAGE_MEMBERS);
+            keys.setString(1, buildId);
+            keys.setInt(3, DatasetPhysicalManifest.MAX_PAGE_MEMBERS);
+            payload.setString(1, buildId);
             while (true) {
                 var bounds = nextWindow(keys, previous);
                 if (bounds.memberCount() == 0) break;
@@ -220,7 +131,7 @@ final class JdbcDatasetPhysicalManifestSeal {
     private static DatasetPhysicalPageWindow.Bounds nextWindow(PreparedStatement keys, String previous)
             throws SQLException {
         var window = pageWindow(previous);
-        keys.setString(1, previous);
+        keys.setString(2, previous);
         try (var rows = keys.executeQuery()) {
             while (rows.next()) {
                 if (!window.accept(rows.getString(1), rows.getLong(2))) break;
@@ -231,9 +142,9 @@ final class JdbcDatasetPhysicalManifestSeal {
 
     private static List<DatasetPhysicalManifest.Member> readWindow(PreparedStatement payload,
             String previous, DatasetPhysicalPageWindow.Bounds expected) throws SQLException {
-        payload.setString(1, previous);
-        payload.setString(2, expected.lastMemberId());
-        payload.setInt(3, expected.memberCount());
+        payload.setString(2, previous);
+        payload.setString(3, expected.lastMemberId());
+        payload.setInt(4, expected.memberCount());
         var window = pageWindow(previous);
         var members = new ArrayList<DatasetPhysicalManifest.Member>(expected.memberCount());
         try (var rows = payload.executeQuery()) {

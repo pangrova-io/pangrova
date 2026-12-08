@@ -1,6 +1,7 @@
 package org.pangrova.testing.integration.catalog;
 
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsServer;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.observability.noop.NoOpMetricsProvider;
@@ -34,8 +35,7 @@ import org.pangrova.worker.task.memory.MemoryRefs;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 import org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority;
-import org.pangrova.protocol.catalog.PaimonStageExchange;
-import org.pangrova.protocol.catalog.PaimonStageMessages;
+import org.pangrova.server.coordinator.bootstrap.PaimonStageControlTransport;
 
 import javax.sql.DataSource;
 import java.io.IOException;
@@ -69,16 +69,19 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
     private static final Duration TRANSPORT_TIMEOUT = Duration.ofSeconds(15);
     private final Path directory;
     private final HttpServer collector;
+    private final StageControl stageControl;
     private final Process process;
     private final String secret;
     private final List<TaskStatusReport> reports;
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final PaimonRetainedCompactionStageProbe.Endpoint endpoint;
 
-    private PaimonIndependentCompactionWorker(Path directory, HttpServer collector, Process process,
-            String secret, List<TaskStatusReport> reports, PaimonRetainedCompactionStageProbe.Endpoint endpoint) {
+    private PaimonIndependentCompactionWorker(Path directory, HttpServer collector, StageControl stageControl,
+            Process process, String secret, List<TaskStatusReport> reports,
+            PaimonRetainedCompactionStageProbe.Endpoint endpoint) {
         this.directory = directory;
         this.collector = collector;
+        this.stageControl = stageControl;
         this.process = process;
         this.secret = secret;
         this.reports = reports;
@@ -124,10 +127,11 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
         });
         var peer = new java.util.concurrent.atomic.AtomicReference<PaimonWorkerStageOperations.Peer>();
         String stageCredential = UUID.randomUUID().toString();
-        mountStageAuthority(collector, db, peer, stageCredential);
-        collector.start();
+        StageControl stageControl = null;
         Process process = null;
         try {
+            stageControl = startStageAuthority(collector, db, peer, stageCredential);
+            collector.start();
             String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
             var args = directory.resolve("worker.args");
             var trustStore = PaimonCompactionControlTls.workerTrust(directory);
@@ -135,7 +139,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                     + "-Djavax.net.ssl.trustStoreType=JKS\n-Djavax.net.ssl.trustStorePassword=test-fixture\n";
             Files.writeString(args, tls + "-Xmx1g\n-cp\n" + quote(cp) + "\n" + WorkerProcess.class.getName() + "\n"
                     + quote(directory.toString()) + "\n" + collector.getAddress().getPort() + "\n"
-                    + "\n");
+                    + stageControl.transport().address().getPort() + "\n");
             var builder = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                     "@" + args).redirectErrorStream(true).redirectOutput(directory.resolve("worker.log").toFile());
             builder.environment().put("PANGROVA_TEST_STAGE_CREDENTIAL", stageCredential);
@@ -153,41 +157,52 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             peer.set(new PaimonWorkerStageOperations.Peer(WORKER_ID, identity));
             var endpoint = new PaimonRetainedCompactionStageProbe.Endpoint(WORKER_ID, "127.0.0.1",
                     Integer.parseInt(lines.get(0)), identity);
-            return new PaimonIndependentCompactionWorker(directory, collector, process, secret, reports, endpoint);
+            return new PaimonIndependentCompactionWorker(directory, collector, stageControl,
+                    process, secret, reports, endpoint);
         } catch (Exception | Error failure) {
             if (process != null) {
                 process.destroyForcibly();
                 process.waitFor(TRANSPORT_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
             }
             collector.stop(0);
+            if (stageControl != null) {
+                try {
+                    stageControl.close();
+                } catch (RuntimeException cleanup) {
+                    if (cleanup != failure) failure.addSuppressed(cleanup);
+                }
+            }
             throw failure;
         }
     }
 
-    private static void mountStageAuthority(HttpServer collector, DataSource db,
-            java.util.concurrent.atomic.AtomicReference<PaimonWorkerStageOperations.Peer> peer, String stageCredential) {
+    private static StageControl startStageAuthority(HttpsServer collector, DataSource db,
+            java.util.concurrent.atomic.AtomicReference<PaimonWorkerStageOperations.Peer> peer,
+            String stageCredential) {
         var stages = new PaimonWorkerStageOperations(new JdbcCompactionWorkerAuthority(db),
                 revision -> new JdbcPaimonCompactionAuthority(db, revision)::openIssuedStage);
-        collector.createContext(PaimonStageExchange.PATH, exchange -> {
-            try (exchange) {
-                if (!"POST".equals(exchange.getRequestMethod()) || peer.get() == null
-                        || !("Bearer " + stageCredential).equals(exchange.getRequestHeaders().getFirst("Authorization"))
-                        || !PaimonStageExchange.PATH.equals(exchange.getRequestURI().toASCIIString())) {
-                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_FORBIDDEN, -1);
-                    return;
-                }
-                try {
-                    var call = PaimonStageMessages.read(exchange.getRequestBody(), PaimonStageExchange.MAX_COMMAND_BYTES,
-                            PaimonStageMessages.Call.class);
-                    var reply = stages.execute(peer.get(), call);
-                    exchange.getResponseHeaders().set("Content-Type", "application/json");
-                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_OK, reply.size());
-                    reply.writeTo(exchange.getResponseBody());
-                } catch (RuntimeException | java.io.IOException failure) {
-                    exchange.sendResponseHeaders(HttpURLConnection.HTTP_CONFLICT, -1);
-                }
-            }
-        });
+        try {
+            var settings = new PaimonStageControlTransport.Settings(
+                    new java.net.InetSocketAddress("127.0.0.1", 0),
+                    collector.getHttpsConfigurator().getSSLContext(),
+                    4, 2, 4, TRANSPORT_TIMEOUT);
+            var transport = PaimonStageControlTransport.start(settings, (session, authorization) ->
+                    ("Bearer " + stageCredential).equals(authorization)
+                            ? java.util.Optional.ofNullable(peer.get()) : java.util.Optional.empty(), stages);
+            return new StageControl(transport, stages);
+        } catch (RuntimeException | Error failure) {
+            stages.close();
+            throw failure;
+        }
+    }
+
+    private record StageControl(PaimonStageControlTransport transport, PaimonWorkerStageOperations operations)
+            implements AutoCloseable {
+        @Override
+        public void close() {
+            transport.close();
+            operations.close();
+        }
     }
 
     PaimonRetainedCompactionStageProbe.Endpoint endpoint() {
@@ -241,6 +256,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             assertThat(process.exitValue()).withFailMessage(() -> diagnostic(directory)).isZero();
         } finally {
             collector.stop(0);
+            stageControl.close();
         }
     }
 
@@ -267,7 +283,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var catalogs = org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
                     "https://localhost:" + args[1], secret, WorkerProcess.class.getClassLoader());
             var stages = new org.pangrova.worker.catalog.PaimonStageControlClient(
-                    URI.create("https://localhost:" + args[1]), System.getenv("PANGROVA_TEST_STAGE_CREDENTIAL"));
+                    URI.create("https://localhost:" + args[2]), System.getenv("PANGROVA_TEST_STAGE_CREDENTIAL"));
             var resolved = catalogs.compactionResources(org.pangrova.protocol.catalog.PaimonCatalogFormat.class,
                     (declaration, tenant) -> stages.access(declaration),
                     Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT);
