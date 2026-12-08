@@ -47,6 +47,7 @@ import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.MaterializationStatus;
+import org.pangrova.persistence.materialization.api.lifecycle.GenerationGcPage;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
@@ -72,6 +73,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     private final DataSource dataSource;
     private final JdbcMaterializationSql sql;
     private final JdbcMaterializationQueries queries;
+    private final JdbcMaterializationGenerationGc generationGc;
     private final JdbcMaterializationPublications publications;
     private final JdbcMaterializationReaderPins readerPins;
     private final JdbcMaterializationScheduling scheduling;
@@ -88,6 +90,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
         this.dataSource = dataSource;
         this.sql = new JdbcMaterializationSql(dataSource);
         this.queries = new JdbcMaterializationQueries(sql);
+        this.generationGc = new JdbcMaterializationGenerationGc(sql);
         this.publications = new JdbcMaterializationPublications(sql, this);
         this.readerPins = new JdbcMaterializationReaderPins(dataSource);
         this.scheduling = new JdbcMaterializationScheduling(sql);
@@ -857,6 +860,16 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     public List<Generation> findCollectableGenerations(Instant now, Instant eligibleBefore,
             int limit) {
         return queries.findCollectableGenerations(now, eligibleBefore, limit);
+    }
+
+    @Override
+    public GenerationGcPage scanGenerationGcPage(Instant now, Instant eligibleBefore, int limit) {
+        return generationGc.scan(now, eligibleBefore, limit);
+    }
+
+    @Override
+    public boolean completeGenerationGcPage(GenerationGcPage page) {
+        return generationGc.complete(page);
     }
 
     @Override

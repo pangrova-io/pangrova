@@ -12,6 +12,8 @@ public record GcPolicy(Duration retention, int batchSize) {
 
     // Reader lease churn is independent of the rate of generation collection.
     static final int EXPIRED_QUERY_PIN_BATCH_SIZE = 1024;
+    static final int MAX_GENERATION_SCAN_PAGES = 16;
+    static final int MAX_GENERATION_SCAN_PAGE_SIZE = 1024;
 
     public GcPolicy {
         if (retention == null || retention.isNegative()) {

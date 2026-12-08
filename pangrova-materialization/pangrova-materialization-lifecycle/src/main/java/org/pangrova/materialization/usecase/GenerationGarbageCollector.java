@@ -3,7 +3,6 @@ package org.pangrova.materialization.usecase;
 import org.pangrova.materialization.api.enums.GcState;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 import org.pangrova.materialization.api.domain.GcLedgerEntry;
 import org.pangrova.materialization.api.domain.Generation;
@@ -64,38 +63,62 @@ public final class GenerationGarbageCollector {
         }
         Instant now = clock.now();
         int expiredQueryPins = repository.purgeExpiredReaderPins(now, GcPolicy.EXPIRED_QUERY_PIN_BATCH_SIZE);
-        List<Generation> candidates = repository.findCollectableGenerations(
-                now, now.minus(policy.retention()), policy.batchSize());
+        int examined = 0;
         int collected = 0;
         int skipped = 0;
         int failed = 0;
-        for (Generation generation : candidates) {
-            if (!generation.state().canTransitionTo(GenerationState.COLLECTED)) {
-                skipped++;
-                continue;
-            }
-            GcLedgerEntry entry = GcLedgerEntry.pending(generation.id(),
-                    "state=" + stateName(generation.state())
-                            + " attempt=" + generation.producingAttempt().value()
-                            + " table=" + generation.physicalTable().qualifiedName(),
-                    now);
-            repository.recordGcDecision(entry);
-            try {
-                boolean collectedNow = repository.collectGeneration(generation, entry,
-                        event(generation, now),
-                        () -> store.drop(generation.object(), generation.physicalTable()));
-                if (collectedNow) {
-                    collected++;
-                } else {
-                    skipped++;
+        int visited = 0;
+        int pages = 0;
+        boolean exhausted = false;
+        while (pages < GcPolicy.MAX_GENERATION_SCAN_PAGES && examined < policy.batchSize()) {
+            int pageSize = Math.min(policy.batchSize() - examined, GcPolicy.MAX_GENERATION_SCAN_PAGE_SIZE);
+            var page = repository.scanGenerationGcPage(now, now.minus(policy.retention()), pageSize);
+            pages++;
+            visited += page.visited();
+            for (Generation generation : page.candidates()) {
+                examined++;
+                switch (collect(generation, now)) {
+                    case COLLECTED -> collected++;
+                    case SKIPPED -> skipped++;
+                    case FAILED -> failed++;
+                    default -> throw new IllegalStateException("Unexpected generation collection outcome");
                 }
-            } catch (RuntimeException failure) {
-                markFailed(entry, failure);
-                failed++;
+            }
+            // A crash before acknowledgement replays the page. An ordinary physical drop
+            // failure does not hold later pages hostage; it is retried next sweep.
+            if (!repository.completeGenerationGcPage(page)) {
+                break;
+            }
+            if (page.exhausted()) {
+                exhausted = true;
+                break;
             }
         }
-        return new GcReport(candidates.size(), collected, skipped, failed, expiredQueryPins);
+        return new GcReport(examined, collected, skipped, failed, expiredQueryPins, visited, pages, exhausted);
     }
+
+    private Outcome collect(Generation generation, Instant now) {
+        if (!generation.state().canTransitionTo(GenerationState.COLLECTED)) {
+            return Outcome.SKIPPED;
+        }
+        GcLedgerEntry entry = GcLedgerEntry.pending(generation.id(),
+                "state=" + stateName(generation.state())
+                        + " attempt=" + generation.producingAttempt().value()
+                        + " table=" + generation.physicalTable().qualifiedName(),
+                now);
+        repository.recordGcDecision(entry);
+        try {
+            boolean collectedNow = repository.collectGeneration(generation, entry,
+                    event(generation, now),
+                    () -> store.drop(generation.object(), generation.physicalTable()));
+            return collectedNow ? Outcome.COLLECTED : Outcome.SKIPPED;
+        } catch (RuntimeException failure) {
+            markFailed(entry, failure);
+            return Outcome.FAILED;
+        }
+    }
+
+    private enum Outcome { COLLECTED, SKIPPED, FAILED }
 
     private void markFailed(GcLedgerEntry entry, RuntimeException failure) {
         try {

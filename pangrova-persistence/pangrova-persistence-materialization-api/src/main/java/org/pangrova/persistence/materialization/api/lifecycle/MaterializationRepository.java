@@ -570,6 +570,26 @@ public interface MaterializationRepository {
     List<Generation> findCollectableGenerations(Instant now, Instant eligibleBefore, int limit);
 
     /**
+     * Visits one bounded physical generation page in the current maintenance sweep.
+     * The same eligibility policy as {@link #findCollectableGenerations} is applied
+     * after limiting the keyset window, including pages with no eligible generation.
+     * This is a scheduling observation, not physical collection authority.
+     * @param now current instant used to evaluate reader pins
+     * @param eligibleBefore only generations settled before this instant
+     * @param limit maximum physical metadata rows visited
+     * @return candidate page and cursor position
+     */
+    GenerationGcPage scanGenerationGcPage(Instant now, Instant eligibleBefore, int limit);
+
+    /**
+     * Advances the durable sweep cursor after processing an observed page.
+     * Failed physical collections remain eligible for the next sweep.
+     * @param page processed page
+     * @return false when another maintenance caller already advanced the cursor
+     */
+    boolean completeGenerationGcPage(GenerationGcPage page);
+
+    /**
      * Records a GC decision before any physical change.
      *
      * @param entry pending ledger entry

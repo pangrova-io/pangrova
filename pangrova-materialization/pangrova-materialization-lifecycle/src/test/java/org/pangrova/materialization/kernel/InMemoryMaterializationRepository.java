@@ -52,6 +52,7 @@ import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.MaterializationStatus;
+import org.pangrova.persistence.materialization.api.lifecycle.GenerationGcPage;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
@@ -81,6 +82,9 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private final Map<AttemptId, List<SourcePin>> pinsByAttempt = new HashMap<>();
     private final Map<AttemptId, MaterializationWriteCapability> capabilities = new HashMap<>();
     private final List<GcLedgerEntry> gcLedger = new ArrayList<>();
+    private long gcRevision;
+    private Optional<GenerationId> gcLast = Optional.empty();
+    private Optional<GenerationId> gcUpper = Optional.empty();
     private final List<MaterializationEvent> events = new ArrayList<>();
     private final java.util.Set<String> liveAnchors = new java.util.HashSet<>();
     private Consumer<Runnable> buildingWrite = Runnable::run;
@@ -1096,6 +1100,38 @@ public final class InMemoryMaterializationRepository implements MaterializationR
                         .thenComparing(generation -> generation.id().value()))
                 .limit(limit)
                 .toList();
+    }
+
+    @Override
+    public GenerationGcPage scanGenerationGcPage(Instant now, Instant eligibleBefore, int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        // PostgreSQL UUID ordering is unsigned byte ordering, not Java UUID.compareTo.
+        Comparator<GenerationId> order = Comparator.comparing(id -> id.value().toString());
+        var active = generations.values().stream().filter(generation ->
+                generation.state() != GenerationState.PUBLISHED && generation.state() != GenerationState.COLLECTED)
+                .sorted(Comparator.comparing(Generation::id, order)).toList();
+        var upper = gcUpper.or(() -> active.stream().map(Generation::id).max(order));
+        var rows = active.stream().filter(generation -> upper.isPresent()
+                        && order.compare(generation.id(), upper.orElseThrow()) <= 0
+                        && gcLast.map(last -> order.compare(generation.id(), last) > 0).orElse(true))
+                .limit(limit).toList();
+        var last = rows.isEmpty() ? gcLast : Optional.of(rows.get(rows.size() - 1).id());
+        return new GenerationGcPage(gcRevision, upper, last, rows.size(), rows.stream()
+                .filter(generation -> isCollectable(generation, now, eligibleBefore)).toList(),
+                rows.size() < limit || last.equals(upper));
+    }
+
+    @Override
+    public boolean completeGenerationGcPage(GenerationGcPage page) {
+        if (gcRevision != page.revision()) {
+            return false;
+        }
+        gcRevision++;
+        gcLast = page.exhausted() ? Optional.empty() : page.lastVisited();
+        gcUpper = page.exhausted() ? Optional.empty() : page.upper();
+        return true;
     }
 
     @Override

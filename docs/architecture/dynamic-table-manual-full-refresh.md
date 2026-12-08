@@ -410,7 +410,12 @@ The elected Coordinator's existing materialization maintenance loop also
 processes original V204-positive retained-read releases. Each generation GC
 pass removes at most 1,024 expired query-lease rows, separately from physical
 generation collection; refresh-attempt reader pins are never removed by this
-expiry sweep. It shares the
+expiry sweep. The existing generation collector visits at most 16 ordered
+metadata pages (at most 1,024 potential collection rows per page), subject to
+the configured collection count. A durable cursor advances even through protected
+rows or ordinary failed drops; it revisits them next sweep. Every physical drop
+still uses the original retention, reference, ledger and collection checks.
+The maintenance log distinguishes visited rows from eligible generations. It shares the
 existing per-tick capacity with ordinary source-pin reclamation (alternating
 the extra slot for an odd capacity). The retained member cursor is bounded
 and advances past a failed member, wrapping on a later tick. Pending pages
