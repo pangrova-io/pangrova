@@ -92,6 +92,17 @@ public final class CoordinatorExecutionAuthority implements AutoCloseable {
         }
     }
 
+    /** Retires the exact original grant after all process-owned physical work has joined. */
+    public boolean releaseLocallyDrained(ExecutionAnchor anchor) {
+        requireProcess(anchor);
+        var operation = operations.enter();
+        try {
+            return backend.releaseLocallyDrainedQuery(anchor);
+        } finally {
+            operation.close();
+        }
+    }
+
     /** Makes only this exact process token eligible for recovery. */
     public boolean yield(ExecutionAnchor anchor) {
         requireProcess(anchor);

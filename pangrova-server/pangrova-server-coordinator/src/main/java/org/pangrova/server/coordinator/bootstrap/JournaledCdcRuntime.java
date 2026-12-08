@@ -50,6 +50,8 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /**
  * Supervised Coordinator loop for durable CDC publication.
@@ -118,13 +120,14 @@ final class JournaledCdcRuntime implements AutoCloseable {
 
     record WorkerDispatch(HighAvailabilityCoordinationService coordination,
                           WorkerCdcTaskDispatcher dispatcher, CdcTaskCompletionRegistry completions,
-                          java.util.function.Consumer<String> purgeTaskJournal) {
+                          Predicate<ExecutionAnchor> durableRetirement) {
         WorkerDispatch(HighAvailabilityCoordinationService coordination, TaskDispatcher dispatcher,
                 WorkerSelector selector, CoordinatorTaskTracker tracker, TaskStatusReceiver receiver,
                 QueryStateJournal taskJournal) {
             this(coordination, new WorkerCdcTaskDispatcher(
                     dispatcher, selector, tracker, taskJournal::appendTaskIssuancesSync),
-                    new CdcTaskCompletionRegistry(tracker), taskJournal::purgeQuery);
+                    new CdcTaskCompletionRegistry(tracker), taskJournal.durableRetirement().orElseThrow(() ->
+                            new IllegalStateException("Distributed CDC requires durable execution retirement")));
             receiver.setCdcCompletions(completions);
         }
     }
@@ -305,6 +308,10 @@ final class JournaledCdcRuntime implements AutoCloseable {
             var owner = new BatchOwner(anchor, controlEpoch, maintenanceTerm);
             requireCurrentOwner(state, owner);
             executeBatch(state, catalog, session, metadata, reader, starts, observed, owner);
+            // A successful batch has committed and acknowledged its offsets, and all issued tasks or
+            // local stage work have exited. Retire that exact grant before discarding its task history.
+            if (workers == null) retireLocalCompletion(anchor, executionAuthority);
+            else retireWorkerCompletion(anchor, workers.coordination(), workers.durableRetirement());
         } catch (RuntimeException | Error failure) {
             try {
                 if (workers != null || journal.getEntry(executionId).isPresent()) {
@@ -317,7 +324,6 @@ final class JournaledCdcRuntime implements AutoCloseable {
             }
             throw failure;
         }
-        release(anchor);
     }
 
     private ExecutionAnchor acquire(String executionId) {
@@ -332,8 +338,37 @@ final class JournaledCdcRuntime implements AutoCloseable {
     }
 
     private void release(ExecutionAnchor anchor) {
-        if (workers == null) executionAuthority.release(anchor);
-        else workers.coordination().releaseQueryOwnership(anchor.executionId(), coordinatorId);
+        executionAuthority.release(anchor);
+    }
+
+    static void retireLocalCompletion(ExecutionAnchor anchor,
+            org.pangrova.coordinator.coordination.CoordinatorExecutionAuthority authority) {
+        confirmRetirement(anchor, () -> authority.releaseLocallyDrained(anchor),
+                () -> authority.backend().isQueryRetired(anchor.executionId()));
+    }
+
+    static void retireWorkerCompletion(ExecutionAnchor anchor, HighAvailabilityCoordinationService coordination,
+            Predicate<ExecutionAnchor> durableRetirement) {
+        confirmRetirement(anchor, () -> coordination.releaseLocallyDrainedQuery(anchor, Optional.of(durableRetirement)),
+                () -> coordination.isQueryRetired(anchor.executionId()));
+    }
+
+    private static void confirmRetirement(ExecutionAnchor anchor, BooleanSupplier retire, BooleanSupplier isRetired) {
+        try {
+            if (retire.getAsBoolean()) return;
+        } catch (RuntimeException failure) {
+            // The transaction can commit even when the caller loses its response. Only an exact
+            // durable positive receipt permits completion; never repeat a purge or infer a drain.
+            try {
+                if (isRetired.getAsBoolean()) return;
+            } catch (RuntimeException readFailure) {
+                if (readFailure != failure) failure.addSuppressed(readFailure);
+            }
+            throw failure;
+        }
+        if (!isRetired.getAsBoolean()) {
+            throw new IllegalStateException("CDC execution retirement remains pending: " + anchor.executionId());
+        }
     }
 
     private void yieldAnchor(ExecutionAnchor anchor) {
@@ -421,7 +456,6 @@ final class JournaledCdcRuntime implements AutoCloseable {
                             new IllegalStateException("CDC post-staging physical source is unavailable"));
                 });
         rememberCommittedBatch(state, owner.maintenanceEpoch(), plan);
-        workers.purgeTaskJournal().accept(anchor.executionId());
         LOG.info("event=cdc_worker_stream_committed stream={} tasks={}", state.streamName(), plan.tasks().size());
     }
 
