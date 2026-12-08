@@ -47,6 +47,74 @@ class BundledConnectorServiceTest {
     }
 
     @Test
+    void bundledServiceLeasesPinTheRoleUntilEveryJoinedDrainCompletes() throws Exception {
+        Path jar = writeJar(root.resolve("leased.jar"), true);
+        try (var loader = bundledLoader(jar);
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var first = plugins.acquireService("bundled-test", Runnable.class).orElseThrow();
+                var second = plugins.acquireService("bundled-test", Runnable.class).orElseThrow()) {
+            ClassLoader host = Thread.currentThread().getContextClassLoader();
+            first.call(service -> {
+                assertThat(service.getClass().getClassLoader()).isSameAs(loader);
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(loader);
+                service.run();
+                return null;
+            });
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+            assertThatThrownBy(plugins::close).hasMessageContaining("undrained bundled services: 2");
+            assertThatThrownBy(plugins::registry).hasMessageContaining("closed");
+            first.close();
+            assertThatThrownBy(plugins::close).hasMessageContaining("undrained bundled services: 1");
+            assertThatThrownBy(() -> second.closeAfter(() -> {
+                assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(loader);
+                throw new IllegalStateException("Physical drain pending");
+            })).hasMessage("Physical drain pending");
+            assertThatThrownBy(plugins::close).hasMessageContaining("undrained bundled services: 1");
+            second.closeAfter(() -> assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(loader));
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+            plugins.close();
+            plugins.close();
+        }
+    }
+
+    @Test
+    void bundledJoinedCallCannotBeCountedAsReleasedWhileItsOwnerIsRunning() throws Exception {
+        Path jar = writeJar(root.resolve("call.jar"), true);
+        try (var loader = bundledLoader(jar);
+                var plugins = ConnectorPluginInventory.open(loader, ConnectorRole.COORDINATOR, Optional.empty());
+                var lease = plugins.acquireService("bundled-test", Runnable.class).orElseThrow()) {
+            var entered = new java.util.concurrent.CountDownLatch(1);
+            var release = new java.util.concurrent.CountDownLatch(1);
+            var executor = java.util.concurrent.Executors.newSingleThreadExecutor();
+            try {
+                var work = executor.submit(() -> lease.call(service -> {
+                    assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(loader);
+                    entered.countDown();
+                    try {
+                        assertThat(release.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(interrupted);
+                    }
+                    service.run();
+                    return Boolean.TRUE;
+                }));
+                assertThat(entered.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(plugins::close).hasMessageContaining("undrained bundled services: 1");
+                assertThatThrownBy(lease::close).hasMessageContaining("active calls");
+                release.countDown();
+                assertThat(work.get(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                lease.close();
+                plugins.close();
+            } finally {
+                release.countDown();
+                executor.shutdown();
+                assertThat(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            }
+        }
+    }
+
+    @Test
     void ordinaryIsolatedConnectorDoesNotInstallPrivateBundledService() throws Exception {
         writeJar(Files.createDirectory(root.resolve("isolated")).resolve("connector.jar"), true);
         try (var plugins = ConnectorPluginInventory.open(getClass().getClassLoader(),

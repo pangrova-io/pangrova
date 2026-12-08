@@ -185,6 +185,11 @@ inventory. Worker closes admission, drains connector leases and shuts down
 connectors before releasing the loaders. A Worker close with an active lease
 reports the owner still in use. Release that lease and retry shutdown. Standalone
 constructs independent inventories through the two role entry points.
+Artifact-owned services resolved through the role's leased service API retain
+their role inventory until all calls and physical drains have completed, for
+both bundled and isolated providers. Closing admission does not release an
+active or unsuccessfully drained service; retry shutdown after its original
+lease has joined. Isolated providers also retain their private loader.
 
 Worker's bounded access-ordered catalog cache retires only idle connector owners.
 If an idle retirement returns a retryable runtime failure, a later cache miss

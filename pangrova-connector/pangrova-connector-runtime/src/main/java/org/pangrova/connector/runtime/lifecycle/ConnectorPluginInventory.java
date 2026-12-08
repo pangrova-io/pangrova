@@ -31,6 +31,9 @@ import java.util.Set;
 public final class ConnectorPluginInventory implements AutoCloseable {
     private final List<ConnectorPluginInstallation> installations;
     private ConnectorFactoryRegistry registry;
+    // Bundled providers borrow the host loader, but their executable service
+    // lifetimes still belong to this role's inventory.
+    private int bundledServices;
 
     private ConnectorPluginInventory(ConnectorFactoryRegistry registry,
             List<ConnectorPluginInstallation> installations) {
@@ -165,7 +168,8 @@ public final class ConnectorPluginInventory implements AutoCloseable {
 
     /**
      * Opens a service only from the exact factory artifact admitted for this role. Dependencies
-     * and unrelated bundled providers cannot supply it. An active isolated lease pins its loader.
+     * and unrelated bundled providers cannot supply it. Every active service lease pins its role
+     * inventory; isolated leases additionally pin the owning installation's loader.
      */
     @Internal
     public synchronized <T> Optional<ConnectorServiceLease<T>> acquireService(String provider, Class<T> service) {
@@ -186,7 +190,16 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         }
         var owner = factory.getClass();
         return ConnectorServiceLease.withContext(owner.getClassLoader(), () -> findService(owner, service)
-                .map(instance -> new ConnectorServiceLease<>(instance, owner.getClassLoader(), () -> {})));
+                .map(instance -> {
+                    var lease = new ConnectorServiceLease<>(instance, owner.getClassLoader(),
+                            this::releaseBundledService);
+                    bundledServices = Math.incrementExact(bundledServices);
+                    return lease;
+                }));
+    }
+
+    private synchronized void releaseBundledService() {
+        bundledServices--;
     }
 
     private static <T> Optional<T> findService(Class<?> factory, Class<T> service) {
@@ -211,7 +224,13 @@ public final class ConnectorPluginInventory implements AutoCloseable {
     @Override
     public synchronized void close() {
         registry = null;
-        release(installations, null);
+        // Closing admission does not establish that a joined host service has drained.
+        // Keep its lease owner until a subsequent successful physical release, just as
+        // for an isolated installation. Other drainable installations may still close.
+        var pending = bundledServices == 0 ? null : new IllegalStateException(
+                "Connector plugin inventory has undrained bundled services: " + bundledServices);
+        release(installations, pending);
+        if (pending != null) throw pending;
     }
 
     private static void release(List<ConnectorPluginInstallation> installations, Throwable primary) {
