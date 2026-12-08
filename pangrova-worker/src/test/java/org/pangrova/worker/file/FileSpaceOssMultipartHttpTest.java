@@ -19,7 +19,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -130,6 +133,71 @@ class FileSpaceOssMultipartHttpTest {
         assertThat(audit.stream().filter(event -> event.eventType() == AuditEventType.FILE_DOWNLOADED)).hasSize(3);
     }
 
+    @Test
+    void idleOssSessionExpiresWithoutANewUploadAndShutdownJoinsItsExactProviderCleanup() throws Exception {
+        var now = new AtomicLong(FileSpaceStorageRouteTest.NOW);
+        var part = Files.write(directory.resolve("idle-part"), new byte[]{1, 2, 3});
+        var audit = new CopyOnWriteArrayList<AuditEvent>();
+        try (var oss = new OssMultipartBackend(directory);
+                var worker = new WorkerEndpoint(oss, audit, now, Duration.ofMillis(20))) {
+            var grant = FileSpaceStorageRouteTest.issue(oss.profile(), FileSpaceType.STAGE, "write", now.get());
+            var expired = begin(worker.url(), grant);
+            part(worker.url(), grant, expired.uploadId(), 1, part);
+            now.incrementAndGet();
+            var laterGrant = FileSpaceStorageRouteTest.issue(oss.profile(), FileSpaceType.STAGE, "write", now.get());
+            var fresh = begin(worker.url(), laterGrant);
+            part(worker.url(), laterGrant, fresh.uploadId(), 1, part);
+            assertThat(oss.sessions).hasSize(2);
+            assertThat(oss.aborts).hasValue(0);
+            var barrier = new AbortPause();
+            oss.abortPause = barrier;
+            now.set(expired.expiresAtEpochMillis());
+            assertThat(barrier.entered.await(10, TimeUnit.SECONDS)).isTrue();
+
+            // Shutdown must join the entered exact abort and its ListParts proof before
+            // releasing the official provider; it must not abort the fresh upload.
+            var closing = CompletableFuture.runAsync(() -> {
+                try {
+                    worker.close();
+                } catch (Exception failure) {
+                    throw new java.util.concurrent.CompletionException(failure);
+                }
+            });
+            try {
+                assertThatThrownByTimeout(closing);
+            } finally {
+                barrier.release.countDown();
+            }
+            closing.get(10, TimeUnit.SECONDS);
+            assertThat(oss.aborts).hasValue(1);
+            assertThat(oss.absenceProbes).hasValue(1);
+            assertThat(oss.sessions).hasSize(1);
+            assertThat(oss.initiations).hasValue(2);
+            assertThat(oss.completions).hasValue(0);
+            assertThat(audit).isEmpty();
+        }
+    }
+
+    private static void assertThatThrownByTimeout(CompletableFuture<Void> closing) {
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> closing.get(150, TimeUnit.MILLISECONDS))
+                .isInstanceOf(java.util.concurrent.TimeoutException.class);
+    }
+
+    private static final class AbortPause {
+        final CountDownLatch entered = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+
+        void waitForRelease() throws IOException {
+            entered.countDown();
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("Ordinary abort fixture timed out");
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Ordinary abort fixture interrupted", interrupted);
+            }
+        }
+    }
+
     private FileSpaceFileResource.MultipartSession begin(String base, FileAccessGrant grant) throws Exception {
         var response = send(json(base + "/multipart/begin", new FileSpaceFileResource.BeginMultipartRequest(
                 grant.descriptor(), grant.signature(), "application/octet-stream")));
@@ -216,9 +284,14 @@ class FileSpaceOssMultipartHttpTest {
         private final Server server;
 
         WorkerEndpoint(OssMultipartBackend oss, List<AuditEvent> audit, AtomicLong now) throws Exception {
+            this(oss, audit, now, FileMultipartSessions.DEFAULT_INTERVAL);
+        }
+
+        WorkerEndpoint(OssMultipartBackend oss, List<AuditEvent> audit, AtomicLong now, Duration cleanupInterval)
+                throws Exception {
             var factory = new ObjectStoreAccessorFactory(List.of(oss.provider()));
             resource = new FileSpaceFileResource(factory, FileSpaceStorageRouteTest.SECRET,
-                    JsonMapperFactory.create(), now::get, audit::add);
+                    JsonMapperFactory.create(), now::get, audit::add, new FileReadWatchdog(), cleanupInterval);
             var handler = new ServletContextHandler(ServletContextHandler.NO_SESSIONS);
             handler.setContextPath("/");
             var config = new ResourceConfig().register(resource)
@@ -265,6 +338,7 @@ class FileSpaceOssMultipartHttpTest {
         private final AtomicInteger heads = new AtomicInteger();
         private final AtomicInteger aborts = new AtomicInteger();
         private final AtomicInteger absenceProbes = new AtomicInteger();
+        private volatile AbortPause abortPause;
         private volatile String lastHeadVersion;
         private volatile String lastGetVersion;
 
@@ -350,6 +424,8 @@ class FileSpaceOssMultipartHttpTest {
                 complete(exchange, id, parts);
             } else if ("DELETE".equals(method)) {
                 aborts.incrementAndGet();
+                var pause = abortPause;
+                if (pause != null) pause.waitForRelease();
                 retire(id, parts);
                 exchange.sendResponseHeaders(204, -1);
             } else {

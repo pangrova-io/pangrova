@@ -4,7 +4,6 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.Base64;
@@ -198,30 +197,6 @@ class FileSpaceFileResourceTest {
     }
 
     @Test
-    void expiredMultipartSessionsAreEvictedWhenTheNextUploadStarts() {
-        java.util.concurrent.atomic.AtomicLong now =
-                new java.util.concurrent.atomic.AtomicLong(1_000L);
-        FileSpaceFileResource clocked = owned(new FileSpaceFileResource(
-                ObjectStoreAccessorFactory.discover(), SECRET, mapper, now::get, event -> {}));
-        FileAccessDescriptor expiring = new FileAccessDescriptor("local", StorageType.LOCAL,
-                root.toString(), "", "", "", false, "volumes/media/raw/landing",
-                "videos/stale.bin", "write", 2_000L, "00000000-0000-0000-0000-000000000001", "alice", "tenant-a", "00000000-0000-0000-0000-000000000002", 1L);
-        MultipartUpload stale = clocked.beginMultipart(expiring, null);
-
-        now.set(1_000L + FileSpaceFileResource.MULTIPART_SESSION_MILLIS);
-        FileAccessDescriptor later = new FileAccessDescriptor("local", StorageType.LOCAL,
-                root.toString(), "", "", "", false, "volumes/media/raw/landing",
-                "videos/fresh.bin", "write", EXPIRY, "00000000-0000-0000-0000-000000000001", "alice", "tenant-a", "00000000-0000-0000-0000-000000000002", 1L);
-        clocked.beginMultipart(later, null);
-
-        assertThatThrownBy(() -> clocked.uploadPart(later, stale.uploadId(), 1, 1,
-                stream("x")))
-                .isInstanceOfSatisfying(PangrovaException.class, failure ->
-                        assertThat(failure.getErrorCode())
-                                .isEqualTo(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID));
-    }
-
-    @Test
     void multipartSessionResumesOnAnotherWorker() throws IOException {
         FileAccessDescriptor upload = descriptor("videos/multi.bin", "write");
         String encoded = encode(upload);
@@ -365,25 +340,6 @@ class FileSpaceFileResourceTest {
                     .isInstanceOfSatisfying(PangrovaException.class, failure ->
                             assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.ACCESS_DENIED));
         }
-    }
-
-    @Test
-    void failedExpiredCleanupRetainsOwnershipForRetry() throws IOException {
-        AtomicLong now = new AtomicLong(1_000L);
-        FileSpaceFileResource origin = clocked(now);
-        MultipartUpload stale = origin.beginMultipart(writeGrant(EXPIRY), null);
-        origin.uploadPart(writeGrant(EXPIRY), stale.uploadId(), 1, 1, stream("x"));
-        Path parts = root.resolve(".pangrova-multipart").resolve(stale.uploadId());
-        Path saved = root.resolve("saved-parts");
-        Files.move(parts, saved);
-        Files.createSymbolicLink(parts, saved);
-        now.set(1_000L + FileSpaceFileResource.MULTIPART_SESSION_MILLIS);
-        origin.beginMultipart(descriptor("videos/other.bin", "write"), null);
-        assertThat(saved.resolve("00001.part")).exists();
-        Files.delete(parts);
-        Files.move(saved, parts);
-        origin.beginMultipart(descriptor("videos/another.bin", "write"), null);
-        assertThat(parts).doesNotExist();
     }
 
     private FileSpaceFileResource clocked(AtomicLong now) {

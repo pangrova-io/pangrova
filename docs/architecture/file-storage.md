@@ -133,8 +133,16 @@ reservation-addressed completion returns its original version before the
 separate readback stage. A local HTTP integration exercises Coordinator-issued
 grants across two independent Worker endpoints, streaming ordinary multipart
 writes and exact reads across part boundaries, then confirming incomplete upload
-retirement without modifying the completed object. It uses the official OSS SDK
-over local TLS, not a real OSS service. OSS governed FILE publication does not by
+retirement without modifying the completed object. Ordinary incomplete uploads
+tracked by their originating Worker now have a dedicated once-per-minute
+maintenance loop: no new upload is needed to retire expired parts. Each
+cycle scans at most 512 tracked sessions and joins at most eight original
+expired upload aborts, retaining failed ones for a later scan. Worker shutdown
+stops the loop and joins any entered abort and its absence observation before
+closing provider clients. The original 24-hour absolute upload lifetime and
+authorization are unchanged; nonexpired or unknown sessions after process
+loss still rely on the existing client or provider lifecycle policy. The
+integration uses the official OSS SDK over local TLS, not a real OSS service. OSS governed FILE publication does not by
 itself qualify COPY source admission or managed storage; those require their own
 durable authority and transfer contracts.
 

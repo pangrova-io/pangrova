@@ -7,12 +7,12 @@ import org.pangrova.security.api.audit.AuditEventWriter;
 import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.api.enums.AuditEventType;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -73,7 +73,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
     private final LongSupplier clock;
     private final FileReadWatchdog reads;
     private final AuditEventWriter audit;
-    private final Map<String, ActiveUpload> multipartUploads = new ConcurrentHashMap<>();
+    private final FileMultipartSessions multipartUploads;
 
     /** Creates the endpoint, taking ownership of its factory; descriptors require the cluster secret. */
     public FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret, AuditEventWriter audit) {
@@ -88,6 +88,12 @@ public final class FileSpaceFileResource implements AutoCloseable {
 
     FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret,
             ObjectMapper mapper, LongSupplier clock, AuditEventWriter audit, FileReadWatchdog reads) {
+        this(accessors, signingSecret, mapper, clock, audit, reads, FileMultipartSessions.DEFAULT_INTERVAL);
+    }
+
+    FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret,
+            ObjectMapper mapper, LongSupplier clock, AuditEventWriter audit, FileReadWatchdog reads,
+            Duration multipartCleanupInterval) {
         if (signingSecret == null || signingSecret.isBlank()) {
             throw new IllegalArgumentException(
                     "File space endpoint requires a descriptor signing secret");
@@ -98,16 +104,16 @@ public final class FileSpaceFileResource implements AutoCloseable {
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
         this.audit = java.util.Objects.requireNonNull(audit, "audit");
         this.reads = java.util.Objects.requireNonNull(reads, "reads");
+        this.multipartUploads = new FileMultipartSessions(accessors, clock, multipartCleanupInterval);
     }
 
     /** Releases the owned provider clients when the HTTP endpoint is destroyed or explicitly stopped. */
     @jakarta.annotation.PreDestroy
     @Override
     public void close() {
+        multipartUploads.close();
         try (var ownedFactory = accessors) {
             reads.close();
-        } finally {
-            multipartUploads.clear();
         }
     }
 
@@ -447,11 +453,10 @@ public final class FileSpaceFileResource implements AutoCloseable {
 
     MultipartUpload beginMultipart(FileAccessDescriptor descriptor, String contentType) {
         FileAccessDescriptor checked = require(descriptor, "write");
-        evictExpired();
         MultipartUpload upload = accessor(checked).beginMultipart(
                 location(checked), checked.path(), contentType);
-        multipartUploads.put(upload.uploadId(),
-                new ActiveUpload(upload, checked, Math.addExact(clock.getAsLong(), MULTIPART_SESSION_MILLIS)));
+        multipartUploads.put(new FileMultipartSessions.ActiveUpload(upload, checked,
+                Math.addExact(clock.getAsLong(), MULTIPART_SESSION_MILLIS)));
         return upload;
     }
 
@@ -492,7 +497,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         if (providerUploadId != null) {
             return new MultipartUpload(providerUploadId, location(checked), checked.path());
         }
-        ActiveUpload active = uploadId == null ? null : multipartUploads.get(uploadId);
+        FileMultipartSessions.ActiveUpload active = uploadId == null ? null : multipartUploads.get(uploadId);
         if (active == null) {
             throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
                     "Unknown or already finished multipart upload");
@@ -562,21 +567,9 @@ public final class FileSpaceFileResource implements AutoCloseable {
         }
     }
 
-    /** Cleans expired session parts; a transient abort failure retains its owner for a later retry. */
-    private void evictExpired() {
-        long now = clock.getAsLong();
-        multipartUploads.forEach((uploadId, active) -> {
-            if (active.expiresAt() > now) return;
-            try {
-                accessors.accessor(active.upload().location().profile()).abortMultipart(active.upload());
-                multipartUploads.remove(uploadId, active);
-            } catch (RuntimeException failure) {
-                LOG.warn("event=multipart_cleanup_pending failureType={}", failure.getClass().getSimpleName());
-            }
-        });
-    }
-
-    private record ActiveUpload(MultipartUpload upload, FileAccessDescriptor authority, long expiresAt) {
+    /** One ordinary bounded maintenance cycle, also used by deterministic lifecycle tests. */
+    FileMultipartSessions.CleanupResult cleanupExpiredMultipartUploads() {
+        return multipartUploads.cleanupExpired();
     }
 
     private void forget(String... uploadIds) {
@@ -584,7 +577,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
             if (uploadId == null) {
                 continue;
             }
-            multipartUploads.remove(uploadId);
+            multipartUploads.forget(uploadId);
         }
     }
 
