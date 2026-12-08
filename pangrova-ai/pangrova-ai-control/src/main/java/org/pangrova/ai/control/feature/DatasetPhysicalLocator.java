@@ -27,6 +27,14 @@ import java.util.Objects;
 public sealed interface DatasetPhysicalLocator {
     enum Domain { OBJECT_REVISION, MANIFEST_PARTITION }
 
+    /** The currently qualified physical descriptor domain, not a public serving capability. */
+    static Domain domainFor(ConnectorFormat format) {
+        return switch (format) {
+            case ICEBERG, PAIMON -> Domain.OBJECT_REVISION;
+            case LANCE -> Domain.MANIFEST_PARTITION;
+        };
+    }
+
     /** Exact uniqueness key inside one already-enrolled source publication. */
     record Identity(Domain domain, String key, String revision) {}
 
@@ -102,13 +110,13 @@ public sealed interface DatasetPhysicalLocator {
     /** Select the private, format-specific row domain once per enrolled source. */
     static Publication forVersion(TrainingDatasetLifecycleStore.Version version, String scopeSha256) {
         var source = version.definition().source();
-        return switch (ConnectorFormat.fromFormatName(source.format())) {
-            case ICEBERG, PAIMON -> {
+        return switch (domainFor(ConnectorFormat.fromFormatName(source.format()))) {
+            case OBJECT_REVISION -> {
                 var publication = ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
                         source.format(), source.location(), scopeSha256);
                 yield split -> new WholeObject(publication.requireReceipt(split));
             }
-            case LANCE -> {
+            case MANIFEST_PARTITION -> {
                 var root = StorageObjectScope.canonical("s3", source.location());
                 if (root.getPath().length() <= 1 || source.location().endsWith("/")
                         || !Sha256Digests.isSha256Hex(scopeSha256)) {
@@ -129,8 +137,9 @@ public sealed interface DatasetPhysicalLocator {
         var ref = partition.getAcceptedSnapshot();
         var accepted = SourceSnapshotCodec.decode(ref, split.getCatalog());
         var publication = SourceRetentionIdentity.from(accepted);
-        requireSelectedPublication(version, scopeSha256, split, publication, accepted);
-        if (!partition.getManifestSha256().equals(ref.getManifestSha256())
+        requireAcceptedPublication(version, scopeSha256, accepted);
+        if (!accepted.datasetUri().equals(split.getOpaqueLocation())
+                || !partition.getManifestSha256().equals(ref.getManifestSha256())
                 || !partition.getPhysicalSchemaSha256().equals(ref.getPhysicalSchemaSha256())
                 || !split.getDataObjectId().equals(source.uuid() + ":" + source.snapshot() + ":"
                         + partition.getPartitionId())) {
@@ -160,14 +169,14 @@ public sealed interface DatasetPhysicalLocator {
         }
     }
 
-    private static void requireSelectedPublication(TrainingDatasetLifecycleStore.Version version,
-            String scopeSha256, DataSplit split, SourceRetentionIdentity publication,
-            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted) {
+    /** Verify the original accepted scope independently of a member, including a zero-partition publication. */
+    static void requireAcceptedPublication(TrainingDatasetLifecycleStore.Version version,
+            String scopeSha256, org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted) {
         var source = version.definition().source();
+        var publication = SourceRetentionIdentity.from(accepted);
         String readIdentity = "lance-v1:" + publication.membershipId() + ":" + publication.manifestSha256();
         if (!accepted.tenant().equals(version.definition().key().id().tenantId())
                 || !accepted.tableId().equals(source.uuid()) || !accepted.datasetUri().equals(source.location())
-                || !accepted.datasetUri().equals(split.getOpaqueLocation())
                 || !Long.toString(accepted.version()).equals(source.snapshot())
                 || !publication.schemaSha256().equals(source.schemaFingerprint())
                 || !scopeSha256.equals(accepted.exactRevisionScopeSha256())

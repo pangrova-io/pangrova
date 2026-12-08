@@ -104,6 +104,10 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         assertThat(selected.statistics().sourceWorkUnits()).isEqualTo(43);
         assertThat(metadata.retainedSnapshotUses(actor, selected)).containsExactly(
                 org.pangrova.connector.api.enums.RetainedSnapshotUse.DIRECT_READ);
+        var publication = metadata.retainedPublication(actor, selected).orElseThrow();
+        assertThat(org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(publication))
+                .isEqualTo(org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(retained.reference()));
+        assertThat(publication.exactRevisionScopeSha256()).isEqualTo(retained.reference().exactRevisionScopeSha256());
         int before = calls.get();
         var historicalSplits = connector.getSplitManager().getBoundSplits(ConnectorTransactionHandle.empty(), actor,
                 metadata, selected, DynamicFilter.ALL, Constraint.EMPTY,

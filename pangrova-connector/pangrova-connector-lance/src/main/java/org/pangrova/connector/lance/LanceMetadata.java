@@ -147,6 +147,17 @@ public final class LanceMetadata implements ConnectorMetadata {
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> retainedPublication(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        if (!retainedSnapshotUses(session, selected).contains(RetainedSnapshotUse.DIRECT_READ)) {
+            return Optional.empty();
+        }
+        var observed = snapshots.select(session, requireTable(session, selected.handle()));
+        LanceReadSelection.requireSame(observed, selected);
+        return observed.publication();
+    }
+
+    @Override
     public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
         return controlPlane.map(control ->

@@ -704,28 +704,28 @@ public final class TrainingDatasetStatementService {
      * This API does not activate a read, return a Flight endpoint or qualify additional storage formats.
      */
     @org.pangrova.common.api.annotation.Internal
-    DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(
-            Key key, String manifestSha256, QuerySession caller) {
+    DatasetPhysicalManifestCursor prepareQualificationManifest(Key key, String manifestSha256, QuerySession caller) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
             var read = snapshotRead(key, caller, manifestSha256);
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");
             }
-            return preparePhysicalManifest(read);
+            return switch (locatorDomain(read)) {
+                case OBJECT_REVISION -> preparePhysicalManifest(read);
+                case MANIFEST_PARTITION -> preparePartitionManifest(read);
+            };
         }
+    }
+
+    static org.pangrova.ai.control.feature.DatasetPhysicalLocator.Domain locatorDomain(SnapshotRead read) {
+        var format = org.pangrova.connector.api.enums.ConnectorFormat.fromFormatName(
+                read.version().definition().source().format());
+        return org.pangrova.ai.control.feature.DatasetPhysicalLocator.domainFor(format);
     }
 
     /** The read service already owns the guarded compilation and its durable read lease. */
     DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(SnapshotRead read) {
         return physicalManifestPlanner.prepare(read, clock);
-    }
-
-    /** Private Native partition preparation under the same ordinary retained read authority. */
-    @org.pangrova.common.api.annotation.Internal
-    DatasetNativePartitionPlan.Stored preparePartitionManifest(Key key, String manifestSha256, QuerySession caller) {
-        try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-            return preparePartitionManifest(snapshotRead(key, caller, manifestSha256));
-        }
     }
 
     /** The private page dispatch already holds its admitted read operation and durable lease. */

@@ -242,9 +242,13 @@ the existing Native partition receipt port for exactly the format-derived
 carrier set. The candidate charges the original manifest and selected object
 versions independently of unselected carriers, while retaining the same
 logical partition identity. It neither persists the projection-specific
-carrier subset nor advances consumer checkpoints. Empty partition inventory
-requires separate accepted-scope observation before qualification; no
-provider route is inferred from an empty enumeration.
+carrier subset nor advances consumer checkpoints. The connector's retained-
+publication SPI returns the original accepted managed manifest independently
+of its partition enumeration. The Coordinator
+rechecks its selected source, schema, immutable manifest identity and filesystem
+scope under the same held owner. A zero-partition accepted publication may
+therefore seal an empty inventory without deriving a provider route from
+absence of descriptors or issuing a read task.
 
 The internal partition read now uses the same normal admitted query owner,
 durable PREPARING lease, Worker issuance journal and cancellation/retirement
@@ -254,8 +258,11 @@ and object bytes, submits a normal read-only direct-result task, and activates
 the original lease only after its actual Flight endpoint acknowledgement.
 Closing or losing the endpoint preserves the retained source until ordinary
 query retirement proves drain. No application-consumed position is inferred
-from issuance, acknowledgement or retirement. No public route or stable-cursor
-capability is enabled by this internal execution path.
+from issuance, acknowledgement or retirement. The existing explicitly enabled
+deployment-qualification endpoints choose the physical locator domain from
+the authenticated retained source, rather
+than requiring a second public cursor API. Their configuration remains
+disabled by default; ordinary Dataset capability metadata remains unchanged.
 
 V253 binds descriptor pages and their immutable manifest header to the original
 published scalar Dataset row, logical manifest and durable source owner. Page

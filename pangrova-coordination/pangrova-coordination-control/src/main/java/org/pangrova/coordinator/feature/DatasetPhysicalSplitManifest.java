@@ -111,7 +111,7 @@ final class DatasetPhysicalSplitManifest {
     }
 
     /** Existing private whole-object serving retains its exact reader domain. */
-    static final class StoredPlan {
+    static final class StoredPlan implements DatasetPhysicalManifestCursor {
         private final DatasetPhysicalSplitPlan.Context context;
         private final DatasetStoredManifest<DatasetPhysicalSplitPlan.QualifiedFile> manifest;
 
@@ -121,15 +121,19 @@ final class DatasetPhysicalSplitManifest {
             this.manifest = manifest;
         }
 
-        String sha256() { return manifest.sha256(); }
+        @Override
+        public String sha256() { return manifest.sha256(); }
 
-        Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() { return manifest.begin(); }
+        @Override
+        public Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() { return manifest.begin(); }
 
-        Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
+        @Override
+        public Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
             return manifest.resume(checkpoint);
         }
 
-        DatasetPhysicalSplitPlan.MetadataPage metadataPage(
+        @Override
+        public DatasetPhysicalSplitPlan.MetadataPage metadataPage(
                 Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit) {
             return manifest.metadataPage(after, limit);
         }

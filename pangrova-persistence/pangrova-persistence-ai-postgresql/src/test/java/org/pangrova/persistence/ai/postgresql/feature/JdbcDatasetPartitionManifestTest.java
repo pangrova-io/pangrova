@@ -69,8 +69,21 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
         verify(MigratedPostgres.create(), () -> {});
     }
 
+    @Test
+    void emptyAcceptedPublicationSealsWithoutInventingAPartitionOrReadLease() throws Exception {
+        verifyEmpty(MigratedPostgres.create());
+    }
+
+    static void verifyEmpty(DataSource db) throws Exception {
+        verify(db, () -> {}, 0);
+    }
+
     /** Canonical metadata fixture and real PostgreSQL, not a claim of a linked Native SDK read. */
     static void verify(DataSource db, Runnable upgrade) throws Exception {
+        verify(db, upgrade, 513);
+    }
+
+    private static void verify(DataSource db, Runnable upgrade, int partitions) throws Exception {
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setCatalogIncarnationId("instance")
                 .setCatalogRevision(1).setConnectorProvider("lance")
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32])).build();
@@ -101,7 +114,8 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
                 key.id().tenantId(), source.uuid(), 1, ROOT, 42,
                 "_pangrova/prepared/" + MEMBERSHIP + ".manifest", HexFormat.of().parseHex(MANIFEST),
                 HexFormat.of().parseHex(SCHEMA), 1024, "V2", MEMBERSHIP, 1, SCOPE);
-        final int partitions = 513;
+        // The original source scope is independently observed even for zero descriptor members.
+        DatasetPhysicalLocator.requireAcceptedPublication(version, SCOPE, accepted);
         var header = store.sealMembers(key, intent, SCOPE, visitor -> {
             // One accepted manifest, independently identified partitions, shuffled enumeration.
             for (int partition = partitions - 1; partition >= 0; partition--) {
@@ -115,7 +129,7 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
         String previous = "";
         int pages = 0;
         var verification = new DatasetPhysicalManifest.Verification(header, version, logical.normalizedPlanSha256());
-        while (true) {
+        while (partitions > 0) {
             var located = reopened.page(key, intent, header.planSha256(), previous, NOW).orElseThrow();
             verification.accept(located.page());
             pages++;
@@ -130,12 +144,17 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
             previous = located.page().lastMemberId();
         }
         assertThat(encountered).hasSize(partitions);
-        assertThat(verification.finish()).isEqualTo(pages).isEqualTo(3);
+        assertThat(verification.finish()).isEqualTo(pages).isEqualTo(partitions == 0 ? 0 : 3);
+        if (partitions == 0) {
+            assertThat(reopened.page(key, intent, header.planSha256(), "", NOW)).isEmpty();
+        }
         // The partition inventory remains private metadata and retains, but does not replace, the original owner.
         assertThat(reopened.sourceHolds(key)).singleElement().satisfies(member ->
                 assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
         assertThat(reopened.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHED);
-        verifyReadLifetime(db, reopened, definition, intent, manifest);
+        if (partitions > 0) {
+            verifyReadLifetime(db, reopened, definition, intent, manifest);
+        }
     }
 
     /** The same original owner and real PostgreSQL execution anchor surround the private page lifecycle. */

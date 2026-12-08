@@ -35,6 +35,15 @@ public interface ConnectorSnapshotMetadata {
     }
 
     /**
+     * Original accepted managed publication for an existing immutable read selection, when available.
+     * A metadata observation only; the caller still owns the retained read, storage and execution authorities.
+     */
+    default Optional<AcceptedSourceSnapshot> retainedPublication(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        return Optional.empty();
+    }
+
+    /**
      * Declares the positional argument semantics of governed snapshot expiration
      * for this table. An empty result means that the connector has not qualified
      * the operation under a retention policy.

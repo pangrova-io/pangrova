@@ -102,13 +102,6 @@ public final class TrainingDatasetReadService {
                 TrainingDatasetStatementService.SnapshotRead read, ReadRequest request);
     }
 
-    @FunctionalInterface
-    private interface PhysicalPageDispatcher {
-        CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state,
-                TrainingDatasetStatementService.SnapshotRead read, ReadRequest request,
-                DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> scope);
-    }
-
     private static final class PendingRead {
         private final ReadRequest request;
         private boolean drained;
@@ -303,27 +296,13 @@ public final class TrainingDatasetReadService {
      */
     public CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
             DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller) {
-        return openPhysicalPage(key, manifestSha256, from, maxRows, caller,
-                "DATASET PHYSICAL PAGE", this::dispatchPhysicalPage);
-    }
-
-    /** Internal Lance partition qualification; no public stable-cursor route is registered here. */
-    CompletionStage<OpenedPhysicalPage> openNativePartitionPage(Key key, String manifestSha256,
-            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller) {
-        return openPhysicalPage(key, manifestSha256, from, maxRows, caller,
-                "DATASET NATIVE PARTITION PAGE", this::dispatchNativePartitionPage);
-    }
-
-    private CompletionStage<OpenedPhysicalPage> openPhysicalPage(Key key, String manifestSha256,
-            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, QuerySession caller,
-            String label, PhysicalPageDispatcher dispatch) {
         Objects.requireNonNull(from);
         if (from.exhausted() || maxRows <= 0 || maxRows > PhysicalLocatorPagePlan.MAX_PAGE_ROWS) {
             throw new IllegalArgumentException("Invalid physical Dataset page bounds");
         }
         var scope = new AtomicReference<PhysicalPageScope>();
-        return openRetainedSnapshot(key, manifestSha256, caller, label,
-                (state, read, request) -> dispatch.dispatch(state, read, request, from, maxRows, value -> {
+        return openRetainedSnapshot(key, manifestSha256, caller, "DATASET PHYSICAL PAGE",
+                (state, read, request) -> dispatchQualificationPage(state, read, request, from, maxRows, value -> {
                     if (!scope.compareAndSet(null, value)) {
                         throw new IllegalStateException("Physical page preparation repeated");
                     }
@@ -356,18 +335,6 @@ public final class TrainingDatasetReadService {
             java.util.Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint, QuerySession caller) {
         Objects.requireNonNull(checkpoint);
         return discoverPhysicalMetadata(key, manifestSha256, caller, plan -> {
-            var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
-            return new PhysicalMember(manifestSha256, plan.sha256(),
-                    next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
-        });
-    }
-
-    /** Private Native metadata discovery; the ordinary metadata operation still owns the query. */
-    CompletionStage<PhysicalMember> discoverNativePartitionMember(Key key, String manifestSha256,
-            Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint, QuerySession caller) {
-        Objects.requireNonNull(checkpoint);
-        return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET NATIVE PARTITION MEMBER", session -> {
-            var plan = statements.preparePartitionManifest(key, manifestSha256, session);
             var next = checkpoint.isEmpty() ? plan.begin() : plan.resume(checkpoint.orElseThrow());
             return new PhysicalMember(manifestSha256, plan.sha256(),
                     next.map(DatasetPhysicalSplitPlan.Checkpoint::token).orElse(null), next.isEmpty());
@@ -415,9 +382,9 @@ public final class TrainingDatasetReadService {
     }
 
     private <T> CompletionStage<T> discoverPhysicalMetadata(Key key, String manifestSha256, QuerySession caller,
-            Function<DatasetPhysicalSplitManifest.StoredPlan, T> discover) {
+            Function<DatasetPhysicalManifestCursor, T> discover) {
         return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET PHYSICAL MEMBER",
-                session -> discover.apply(statements.preparePhysicalManifest(key, manifestSha256, session)));
+                session -> discover.apply(statements.prepareQualificationManifest(key, manifestSha256, session)));
     }
 
     private <T> CompletionStage<T> discoverRetainedMetadata(Key key, String manifestSha256, QuerySession caller,
@@ -517,6 +484,15 @@ public final class TrainingDatasetReadService {
             ResourceCloser.closeAll(failure, operation::close);
             throw failure;
         }
+    }
+
+    private CompletionStage<QueryDispatchOutcome> dispatchQualificationPage(QueryStateMachine state,
+            TrainingDatasetStatementService.SnapshotRead read, ReadRequest lease,
+            DatasetPhysicalSplitPlan.Checkpoint from, int maxRows, Consumer<PhysicalPageScope> admittedScope) {
+        return switch (TrainingDatasetStatementService.locatorDomain(read)) {
+            case OBJECT_REVISION -> dispatchPhysicalPage(state, read, lease, from, maxRows, admittedScope);
+            case MANIFEST_PARTITION -> dispatchNativePartitionPage(state, read, lease, from, maxRows, admittedScope);
+        };
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatchPhysicalPage(QueryStateMachine state,

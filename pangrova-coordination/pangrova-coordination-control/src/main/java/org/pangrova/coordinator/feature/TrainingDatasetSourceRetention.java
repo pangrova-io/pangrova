@@ -272,6 +272,19 @@ final class TrainingDatasetSourceRetention {
         }
     }
 
+    /** Borrow the selected connector's exact publication metadata, including zero-partition inventories. */
+    org.pangrova.connector.api.metadata.AcceptedSourceSnapshot requirePartitionPublication(
+            Version version, SourceHoldStatus member, ConnectorReadSelection selected, ConnectorSession session) {
+        var hold = member.hold();
+        var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
+        var metadata = deployment.serving().getMetadata(session);
+        requireRetainedSnapshotUse(metadata, session, selected, version.definition().strategy());
+        var accepted = metadata.retainedPublication(session, selected).orElseThrow(() ->
+                new IllegalStateException("Partition source lacks its accepted managed publication"));
+        deployment.verifyCurrent();
+        return accepted;
+    }
+
     /** Preserve the accepted membership proof for the caller's explicit descriptor use. */
     ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, Runnable checkpoint,
             Consumer<org.pangrova.protocol.catalog.PaimonRetainedFileRead> visitor) {

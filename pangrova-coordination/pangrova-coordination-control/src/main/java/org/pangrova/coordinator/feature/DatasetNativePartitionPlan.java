@@ -37,7 +37,8 @@ final class DatasetNativePartitionPlan {
             TrainingDatasetLifecycleStore lifecycle, Clock clock) {
         var source = read.version().definition().source();
         var fence = read.session().snapshotReadFence().orElseThrow();
-        if (ConnectorFormat.fromFormatName(source.format()) != ConnectorFormat.LANCE
+        if (DatasetPhysicalLocator.domainFor(ConnectorFormat.fromFormatName(source.format()))
+                    != DatasetPhysicalLocator.Domain.MANIFEST_PARTITION
                 || read.members().size() != 1) {
             throw new IllegalArgumentException("Native partition inventory requires one retained Lance source");
         }
@@ -59,26 +60,22 @@ final class DatasetNativePartitionPlan {
         DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
         var verifier = new DatasetPhysicalManifest.MemberVerifier(read.version(), route.revisionScopeSha256());
         return owned(read, () -> {
+            // This accepted metadata is independent of the descriptor enumeration. In particular
+            // a genuine empty accepted manifest still has its original exact storage scope.
+            var scan = read.relation().sources().get(0);
+            var session = SessionContextConverter.toConnectorSession(
+                    read.session(), scan.catalogName(), scan.schemaName());
+            var accepted = retention.requirePartitionPublication(read.version(), read.members().get(0),
+                    scan.readBinding().orElseThrow(), session);
+            DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(), accepted);
             var manifest = DatasetStoredManifest.openOrSeal(context, lifecycle.physicalManifests(),
-                    read.version().definition().key(), read.intent(), clock, visitor -> {
-                        var count = new java.util.concurrent.atomic.AtomicInteger();
-                        DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),
-                                read.session(), read.relation(), registry, retention, read.validateOwner(),
-                                DatasetPhysicalSplitPlan.durableEnrollmentBudget(),
-                                DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR, split -> {
-                                    visitor.accept(verifier.enroll(split));
-                                    count.incrementAndGet();
-                                });
-                        // The retained route is currently established by the original exact partition
-                        // descriptor. An empty selection needs an independently joined acceptance scope.
-                        if (count.get() == 0) {
-                            throw new IllegalStateException(
-                                    "Empty partition inventory lacks an exact scope observation");
-                        }
-                    }, member -> decode(verifier, member));
-            if (manifest.count() == 0) {
-                throw new IllegalStateException("Empty partition inventory lacks an exact scope observation");
-            }
+                    read.version().definition().key(), read.intent(), clock, visitor ->
+                            DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),
+                                    read.session(), read.relation(), registry, retention, read.validateOwner(),
+                                    DatasetPhysicalSplitPlan.durableEnrollmentBudget(),
+                                    DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR,
+                                    split -> visitor.accept(verifier.enroll(split))),
+                    member -> decode(verifier, member));
             return new Stored(read, context, route, manifest, descriptor);
         });
     }
@@ -116,7 +113,7 @@ final class DatasetNativePartitionPlan {
     }
 
     /** Reopened metadata under the same current source owner. No persisted carrier subset is reused. */
-    static final class Stored {
+    static final class Stored implements DatasetPhysicalManifestCursor {
         private final TrainingDatasetStatementService.SnapshotRead read;
         private final DatasetPhysicalSplitPlan.Context context;
         private final ObjectLocation route;
@@ -132,18 +129,22 @@ final class DatasetNativePartitionPlan {
             this.catalog = catalog;
         }
 
-        String sha256() { return manifest.sha256(); }
+        @Override
+        public String sha256() { return manifest.sha256(); }
 
-        Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() {
+        @Override
+        public Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() {
             return owned(read, manifest::begin);
         }
 
-        Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
+        @Override
+        public Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
             return owned(read, () -> manifest.resume(checkpoint));
         }
 
-        DatasetPhysicalSplitPlan.MetadataPage metadataPage(Optional<DatasetPhysicalSplitPlan.MetadataCursor> after,
-                int limit) {
+        @Override
+        public DatasetPhysicalSplitPlan.MetadataPage metadataPage(
+                Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit) {
             return owned(read, () -> manifest.metadataPage(after, limit));
         }
 
