@@ -388,6 +388,12 @@ public final class WorkerOptions {
                     .withDescription("Authenticated HTTPS origin of the qualified Coordinator stage service")
                     .build();
 
+    public static final ConfigOption<String> COMPACTION_STAGE_ROOT_CA =
+            ConfigOptions.key("worker.compaction.stage.root-ca")
+                    .stringType()
+                    .withDescription("Mounted PEM roots dedicated to the qualified stage HTTPS service")
+                    .build();
+
     public static final ConfigOption<String> COMPACTION_STAGE_CREDENTIAL_FILE =
             ConfigOptions.key("worker.compaction.stage.peer-credential-file")
                     .stringType()

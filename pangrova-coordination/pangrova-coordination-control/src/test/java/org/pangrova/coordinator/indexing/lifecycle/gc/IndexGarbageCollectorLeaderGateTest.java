@@ -179,16 +179,12 @@ class IndexGarbageCollectorLeaderGateTest {
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
 
         @Override
-        public List<IndexFileMapping> listStaleFileMappings(long ms) {
+        public StaleMappingPage loadStaleMappingPage(long ms, Instant createdBefore, int limit) {
             listStaleCallCount.incrementAndGet();
-            return List.of();
+            return new StaleMappingPage(0, 0, 0, 0, List.of(), true);
         }
 
-        @Override
-        public List<IndexFileMapping> listStaleFileMappings(long ms, Instant createdBefore) {
-            listStaleCallCount.incrementAndGet();
-            return List.of();
-        }
+        @Override public boolean completeStaleMappingPage(StaleMappingPage page) { return true; }
 
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(

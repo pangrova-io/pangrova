@@ -55,7 +55,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Verifies that all entry points of {@link IndexCommitHandler} are leader-gated.
  *
- * <p>Two processing paths exist:
+ * <p>Two processing paths exist:</p>
  * <ol>
  *   <li>{@code pollCommitLog()} — scheduled poller reading from shared commit log</li>
  *   <li>{@code onCommit()} → local queue → {@code processLoop()} — fast-path from connector callbacks</li>
@@ -341,9 +341,6 @@ class IndexCommitHandlerLeaderGateTest {
 
         @Override public void markOrphanedByDataFiles(
                 String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) {
-            return List.of();
-        }
         @Override public void updateLastVerifiedAt(
                 String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(

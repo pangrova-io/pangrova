@@ -78,6 +78,8 @@ message LanceOriginalArrowInputFragment {
   repeated ArtifactObject objects = 4;
   uint64 rows_written = 5;
   uint64 input_bytes = 6;
+  // Exact metadata-only issued task, retained for V156 recovery.
+  OriginalArrowInputTaskBinding issued_task = 7;
 }
 
 // Bounded immutable metadata from a successful Native physical-file task.

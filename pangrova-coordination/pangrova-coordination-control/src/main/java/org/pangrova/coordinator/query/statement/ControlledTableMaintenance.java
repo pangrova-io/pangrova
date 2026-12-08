@@ -396,6 +396,13 @@ public final class ControlledTableMaintenance {
                     policy, metadata, session, handle, control);
             if (distributed.isPresent()) return distributed.orElseThrow();
         }
+        if (operation.isCompaction() && metadata.requiresQualifiedWorkerCompaction(session, handle)) {
+            // This table has no local rewrite path. An unqualified deployment is not a
+            // local maintenance attempt, and an old pending run must retain its recovery.
+            requireNoPendingWorkerCompaction(record);
+            throw new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
+                    operation + " requires a qualified independent Worker deployment for " + ref);
+        }
 
         String leaseKey = "table-maintenance:" + record.tableId();
         if (lease == null) {

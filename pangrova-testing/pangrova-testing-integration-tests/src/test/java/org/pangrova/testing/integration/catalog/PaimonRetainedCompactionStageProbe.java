@@ -90,6 +90,7 @@ final class PaimonRetainedCompactionStageProbe {
             // The exact candidate is bound, but ordinary SQL cannot activate it until the
             // installed distributed host independently qualifies its production run service.
             assertThat(metadata.getTableCapabilities(session, tableHandle).allowsMaintenanceOperation("COMPACT")).isFalse();
+            assertThat(metadata.requiresQualifiedWorkerCompaction(session, tableHandle)).isTrue();
             var planner = metadata.compactionMaintenance(session, tableHandle, admitted.run()).orElseThrow();
             var plan = planner.plan(admitted.run(), metadata.getTableIdentity(session, tableHandle).orElseThrow(),
                     new CompactionPlan.Budget(1, 65_536, 16, 16_000_000,

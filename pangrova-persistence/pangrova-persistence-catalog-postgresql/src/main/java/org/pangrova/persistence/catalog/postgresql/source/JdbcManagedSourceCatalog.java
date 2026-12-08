@@ -988,6 +988,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public org.pangrova.protocol.v2.LanceBlobStageInputRequest originalBlobInputRequest(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) {
+        return blobStageTransaction(reservation, connection -> {
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            return JdbcLanceOriginalInputs.reopen(connection, intent, reservation,
+                    parseLanceCreateBinding(intent, reservation), grant);
+        });
+    }
+
     @Override public LanceBlobStageAuthority.StageGrant issueBlobStage(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected grant, String workerEndpoint, byte[] requestSha256) {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
@@ -995,6 +1004,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireScopedReservation(connection, reservation);
             var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
             var binding = parseLanceCreateBinding(intent, reservation);
+            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, binding, grant);
+            if (!java.security.MessageDigest.isEqual(requestSha256,
+                    org.pangrova.protocol.checksum.ProtocolChecksums.sha256(original.toByteArray())
+                            .getDigest().toByteArray())) {
+                throw new IllegalArgumentException("Blob stage dispatch differs from the durable original input");
+            }
             if (!binding.getDatasetUri().equals(reservation.base().datasetUri())) {
                 throw new IllegalArgumentException("Blob CREATE differs from the original source allocation");
             }
@@ -1034,8 +1049,22 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public LanceBlobStageEvidence observeBlobStage(SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] originalResponse) {
-        return blobStageTransaction(reservation,
-                c -> JdbcLanceBlobStages.observe(c, reservation, invocation, originalResponse));
+        return blobStageTransaction(reservation, connection -> {
+            var issued = JdbcLanceBlobStages.reopen(connection, reservation).orElseThrow();
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation,
+                    parseLanceCreateBinding(intent, reservation), issued.expected());
+            if (!java.security.MessageDigest.isEqual(issued.invocation().requestSha256(),
+                    org.pangrova.protocol.checksum.ProtocolChecksums.sha256(original.toByteArray())
+                            .getDigest().toByteArray())) {
+                throw new IllegalStateException("Retained Blob stage differs from the original elected input");
+            }
+            var evidence = JdbcLanceBlobStages.observe(connection, reservation, invocation, originalResponse);
+            if (evidence.inventory().getRows() != original.getRows()) {
+                throw new IllegalArgumentException("Blob stage rows differ from the original elected input");
+            }
+            return evidence;
+        });
     }
 
     @Override public Optional<LanceBlobStageEvidence> reopenBlobInventory(SourcePublicationReservation reservation) {

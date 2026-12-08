@@ -39,6 +39,8 @@ public final class IndexGarbageCollector implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(IndexGarbageCollector.class);
     private static final int SCALAR_ORPHAN_BATCH_SIZE = 256;
     private static final int MAPPED_RETIREMENT_BATCH_SIZE = 256;
+    static final int MAPPING_PAGE_SIZE = 1024;
+    static final int MAX_MAPPING_PAGES_PER_RUN = 16;
     private static final int DROPPED_PAGE_SIZE = 100;
     static final int MAX_DROPPED_PAGES_PER_RUN = 16;
 
@@ -104,11 +106,14 @@ public final class IndexGarbageCollector implements AutoCloseable {
             if (lifecycleMetrics != null) {
                 lifecycleMetrics.recordGcCycle(result.orphanedCount(),
                         result.artifactsReclaimed(), result.purgedCount());
+                lifecycleMetrics.recordGcSweep(result.mappingPagesVisited(),
+                        result.mappingRowsVisited(), result.droppedPagesVisited());
             }
             LOG.info("action=gc_completed retiredMappings={} scalarReclaimed={} mappedReclaimed={} "
-                            + "purgedIndexes={} droppedPagesVisited={}",
+                            + "purgedIndexes={} mappingPagesVisited={} mappingRowsVisited={} droppedPagesVisited={}",
                     result.orphanedCount(), result.scalarArtifactsReclaimed(), result.mappedArtifactsReclaimed(),
-                    result.purgedCount(), result.droppedPagesVisited());
+                    result.purgedCount(), result.mappingPagesVisited(), result.mappingRowsVisited(),
+                    result.droppedPagesVisited());
         } catch (Exception e) {
             LOG.error("action=gc_failed error={}", e.getMessage(), e);
         }
@@ -127,11 +132,11 @@ public final class IndexGarbageCollector implements AutoCloseable {
             return GcResult.SKIPPED;
         }
         int scalarArtifactsReclaimed = cleanScalarArtifacts();
-        int orphanedCount = cleanOrphans();
+        MappingProgress mapping = cleanOrphans();
         int mappedArtifactsReclaimed = cleanMappedArtifacts();
         PurgeProgress purge = purgeDropped();
-        return new GcResult(true, orphanedCount, purge.purged(), scalarArtifactsReclaimed,
-                mappedArtifactsReclaimed, purge.pagesVisited());
+        return new GcResult(true, mapping.removed(), purge.purged(), scalarArtifactsReclaimed,
+                mappedArtifactsReclaimed, mapping.pagesVisited(), mapping.rowsVisited(), purge.pagesVisited());
     }
 
     /** Reclaims only exact, drained pre-mapping scalar writes, never expired writer heartbeats alone. */
@@ -178,16 +183,25 @@ public final class IndexGarbageCollector implements AutoCloseable {
         return true;
     }
 
-    private int cleanOrphans() {
+    private record MappingProgress(int removed, int pagesVisited, int rowsVisited) {}
+
+    private MappingProgress cleanOrphans() {
         IndexMetadataStore store = deps.metadataStore();
-        Instant createdBefore = Instant.ofEpochMilli(
-                System.currentTimeMillis()
-                        - TimeUnit.MINUTES.toMillis(deps.config().gcGracePeriodMinutes()));
-        List<IndexFileMapping> staleMappings = store.listStaleFileMappings(
-                TimeUnit.MINUTES.toMillis(deps.config().gcGracePeriodMinutes()),
-                createdBefore);
-        Map<String, IndexDescriptor> descriptorMap = fetchDescriptors(store, staleMappings);
-        return processOrphanMappings(store, staleMappings, descriptorMap);
+        long graceMillis = TimeUnit.MINUTES.toMillis(deps.config().gcGracePeriodMinutes());
+        Instant createdBefore = Instant.ofEpochMilli(System.currentTimeMillis() - graceMillis);
+        int removed = 0;
+        int pagesVisited = 0;
+        int rowsVisited = 0;
+        while (pagesVisited < MAX_MAPPING_PAGES_PER_RUN
+                && (leaderElection == null || leaderElection.tryAcquireOrRenew())) {
+            var page = store.loadStaleMappingPage(graceMillis, createdBefore, MAPPING_PAGE_SIZE);
+            pagesVisited++;
+            rowsVisited += page.visitedCount();
+            var descriptorMap = fetchDescriptors(store, page.candidates());
+            removed += processOrphanMappings(store, page.candidates(), descriptorMap);
+            if (!store.completeStaleMappingPage(page) || page.exhausted()) break;
+        }
+        return new MappingProgress(removed, pagesVisited, rowsVisited);
     }
 
     private static Map<String, IndexDescriptor> fetchDescriptors(IndexMetadataStore store,

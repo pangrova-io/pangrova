@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -28,6 +29,10 @@ public interface LanceBlobStageAuthority {
             Objects.requireNonNull(receipt);
         }
     }
+
+    /** Reopens the exact elected, versioned input cohort for canonical stage dispatch. */
+    LanceBlobStageInputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected expected);
 
     StageGrant issueBlobStage(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
             String workerEndpoint, byte[] requestSha256);

@@ -91,7 +91,7 @@ class OriginalArrowInputTaskPlanTest {
                         .setSizeBytes(2048));
         var winner = LanceOriginalArrowInputFragment.newBuilder().setContractVersion(1).setTaskAttempt(attempt)
                 .setAllocationSha256(ProtocolChecksums.sha256(issued.toByteArray())).addObjects(retained)
-                .setRowsWritten(8).setInputBytes(2048).build();
+                .setRowsWritten(8).setInputBytes(2048).setIssuedTask(issued).build();
         assertThat(OriginalArrowInputReceiptCodec.require(planned, winner)).isEqualTo(winner);
     }
 }

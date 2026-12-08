@@ -52,11 +52,6 @@ final class JdbcDatasetPhysicalManifestIntakes {
     /** Caller must lock and revalidate the exact published Dataset owner first. */
     static Claim open(Connection connection, Version version, String scope, Instant now) throws SQLException {
         var key = version.definition().key();
-        try (var delete = connection.prepareStatement("DELETE FROM dataset_physical_manifest_intakes"
-                + WHERE_KEY + " AND lease_until<=?")) {
-            setInstant(delete, bindKey(delete, key, 1), now);
-            delete.executeUpdate();
-        }
         var claim = new Claim(key, UUID.randomUUID().toString(),
                 version.snapshot().orElseThrow().manifestSha256(), scope);
         try (var insert = connection.prepareStatement("""
@@ -70,7 +65,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
             insert.setString(index++, scope);
             setInstant(insert, index, now.plus(LEASE));
             if (insert.executeUpdate() != 1) {
-                throw new IllegalStateException("Physical Dataset intake is already active; retry later");
+                throw new IllegalStateException(
+                        "Physical Dataset intake is already active or awaiting cleanup; retry later");
             }
         }
         return claim;
@@ -142,12 +138,12 @@ final class JdbcDatasetPhysicalManifestIntakes {
             throws SQLException {
         try (var select = connection.prepareStatement("""
                 SELECT logical_manifest_sha256,storage_scope_sha256,lease_until,
-                    frozen,segment_count,member_count,retained_bytes
+                    frozen,segment_count,member_count,retained_bytes,reclaiming
                 FROM dataset_physical_manifest_intakes
                 """ + WHERE_KEY + " AND build_id=? FOR UPDATE")) {
             select.setString(bindKey(select, claim.key(), 1), claim.buildId());
             try (var row = select.executeQuery()) {
-                if (!row.next() || !getInstant(row, "lease_until").isAfter(now)
+                if (!row.next() || row.getBoolean("reclaiming") || !getInstant(row, "lease_until").isAfter(now)
                         || !claim.logicalManifestSha256().equals(row.getString("logical_manifest_sha256"))
                         || !claim.storageScopeSha256().equals(row.getString("storage_scope_sha256"))
                         || row.getBoolean("frozen") != frozen
@@ -176,24 +172,11 @@ final class JdbcDatasetPhysicalManifestIntakes {
     }
 
     static void discard(Connection connection, Claim claim) throws SQLException {
-        try (var delete = connection.prepareStatement("DELETE FROM dataset_physical_manifest_intakes"
-                + WHERE_KEY + " AND build_id=?")) {
-            delete.setString(bindKey(delete, claim.key(), 1), claim.buildId());
-            delete.executeUpdate();
-        }
+        JdbcDatasetPhysicalManifestReclamation.discard(connection, claim);
     }
 
     static int reclaimExpired(Connection connection, int limit, Instant now) throws SQLException {
-        try (var delete = connection.prepareStatement("""
-                DELETE FROM dataset_physical_manifest_intakes target USING (
-                    SELECT build_id FROM dataset_physical_manifest_intakes
-                    WHERE lease_until<=? ORDER BY lease_until,build_id LIMIT ? FOR UPDATE SKIP LOCKED
-                ) expired WHERE target.build_id=expired.build_id
-                """)) {
-            setInstant(delete, 1, now);
-            delete.setInt(2, limit);
-            return delete.executeUpdate();
-        }
+        return JdbcDatasetPhysicalManifestReclamation.reclaimExpired(connection, limit, now);
     }
 
     @FunctionalInterface

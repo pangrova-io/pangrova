@@ -38,13 +38,10 @@ public final class PaimonStageControlClient implements AutoCloseable {
     private final ManagedHttpClient transport;
     private volatile boolean closing;
 
-    /** Opens the independently authenticated stage channel on a qualified Coordinator HTTPS origin. */
-    public PaimonStageControlClient(URI coordinator, String peerCredential) {
-        this(coordinator, peerCredential, 2);
-    }
-
-    /** One transport per installed deployment, with callback concurrency scoped to its stage capacity. */
-    public PaimonStageControlClient(URI coordinator, String peerCredential, int stageConcurrency) {
+    /** Opens one independently trusted stage transport, scoped to the installed stage capacity. */
+    public PaimonStageControlClient(URI coordinator, String peerCredential, int stageConcurrency,
+            javax.net.ssl.SSLContext tls) {
+        Objects.requireNonNull(tls, "dedicated stage HTTPS trust");
         if (stageConcurrency <= 0) throw new IllegalArgumentException("Stage concurrency must be positive");
         if (!"https".equals(coordinator.getScheme()) || coordinator.getHost() == null
                 || coordinator.getRawUserInfo() != null || coordinator.getRawQuery() != null
@@ -58,7 +55,7 @@ public final class PaimonStageControlClient implements AutoCloseable {
         this.endpoint = coordinator.resolve(PaimonStageExchange.PATH);
         this.peerCredential = peerCredential;
         this.transport = HttpClientFactory.create(new HttpClientConfig(
-                "paimon-stage-control", Math.max(2, stageConcurrency), TIMEOUT, TIMEOUT));
+                "paimon-stage-control", Math.max(2, stageConcurrency), TIMEOUT, TIMEOUT), tls);
     }
 
     /** The owning backend first joins physical stages; this then joins transport callbacks. */

@@ -4,6 +4,42 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.enums.NativeWriteOperation;
+import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskExecutionOptions;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WriteTaskOptions;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -47,6 +83,7 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -71,7 +108,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     private static final String TENANT = "tenant";
     private static final String PRINCIPAL = "fixture-operator";
     private static final String EXECUTION = "fixture-execution";
-    private static final SourceCatalogDeployment DEPLOYMENT = new SourceCatalogDeployment("source-scope", "instance", 1);
+    private static final SourceCatalogDeployment DEPLOYMENT =
+            new SourceCatalogDeployment("source-scope", "instance", 1);
     private static final SourceTableKey KEY = new SourceTableKey(TENANT, new SchemaTableName("db", "records"));
     private static final String SCHEMA = "ab".repeat(32);
     private static final byte[] SCHEMA_BYTES = HexFormat.of().parseHex(SCHEMA);
@@ -131,12 +169,26 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     @Test
     void originalManagedBlobStageUsesTheExistingOwnerAndCatalogTransaction() throws Exception {
-        var fixture = fixture();
+        var fixture = fixture(true);
         var reservation = fixture.reservation();
         var authority = fixture.authority();
         var transaction = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
         var grant = new LanceBlobStageEvidence.Expected(transaction, 100L, 65536, 65536);
-        var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", SCHEMA_BYTES);
+        var request = authority.originalBlobInputRequest(reservation, grant);
+        assertThat(request.getRows()).isEqualTo(2);
+        assertThat(request.getWinnersList().stream().map(winner -> winner.getTaskAttempt().getPartitionId()).toList())
+                .containsExactly(0, 1);
+        assertThat(authority.originalBlobInputRequest(reservation, grant)).isEqualTo(request);
+        // Normal journal history retirement retains the exact original physical issuance.
+        try (var connection = fixture.source().getConnection(); var delete = connection.prepareStatement(
+                "DELETE FROM task_state_journal WHERE query_id=?")) {
+            delete.setString(1, EXECUTION);
+            assertThat(delete.executeUpdate()).isEqualTo(4);
+        }
+        assertThat(count(fixture.source(), "retired_physical_write_issuance")).isEqualTo(2);
+        assertThat(authority.originalBlobInputRequest(reservation, grant)).isEqualTo(request);
+        var requestDigest = ProtocolChecksums.sha256(request.toByteArray()).getDigest().toByteArray();
+        var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", requestDigest);
         assertThat(issued.firstDispatch()).isTrue();
         assertThat(authority.reopenBlobStage(reservation).orElseThrow().firstDispatch()).isFalse();
         assertThat(authority.reopenBlobInventory(reservation)).isEmpty();
@@ -199,6 +251,12 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private static Fixture fixture() throws Exception {
+        return fixture(false);
+    }
+
+    private record OriginalFixture(byte[] allocation, List<byte[]> fragments) { }
+
+    private static Fixture fixture(boolean originalBlob) throws Exception {
         var source = MigratedPostgres.create();
         provision(source);
         var owner = new JdbcExecutionAnchorStore(source).tryAcquire(EXECUTION, "coordinator", "process",
@@ -217,8 +275,13 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
-        // Durable fixture intent, not SDK write fragment qualification.
+        // The Blob fixture uses the real task issuance and write journals.
         var fragments = List.of(new byte[]{1});
+        if (originalBlob) {
+            var original = originalFixture(source, owner, catalog);
+            output = original.allocation();
+            fragments = original.fragments();
+        }
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
                 EXECUTION, TENANT, DEPLOYMENT.catalog(), KEY.table().toString(), "INSERT", 0, output,
                 PRINCIPAL, receipt, null), fragments);
@@ -248,6 +311,93 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         return new Fixture(source, authority, reservation, catalog);
     }
 
+    private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
+            CatalogExecutionBinding catalog) {
+        var output = new NativeWriteAllocation(ROOT, NativeWriteOperation.CREATE, 0, SCHEMA_BYTES,
+                "blob-write", "_pangrova/write-staging/blob-write", "blob-generation", List.of("payload"));
+        var logicalSchema = new Schema(List.of(
+                new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
+                        Map.of("ARROW:extension:name", "lance.blob.v2")), List.of(
+                        new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
+                        new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
+                Map.of("lance.blob.managed", "true"));
+        var allocation = OriginalArrowInputAllocationCodec.encode(
+                OriginalArrowInputAllocationCodec.freeze(output, logicalSchema, 2, 4096, 8192, 2));
+        var encoded = SerializedConnectorOutputHandle.newBuilder().setPayload(ByteString.copyFromUtf8("fixture output"))
+                .addAllWriteColumnNames(output.writeColumnNames());
+        encoded.setPayloadChecksum(ProtocolChecksums.sha256(encoded.getPayload()));
+        var lance = LanceWriteBinding.newBuilder().setCatalog(catalog).setOutputHandle(encoded)
+                .setDatasetUri(ROOT).setWriteId(output.writeId()).setGeneration(output.generation())
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                .setSchemaFenceSha256(checksum(SCHEMA_BYTES)).setAllocationStagingPrefix(output.stagingPrefix())
+                .setTransactionStagingPrefix(output.stagingPrefix()).addAllWriteColumnNames(output.writeColumnNames())
+                .setOriginalInputAllocation(allocation).build();
+        var template = WriteOutputBinding.newBuilder().setLance(lance).build();
+        var fragments = new java.util.ArrayList<byte[]>();
+        var config = new StateJournalConfig("JDBC", null, 100, 16, 24, 1024);
+        try (var journal = new JdbcQueryStateJournal(source, config)) {
+            // Reverse arrival order, so deterministic cohort order must come from the elected partitions.
+            for (int partition : List.of(1, 0)) {
+                var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(EXECUTION).setTaskId("blob-" + partition)
+                        .setStageId(1).setPartitionId(partition).setPlanEpoch(1).setControlEpoch(1).setFencingToken(1)
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                                .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
+                        .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
+                                .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
+                                .setIncarnationId("00000000-0000-0000-0000-000000000002")).build();
+                var initial = TaskRequest.newBuilder().setAttempt(attempt).setTaskKind(TaskKind.TASK_KIND_WRITE)
+                        .setProtocol(CanonicalProtocolIdentity.current())
+                        .setDeadlineEpochMs(System.currentTimeMillis() + 300_000)
+                        .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
+                        .setResourceGrant(StageResourceGrant.newBuilder().setSpillBytes(8192)
+                                .setObjectStoreWriteBytes(8192))
+                        .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
+                                .setTargetTable(DEPLOYMENT.catalog() + "." + KEY.table()).setOutputBinding(template)))
+                        .build();
+                String root = ROOT + "/" + NativeWriteBinder.attemptPrefix(output.stagingPrefix(), attempt)
+                        + "/original-arrow";
+                var scope = ProtocolChecksums.sha256(root.getBytes(StandardCharsets.UTF_8)).getDigest();
+                var storage = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(root)
+                        .setRequireS3Version(true).setExactRevisionScopeSha256(scope).build();
+                var request = OriginalArrowInputTaskPlan.bind(initial, allocation, storage);
+                var issued = OriginalArrowInputTaskPlan.require(request);
+                var allocationDigest = ProtocolChecksums.sha256(issued.toByteArray());
+                var physical = new PhysicalWriteIssuance(TENANT, "lance", DEPLOYMENT.catalog(),
+                        DEPLOYMENT.incarnation(), DEPLOYMENT.revision(), DEPLOYMENT.catalog() + "." + KEY.table(),
+                        HexFormat.of().formatHex(encoded.getPayloadChecksum().getDigest().toByteArray()), 0,
+                        output.writeId(), output.generation(), issued.getObjectUris(0),
+                        HexFormat.of().formatHex(allocationDigest.getDigest().toByteArray()),
+                        issued.getObjectUrisList());
+                var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(request.getProtocol()).setAttempt(attempt)
+                        .setDeadlineEpochMs(request.getDeadlineEpochMs())
+                        .setCanonicalRequestChecksum(checksum(CanonicalTaskAdmissionSeals.digest(request))).build();
+                var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
+                        seal.toByteArray(), physical);
+                journal.appendTaskIssuancesSync(List.of(new TaskStateEvent(
+                        JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), EXECUTION,
+                        attempt.getTaskId(), "worker", "SCHEDULED", 1, 0, issuance)));
+                journal.appendTaskEventSync(new TaskStateEvent(
+                        JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), EXECUTION,
+                        attempt.getTaskId(), "worker", "FINISHED", 1, 1, null,
+                        new TaskStateEvent.ReportAuthority(owner.ownerIncarnation(), owner.fencingToken())));
+                String uri = issued.getObjectUris(0);
+                var retained = ArtifactObject.newBuilder().setObjectId("original-" + partition).setOpaqueUri(uri)
+                        .setChecksum(checksum(SCHEMA_BYTES)).setRowCount(1).setSizeBytes(2048)
+                        .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setObjectRole("TABULAR_DATA")
+                        .setSourceObjectId(attempt.getTaskId()).setS3VersionId("fixture-input-" + partition)
+                        .setExactRevision(ExactObjectRevisionRef.newBuilder().setProvider(
+                                ExactObjectRevisionRef.Provider.PROVIDER_S3).setScopeSha256(scope)
+                                .setObjectKey(URI.create(uri).getPath().substring(1))
+                                .setVersionId("fixture-input-" + partition).setSizeBytes(2048));
+                var fragment = LanceOriginalArrowInputFragment.newBuilder().setContractVersion(1)
+                        .setTaskAttempt(attempt).setAllocationSha256(allocationDigest).setIssuedTask(issued)
+                        .addObjects(retained).setRowsWritten(1).setInputBytes(2048).build();
+                fragments.add(OriginalArrowInputReceiptCodec.require(request, fragment).toByteArray());
+            }
+        }
+        return new OriginalFixture(template.toByteArray(), List.copyOf(fragments));
+    }
+
     private static void provision(DataSource source) throws Exception {
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             statement.execute("""
@@ -260,7 +410,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
             statement.execute("INSERT INTO managed_source_schemas VALUES ('source-scope','instance','tenant','db')");
             statement.execute("""
                     INSERT INTO managed_source_heads VALUES('source-scope','instance','tenant','db','records',
-                    'table-id','s3://bucket/warehouse/table.lance',1,1,0,0,decode(repeat('ab',32),'hex'),decode('01','hex'))
+                    'table-id','s3://bucket/warehouse/table.lance',1,1,0,0,
+                        decode(repeat('ab',32),'hex'),decode('01','hex'))
                     """);
         }
         var tenants = new JdbcTenantStore(source);

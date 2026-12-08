@@ -202,6 +202,22 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void workerOnlyCompactionCannotCreateLocalMaintenanceRunWithoutQualifiedHost() {
+        var record = adopt("external");
+        policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");
+        metadata.workerOnlyCompaction = true;
+
+        assertThatThrownBy(() -> maintenance.execute(MaintenanceOperation.COMPACT,
+                Identifier.of("test_cat", "default", "external"), context()))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
+                .hasMessageContaining("qualified independent Worker deployment");
+        assertThat(metadata.procedureCalls).isEmpty();
+        assertThat(metadata.compactionCalls).isZero();
+        assertThat(policies.listRuns(record.tableId(), 10)).isEmpty();
+        assertThat(lease.epoch).isEqualTo(1);
+    }
+
+    @Test
     void compactionAdoptsAlreadyCommittedFormatTerminalWithoutRewritingIt() {
         var record = adopt("external");
         policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");
@@ -776,6 +792,7 @@ class ControlledTableMaintenanceTest {
         private Runnable onExecute = () -> { };
         private Optional<CompactionMaintenance> compaction = Optional.empty();
         private int compactionCalls;
+        private boolean workerOnlyCompaction;
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
 
@@ -853,6 +870,11 @@ class ControlledTableMaintenanceTest {
         public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
                 ConnectorSession session, ConnectorTableHandle table) {
             return expirationPolicy;
+        }
+
+        @Override
+        public boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+            return workerOnlyCompaction;
         }
 
         @Override

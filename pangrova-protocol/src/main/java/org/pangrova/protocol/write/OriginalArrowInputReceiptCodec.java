@@ -5,6 +5,7 @@ import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
+import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.HashSet;
@@ -16,9 +17,20 @@ public final class OriginalArrowInputReceiptCodec {
     /** Pure identity join; the durable task and provider authorities still own winner election and retention. */
     public static LanceOriginalArrowInputFragment require(TaskRequest issued, LanceOriginalArrowInputFragment winner) {
         var plan = OriginalArrowInputTaskPlan.require(issued);
-        var allocation = issued.getExecutionOptions().getWrite().getOutputBinding().getLance()
-                .getOriginalInputAllocation();
-        if (winner.getContractVersion() != 1 || !winner.getTaskAttempt().equals(issued.getAttempt())
+        if (!plan.equals(winner.getIssuedTask())) {
+            throw new IllegalArgumentException("Original Arrow receipt differs from actual Worker issuance");
+        }
+        return reopen(issued.getExecutionOptions().getWrite().getOutputBinding().getLance()
+                .toBuilder().clearOriginalInputTask().build(), winner);
+    }
+
+    /** Reopens the bounded receipt from the durable original metadata allocation without redispatch. */
+    public static LanceOriginalArrowInputFragment reopen(LanceWriteBinding original,
+            LanceOriginalArrowInputFragment winner) {
+        var bound = OriginalArrowInputTaskPlan.reopen(original, winner.getIssuedTask());
+        var plan = bound.getOriginalInputTask();
+        var allocation = original.getOriginalInputAllocation();
+        if (winner.getContractVersion() != 1 || !winner.getTaskAttempt().equals(plan.getTaskAttempt())
                 || !winner.getAllocationSha256().equals(ProtocolChecksums.sha256(plan.toByteArray()))
                 || winner.getObjectsCount() == 0 || winner.getObjectsCount() > plan.getObjectUrisCount()) {
             throw new IllegalArgumentException("Original Arrow receipt differs from its issued task inventory");
@@ -31,7 +43,7 @@ public final class OriginalArrowInputReceiptCodec {
             if (object.getObjectId().isBlank() || !identifiers.add(object.getObjectId())
                     || object.getOrdinal() != ordinal || !object.getOpaqueUri().equals(plan.getObjectUris(ordinal))
                     || !object.getObjectRole().equals("TABULAR_DATA")
-                    || !object.getSourceObjectId().equals(issued.getAttempt().getTaskId())
+                    || !object.getSourceObjectId().equals(plan.getTaskAttempt().getTaskId())
                     || object.getScope() != ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT
                     || !object.hasExactRevision() || !object.getEncryptionKeyRef().isEmpty()
                     || object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256

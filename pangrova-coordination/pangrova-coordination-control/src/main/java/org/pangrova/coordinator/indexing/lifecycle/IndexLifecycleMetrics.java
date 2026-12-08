@@ -18,6 +18,9 @@ public final class IndexLifecycleMetrics {
     // GC metrics
     private final LongCounter gcOrphanedFiles;
     private final LongCounter gcRetiredMappings;
+    private final LongCounter gcMappingPagesVisited;
+    private final LongCounter gcMappingRowsVisited;
+    private final LongCounter gcDroppedPagesVisited;
     private final LongCounter gcPurgedIndexes;
 
     // Commit handler metrics
@@ -44,6 +47,15 @@ public final class IndexLifecycleMetrics {
         this.gcRetiredMappings = metricsProvider.createCounter(
                 "pangrova.index.gc.retired_mappings",
                 "Obsolete index mappings retired before physical reclamation", "mappings");
+        this.gcMappingPagesVisited = metricsProvider.createCounter(
+                "pangrova.index.gc.mapping_pages_visited",
+                "Bounded stale mapping pages visited by GC", "pages");
+        this.gcMappingRowsVisited = metricsProvider.createCounter(
+                "pangrova.index.gc.mapping_rows_visited",
+                "Mapping rows visited including ineligible rows", "rows");
+        this.gcDroppedPagesVisited = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_pages_visited",
+                "Bounded dropped descriptor pages visited by GC", "pages");
         this.gcPurgedIndexes = metricsProvider.createCounter(
                 "pangrova.index.gc.purged_indexes",
                 "DROPPED indexes fully purged by GC", "indexes");
@@ -98,6 +110,12 @@ public final class IndexLifecycleMetrics {
         if (purgedIndexes > 0) {
             gcPurgedIndexes.add(purgedIndexes);
         }
+    }
+
+    public void recordGcSweep(int mappingPages, int mappingRows, int droppedPages) {
+        if (mappingPages > 0) gcMappingPagesVisited.add(mappingPages);
+        if (mappingRows > 0) gcMappingRowsVisited.add(mappingRows);
+        if (droppedPages > 0) gcDroppedPagesVisited.add(droppedPages);
     }
 
     // Commit recording

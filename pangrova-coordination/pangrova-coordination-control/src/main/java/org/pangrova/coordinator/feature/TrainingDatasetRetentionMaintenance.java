@@ -24,7 +24,9 @@ public final class TrainingDatasetRetentionMaintenance {
     private static final Logger LOG = LoggerFactory.getLogger(TrainingDatasetRetentionMaintenance.class);
     private static final int VERSION_LIMIT = 32;
     private static final int PAGE_SIZE = 4;
-    private static final int INTAKE_RECLAIM_LIMIT = 2;
+    private static final int INTAKE_RECLAIM_LIMIT = 16;
+    private static final long INTAKE_RECLAIM_MILLIS = 250;
+    private static final long INTAKE_RECLAIM_NANOS = java.time.Duration.ofMillis(INTAKE_RECLAIM_MILLIS).toNanos();
     private static final long RETRY_BACKOFF_SECONDS = 900;
     private final TrainingDatasetLifecycleStore lifecycle;
     private final GenerationJobStore jobs;
@@ -56,8 +58,7 @@ public final class TrainingDatasetRetentionMaintenance {
         var due = lifecycle.retentionCandidates(VERSION_LIMIT, now);
         boolean more = due.size() == VERSION_LIMIT;
         try {
-            more |= lifecycle.reclaimExpiredPhysicalManifestIntakes(INTAKE_RECLAIM_LIMIT, now)
-                    == INTAKE_RECLAIM_LIMIT;
+            more |= advancePhysicalIntakes(now);
         } catch (RuntimeException failure) {
             LOG.warn("event=training_dataset_physical_intake_reclaim_retry reason={}", failure.getMessage());
         }
@@ -93,5 +94,15 @@ public final class TrainingDatasetRetentionMaintenance {
             }
         }
         return more;
+    }
+
+    /** Bound one pass by elapsed budget and independent small database transactions. */
+    private boolean advancePhysicalIntakes(java.time.Instant now) {
+        long start = System.nanoTime();
+        for (int step = 0; step < INTAKE_RECLAIM_LIMIT; step++) {
+            if (lifecycle.reclaimExpiredPhysicalManifestIntakes(1, now) == 0) return false;
+            if (System.nanoTime() - start >= INTAKE_RECLAIM_NANOS) break;
+        }
+        return true;
     }
 }

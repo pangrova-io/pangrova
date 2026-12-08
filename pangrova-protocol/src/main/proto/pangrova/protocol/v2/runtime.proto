@@ -813,6 +813,20 @@ message LanceBlobReadResult {
 // Bounded, pre-publication observation of one official SDK managed Blob CREATE.
 // No object payloads, local paths, authority tokens, or provider PUT receipts.
 // No part of this message moves a catalog head or authorizes a write.
+// Original elected input set reopened from the write and task journals.
+// Its canonical bytes bind the V269 stage dispatch to the actual receipts.
+message LanceBlobStageInputRequest {
+  bytes publication_intent_sha256 = 1;
+  bytes transaction_uuid = 2;
+  uint64 timestamp_nanos = 3;
+  uint64 stage_bytes = 4;
+  uint64 metadata_bytes = 5;
+  OriginalArrowInputAllocation allocation = 6;
+  repeated LanceOriginalArrowInputFragment winners = 7;
+  uint64 rows = 8;
+  uint64 input_object_bytes = 9;
+}
+
 message LanceBlobStageInventory {
   message Member {
     enum Role {

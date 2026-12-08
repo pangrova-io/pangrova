@@ -174,6 +174,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     /** Only binds the exact retained candidate; the host's qualified Worker scheduler owns activation. */
+    /** Retained authority never allows coordinator-local physical compaction. */
+    @Override public boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return table instanceof Handle;
+    }
+
     @Override public Optional<CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
         if (compaction.isEmpty()) return Optional.empty();

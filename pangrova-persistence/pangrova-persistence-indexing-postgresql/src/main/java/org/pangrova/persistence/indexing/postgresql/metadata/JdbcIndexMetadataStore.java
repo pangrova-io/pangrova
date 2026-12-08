@@ -581,13 +581,13 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public List<IndexFileMapping> listStaleFileMappings(long olderThanMillis) {
-        return gcStore.listStaleFileMappings(olderThanMillis);
+    public StaleMappingPage loadStaleMappingPage(long olderThanMillis, Instant createdBefore, int limit) {
+        return gcStore.loadStaleMappingPage(olderThanMillis, createdBefore, limit);
     }
 
     @Override
-    public List<IndexFileMapping> listStaleFileMappings(long olderThanMillis, Instant createdBefore) {
-        return gcStore.listStaleFileMappings(olderThanMillis, createdBefore);
+    public boolean completeStaleMappingPage(StaleMappingPage page) {
+        return gcStore.completeStaleMappingPage(page);
     }
 
     // --- Commit log (delegate to commitQueue) ---

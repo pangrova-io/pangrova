@@ -450,10 +450,24 @@ public final class JdbcTrainingDatasetLifecycleStore
     private DatasetPhysicalManifest.Header stagePhysicalManifest(Key key, Intent intent, String scope,
             java.time.Clock clock, Version selected, DatasetPhysicalMemberSpool spool,
             DatasetPhysicalManifest.MemberVerifier verifier) {
-        var claim = transaction(connection -> {
+        var reservation = transaction(connection -> {
             var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
-            return JdbcDatasetPhysicalManifestIntakes.open(connection, version, scope, clock.instant());
+            // Another admitted reader may have published while this connector was enumerating.
+            // Its still-reclaiming private intake does not block reuse of the visible immutable root.
+            var published = JdbcDatasetPhysicalManifests.find(connection, key)
+                    .map(header -> requirePhysicalHeader(version, header));
+            if (published.isPresent()) {
+                if (!Sha256Digests.equalSha256(published.orElseThrow().storageScopeSha256(), scope)) {
+                    throw new IllegalStateException(
+                            "Physical Dataset manifest differs from its existing immutable seal");
+                }
+                return new PhysicalIntakeReservation(published, Optional.empty());
+            }
+            return new PhysicalIntakeReservation(Optional.empty(),
+                    Optional.of(JdbcDatasetPhysicalManifestIntakes.open(connection, version, scope, clock.instant())));
         });
+        if (reservation.published().isPresent()) return reservation.published().orElseThrow();
+        var claim = reservation.claim().orElseThrow();
         try {
             var writer = new JdbcDatasetPhysicalManifestIntakes.Writer(verifier, segment -> transaction(connection -> {
                 requireSamePhysicalOwner(connection, key, intent, selected, clock.instant());
@@ -488,7 +502,7 @@ public final class JdbcTrainingDatasetLifecycleStore
                 });
             }
             // A visible root no longer references this intake. Deleting the staged member inventory
-            // is intentionally outside its visibility transaction; expiry maintenance can retry cleanup.
+            // is intentionally outside its visibility transaction; bounded maintenance drains any remainder.
             try {
                 discardPhysicalIntake(claim);
             } catch (RuntimeException cleanup) {
@@ -505,6 +519,9 @@ public final class JdbcTrainingDatasetLifecycleStore
             throw failure;
         }
     }
+
+    private record PhysicalIntakeReservation(Optional<DatasetPhysicalManifest.Header> published,
+            Optional<JdbcDatasetPhysicalManifestIntakes.Claim> claim) {}
 
     private void discardPhysicalIntake(JdbcDatasetPhysicalManifestIntakes.Claim claim) {
         transaction(connection -> {

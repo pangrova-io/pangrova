@@ -5,6 +5,10 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.query.api.journal.PhysicalWriteIssuance;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -18,6 +22,38 @@ final class JdbcOriginalWorkerIssuance {
     private JdbcOriginalWorkerIssuance() {}
 
     static UUID requireEvent(Connection c, OriginalSdkWriteIssuance a) throws SQLException {
+        return requireFinishedEvent(c, a.executionId(), a.taskId(), row -> matchesIssuance(row, a));
+    }
+
+    /** Joins a typed Native original-input winner to the same V156 event inventory. */
+    static UUID requireNativeInputEvent(Connection c, TaskAttemptId attempt,
+            PhysicalWriteIssuance expected) throws SQLException {
+        return requireFinishedEvent(c, attempt.getQueryOrJobId(), attempt.getTaskId(), row -> {
+            try {
+                var seal = TaskAdmissionSealRequest.parseFrom(row.getBytes("admission_seal"));
+                CanonicalTaskAdmissionSeals.validate(seal, attempt.getTaskId());
+                var owner = attempt.getExecutionOwner();
+                return row.getBoolean("finished_or_retired") && seal.getAttempt().equals(attempt)
+                        && attempt.hasWorkerExecutionIdentity()
+                        && owner.getOwnerId().equals(row.getString("coordinator_id"))
+                        && owner.getOwnerIncarnation().equals(row.getString("owner_incarnation"))
+                        && owner.getFencingToken() == row.getLong("owner_fencing_token")
+                        && expected.equals(CanonicalJsonMapper.readValue(
+                                row.getString("physical_write_allocation"), PhysicalWriteIssuance.class));
+            } catch (com.google.protobuf.InvalidProtocolBufferException
+                    | com.fasterxml.jackson.core.JsonProcessingException malformed) {
+                throw new IllegalStateException("Malformed retained Native original-input issuance", malformed);
+            }
+        });
+    }
+
+    @FunctionalInterface
+    private interface Match {
+        boolean test(ResultSet row) throws SQLException;
+    }
+
+    private static UUID requireFinishedEvent(Connection c, String executionId, String taskId, Match match)
+            throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT i.*, (i.retired OR EXISTS (
                     SELECT 1 FROM task_state_journal t
@@ -27,10 +63,10 @@ final class JdbcOriginalWorkerIssuance {
                 )) AS finished_or_retired
                 FROM physical_write_issuance_inventory i WHERE i.query_id=? AND i.task_id=?
                 """)) {
-            read.setString(1, a.executionId());
-            read.setString(2, a.taskId());
+            read.setString(1, executionId);
+            read.setString(2, taskId);
             try (var row = read.executeQuery()) {
-                if (!row.next() || !matchesIssuance(row, a)) {
+                if (!row.next() || !match.test(row)) {
                     throw new IllegalStateException("Worker receipt has no exact durable issued and finished attempt");
                 }
                 UUID event = row.getObject("event_id", UUID.class);

@@ -29,7 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Tests for F-COORD-FEAT-07 fixes:
+ * Tests for F-COORD-FEAT-07 fixes.
  * <ol>
  *   <li>Leader does NOT process its own commits twice (single-path via poller)</li>
  *   <li>Failed processing leaves entries available for retry (process-first-mark-later)</li>
@@ -428,7 +428,6 @@ class CommitLogPollerDeduplicationTest {
         @Override public void removeIndexFileMapping(String id, String path) {}
 
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(
                 String tenantId, String c, String s, String t, String col) { return List.of(); }

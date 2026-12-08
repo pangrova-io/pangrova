@@ -17,17 +17,28 @@ class IndexLifecycleGcMetricsTest {
     void reportsMappingRetirementSeparatelyFromPhysicalReclaim() {
         var provider = new RecordingProvider();
         var metrics = new IndexLifecycleMetrics(provider);
-        var retired = new GcResult(true, 6, 0, 0, 0, 1);
+        var retired = new GcResult(true, 6, 0, 0, 0, 1, 6, 1);
         metrics.recordGcCycle(retired.orphanedCount(), retired.artifactsReclaimed(), retired.purgedCount());
 
         assertEquals(6L, provider.counters.get("pangrova.index.gc.retired_mappings"));
         assertFalse(provider.counters.containsKey("pangrova.index.gc.orphaned_files"));
 
-        var reclaimed = new GcResult(true, 0, 2, 3, 4, 1);
+        var reclaimed = new GcResult(true, 0, 2, 3, 4, 1, 0, 1);
         metrics.recordGcCycle(reclaimed.orphanedCount(), reclaimed.artifactsReclaimed(), reclaimed.purgedCount());
         assertEquals(6L, provider.counters.get("pangrova.index.gc.retired_mappings"));
         assertEquals(7L, provider.counters.get("pangrova.index.gc.orphaned_files"));
         assertEquals(2L, provider.counters.get("pangrova.index.gc.purged_indexes"));
+    }
+
+    @Test
+    void recordsVisitedRowsEvenWhenNoMappingIsEligible() {
+        var provider = new RecordingProvider();
+        var metrics = new IndexLifecycleMetrics(provider);
+        metrics.recordGcSweep(16, 16384, 3);
+        assertEquals(16L, provider.counters.get("pangrova.index.gc.mapping_pages_visited"));
+        assertEquals(16384L, provider.counters.get("pangrova.index.gc.mapping_rows_visited"));
+        assertEquals(3L, provider.counters.get("pangrova.index.gc.dropped_pages_visited"));
+        assertFalse(provider.counters.containsKey("pangrova.index.gc.retired_mappings"));
     }
 
     private static final class RecordingProvider extends NoOpMetricsProvider {

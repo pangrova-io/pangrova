@@ -283,7 +283,8 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var catalogs = org.pangrova.worker.catalog.WorkerCatalogRuntime.discover(
                     "https://localhost:" + args[1], secret, WorkerProcess.class.getClassLoader());
             var stages = new org.pangrova.worker.catalog.PaimonStageControlClient(
-                    URI.create("https://localhost:" + args[2]), System.getenv("PANGROVA_TEST_STAGE_CREDENTIAL"));
+                    URI.create("https://localhost:" + args[2]), System.getenv("PANGROVA_TEST_STAGE_CREDENTIAL"), 1,
+                    org.pangrova.transport.http.tls.PemTlsTrust.context(PaimonCompactionControlTls.stageTrust(directory)));
             var resolved = catalogs.compactionResources(org.pangrova.protocol.catalog.PaimonCatalogFormat.class,
                     (declaration, tenant) -> stages.access(declaration),
                     Files.createDirectory(directory.resolve("drafts")), FILE_LIMIT, SPOOL_LIMIT);

@@ -17,6 +17,7 @@ final class PaimonCompactionControlTls {
     private PaimonCompactionControlTls() {}
 
     static Path workerTrust(Path directory) { return directory.resolve("worker-control-provider-trust.jks"); }
+    static Path stageTrust(Path directory) { return directory.resolve("worker-stage-control-root.pem"); }
 
     static HttpsServer create(Path directory, Path providerTrust, StorageType provider) throws Exception {
         try (var authority = new TestTlsAuthority(directory)) {
@@ -38,6 +39,7 @@ final class PaimonCompactionControlTls {
                 store.setCertificateEntry("compaction-control", certificates.generateCertificate(root));
                 store.store(output, password);
             }
+            Files.copy(authority.root(), stageTrust(directory));
             var server = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 4);
             server.setHttpsConfigurator(new HttpsConfigurator(tls));
             return server;

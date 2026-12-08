@@ -158,6 +158,7 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
   LanceOriginalArrowInputFragment result;
   result.set_contract_version(1);
   *result.mutable_task_attempt() = issued.task_attempt();
+  *result.mutable_issued_task() = issued;
   result.mutable_allocation_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
   result.mutable_allocation_sha256()->set_digest(digest.finish().sha256);
   uint64_t rows = 0, bytes = 0;

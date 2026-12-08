@@ -24,6 +24,26 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Qualified compaction stage
+
+The optional JVM compaction stage is installed only for an explicitly qualified
+Worker deployment. The stage service has an independently provisioned credential
+and an explicit trust root; neither the normal cluster HTTP credential nor
+the JVM's global TLS trust store substitutes for them.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `worker.compaction.stage.enabled` | bool | `false` | Install the qualified stage resources before Worker startup |
+| `worker.compaction.stage.control-origin` | string | — | Dedicated Coordinator HTTPS origin |
+| `worker.compaction.stage.root-ca` | string | — | Absolute path to the PEM roots for the stage HTTPS service |
+| `worker.compaction.stage.peer-credential-file` | string | — | Absolute path to the independently provisioned Worker-incarnation credential |
+| `worker.compaction.stage.directory` | string | — | Existing absolute directory for stage drafts |
+| `worker.compaction.stage.max-file-bytes` | long | 1073741824 | Maximum bytes in one draft file |
+| `worker.compaction.stage.max-spool-bytes` | long | 4294967296 | Maximum draft bytes per active stage |
+| `worker.compaction.stage.max-concurrent` | int | 1 | Maximum concurrently executing stages |
+| `worker.compaction.stage.queue-capacity` | int | 1 | Maximum queued stages |
+
+
 ## worker (root)
 
 | Key | Type | Default | Description |

@@ -289,7 +289,6 @@ class IndexingBootstrapStartOrderingTest {
         @Override public void removeIndexFileMapping(String id, String path) {}
 
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(
                 String tenantId, String c, String s, String t, String col) { return List.of(); }

@@ -458,6 +458,15 @@ public interface ConnectorMetadata
         return java.util.Optional.empty();
     }
 
+    /**
+     * True if this table has no connector-local compaction path and must execute through the
+     * qualified independent Worker host. This is a routing requirement, not a claim of deployed
+     * Worker support or permission to admit a maintenance run.
+     */
+    default boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
     /** Binds distributed compaction maintenance to the exact selected table and admitted run. */
     default java.util.Optional<org.pangrova.connector.api.compaction.CompactionMaintenance> compactionMaintenance(
             ConnectorSession session, ConnectorTableHandle table,

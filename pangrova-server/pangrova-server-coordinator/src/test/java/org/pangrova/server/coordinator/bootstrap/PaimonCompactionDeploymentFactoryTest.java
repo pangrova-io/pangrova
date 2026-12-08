@@ -3,24 +3,54 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.CoordinatorOptions;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 import org.pangrova.persistence.workflow.api.maintenance.CompactionWorkerTaskAuthority;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
+import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+import org.pangrova.transport.http.tls.PemTlsTrust;
+import org.pangrova.worker.catalog.PaimonStageControlClient;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
+import java.net.URI;
 import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
@@ -53,8 +83,9 @@ class PaimonCompactionDeploymentFactoryTest {
                     4, 2, 4, 5000);
             var peerCredential = UUID.randomUUID().toString();
             var worker = worker(Files.writeString(directory.resolve("deployment-peer"), peerCredential));
+            var original = originalWire(worker);
             var manifest = new PaimonCompactionDeploymentFactory.Manifest(1, listener, RUN,
-                    List.of(catalog()), List.of(worker));
+                    List.of(original.catalog()), List.of(worker));
             var file = directory.resolve("qualified-deployment.json");
             JsonMapperFactory.writer().writeValue(file.toFile(), manifest);
             var configured = PangrovaConfiguration.fromYaml(Map.of(
@@ -63,12 +94,9 @@ class PaimonCompactionDeploymentFactoryTest {
             var config = CoordinatorBootstrapConfig.withDefaults("coordinator", 0);
             var deployment = CoordinatorCompactionDeployments.prepare(configured, config).orElseThrow();
             assertThat(deployment.maxActiveRuns()).isEqualTo(2);
-            // Merely starting transport does not execute any durable stage operation.
-            var tasks = (CompactionWorkerTaskAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
-                    new Class<?>[] {CompactionWorkerTaskAuthority.class},
-                    (proxy, method, arguments) -> { throw new AssertionError("No stage was admitted"); });
-            try (var operations = new PaimonWorkerStageOperations(tasks,
-                    catalog -> { throw new AssertionError("No format authority is opened"); })) {
+            // The local fixture contains immutable protocol evidence, not SDK-authored files.
+            // Exercise the real stage control client and authority boundary without claiming a rewrite.
+            try (var operations = original.operations()) {
                 var conflicting = new CoordinatorBootstrapConfig(config.core(), config.featureFlags(), config.query(),
                         config.transport(), config.workerHealth(), null,
                         CoordinatorBootstrapConfig.SecurityConfig.internalRequestsOnly(peerCredential), null);
@@ -78,6 +106,13 @@ class PaimonCompactionDeploymentFactoryTest {
                 try (var transport = deployment.stageControl().start(operations)) {
                     assertThat(transport).isInstanceOf(PaimonStageControlTransport.class);
                     assertThat(((PaimonStageControlTransport) transport).address().getPort()).isEqualTo(port);
+                    try (var client = new PaimonStageControlClient(URI.create("https://localhost:" + port),
+                            peerCredential, 1, PemTlsTrust.context(ca.root()))) {
+                        var stage = client.access(original.declaration()).openIssuedStage(original.request());
+                        assertThat(stage.recorded()).isEqualTo(original.recorded());
+                        stage.requireActive();
+                        assertThat(original.checkpoints()).hasValue(2);
+                    }
                 }
             }
         }
@@ -107,6 +142,92 @@ class PaimonCompactionDeploymentFactoryTest {
         assertThatThrownBy(() -> new PaimonCompactionDeploymentPolicy(
                 RUN.limits(), List.of(catalog()), List.of(smaller)))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("does not cover");
+    }
+
+    /** Bounded synthetic protocol fixture for normal TLS roundtrip; no SDK or storage IO. */
+    private record OriginalWire(PaimonCompactionDeploymentPolicy.CatalogScope catalog,
+            SourceCatalogDeclaration declaration, PaimonCompactionAuthority.Recorded recorded,
+            TaskRequest request, AtomicInteger checkpoints) {
+        PaimonWorkerStageOperations operations() {
+            var attempt = request.getAttempt();
+            var work = CompactionStageCodec.decodeTask(request);
+            var event = new TaskStateEvent(new JournalEventContext(work.attempt().attemptId(),
+                    recorded.admittedAt().toEpochMilli(), "leader"), attempt.getQueryOrJobId(),
+                    attempt.getTaskId(), "worker", "SCHEDULED", 0, 0,
+                    new TaskIssuance("localhost", 8080, "coordinator-incarnation", 1,
+                            CanonicalTaskAdmissionSeals.create(request).toByteArray()));
+            var authority = (CompactionWorkerTaskAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {CompactionWorkerTaskAuthority.class}, (proxy, method, arguments) ->
+                            switch (method.getName()) {
+                                case "original" -> Optional.of(new CompactionWorkerTaskAuthority.Original(
+                                        1, Optional.of(event), true, false));
+                                case "originalRequest" -> Optional.of(
+                                        new CompactionWorkerTaskAuthority.CanonicalRequest(request.toByteArray()));
+                                default -> throw new AssertionError("Unexpected stage lookup: " + method);
+                            });
+            var stage = (PaimonCompactionAuthority.StageReservations) Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[]{PaimonCompactionAuthority.StageReservations.class},
+                    (proxy, method, arguments) -> switch (method.getName()) {
+                        case "recorded" -> recorded;
+                        case "requireActive" -> { checkpoints.incrementAndGet(); yield null; }
+                        default -> throw new AssertionError("Unexpected stage operation: " + method);
+                    });
+            return new PaimonWorkerStageOperations(authority, deployment -> {
+                assertThat(deployment).isEqualTo(declaration.deployment());
+                return issued -> {
+                    assertThat(issued).isEqualTo(request);
+                    return stage;
+                };
+            });
+        }
+    }
+
+    private static OriginalWire originalWire(PaimonCompactionDeploymentPolicy.PeerResources worker) {
+        var deployment = new SourceCatalogDeployment("catalog", UUID.randomUUID().toString(), 1);
+        var declaration = new SourceCatalogDeclaration(deployment, "paimon",
+                Map.of("metastore", "pangrova"), Set.of("tenant"));
+        var catalog = new PaimonCompactionDeploymentPolicy.CatalogScope("catalog", deployment.incarnation(), 1,
+                HexFormat.of().formatHex(CatalogDeploymentFingerprint.checksum(declaration).getDigest().toByteArray()),
+                "tenant");
+        var scope = new CatalogObjectMembership.Scope("a".repeat(64), "s3://bucket/root/table");
+        var root = new PaimonRetainedPublication.Root(deployment, "tenant", UUID.randomUUID(), "main",
+                "schema", "table", scope, 0, "b".repeat(64));
+        byte[] wire = {1, 2, 3};
+        String requestDigest = HexFormat.of().formatHex(PaimonCatalogProposal.newRequestDigest().digest(wire));
+        var proposal = new PaimonCatalogProposal(root.tableUuid(), "main", scope,
+                UUID.randomUUID(), 0, "c".repeat(64), requestDigest, wire, "d".repeat(64));
+        var publication = new PaimonRetainedPublication(root, UUID.randomUUID(), 1,
+                proposal.fingerprint(), requestDigest, proposal.membershipDigest(), 1);
+        var accepted = new PaimonAcceptedRequest(publication, proposal, PaimonAcceptedRequest.Kind.APPEND);
+        var seed = new PaimonInitialSchema(root.schemaFingerprint(),
+                scope.tableRoot() + "/schema/schema-0", "{}", Sha256Digests.sha256Hex("{}"));
+        var source = PaimonCompactionAuthority.version(publication);
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
+        var admitted = new PaimonCompactionAuthority.Admission(new SourceTableKey("tenant",
+                new SchemaTableName("schema", "table")), "actor", run, accepted, seed, declaration);
+        var recorded = new PaimonCompactionAuthority.Recorded(admitted, Instant.now());
+        var plan = new CompactionPlan(run, new TableIdentity("PAIMON", root.tableUuid().toString(),
+                scope.tableRoot(), root.schemaFingerprint()), source, "e".repeat(64), BUDGET);
+        var group = new CompactionPlan.Group(0,
+                new CompactionPlan.Scope("c".repeat(64), "d".repeat(64), OptionalInt.of(0)),
+                "e".repeat(64), "inventory", 1, 10, 4096);
+        var work = new CompactionStageCodec.Work(catalog.binding(), "schema", "table", 0,
+                new CompactionStage.Attempt(plan, group, UUID.randomUUID()));
+        var request = TaskRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId(run.runId().toString())
+                        .setTaskId(CompactionWorkerTaskAuthority.taskId(work.attempt().attemptId()))
+                        .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("leader")
+                                .setOwnerIncarnation("coordinator-incarnation").setFencingToken(1))
+                        .setWorkerExecutionIdentity(worker.key().identity().toProto()))
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("actor"))
+                .setTaskKind(TaskKind.TASK_KIND_COMPACT_STAGE)
+                .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
+                        .setJvmHeapBytes(8192).setSpillBytes(16384).setObjectStoreReadBytes(16384)
+                        .setObjectStoreWriteBytes(16384))
+                .setDeadlineEpochMs(Instant.now().plusSeconds(30).toEpochMilli())
+                .setCompactionStage(CompactionStageCodec.encode(work)).build();
+        return new OriginalWire(catalog, declaration, recorded, request, new AtomicInteger());
     }
 
     private static PaimonCompactionDeploymentPolicy.CatalogScope catalog() {

@@ -36,7 +36,8 @@ public final class WorkerCompactionRuntimeBootstrap {
         if (credential.equals(config.getString(WorkerOptions.INTERNAL_AUTH_SECRET))) {
             throw new IllegalStateException("Compaction peer credential must be independently provisioned");
         }
-        var stageControl = new PaimonStageControlClient(settings.origin(), credential, settings.concurrent());
+        var stageControl = new PaimonStageControlClient(settings.origin(), credential, settings.concurrent(),
+                org.pangrova.transport.http.tls.PemTlsTrust.context(settings.rootCa()));
         try {
             var resources = catalogs.compactionResources(PaimonCatalogFormat.class,
                     (declaration, tenant) -> stageControl.access(declaration),
@@ -54,6 +55,7 @@ public final class WorkerCompactionRuntimeBootstrap {
         if (!config.getBoolean(WorkerOptions.COMPACTION_STAGE_ENABLED)) return Optional.empty();
         String origin = config.getString(WorkerOptions.COMPACTION_STAGE_ORIGIN);
         var settings = new Settings(URI.create(required(origin, "control origin")),
+                Path.of(required(config.getString(WorkerOptions.COMPACTION_STAGE_ROOT_CA), "stage TLS trust roots")),
                 Path.of(required(config.getString(WorkerOptions.COMPACTION_STAGE_CREDENTIAL_FILE),
                         "peer credential file")),
                 Path.of(required(config.getString(WorkerOptions.COMPACTION_STAGE_DIRECTORY), "stage directory")),
@@ -83,11 +85,12 @@ public final class WorkerCompactionRuntimeBootstrap {
         }
     }
 
-    record Settings(URI origin, Path credentialFile, Path directory, long fileLimit, long spoolLimit,
+    record Settings(URI origin, Path rootCa, Path credentialFile, Path directory, long fileLimit, long spoolLimit,
             int concurrent, int queue) {
         Settings {
             requireOrigin(origin);
-            if (!credentialFile.isAbsolute() || !Files.isRegularFile(credentialFile)
+            if (!rootCa.isAbsolute() || !Files.isRegularFile(rootCa)
+                    || !credentialFile.isAbsolute() || !Files.isRegularFile(credentialFile)
                     || !directory.isAbsolute() || !Files.isDirectory(directory)) {
                 throw new IllegalArgumentException("Qualified compaction requires existing absolute paths");
             }

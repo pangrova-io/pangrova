@@ -10,6 +10,7 @@ import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.OriginalArrowInputAllocation;
 import org.pangrova.protocol.v2.OriginalArrowInputTaskBinding;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskRequest;
 
 /**
@@ -33,13 +34,23 @@ public final class OriginalArrowInputTaskPlan {
         if (!output.hasLance() || output.getLance().hasOriginalInputTask()) {
             throw new IllegalArgumentException("Original Arrow input requires its unbound Dataset CREATE");
         }
-        var lance = output.getLance();
-        if (lance.hasOriginalInputAllocation() && !lance.getOriginalInputAllocation().equals(allocation)) {
+        var bound = bindAllocation(output.getLance(), allocation, request.getAttempt(), authority);
+        var planned = request.toBuilder().setExecutionOptions(request.getExecutionOptions().toBuilder()
+                .setWrite(request.getExecutionOptions().getWrite().toBuilder()
+                        .setOutputBinding(output.toBuilder().setLance(bound)))).build();
+        require(planned);
+        return planned;
+    }
+
+    private static LanceWriteBinding bindAllocation(LanceWriteBinding lance, OriginalArrowInputAllocation allocation,
+            TaskAttemptId attempt, ArtifactStorageAuthority authority) {
+        if (lance.hasOriginalInputTask()
+                || (lance.hasOriginalInputAllocation() && !lance.getOriginalInputAllocation().equals(allocation))) {
             throw new IllegalArgumentException("Original Arrow allocation differs from its original intent");
         }
-        var prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), request.getAttempt());
+        var prefix = NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), attempt);
         var bound = lance.toBuilder().setTransactionStagingPrefix(prefix).setOriginalInputAllocation(allocation);
-        var task = OriginalArrowInputTaskBinding.newBuilder().setTaskAttempt(request.getAttempt())
+        var task = OriginalArrowInputTaskBinding.newBuilder().setTaskAttempt(attempt)
                 .setLogicalAllocationSha256(ProtocolChecksums.sha256(allocation.toByteArray()))
                 .setStorageAuthority(authority);
         validateAllocation(bound.build(), allocation);
@@ -47,11 +58,23 @@ public final class OriginalArrowInputTaskPlan {
         for (int ordinal = 0; ordinal < allocation.getMaximumObjects(); ordinal++) {
             task.addObjectUris(root + "/segment-" + ordinal + ".arrow");
         }
-        var planned = request.toBuilder().setExecutionOptions(request.getExecutionOptions().toBuilder()
-                .setWrite(request.getExecutionOptions().getWrite().toBuilder()
-                        .setOutputBinding(output.toBuilder().setLance(bound.setOriginalInputTask(task))))).build();
-        require(planned);
-        return planned;
+        return bound.setOriginalInputTask(task).build();
+    }
+
+    /**
+     * Reconstruct the metadata binding only, from the original journal allocation and
+     * actual producer's retained issuance. The caller still joins its V156 event.
+     */
+    public static LanceWriteBinding reopen(LanceWriteBinding original, OriginalArrowInputTaskBinding issued) {
+        if (!original.hasOriginalInputAllocation() || original.hasOriginalInputTask()) {
+            throw new IllegalArgumentException("Original journal requires its unbound logical input allocation");
+        }
+        var bound = bindAllocation(original, original.getOriginalInputAllocation(), issued.getTaskAttempt(),
+                issued.getStorageAuthority());
+        if (!bound.getOriginalInputTask().equals(issued)) {
+            throw new IllegalArgumentException("Retained original Arrow issuance differs from its allocation");
+        }
+        return bound;
     }
 
     /** Reopens the exact immutable allocation for V156 task issuance, not provider access. */
@@ -62,23 +85,13 @@ public final class OriginalArrowInputTaskPlan {
             throw new IllegalArgumentException("Original Arrow input requires a bound write task");
         }
         var lance = output.getLance();
-        var input = lance.getOriginalInputAllocation();
         var task = lance.getOriginalInputTask();
-        validateAllocation(lance, input);
-        if (!task.getTaskAttempt().equals(request.getAttempt())
-                || !lance.getTransactionStagingPrefix().equals(
-                        NativeWriteBinder.attemptPrefix(lance.getAllocationStagingPrefix(), request.getAttempt()))
-                || !task.getLogicalAllocationSha256().equals(ProtocolChecksums.sha256(input.toByteArray()))
-                || task.getObjectUrisCount() != input.getMaximumObjects()
+        var input = lance.getOriginalInputAllocation();
+        var recovered = reopen(lance.toBuilder().clearOriginalInputTask().build(), task);
+        if (!recovered.equals(lance) || !task.getTaskAttempt().equals(request.getAttempt())
                 || request.getResourceGrant().getSpillBytes() < input.getMaximumTotalBytes()
                 || request.getResourceGrant().getObjectStoreWriteBytes() < input.getMaximumTotalBytes()) {
             throw new IllegalArgumentException("Original Arrow input differs from its exact allocated task");
-        }
-        var root = requireRoot(lance, task.getStorageAuthority());
-        for (int i = 0; i < task.getObjectUrisCount(); i++) {
-            if (!task.getObjectUris(i).equals(root + "/segment-" + i + ".arrow")) {
-                throw new IllegalArgumentException("Original Arrow slot differs from its allocated ordinal");
-            }
         }
         return task;
     }

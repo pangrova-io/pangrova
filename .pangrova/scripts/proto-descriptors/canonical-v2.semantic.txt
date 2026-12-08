@@ -3814,6 +3814,7 @@ file {
     field { name: "objects" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactObject" json_name: "objects" }
     field { name: "rows_written" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowsWritten" }
     field { name: "input_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputBytes" }
+    field { name: "issued_task" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskBinding" json_name: "issuedTask" }
   }
   message_type {
     name: "PhysicalFileWriteFragment"
@@ -4896,6 +4897,18 @@ file {
     field { name: "blob_size" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "blobSize" }
     field { name: "eof" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "eof" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
+    name: "LanceBlobStageInputRequest"
+    field { name: "publication_intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
+    field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionUuid" }
+    field { name: "timestamp_nanos" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "timestampNanos" }
+    field { name: "stage_bytes" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "stageBytes" }
+    field { name: "metadata_bytes" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBytes" }
+    field { name: "allocation" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputAllocation" json_name: "allocation" }
+    field { name: "winners" number: 7 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOriginalArrowInputFragment" json_name: "winners" }
+    field { name: "rows" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
+    field { name: "input_object_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputObjectBytes" }
   }
   message_type {
     name: "LanceBlobStageInventory"
