@@ -6,6 +6,7 @@ import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -104,6 +105,19 @@ public final class TaskPhysicalWriteInventory {
 
     static PhysicalWriteIssuance projectNative(TaskRequest request) {
         var write = request.getExecutionOptions().getWrite();
+        if (write.getOutputBinding().hasLance() && write.getOutputBinding().getLance().hasOriginalInputTask()) {
+            var issued = OriginalArrowInputTaskPlan.require(request);
+            var lance = write.getOutputBinding().getLance();
+            var catalog = lance.getCatalog();
+            var hex = HexFormat.of();
+            return new PhysicalWriteIssuance(request.getSecurity().getTenantId(), catalog.getConnectorProvider(),
+                    catalog.getCatalogName(), catalog.getCatalogIncarnationId(), catalog.getCatalogRevision(),
+                    write.getTargetTable(), hex.formatHex(lance.getOutputHandle().getPayloadChecksum()
+                            .getDigest().toByteArray()), lance.getExpectedReadVersion(), lance.getWriteId(),
+                    lance.getGeneration(), issued.getObjectUris(0),
+                    hex.formatHex(ProtocolChecksums.sha256(issued.toByteArray()).getDigest().toByteArray()),
+                    issued.getObjectUrisCount() == 1 ? List.of() : issued.getObjectUrisList());
+        }
         if (!write.getOutputBinding().hasPhysical()) return null;
         var allocation = write.getOutputBinding().getPhysical();
         if (allocation.getFilesCount() != 1 || !allocation.getFiles(0).getTaskAttempt().equals(request.getAttempt())) {

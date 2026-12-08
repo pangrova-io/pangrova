@@ -145,6 +145,38 @@ std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
   return objects;
 }
 
+protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
+    const std::vector<RetainedBlobInputMember>& retained,
+    const protocol::v2::OriginalArrowInputTaskBinding& issued) {
+  using namespace protocol::v2;
+  if (issued.task_attempt().task_id().empty() || retained.size() > static_cast<size_t>(issued.object_uris_size())) {
+    throw std::invalid_argument("Original Blob input receipt requires its issued slot inventory");
+  }
+  auto objects = retainedBlobInputObjects(retained, issued.storage_authority(), issued.task_attempt().task_id());
+  resource::FileContentDigest digest;
+  digest.append(issued.SerializeAsString());
+  LanceOriginalArrowInputFragment result;
+  result.set_contract_version(1);
+  *result.mutable_task_attempt() = issued.task_attempt();
+  result.mutable_allocation_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
+  result.mutable_allocation_sha256()->set_digest(digest.finish().sha256);
+  uint64_t rows = 0, bytes = 0;
+  for (size_t ordinal = 0; ordinal < objects.size(); ++ordinal) {
+    auto& object = objects[ordinal];
+    if (object.opaque_uri() != issued.object_uris(static_cast<int>(ordinal)) ||
+        object.row_count() > blob_input::kMaxRows - rows ||
+        object.size_bytes() > blob_input::kMaxInputBytes - bytes) {
+      throw std::invalid_argument("Original Blob input receipt differs from issued ordinal or cohort bound");
+    }
+    rows += object.row_count();
+    bytes += object.size_bytes();
+    *result.add_objects() = std::move(object);
+  }
+  result.set_rows_written(rows);
+  result.set_input_bytes(bytes);
+  return result;
+}
+
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options) {
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
   std::copy_n(options.transaction_uuid, transaction_.size(), transaction_.begin());

@@ -80,8 +80,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
     static void append(Connection connection, Claim claim, Segment segment, Instant now) throws SQLException {
         require(connection, claim, segment.before(), false, now);
         Progress after = segment.after();
-        if (after.members() > DatasetPhysicalManifest.MAX_MEMBERS
-                || after.retainedBytes() > DatasetPhysicalManifest.MAX_PLAN_BYTES) {
+        if (after.members() > DatasetPhysicalManifest.MAX_ROOT_MEMBERS
+                || after.retainedBytes() > DatasetPhysicalManifest.MAX_ROOT_BYTES) {
             throw new IllegalStateException("Physical Dataset intake exceeds its configured budget");
         }
         try (var insert = connection.prepareStatement("""
@@ -220,8 +220,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
             try {
                 var revision = verifier.require(member);
                 long cost = DatasetPhysicalManifest.retainedBytes(revision, member.split());
-                if (progress.members() + members.size() >= DatasetPhysicalManifest.MAX_MEMBERS
-                        || cost > DatasetPhysicalManifest.MAX_PLAN_BYTES - progress.retainedBytes() - bytes
+                if (progress.members() + members.size() >= DatasetPhysicalManifest.MAX_ROOT_MEMBERS
+                        || cost > DatasetPhysicalManifest.MAX_ROOT_BYTES - progress.retainedBytes() - bytes
                         || cost <= 0 || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES) {
                     throw new IllegalStateException("Physical Dataset intake exceeds its configured budget");
                 }

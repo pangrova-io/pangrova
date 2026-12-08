@@ -326,6 +326,10 @@ message LanceWriteBinding {
   string allocation_staging_prefix = 11;
   // Exact PG-accepted base. Positive read versions require it; CREATE forbids it.
   AcceptedSourceSnapshotRef base_snapshot = 12;
+  // Private managed original-input producer companion. The ordinary Dataset
+  // writer does not consume it or gain capability merely from its presence.
+  OriginalArrowInputAllocation original_input_allocation = 13;
+  OriginalArrowInputTaskBinding original_input_task = 14;
 }
 
 // Private original Arrow producer allocation. The ordinary LanceWriteBinding
@@ -342,6 +346,15 @@ message OriginalArrowInputAllocation {
   uint64 maximum_object_bytes = 8;
   uint64 maximum_total_bytes = 9;
   uint32 maximum_objects = 10;
+}
+
+// One attempt's fixed, originally reserved immutable object slots. The
+// producer may fill an ordered prefix; unused slots retain their issuance.
+message OriginalArrowInputTaskBinding {
+  TaskAttemptId task_attempt = 1;
+  Checksum logical_allocation_sha256 = 2;
+  ArtifactStorageAuthority storage_authority = 3;
+  repeated string object_uris = 4;
 }
 
 // Connector-owned, versioned serialization of the exact output handle

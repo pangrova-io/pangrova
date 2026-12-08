@@ -3591,6 +3591,8 @@ file {
     field { name: "output_handle" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SerializedConnectorOutputHandle" json_name: "outputHandle" }
     field { name: "allocation_staging_prefix" number: 11 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "allocationStagingPrefix" }
     field { name: "base_snapshot" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "baseSnapshot" }
+    field { name: "original_input_allocation" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputAllocation" json_name: "originalInputAllocation" }
+    field { name: "original_input_task" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OriginalArrowInputTaskBinding" json_name: "originalInputTask" }
   }
   message_type {
     name: "OriginalArrowInputAllocation"
@@ -3604,6 +3606,13 @@ file {
     field { name: "maximum_object_bytes" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumObjectBytes" }
     field { name: "maximum_total_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumTotalBytes" }
     field { name: "maximum_objects" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maximumObjects" }
+  }
+  message_type {
+    name: "OriginalArrowInputTaskBinding"
+    field { name: "task_attempt" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
+    field { name: "logical_allocation_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "logicalAllocationSha256" }
+    field { name: "storage_authority" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactStorageAuthority" json_name: "storageAuthority" }
+    field { name: "object_uris" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "objectUris" }
   }
   message_type {
     name: "SerializedConnectorOutputHandle"
@@ -3796,6 +3805,15 @@ file {
     field { name: "rows_written" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowsWritten" }
     field { name: "input_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputBytes" }
     reserved_range { start: 9 end: 10 }
+  }
+  message_type {
+    name: "LanceOriginalArrowInputFragment"
+    field { name: "contract_version" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "contractVersion" }
+    field { name: "task_attempt" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.TaskAttemptId" json_name: "taskAttempt" }
+    field { name: "allocation_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "allocationSha256" }
+    field { name: "objects" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ArtifactObject" json_name: "objects" }
+    field { name: "rows_written" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowsWritten" }
+    field { name: "input_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputBytes" }
   }
   message_type {
     name: "PhysicalFileWriteFragment"

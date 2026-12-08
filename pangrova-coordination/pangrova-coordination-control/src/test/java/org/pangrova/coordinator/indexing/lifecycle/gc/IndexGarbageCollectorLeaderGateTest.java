@@ -54,6 +54,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         GcResult result = gc.runGc();
 
+        assertThat(result.started()).isFalse();
         assertThat(result.orphanedCount()).isZero();
         assertThat(result.purgedCount()).isZero();
         assertThat(env.store.listStaleCallCount.get())
@@ -72,6 +73,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         GcResult result = gc.runGc();
 
+        assertThat(result.started()).isTrue();
         assertThat(env.store.listStaleCallCount.get())
                 .as("runGc must query stale mappings when leader")
                 .isPositive();

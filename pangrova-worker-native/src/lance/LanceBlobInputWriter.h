@@ -3,13 +3,13 @@
 
 #include "lance/LanceBlobInputSchema.h"
 #include "lance/LanceBlobInputSpool.h"
+#include "pangrova/protocol/v2/task.pb.h"
 
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
 namespace pangrova::memory { class ColumnarMemoryPool; }
-namespace pangrova::protocol::v2 { class OriginalArrowInputAllocation; class LanceWriteBinding; }
 
 namespace pangrova::lance {
 

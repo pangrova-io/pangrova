@@ -206,7 +206,15 @@ void sdkInventoryAndTransfer() {
   authority.set_root_uri("s3://local-bucket/retained");
   authority.set_require_s3_version(true);
   authority.set_exact_revision_scope_sha256(std::string(32, 0x63));
+  OriginalArrowInputTaskBinding issued;
+  issued.mutable_task_attempt()->set_task_id("fixture-work-unit");
+  *issued.mutable_storage_authority() = authority;
+  issued.add_object_uris("s3://local-bucket/retained/original.arrow");
+  auto originalReceipt = retainedBlobInputFragment(retained, issued);
   auto receipts = retainedBlobInputObjects(retained, authority, "fixture-work-unit");
+  require(originalReceipt.objects_size() == 1 && originalReceipt.objects(0).SerializeAsString() ==
+      receipts[0].SerializeAsString() && originalReceipt.rows_written() == 1,
+      "typed original producer winner describes actual retained receipt");
   require(receipts.size() == 1 && receipts[0].exact_revision().version_id() == "local-version-1",
       "real input ACK becomes the existing typed artifact receipt");
   pangrova::test::TestTempDirectory restored;

@@ -29,6 +29,10 @@ public final class NativeWriteBinder {
         }
         if (!output.hasLance()) return request;
         var lance = output.getLance();
+        if (lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask()) {
+            OriginalArrowInputTaskPlan.require(request);
+            return request;
+        }
         String prefix = attemptPrefix(lance.getAllocationStagingPrefix(), request.getAttempt());
         return request.toBuilder().setExecutionOptions(request.getExecutionOptions().toBuilder()
                 .setWrite(request.getExecutionOptions().getWrite().toBuilder()

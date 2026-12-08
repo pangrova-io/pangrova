@@ -76,7 +76,8 @@ class CoordinatorCompactionDeploymentsTest {
             Function<Map<String, String>, CoordinatorCompactionDeployment> prepared)
             implements CoordinatorCompactionDeploymentFactory {
         @Override
-        public CoordinatorCompactionDeployment prepare(Map<String, String> properties) {
+        public CoordinatorCompactionDeployment prepare(Map<String, String> properties,
+                IndependentPeerCredentialPolicy credentials) {
             return prepared.apply(properties);
         }
     }

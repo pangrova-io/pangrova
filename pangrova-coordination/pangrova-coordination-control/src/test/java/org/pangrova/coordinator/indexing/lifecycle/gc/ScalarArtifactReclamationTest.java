@@ -93,13 +93,15 @@ class ScalarArtifactReclamationTest extends ContainerTestBase {
         Path unrelated = Files.writeString(root.resolve("unrelated"), "preserve");
         try (var gc = new IndexGarbageCollector(new IndexGcContext(store, storage,
                 ignored -> { throw new IllegalStateException("storage unavailable"); }, config, null), null)) {
-            assertThat(gc.runGc().orphanedCount()).isZero();
+            assertThat(gc.runGc().scalarArtifactsReclaimed()).isZero();
             assertThat(store.hasScalarArtifactIntents(descriptor.indexId())).isTrue();
             assertThat(artifact).exists();
         }
         try (var gc = new IndexGarbageCollector(new IndexGcContext(store, storage,
                 ignored -> fs, config, null), null)) {
-            assertThat(gc.runGc().orphanedCount()).isEqualTo(1);
+            GcResult result = gc.runGc();
+            assertThat(result.scalarArtifactsReclaimed()).isEqualTo(1);
+            assertThat(result.orphanedCount()).isZero();
             assertThat(artifact).doesNotExist();
             assertThat(unrelated).exists();
             assertThat(store.hasScalarArtifactIntents(descriptor.indexId())).isFalse();

@@ -1,0 +1,53 @@
+package org.pangrova.protocol.write;
+
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
+import org.pangrova.protocol.v2.TaskRequest;
+
+import java.util.HashSet;
+
+/** The ordered original retained inputs of one already-issued successful producer. */
+public final class OriginalArrowInputReceiptCodec {
+    private OriginalArrowInputReceiptCodec() {}
+
+    /** Pure identity join; the durable task and provider authorities still own winner election and retention. */
+    public static LanceOriginalArrowInputFragment require(TaskRequest issued, LanceOriginalArrowInputFragment winner) {
+        var plan = OriginalArrowInputTaskPlan.require(issued);
+        var allocation = issued.getExecutionOptions().getWrite().getOutputBinding().getLance()
+                .getOriginalInputAllocation();
+        if (winner.getContractVersion() != 1 || !winner.getTaskAttempt().equals(issued.getAttempt())
+                || !winner.getAllocationSha256().equals(ProtocolChecksums.sha256(plan.toByteArray()))
+                || winner.getObjectsCount() == 0 || winner.getObjectsCount() > plan.getObjectUrisCount()) {
+            throw new IllegalArgumentException("Original Arrow receipt differs from its issued task inventory");
+        }
+        long rows = 0;
+        long bytes = 0;
+        var identifiers = new HashSet<String>();
+        for (int ordinal = 0; ordinal < winner.getObjectsCount(); ordinal++) {
+            var object = winner.getObjects(ordinal);
+            if (object.getObjectId().isBlank() || !identifiers.add(object.getObjectId())
+                    || object.getOrdinal() != ordinal || !object.getOpaqueUri().equals(plan.getObjectUris(ordinal))
+                    || !object.getObjectRole().equals("TABULAR_DATA")
+                    || !object.getSourceObjectId().equals(issued.getAttempt().getTaskId())
+                    || object.getScope() != ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT
+                    || !object.hasExactRevision() || !object.getEncryptionKeyRef().isEmpty()
+                    || object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
+                    || object.getChecksum().getDigest().size() != 32 || object.getRowCount() <= 0
+                    || object.getSizeBytes() <= 0 || object.getSizeBytes() > allocation.getMaximumObjectBytes()
+                    || object.getRowCount() > allocation.getMaximumRows() - rows
+                    || object.getSizeBytes() > allocation.getMaximumTotalBytes() - bytes) {
+                throw new IllegalArgumentException("Original Arrow receipt differs from its bounded allocated slot");
+            }
+            ArtifactStorageAuthorityContract.requireTypedRevision(plan.getStorageAuthority(), object);
+            rows += object.getRowCount();
+            bytes += object.getSizeBytes();
+        }
+        if (rows != winner.getRowsWritten() || bytes != winner.getInputBytes()) {
+            throw new IllegalArgumentException("Original Arrow receipt does not describe the complete producer input");
+        }
+        return winner;
+    }
+}

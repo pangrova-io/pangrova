@@ -16,7 +16,11 @@ import java.util.function.Consumer;
 /** Internal immutable descriptor pages; this contract supplies no new read or storage authority. */
 @Internal
 public final class DatasetPhysicalManifest {
+    /** In-memory plans and local replay segments retain their original independent bounds. */
     public static final int MAX_MEMBERS = 100_000;
+    /** Only the independently staged durable root can address this many members. */
+    public static final int MAX_ROOT_MEMBERS = 500_000;
+    public static final long MAX_ROOT_BYTES = 1024L * 1024 * 1024;
     public static final int MAX_PAGE_MEMBERS = 256;
     public static final long MAX_PAGE_BYTES = 1024L * 1024;
     public static final long MAX_PLAN_BYTES = 64L * 1024 * 1024;
@@ -33,7 +37,7 @@ public final class DatasetPhysicalManifest {
             for (String digest : List.of(planSha256, logicalManifestSha256, storageScopeSha256)) {
                 if (!Sha256Digests.isSha256Hex(digest)) throw new IllegalArgumentException("Invalid manifest digest");
             }
-            if (memberCount < 0 || memberCount > MAX_MEMBERS) {
+            if (memberCount < 0 || memberCount > MAX_ROOT_MEMBERS) {
                 throw new IllegalArgumentException("Invalid manifest member count");
             }
         }
@@ -219,6 +223,9 @@ public final class DatasetPhysicalManifest {
         /** Begin verification from immutable logical publication and selected storage scope. */
         public Verification(Header header, TrainingDatasetLifecycleStore.Version version, String normalizedPlanSha256) {
             this.header = Objects.requireNonNull(header);
+            if (header.memberCount() > MAX_MEMBERS) {
+                throw new IllegalArgumentException("Physical Dataset in-memory verification exceeds its member budget");
+            }
             members = new MemberVerifier(version, header.storageScopeSha256());
             if (!header.logicalManifestSha256().equals(version.snapshot().orElseThrow().manifestSha256())) {
                 throw new IllegalStateException("Physical manifest differs from the published logical Dataset");

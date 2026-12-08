@@ -39,6 +39,8 @@ public final class IndexGarbageCollector implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(IndexGarbageCollector.class);
     private static final int SCALAR_ORPHAN_BATCH_SIZE = 256;
     private static final int MAPPED_RETIREMENT_BATCH_SIZE = 256;
+    private static final int DROPPED_PAGE_SIZE = 100;
+    static final int MAX_DROPPED_PAGES_PER_RUN = 16;
 
     private final IndexGcContext deps;
     private final IndexLifecycleMetrics lifecycleMetrics;
@@ -98,11 +100,15 @@ public final class IndexGarbageCollector implements AutoCloseable {
     private void runSafe() {
         try {
             GcResult result = runGc();
+            if (!result.started()) return;
             if (lifecycleMetrics != null) {
-                lifecycleMetrics.recordGcCycle(result.orphanedCount(), result.purgedCount());
+                lifecycleMetrics.recordGcCycle(result.orphanedCount(),
+                        result.artifactsReclaimed(), result.purgedCount());
             }
-            LOG.info("action=gc_completed orphaned={} purged={}",
-                    result.orphanedCount(), result.purgedCount());
+            LOG.info("action=gc_completed retiredMappings={} scalarReclaimed={} mappedReclaimed={} "
+                            + "purgedIndexes={} droppedPagesVisited={}",
+                    result.orphanedCount(), result.scalarArtifactsReclaimed(), result.mappedArtifactsReclaimed(),
+                    result.purgedCount(), result.droppedPagesVisited());
         } catch (Exception e) {
             LOG.error("action=gc_failed error={}", e.getMessage(), e);
         }
@@ -118,12 +124,14 @@ public final class IndexGarbageCollector implements AutoCloseable {
         // Leader gate: only the maintenance leader runs GC (Req 4.AC2)
         if (leaderElection != null && !leaderElection.tryAcquireOrRenew()) {
             LOG.debug("action=gc_skipped reason=not_leader");
-            return new GcResult(0, 0);
+            return GcResult.SKIPPED;
         }
-        int orphanedCount = cleanScalarArtifacts() + cleanOrphans();
-        cleanMappedArtifacts();
-        int purgedCount = purgeDropped();
-        return new GcResult(orphanedCount, purgedCount);
+        int scalarArtifactsReclaimed = cleanScalarArtifacts();
+        int orphanedCount = cleanOrphans();
+        int mappedArtifactsReclaimed = cleanMappedArtifacts();
+        PurgeProgress purge = purgeDropped();
+        return new GcResult(true, orphanedCount, purge.purged(), scalarArtifactsReclaimed,
+                mappedArtifactsReclaimed, purge.pagesVisited());
     }
 
     /** Reclaims only exact, drained pre-mapping scalar writes, never expired writer heartbeats alone. */
@@ -207,28 +215,35 @@ public final class IndexGarbageCollector implements AutoCloseable {
         return removed;
     }
 
-    private void cleanMappedArtifacts() {
+    private int cleanMappedArtifacts() {
         IndexMetadataStore store = deps.metadataStore();
+        int removed = 0;
         for (var retirement : store.pollMappedArtifactRetirements(MAPPED_RETIREMENT_BATCH_SIZE)) {
             try {
-                store.withIndexLifecycleLock(retirement.indexId(), () -> reclaimMappedArtifact(store, retirement));
+                boolean[] reclaimed = {false};
+                store.withIndexLifecycleLock(retirement.indexId(),
+                        () -> reclaimed[0] = reclaimMappedArtifact(store, retirement));
+                if (reclaimed[0]) removed++;
             } catch (RuntimeException failure) {
                 LOG.warn("action=mapped_artifact_reclaim_deferred retirementId={}", retirement.retirementId(), failure);
             }
         }
+        return removed;
     }
 
-    private void reclaimMappedArtifact(IndexMetadataStore store, MappedArtifactRetirement retirement) {
+    private boolean reclaimMappedArtifact(IndexMetadataStore store, MappedArtifactRetirement retirement) {
         IndexDescriptor descriptor = store.findIndex(retirement.indexId()).orElse(null);
         if (descriptor == null || !new IndexStorageLayout(deps.config().baseIndexPath()).isRetiredIndexFilePath(
                 descriptor, retirement.dataFilePath(), retirement.retiredGeneration(), retirement.artifactPath())) {
             LOG.warn("action=mapped_artifact_path_unproven retirementId={}", retirement.retirementId());
-            return;
+            return false;
         }
         if (store.beginMappedArtifactReclaim(retirement)
                 && deleteIndexFile(retirement.artifactPath(), descriptor)) {
             store.completeMappedArtifactReclaim(retirement);
+            return true;
         }
+        return false;
     }
 
     private boolean shouldSkipMapping(IndexFileMapping mapping, IndexDescriptor descriptor) {
@@ -247,22 +262,27 @@ public final class IndexGarbageCollector implements AutoCloseable {
         return false;
     }
 
-    private int purgeDropped() {
+    private record PurgeProgress(int purged, int pagesVisited) {}
+
+    private PurgeProgress purgeDropped() {
         IndexMetadataStore store = deps.metadataStore();
         long gracePeriodMs = TimeUnit.MINUTES.toMillis(deps.config().gcGracePeriodMinutes());
         long cutoffMs = System.currentTimeMillis() - gracePeriodMs;
         Instant cutoff = Instant.ofEpochMilli(cutoffMs);
         int purgedCount = 0;
 
-        // The database filters the grace cutoff and persists progress between bounded pages.
-        while (leaderElection == null || leaderElection.tryAcquireOrRenew()) {
-            var page = store.loadMaintenancePage(IndexState.DROPPED, cutoff, 100);
+        // Preserve the durable cursor after each page; a large backlog resumes next invocation.
+        int pagesVisited = 0;
+        while (pagesVisited < MAX_DROPPED_PAGES_PER_RUN
+                && (leaderElection == null || leaderElection.tryAcquireOrRenew())) {
+            var page = store.loadMaintenancePage(IndexState.DROPPED, cutoff, DROPPED_PAGE_SIZE);
+            pagesVisited++;
             for (IndexDescriptor descriptor : page.candidates()) {
                 if (purgeDroppedIndex(store, descriptor, cutoff)) purgedCount++;
             }
             if (!store.completeMaintenancePage(page) || page.exhausted()) break;
         }
-        return purgedCount;
+        return new PurgeProgress(purgedCount, pagesVisited);
     }
 
     private boolean purgeDroppedIndex(IndexMetadataStore store, IndexDescriptor descriptor, Instant cutoff) {

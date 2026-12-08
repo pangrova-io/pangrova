@@ -68,6 +68,10 @@ final class NativeOutputAllocationValidation {
     }
 
     static void validate(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
+        // No private original-input retention host is admitted by the ordinary sink.
+        if (binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask()) {
+            throw new UnsupportedOperationException("Original Arrow input requires its private retained producer host");
+        }
         var allocation =
                 handle.nativeWriteAllocation()
                         .orElseThrow(

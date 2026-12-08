@@ -6,9 +6,9 @@
 #include <vector>
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "lance_c_ffi.h"
+#include "pangrova/protocol/v2/result.pb.h"
 
 namespace arrow { class Schema; class MemoryPool; }
-namespace pangrova::protocol::v2 { class ArtifactObject; class ArtifactStorageAuthority; }
 
 namespace pangrova::lance {
 class LanceBlobInputSchema;
@@ -55,6 +55,12 @@ std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
     const std::vector<RetainedBlobInputMember>& retained,
     const protocol::v2::ArtifactStorageAuthority& authority,
     const std::string& originalWorkUnit);
+
+// Encode the original issued input receipt after the durable owner has
+// recorded every member's actual provider acknowledgement.
+protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
+    const std::vector<RetainedBlobInputMember>& retained,
+    const protocol::v2::OriginalArrowInputTaskBinding& issued);
 
 // One task, one process. Never serialize a pointer or a private spill path.
 class LanceBlobStageTransfer final {

@@ -48,6 +48,49 @@ The service uses the existing durable query acceptance and retirement journal.
 If these prerequisites are not met, no SQL session lifecycle endpoint is
 installed; legacy request-scoped settings remain available.
 
+## Qualified Paimon compaction
+
+The distributed Paimon COMPACT deployment is opt-in through the Coordinator role
+classpath. Keep this configuration disabled until the deployment has qualified its
+exact catalog revisions, Worker incarnations, storage access and physical resource
+envelopes. A configured provider that cannot be discovered or prepared prevents
+startup; it does not fall back silently.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. The built-in `paimon-static` provider accepts an explicit, provisioned fleet. |
+| `coordinator.compaction.deployment.properties.manifest-file` | string | — | Absolute path to the static deployment's versioned JSON manifest. Only the selected provider receives these scoped properties. |
+
+The static provider is available to `QUERY` and `COMBINED` roles. Its manifest
+uses version `1` and requires each of the following top-level entries:
+
+| Entry | Required fields |
+|-------|-----------------|
+| `version` | `1` |
+| `listener` | `host`, `port`, `certificateChain`, `privateKey`, `rootCa`, `backlog`, `threads`, `queue`, `drainTimeoutMs` |
+| `run` | `maxActiveRuns`, `leaseTtlMs`, `runTimeoutMs`, `pagesPerVisit`, `workerActionsPerVisit`, `visitTimeoutMs`, `pollIntervalMs`, `budget` |
+| `run.budget` | `maxGroupsPerPage`, `maxReferenceBytesPerPage`, `maxInputFilesPerGroup`, `maxInputBytesPerGroup`, `maxWorkingSetBytesPerGroup`, `maxOutputFilesPerGroup`, `maxOutputBytesPerGroup` |
+| `catalogs[]` | `name`, `incarnation`, `revision`, `configurationSha256`, `tenant` |
+| `workers[]` | `workerId`, `admissionDomainId`, `incarnationId`, `credentialFile`, `tenants`, `cpuSlots`, `heapBytes`, `spoolBytes`, `readBytes`, `writeBytes` |
+
+TLS files and peer credential files are independently provisioned by the
+deployment owner. The manifest references their paths, not secret values.
+Each peer credential belongs to one exact Worker incarnation and must be
+different from the ordinary cluster HTTP credential. A restarted Worker is not
+automatically granted its predecessor's identity. Requalify the deployment with
+its new incarnation before further dispatch.
+
+The Worker uses the `worker.compaction.stage.*` settings and the dedicated HTTPS
+control origin. The configured budget must fit every selected Worker's actual
+stage resource capacity; the Coordinator still requires the Worker's independent
+request-level preflight and the existing durable authority before dispatch.
+Publication and physical drain are separate from stage completion.
+
+This is the static deployment contract, not a production acceptance claim.
+Cross-node SDK execution, recovery and capacity qualification must be established
+for the actual deployment.
+
+
 ## coordinator.transport
 
 These keys configure bounded statement acknowledgements, not relational query
@@ -190,7 +233,7 @@ except `security.enabled`, `tenant.enabled` and `indexing.enabled`.
 | `indexing.build.max-pending` | int | `64` | Maximum scalar builds deferred while dispatch is paused or at capacity; a tenant may retain at most `max-concurrent-per-tenant` of them, and any further submission is rejected instead of being retained |
 | `indexing.cache.size-bytes` | long | `-1` | Coordinator scalar evaluation cache; negative selects `min(256 MiB, 12.5% of max heap)` |
 | `indexing.eval.parallelism` / `timeout-ms` | int / long | `8` / `5000` | Scalar split evaluation concurrency and timeout |
-| `indexing.gc.interval-minutes` / `grace-period-minutes` | int | `60` / `1440` | Index GC interval and dropped-index grace period |
+| `indexing.gc.interval-minutes` / `grace-period-minutes` | int | `60` / `1440` | Index GC interval and dropped-index grace period; each invocation visits at most 16 pages of 100 dropped descriptors and resumes the durable cursor on subsequent invocations |
 | `indexing.commit-listener.enabled` / `poll-batch-size` | bool / int | `false` / `64` | Durable commit-driven maintenance and poll batch; enable only after lifecycle qualification |
 | `indexing.consistency.check-interval-minutes` / `rebuild-threshold` | int / double | `30` / `0.8` | Coverage check interval and refresh threshold |
 | `indexing.consistency.auto-rebuild-enabled` | bool | `false` | Automatic replacement; enable only after lifecycle qualification |

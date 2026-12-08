@@ -1714,6 +1714,9 @@ executor::WriteConfigInfo parseWriteOptions(
         "Lance write requires connector-owned WriteOutputBinding.lance");
   }
   const auto& lance = options.output_binding().lance();
+  if (lance.has_original_input_allocation() || lance.has_original_input_task()) {
+    throw std::invalid_argument("Original Arrow input requires its private retained producer host");
+  }
   const auto& catalog = lance.catalog();
   const auto& handle = lance.output_handle();
   std::unordered_set<std::string> column_names;

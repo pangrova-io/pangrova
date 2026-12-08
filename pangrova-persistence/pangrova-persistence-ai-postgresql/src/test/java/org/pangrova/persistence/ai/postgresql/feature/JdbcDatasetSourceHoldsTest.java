@@ -272,6 +272,17 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         verifyStreamedPhysicalManifest(MigratedPostgres.create(), 129, 9000);
     }
 
+    @Test
+    @org.junit.jupiter.api.Tag("performance")
+    void streamedDurableRootCrossesTheInMemoryPlanBoundary() throws Exception {
+        // The same actual PostgreSQL path can be run at the 500K target with an explicit scale setting.
+        int members = Integer.getInteger("pangrova.dataset.scale.members", 100_001);
+        if (members < 100_001 || members > 500_000) {
+            throw new IllegalArgumentException("Dataset scale test members must be within the durable root range");
+        }
+        verifyStreamedPhysicalManifest(MigratedPostgres.create(), members, 8);
+    }
+
     /** Independent canonical descriptor generator; no list of descriptors is retained by the producer. */
     static void verifyStreamedPhysicalManifest(DataSource db, int memberCount, int payloadBytes) throws Exception {
         var config = new com.zaxxer.hikari.HikariConfig();

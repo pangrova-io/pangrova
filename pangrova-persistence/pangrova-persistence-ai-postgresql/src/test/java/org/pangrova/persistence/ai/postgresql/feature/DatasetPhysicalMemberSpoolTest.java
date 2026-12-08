@@ -20,7 +20,61 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DatasetPhysicalMemberSpoolTest {
     @Test
+    void durableRootAndLocalSegmentBudgetsAreIndependent() {
+        String sha = "d".repeat(64);
+        var header = new DatasetPhysicalManifest.Header(sha, sha, sha, 500_000);
+        assertThat(header.memberCount()).isEqualTo(DatasetPhysicalManifest.MAX_ROOT_MEMBERS);
+        assertThat(DatasetPhysicalManifest.MAX_MEMBERS).isEqualTo(100_000);
+        assertThat(DatasetPhysicalManifest.MAX_PLAN_BYTES).isEqualTo(64L * 1024 * 1024);
+        assertThatThrownBy(() -> new DatasetPhysicalManifest.Header(sha, sha, sha, 500_001))
+                .isInstanceOf(IllegalArgumentException.class);
+        var fixture = fixture();
+        assertThatThrownBy(() -> new DatasetPhysicalManifest.Verification(header, fixture.version(), sha))
+                .hasMessageContaining("in-memory verification");
+    }
+
+    @Test
+    void rollsByteBoundedSegmentsWithoutChangingMemberSequence() {
+        var fixture = fixture();
+        final int count = 1500;
+        // Each canonical descriptor is about 20 KiB. Retained UTF-16 cost is much
+        // larger than the encoded binary spool, so the original 64 MiB cost limit rolls a segment.
+        try (var spool = DatasetPhysicalMemberSpool.open()) {
+            spool.capture(consumer -> {
+                for (int index = 0; index < count; index++) {
+                    consumer.accept(fixture.member(index, 20_000));
+                }
+            }, fixture.verifier());
+            assertThat(spool.segmentCount()).isGreaterThan(1);
+            var expected = new java.util.concurrent.atomic.AtomicInteger();
+            spool.visit(member -> assertThat(member.memberId())
+                    .isEqualTo(fixture.member(expected.getAndIncrement(), 20_000).memberId()));
+            assertThat(expected.get()).isEqualTo(count);
+        }
+    }
+
+    @Test
     void captureRetainsTheChannelUntilAllReplaysAreDone() {
+        var fixture = fixture();
+        var verifier = fixture.verifier();
+        var member = fixture.member(0, 9000);
+        try (var spool = DatasetPhysicalMemberSpool.open()) {
+            spool.capture(consumer -> consumer.accept(member), verifier);
+            var ids = new ArrayList<String>();
+            spool.visit(item -> ids.add(item.memberId()));
+            spool.visit(item -> ids.add(item.memberId()));
+            assertThat(ids).containsExactly(member.memberId(), member.memberId());
+        }
+        try (var spool = DatasetPhysicalMemberSpool.open()) {
+            assertThatThrownBy(() -> spool.capture(consumer -> {
+                throw new IllegalStateException("enumeration interrupted");
+            }, verifier)).hasMessage("enumeration interrupted");
+            assertThatThrownBy(() -> spool.capture(consumer -> consumer.accept(member), verifier))
+                    .isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    private static Fixture fixture() {
         var scope = "d".repeat(64);
         var manifest = "a".repeat(64);
         var root = "s3://bucket/table";
@@ -36,21 +90,18 @@ class DatasetPhysicalMemberSpoolTest {
         var version = new TrainingDatasetLifecycleStore.Version(definition, TrainingDatasetState.PUBLISHING,
                 TrainingDatasetPinState.PINNED, Optional.empty(), Optional.empty(), Optional.empty(),
                 Optional.of(new TrainingDatasetLifecycleStore.SnapshotPublication(manifest, "source", Instant.EPOCH)));
-        var verifier = new DatasetPhysicalManifest.MemberVerifier(version, scope);
-        var member = JdbcDatasetSourceHoldsTest.streamedMember(0, 9000, catalog, root, source, manifest, scope);
-        try (var spool = DatasetPhysicalMemberSpool.open()) {
-            spool.capture(consumer -> consumer.accept(member), verifier);
-            var ids = new ArrayList<String>();
-            spool.visit(item -> ids.add(item.memberId()));
-            spool.visit(item -> ids.add(item.memberId()));
-            assertThat(ids).containsExactly(member.memberId(), member.memberId());
+        return new Fixture(version, scope, manifest, root, catalog, source);
+    }
+
+    private record Fixture(TrainingDatasetLifecycleStore.Version version, String scope, String manifest, String root,
+            CatalogExecutionBinding catalog, TrainingDatasetLifecycleStore.Source source) {
+        DatasetPhysicalManifest.MemberVerifier verifier() {
+            return new DatasetPhysicalManifest.MemberVerifier(version, scope);
         }
-        try (var spool = DatasetPhysicalMemberSpool.open()) {
-            assertThatThrownBy(() -> spool.capture(consumer -> {
-                throw new IllegalStateException("enumeration interrupted");
-            }, verifier)).hasMessage("enumeration interrupted");
-            assertThatThrownBy(() -> spool.capture(consumer -> consumer.accept(member), verifier))
-                    .isInstanceOf(IllegalStateException.class);
+
+        DatasetPhysicalManifest.Member member(int index, int payloadBytes) {
+            return JdbcDatasetSourceHoldsTest.streamedMember(index, payloadBytes, catalog, root, source,
+                    manifest, scope);
         }
     }
 }

@@ -19,7 +19,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.channels.Channels;
 import java.util.Objects;
-import java.util.Arrays;
+import java.nio.ByteBuffer;
 
 /** Connector-supplied, frozen logical Arrow schema for a private original-input task. */
 public final class OriginalArrowInputAllocationCodec {
@@ -50,14 +50,17 @@ public final class OriginalArrowInputAllocationCodec {
     /** Decode only the complete metadata stream observed at the original Native schema boundary. */
     public static Schema openSchema(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes");
-        byte[] eos = {(byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0, 0, 0, 0};
-        if (bytes.length <= eos.length || bytes.length > 16 * 1024 * 1024
-                || !Arrays.equals(bytes, bytes.length - eos.length, bytes.length, eos, 0, eos.length)) {
+        int eosLength = 2 * Integer.BYTES;
+        if (bytes.length <= eosLength || bytes.length > 16 * 1024 * 1024) {
+            throw new IllegalArgumentException("Original Arrow allocation requires a complete metadata stream");
+        }
+        var eos = ByteBuffer.wrap(bytes, bytes.length - eosLength, eosLength);
+        if (eos.getInt() != MessageSerializer.IPC_CONTINUATION_TOKEN || eos.getInt() != 0) {
             throw new IllegalArgumentException("Original Arrow allocation requires a complete metadata stream");
         }
         try (var channel = new ReadChannel(Channels.newChannel(new ByteArrayInputStream(bytes)))) {
             var schema = MessageSerializer.deserializeSchema(channel);
-            if (channel.bytesRead() != bytes.length - eos.length || schema.getFields().isEmpty()) {
+            if (channel.bytesRead() != bytes.length - eosLength || schema.getFields().isEmpty()) {
                 throw new IllegalArgumentException("Original Arrow allocation contains other than schema metadata");
             }
             return schema;

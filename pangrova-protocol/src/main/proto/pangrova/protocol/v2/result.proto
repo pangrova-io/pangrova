@@ -69,6 +69,17 @@ message LanceWriteFragment {
   uint64 input_bytes = 11;
 }
 
+// Original managed Blob producer result. Only the actual original retained
+// versions are reported. This is input evidence, never a Dataset transaction.
+message LanceOriginalArrowInputFragment {
+  uint32 contract_version = 1;
+  TaskAttemptId task_attempt = 2;
+  Checksum allocation_sha256 = 3;
+  repeated ArtifactObject objects = 4;
+  uint64 rows_written = 5;
+  uint64 input_bytes = 6;
+}
+
 // Bounded immutable metadata from a successful Native physical-file task.
 // It is not a table commit. A connector validates the winning allocation and
 // objects before preparing its one authoritative snapshot publication.

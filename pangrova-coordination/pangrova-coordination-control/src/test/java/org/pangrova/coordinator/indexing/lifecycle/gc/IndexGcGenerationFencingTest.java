@@ -227,7 +227,10 @@ class IndexGcGenerationFencingTest {
         }
         gc = buildGc(store);
 
-        assertThat(gc.runGc().orphanedCount()).isEqualTo(100);
+        GcResult result = gc.runGc();
+        assertThat(result.orphanedCount()).isEqualTo(100);
+        assertThat(result.mappedArtifactsReclaimed()).isEqualTo(100);
+        assertThat(result.scalarArtifactsReclaimed()).isZero();
         assertThat(obsolete).noneMatch(Files::exists);
         assertThat(Files.readString(current)).isEqualTo("serving");
         assertThat(store.mappingReadCalls).as("complete index mapping reloads").isZero();
@@ -258,6 +261,34 @@ class IndexGcGenerationFencingTest {
 
         assertThat(gc.runGc().orphanedCount()).isEqualTo(1);
         assertThat(store.getIndexFileMappings("idx-1")).isEmpty();
+    }
+
+    @Test
+    void droppedSweepResumesDurableCursorAfterBoundedPageWindow() {
+        var store = new GenerationTrackingStore();
+        Instant old = Instant.now().minusSeconds(172800);
+        int count = 1705;
+        for (int i = 0; i < count; i++) {
+            String id = "dropped-" + String.format(java.util.Locale.ROOT, "%04d", i);
+            store.addDescriptor(new IndexDescriptor(id, id, "cat", "sch", "tbl", List.of("col1"),
+                    IndexType.BITMAP, Map.of(), IndexState.DROPPED, null, 0, null, null,
+                    old, old, "default"));
+        }
+        gc = buildGc(store);
+
+        GcResult first = gc.runGc();
+        assertThat(first.droppedPagesVisited()).isEqualTo(IndexGarbageCollector.MAX_DROPPED_PAGES_PER_RUN);
+        assertThat(first.purgedCount()).isEqualTo(1600);
+        assertThat(store.sweepLastIndexId).isEqualTo("dropped-1599");
+        assertThat(store.sweepUpperIndexId).isEqualTo("dropped-1704");
+
+        GcResult next = gc.runGc();
+        assertThat(next.droppedPagesVisited()).isEqualTo(2);
+        assertThat(next.purgedCount()).isEqualTo(105);
+        assertThat(store.findIndexesByState(IndexState.DROPPED)).isEmpty();
+        assertThat(store.purgedIndexes).hasSize(count).doesNotHaveDuplicates();
+        assertThat(store.sweepLastIndexId).isNull();
+        assertThat(store.sweepUpperIndexId).isNull();
     }
 
     @Test
@@ -391,6 +422,9 @@ class IndexGcGenerationFencingTest {
         private final Map<UUID, MappedArtifactRetirement> pendingRetirements = new LinkedHashMap<>();
         final CopyOnWriteArrayList<String> removedMappings = new CopyOnWriteArrayList<>();
         boolean rejectMappingRemoval;
+        private long sweepRevision;
+        private String sweepLastIndexId;
+        private String sweepUpperIndexId;
         final CopyOnWriteArrayList<String> purgedIndexes = new CopyOnWriteArrayList<>();
 
         void addDescriptor(IndexDescriptor d) { descriptors.put(d.indexId(), d); }
@@ -500,11 +534,24 @@ class IndexGcGenerationFencingTest {
         }
         @Override
         public MaintenancePage loadMaintenancePage(IndexState state, Instant cutoff, int limit) {
+            String upper = sweepUpperIndexId == null
+                    ? findIndexesByState(state).stream().map(IndexDescriptor::indexId)
+                            .max(String::compareTo).orElse(null)
+                    : sweepUpperIndexId;
             List<IndexDescriptor> candidates = findIndexesByState(state).stream()
-                    .filter(d -> d.updatedAt().isBefore(cutoff)).limit(limit).toList();
-            return new MaintenancePage(state, 0, null, candidates, true);
+                    .filter(d -> d.updatedAt().isBefore(cutoff))
+                    .filter(d -> upper != null && d.indexId().compareTo(upper) <= 0)
+                    .filter(d -> sweepLastIndexId == null || d.indexId().compareTo(sweepLastIndexId) > 0)
+                    .sorted(java.util.Comparator.comparing(IndexDescriptor::indexId)).limit(limit).toList();
+            return new MaintenancePage(state, sweepRevision, upper, candidates, candidates.size() < limit);
         }
-        @Override public boolean completeMaintenancePage(MaintenancePage page) { return true; }
+        @Override public boolean completeMaintenancePage(MaintenancePage page) {
+            if (page.revision() != sweepRevision) return false;
+            sweepRevision++;
+            sweepUpperIndexId = page.exhausted() ? null : page.upperIndexId();
+            sweepLastIndexId = page.exhausted() ? null : page.candidates().get(page.candidates().size() - 1).indexId();
+            return true;
+        }
         @Override public void updateLastIndexedSnapshotId(String id, String snap) {}
         @Override public Map<String, IndexDescriptor> findIndexesByIds(List<String> indexIds) {
             Map<String, IndexDescriptor> result = new HashMap<>();

@@ -17,6 +17,7 @@ public final class IndexLifecycleMetrics {
 
     // GC metrics
     private final LongCounter gcOrphanedFiles;
+    private final LongCounter gcRetiredMappings;
     private final LongCounter gcPurgedIndexes;
 
     // Commit handler metrics
@@ -39,7 +40,10 @@ public final class IndexLifecycleMetrics {
         // GC
         this.gcOrphanedFiles = metricsProvider.createCounter(
                 "pangrova.index.gc.orphaned_files",
-                "Orphan index files cleaned by GC", "files");
+                "Index artifact reclaim operations completed by GC", "files");
+        this.gcRetiredMappings = metricsProvider.createCounter(
+                "pangrova.index.gc.retired_mappings",
+                "Obsolete index mappings retired before physical reclamation", "mappings");
         this.gcPurgedIndexes = metricsProvider.createCounter(
                 "pangrova.index.gc.purged_indexes",
                 "DROPPED indexes fully purged by GC", "indexes");
@@ -84,12 +88,15 @@ public final class IndexLifecycleMetrics {
     }
 
     // GC recording
-    public void recordGcCycle(int orphanedCount, int purgedCount) {
-        if (orphanedCount > 0) {
-            gcOrphanedFiles.add(orphanedCount);
+    public void recordGcCycle(int retiredMappings, long artifactsReclaimed, int purgedIndexes) {
+        if (artifactsReclaimed > 0) {
+            gcOrphanedFiles.add(artifactsReclaimed);
         }
-        if (purgedCount > 0) {
-            gcPurgedIndexes.add(purgedCount);
+        if (retiredMappings > 0) {
+            gcRetiredMappings.add(retiredMappings);
+        }
+        if (purgedIndexes > 0) {
+            gcPurgedIndexes.add(purgedIndexes);
         }
     }
 

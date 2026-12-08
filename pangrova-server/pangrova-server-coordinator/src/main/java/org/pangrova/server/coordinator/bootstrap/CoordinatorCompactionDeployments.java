@@ -50,8 +50,12 @@ final class CoordinatorCompactionDeployments {
         if (provider == null) {
             throw new IllegalArgumentException("Missing configured compaction deployment provider: " + selected);
         }
-        return Optional.of(Objects.requireNonNull(provider.prepare(properties),
-                "compaction deployment provider returned no qualified deployment"));
+        return Optional.of(Objects.requireNonNull(provider.prepare(properties, peerCredential -> {
+            if (peerCredential == null || peerCredential.isBlank()
+                    || peerCredential.equals(bootstrap.internalAuthSecret())) {
+                throw new IllegalArgumentException("Compaction peer credential must be independently provisioned");
+            }
+        }), "compaction deployment provider returned no qualified deployment"));
     }
 
     static void requireUnconfigured(PangrovaConfiguration configuration) {

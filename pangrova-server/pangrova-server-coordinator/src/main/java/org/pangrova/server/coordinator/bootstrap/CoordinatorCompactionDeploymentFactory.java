@@ -17,5 +17,12 @@ public interface CoordinatorCompactionDeploymentFactory {
 
     int apiVersion();
 
-    CoordinatorCompactionDeployment prepare(Map<String, String> properties);
+    CoordinatorCompactionDeployment prepare(Map<String, String> properties,
+            IndependentPeerCredentialPolicy credentials);
+
+    /** Checks independence without exposing the Coordinator's own ordinary credentials. */
+    @FunctionalInterface
+    interface IndependentPeerCredentialPolicy {
+        void requireIndependent(String peerCredential);
+    }
 }
