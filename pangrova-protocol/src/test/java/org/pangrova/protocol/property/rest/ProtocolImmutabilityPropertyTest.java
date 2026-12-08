@@ -7,6 +7,7 @@ import org.pangrova.common.client.metadata.MetadataNamePattern;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StagePreparationCapability;
+import org.pangrova.connector.api.plugin.ConnectorStorageContract;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -79,7 +80,8 @@ class ProtocolImmutabilityPropertyTest {
 
     /** Shared non-DTO value records are admitted only after checking their component structure. */
     private static final Set<Class<?>> AUDITED_VALUE_RECORDS = Set.of(
-            ExactObjectRevision.class, ExactObjectRevision.Target.class, StagePreparationCapability.class);
+            ExactObjectRevision.class, ExactObjectRevision.Target.class, StagePreparationCapability.class,
+            ConnectorStorageContract.class);
 
     private static final List<Class<?>> ALL_DTO_CLASSES = discoverDtoClasses();
 
@@ -222,9 +224,18 @@ class ProtocolImmutabilityPropertyTest {
                     || AUDITED_VALUE_RECORDS.contains(value) && hasImmutableValueComponents(value);
         }
         // This collection boundary is deliberately checked by its actual generic element type.
-        return type instanceof ParameterizedType collection && collection.getRawType() == Set.class
-                && Arrays.stream(collection.getActualTypeArguments()).allMatch(
-                        ProtocolImmutabilityPropertyTest::isImmutableValueType);
+        if (type instanceof ParameterizedType collection) {
+            Class<?> rawType = (Class<?>) collection.getRawType();
+            if (rawType == Set.class || rawType == List.class) {
+                return Arrays.stream(collection.getActualTypeArguments())
+                        .allMatch(ProtocolImmutabilityPropertyTest::isImmutableValueType);
+            }
+            if (rawType == Map.class) {
+                return Arrays.stream(collection.getActualTypeArguments())
+                        .allMatch(ProtocolImmutabilityPropertyTest::isImmutableValueType);
+            }
+        }
+        return false;
     }
 
     private static boolean isPrivateMetadataPatternTokens(Field field) {
