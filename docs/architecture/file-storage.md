@@ -130,9 +130,13 @@ against the provider's original [initiation](https://www.alibabacloud.com/help/e
 and [completion](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
 responses. Ordinary completion returns metadata after an exact-version HEAD;
 reservation-addressed completion returns its original version before the
-separate readback stage. OSS governed FILE publication does not by itself qualify
-COPY source admission or managed storage; those require their own durable
-authority and transfer contracts.
+separate readback stage. A local HTTP integration exercises Coordinator-issued
+grants across two independent Worker endpoints, streaming ordinary multipart
+writes and exact reads across part boundaries, then confirming incomplete upload
+retirement without modifying the completed object. It uses the official OSS SDK
+over local TLS, not a real OSS service. OSS governed FILE publication does not by
+itself qualify COPY source admission or managed storage; those require their own
+durable authority and transfer contracts.
 
 Metadata provider tests live with the JDBC artifact and apply the canonical migrations
 through the shared test kit. Object-transfer tests live with their physical provider;
