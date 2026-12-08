@@ -74,7 +74,7 @@ final class JdbcDatasetSourceRetirement {
         return List.copyOf(claims);
     }
 
-    private static boolean drained(Connection connection, Key key) throws SQLException {
+    static boolean drained(Connection connection, Key key) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT 1 FROM training_dataset_lifecycle d
                 """ + WHERE_KEY + """

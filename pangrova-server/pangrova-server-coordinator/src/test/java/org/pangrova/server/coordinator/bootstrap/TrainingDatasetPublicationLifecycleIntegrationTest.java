@@ -110,6 +110,179 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         verifyOssOrderedReceiptCandidate(MigratedPostgres.create());
     }
 
+    @Test
+    void typedOssRetirementRequiresExactProviderAbsenceAndCompleteDrain(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        verifyOssReclaimLifecycle(MigratedPostgres.create(), directory);
+    }
+
+    /** Actual official SDK/HTTPS original ACK, exact historical delete and durable PG lifecycle. */
+    static void verifyOssReclaimLifecycle(DataSource ds, java.nio.file.Path directory) throws Exception {
+        try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(directory);
+             var wire = org.pangrova.testing.testkit.file.OssVersionedObjectFixture.exactRetirement(
+                     org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(
+                             ca.root(), ca.issue("dataset-reclaim", "localhost", false)),
+                     TrainingDatasetPublicationLifecycleIntegrationTest::ossCrc64);
+             var provider = new org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider(
+                     new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
+                     org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ca.root()))) {
+            for (boolean published : new boolean[]{true, false}) {
+                verifyOssReclaimCohort(ds, wire, provider, published);
+            }
+        }
+    }
+
+    private static long ossCrc64(byte[] bytes) {
+        var crc = new com.aliyun.sdk.service.oss2.hash.CRC64();
+        crc.update(bytes, 0, bytes.length);
+        return crc.getValue();
+    }
+
+    private static void verifyOssReclaimCohort(DataSource ds,
+            org.pangrova.testing.testkit.file.OssVersionedObjectFixture wire,
+            org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider provider, boolean published) throws Exception {
+        Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
+        Instant expired = now.plusSeconds(61);
+        String tenant = published ? "oss-published-reclaim" : "oss-cancelled-reclaim";
+        var id = new TrainingDatasetId(tenant, "lake", "ml", "dataset");
+        var key = new Key(id, 1);
+        var scope = sourceScope(true);
+        GenerationAuthorityFixtures.provision(ds, tenant, "alice", scope);
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var jobs = artifacts.builds(ds);
+        var lifecycle = AiInfrastructureStores.trainingDatasets(ds, jobs, artifacts.authority(),
+                new JdbcExecutionTransactionFence());
+        var intent = new Intent("alice", scope);
+        byte[] schema = trainingSchema().toByteArray();
+        var snapshots = Map.of("lake.raw.source", "42", "lake.raw.tags", "17");
+        var source = new Source("lake.raw.source", "42", "ICEBERG", "source-uuid",
+                "oss://warehouse/source", "schema-fingerprint");
+        var definition = new Definition(key, source, List.of("label"),
+                Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema),
+                now.plusSeconds(60), "fixture-pin",
+                org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.MATERIALIZED, SHA);
+        var originalHold = new DatasetSourceHold(source, SHA, "exact-source-selection", definition.pinOwner());
+        var tags = new DatasetSourceHold(new Source("lake.raw.tags", "17", "LANCE", "tags-uuid",
+                "oss://warehouse/tags", "tags-schema"), SHA, "exact-tags-selection", "tags-pin");
+        String definitionJson = """
+                {"source_snapshots":{"lake.raw.source":"42","lake.raw.tags":"17"},
+                 "source_query":"SELECT s.label FROM lake.raw.source s JOIN lake.raw.tags t ON s.label=t.label",
+                 "schema":{"label":"BIGINT"},"lineage":["lake.raw.source","lake.raw.tags"],
+                 "retention_until_epoch_ms":1893456000000,"read_strategy":"MATERIALIZED"}
+                """;
+        lifecycle.createWithSources(new TrainingDatasetVersion(id, 1, "alice", snapshots,
+                Map.of(), null, new byte[]{1}, SHA, FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
+                "{\"label\":\"BIGINT\"}", "[\"lake.raw.source\",\"lake.raw.tags\"]",
+                definitionJson, SHA, now), definition, List.of(originalHold, tags), false, now);
+        lifecycle.reservePublication(key, intent, now);
+        lifecycle.confirmSourceHold(key, intent, originalHold, ignored -> {}, now);
+        lifecycle.confirmSourceHold(key, intent, tags, ignored -> {}, now);
+        String staging = "oss://warehouse/" + tenant + "/training-generation";
+        var location = org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                StorageType.OSS, staging, wire.endpoint(), "cn-hangzhou", Map.of(),
+                Map.of("path-style-access", "true"));
+        var job = job(id, now, 1, snapshots, staging);
+        var frozen = binding(job, true).toBuilder();
+        frozen.getStorageAuthorityBuilder().setRequireS3Version(false)
+                .setExactRevisionProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS)
+                .setExactRevisionScopeSha256(ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(location.revisionScopeSha256())));
+        var authority = frozen.getStorageAuthority();
+        var writeBytes = 2L * 1024 * 1024;
+        var bindings = OperatorBindingSet.newBuilder().addBindings(OperatorBinding.newBuilder()
+                .setOutputArtifact(frozen).setResources(OperatorResourceRequirement.newBuilder()
+                        .setObjectStoreWriteBytes(writeBytes))).build();
+        var stage = GenerationStageGraph.StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION,
+                new byte[]{1}, GenerationStageTemplate.of(bindings.toByteArray(), List.of(), List.of()),
+                snapshots.keySet().stream().sorted().toList(), List.of(), true);
+        var graph = new GenerationStageGraph(GenerationStageGraph.FORMAT_VERSION,
+                GenerationGraphPurpose.RELATIONAL_EXPORT, List.of(stage), List.of(), List.of());
+        var dispatch = GenerationDispatchSpecFactory.create(job.jobId(), graph, tenant, "alice", scope,
+                new GenerationDispatchSpec.ResourceGrant(4096, 1, writeBytes, 60_000));
+        var export = new CatalogExportRequest(tenant, CatalogExportKind.TRAINING_DATASET, id.catalogName(),
+                id.schemaName(), id.datasetName(), 1, job.stagingGeneration(), job.artifactId(), job.jobId(),
+                job.dependencySet().sha256(), "alice", now);
+        var page = new GenerationPage(job.jobId(), "terminal-0", 0, 0, 0, GenerationPageKind.RELATIONAL_PARTITION,
+                List.of(), List.of(), 3);
+        lifecycle.bindExport(key, export, job, dispatch, List.of(page),
+                Base64.getEncoder().encodeToString(authority.toByteArray()), now);
+        var accessor = provider.accessor(location.profile());
+        byte[] originalBytes = new byte[200_000];
+        java.util.Arrays.fill(originalBytes, (byte) 7);
+        var stat = accessor.put(location, "part.arrow", new java.io.ByteArrayInputStream(originalBytes),
+                originalBytes.length, null);
+        var original = location.exactRevision("part.arrow", stat.immutableVersionId(), stat.size());
+        var replacement = accessor.put(location, "part.arrow", new java.io.ByteArrayInputStream(new byte[]{9}),
+                1, null);
+        var output = new GenerationOutput("original-object", staging + "/part.arrow", "TABULAR_DATA",
+                "terminal-0", 0, GenerationOutputScope.WORK_UNIT, stat.size(), 3,
+                Sha256Digests.sha256Hex(originalBytes), "", "", Optional.of(original));
+        try (var executions = new CoordinatorGenerationExecutionFixtures(ds)) {
+            var anchor = executions.takeOwnership(tenant, job.jobId(), "oss-dispatcher", 1);
+            var lease = jobs.claimNextPage(tenant, job.jobId(), anchor, 1,
+                    Duration.ofSeconds(30), now).orElseThrow();
+            var owner = executions.reportedOwner(tenant, job.jobId(), 1);
+            byte[] report = report(job, lease, owner, List.of(output));
+            assertThat(new org.pangrova.coordinator.query.task.report.DurableGenerationWorkReportSink(
+                    jobs, artifacts.stages(ds)).commit(tenant,
+                            org.pangrova.protocol.rest.task.TaskReportEvidence.decode(ByteString.copyFrom(report))))
+                    .isTrue();
+            var publisher = executions.takeOwnership(tenant, job.jobId(), "oss-publisher", 2);
+            var claim = jobs.claimReadyForPublication(tenant, job.jobId(), publisher, 2,
+                    Duration.ofSeconds(30), Instant.now()).orElseThrow();
+            if (published) {
+                artifacts.tabularPublications(ds).publishClaimed(claim, "oss-publisher", 2, Instant.now());
+                var manifest = jobs.findPublishedGeneration(tenant, job.artifactId(), job.stagingGeneration(),
+                        job.sourceSnapshot()).orElseThrow();
+                lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
+            } else {
+                assertThat(jobs.cancelPublicationClaim(claim, "oss-publisher", 2, "cancel pending publish", now))
+                        .isTrue();
+            }
+            lifecycle.retire(key, now);
+            assertThat(lifecycle.claimSourceReleases(key, expired)).isEmpty();
+            assertThat(lifecycle.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEmpty();
+            executions.ownership("oss-publisher").release(new GenerationJobKey(tenant, job.jobId()));
+            assertThat(lifecycle.claimSourceReleases(key, now)).isEmpty();
+            var releases = lifecycle.claimSourceReleases(key, expired);
+            assertThat(releases).hasSize(2);
+            lifecycle.acknowledgeSourceRelease(releases.get(0), expired);
+            assertThat(lifecycle.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEmpty();
+            lifecycle.acknowledgeSourceRelease(releases.get(1), expired);
+            var receipts = lifecycle.artifactReclaimCandidates(key, 1, expired, Optional.empty());
+            assertThat(receipts).hasSize(1);
+            var receipt = receipts.get(0);
+            assertThat(receipt.exactRevision()).contains(original);
+            assertThat(receipt.s3VersionId()).isEmpty();
+            assertThat(lifecycle.artifactReclaimCurrent(key, receipt, expired)).isTrue();
+            var completion = org.pangrova.coordinator.feature.DatasetArtifactReclaimTestSupport.reclaim(
+                    authority, job.jobId(), location, receipt, accessor, () ->
+                            assertThat(lifecycle.artifactReclaimCurrent(key, receipt, expired)).isTrue());
+            assertThat(completion.evidence().orElseThrow().observation())
+                    .isEqualTo(org.pangrova.common.enums.ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+            assertThat(lifecycle.recordArtifactReclaimed(key, completion, expired)).isTrue();
+            assertThat(lifecycle.recordArtifactReclaimed(key, completion, expired)).isTrue();
+            assertThat(lifecycle.finishRetirement(key, expired).state()).isEqualTo(TrainingDatasetState.RETIRED);
+            assertThat(wire.historicalObject("/warehouse/" + tenant + "/training-generation/part.arrow",
+                    original.versionId())).isEmpty();
+            assertThat(wire.historicalObject("/warehouse/" + tenant + "/training-generation/part.arrow",
+                    replacement.immutableVersionId())).isPresent();
+        }
+        try (var connection = ds.getConnection(); var query = connection.prepareStatement("""
+                SELECT training_reclaim_observation,training_reclaim_absence_reason
+                FROM artifact_build_outputs WHERE tenant_id=? AND training_reclaimed_at IS NOT NULL
+                """)) {
+            query.setString(1, tenant);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("AFTER_DELETE_REQUEST");
+                assertThat(rows.getString(2)).isEqualTo("NO_SUCH_VERSION");
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
     /** Actual durable generation-page receipt; no SDK upload or serving capability is asserted. */
     static void verifyOssOrderedReceiptCandidate(DataSource ds) throws Exception {
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());

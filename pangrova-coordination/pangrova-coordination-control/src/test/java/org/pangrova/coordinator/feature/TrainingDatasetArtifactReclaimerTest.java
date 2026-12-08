@@ -61,6 +61,26 @@ class TrainingDatasetArtifactReclaimerTest {
                 .hasMessageContaining("Historical authority");
     }
 
+    @Test
+    void typedOssRetainsTheOriginalVersionWithoutS3Projection() {
+        var location = location(StorageType.OSS, "bucket", "warehouse/generation");
+        var authority = ArtifactStorageAuthority.newBuilder().setRootUri("oss://bucket/warehouse/generation")
+                .setExactRevisionProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS)
+                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(location.revisionScopeSha256()))).build();
+        var exact = location.exactRevision("part/one.bin", "original-oss-version", 7);
+        var receipt = new ArtifactReclaim("job", "page", "object",
+                "oss://bucket/warehouse/generation/part/one.bin", 7, "a".repeat(64), "",
+                java.util.Optional.of(exact));
+        assertThat(TrainingDatasetArtifactReclaimer.revisionFor(authority, "job", location, receipt)).isEqualTo(exact);
+        var evidence = new org.pangrova.common.file.ExactObjectReclaimEvidence(exact, receipt.checksumSha256(),
+                org.pangrova.common.enums.ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
+                org.pangrova.common.enums.ExactObjectAbsenceReason.NO_SUCH_VERSION);
+        var completion = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaimCompletion(
+                receipt, java.util.Optional.of(evidence));
+        assertThat(completion.evidence()).contains(evidence);
+    }
+
     private static ArtifactReclaim receipt(String job, String uri) {
         return new ArtifactReclaim(job, "page", "object", uri, 7, "a".repeat(64), "old-version");
     }

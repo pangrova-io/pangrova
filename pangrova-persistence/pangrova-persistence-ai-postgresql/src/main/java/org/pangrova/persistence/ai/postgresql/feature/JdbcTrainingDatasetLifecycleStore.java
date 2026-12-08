@@ -221,7 +221,8 @@ public final class JdbcTrainingDatasetLifecycleStore
                         WHERE (m.tenant_id,m.job_id,m.page_id,m.object_id)=(o.tenant_id,o.job_id,o.page_id,o.object_id))
                         =dataset_reclaim_receipt(o) AS original FROM artifact_build_outputs o
                     WHERE tenant_id=? AND job_id=? AND training_reclaimed_at IS NULL
-                    AND s3_version_id IS NOT NULL AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
+                    AND (s3_version_id IS NOT NULL OR exact_revision_provider='OSS')
+                    AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
                     ORDER BY page_id,object_id LIMIT ?
                     """)) {
                 statement.setString(1, key.id().tenantId());
@@ -240,7 +241,8 @@ public final class JdbcTrainingDatasetLifecycleStore
                         }
                         objects.add(new ArtifactReclaim(rows.getString("job_id"), rows.getString("page_id"),
                                 rows.getString("object_id"), rows.getString("opaque_uri"), rows.getLong("size_bytes"),
-                                rows.getString("checksum_sha256"), rows.getString("s3_version_id"),
+                                rows.getString("checksum_sha256"),
+                                java.util.Objects.toString(rows.getString("s3_version_id"), ""),
                                 ExactObjectRevision.restore(rows.getString("exact_revision_provider"),
                                         rows.getString("exact_revision_scope_sha256"),
                                         rows.getString("exact_revision_key"), rows.getString("exact_revision_version"),
@@ -253,55 +255,22 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
-    public boolean recordArtifactReclaimed(Key key, ArtifactReclaim receipt, Instant now) {
+    public boolean artifactReclaimCurrent(Key key, ArtifactReclaim receipt, Instant now) {
         return transaction(connection -> {
             Version version = require(connection, key, true);
-            if (!canReclaim(connection, version, now)
-                    || !version.export().orElseThrow().jobId().equals(receipt.jobId())) {
-                return false;
-            }
-            try (var statement = connection.prepareStatement("""
-                    UPDATE artifact_build_outputs o SET training_reclaimed_at=COALESCE(training_reclaimed_at,?)
-                    WHERE tenant_id=? AND job_id=? AND page_id=? AND object_id=? AND opaque_uri=?
-                    AND size_bytes=? AND checksum_sha256=? AND s3_version_id=?
-                    AND exact_revision_provider IS NOT DISTINCT FROM ?
-                    AND exact_revision_scope_sha256 IS NOT DISTINCT FROM ?
-                    AND exact_revision_key IS NOT DISTINCT FROM ?
-                    AND exact_revision_version IS NOT DISTINCT FROM ?
-                    AND object_role='TABULAR_DATA' AND object_scope='WORK_UNIT'
-                    AND (EXISTS (SELECT 1 FROM artifact_build_jobs j WHERE j.tenant_id=o.tenant_id
-                             AND j.job_id=o.job_id AND j.state IN ('FAILED','CANCELLED'))
-                        OR EXISTS (SELECT 1 FROM training_dataset_reclaim_members m
-                             WHERE (m.tenant_id,m.job_id,m.page_id,m.object_id)
-                                 =(o.tenant_id,o.job_id,o.page_id,o.object_id)
-                             AND m.receipt_sha256=dataset_reclaim_receipt(o)))
-                    RETURNING o.*,(SELECT j.state FROM artifact_build_jobs j
-                        WHERE j.tenant_id=o.tenant_id AND j.job_id=o.job_id) AS export_state
-                    """)) {
-                int parameter = 1;
-                setInstant(statement, parameter++, now);
-                statement.setString(parameter++, key.id().tenantId());
-                statement.setString(parameter++, receipt.jobId());
-                statement.setString(parameter++, receipt.pageId());
-                statement.setString(parameter++, receipt.objectId());
-                statement.setString(parameter++, receipt.uri());
-                statement.setLong(parameter++, receipt.sizeBytes());
-                statement.setString(parameter++, receipt.checksumSha256());
-                statement.setString(parameter++, receipt.s3VersionId());
-                var revision = receipt.exactRevision();
-                statement.setString(parameter++, revision.map(value -> value.provider().name()).orElse(null));
-                statement.setString(parameter++, revision.map(ExactObjectRevision::scopeSha256).orElse(null));
-                statement.setString(parameter++, revision.map(ExactObjectRevision::objectKey).orElse(null));
-                statement.setString(parameter, revision.map(ExactObjectRevision::versionId).orElse(null));
-                try (var rows = statement.executeQuery()) {
-                    if (!rows.next()) return false;
-                    if (!"PUBLISHED".equals(rows.getString("export_state"))) {
-                        new JdbcDatasetUnpublishedReclaim(connection, version).requireOriginal(receipt.pageId(),
-                                JdbcTrainingReadIndex.originalOutput(rows));
-                    }
-                    return true;
-                }
-            }
+            return canReclaim(connection, version, now)
+                    && version.export().orElseThrow().jobId().equals(receipt.jobId())
+                    && JdbcDatasetArtifactReclaimReceipts.current(connection, version, receipt);
+        });
+    }
+
+    @Override
+    public boolean recordArtifactReclaimed(Key key, ArtifactReclaimCompletion completion, Instant now) {
+        return transaction(connection -> {
+            Version version = require(connection, key, true);
+            return canReclaim(connection, version, now)
+                    && version.export().orElseThrow().jobId().equals(completion.receipt().jobId())
+                    && JdbcDatasetArtifactReclaimReceipts.record(connection, version, completion, now);
         });
     }
 
@@ -354,7 +323,8 @@ public final class JdbcTrainingDatasetLifecycleStore
         return version.state() == TrainingDatasetState.RETIRING
                 && version.pinState() == TrainingDatasetPinState.RELEASED
                 && version.export().isPresent() && !version.definition().retentionUntil().isAfter(now)
-                && JdbcDatasetSourceRetirement.allAcknowledged(connection, version.definition().key());
+                && JdbcDatasetSourceRetirement.allAcknowledged(connection, version.definition().key())
+                && JdbcDatasetSourceRetirement.drained(connection, version.definition().key());
     }
 
     @Override

@@ -33,6 +33,7 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private final HttpsServer server;
     private final ToLongFunction<byte[]> checksum;
     private final boolean discovery;
+    private final boolean retirement;
     private final AtomicInteger sequence = new AtomicInteger();
     private final Map<Version, byte[]> historical = new ConcurrentHashMap<>();
     private final Map<String, CurrentObject> current = new ConcurrentHashMap<>();
@@ -40,18 +41,25 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
     private volatile boolean omitPutVersion;
 
     public OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum) throws IOException {
-        this(tls, checksum, false);
+        this(tls, checksum, false, false);
     }
 
     /** Only the metadata-discovery fixture may select current metadata and list the current namespace. */
     public static OssVersionedObjectFixture metadataDiscovery(SSLContext tls, ToLongFunction<byte[]> checksum)
             throws IOException {
-        return new OssVersionedObjectFixture(tls, checksum, true);
+        return new OssVersionedObjectFixture(tls, checksum, true, false);
     }
 
-    private OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum, boolean discovery)
+    /** Opt-in historical exact-version verification and retirement; ordinary fixtures remain range-only. */
+    public static OssVersionedObjectFixture exactRetirement(SSLContext tls, ToLongFunction<byte[]> checksum)
             throws IOException {
+        return new OssVersionedObjectFixture(tls, checksum, false, true);
+    }
+
+    private OssVersionedObjectFixture(SSLContext tls, ToLongFunction<byte[]> checksum, boolean discovery,
+            boolean retirement) throws IOException {
         this.discovery = discovery;
+        this.retirement = retirement;
         this.checksum = java.util.Objects.requireNonNull(checksum);
         server = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
         server.setHttpsConfigurator(new HttpsConfigurator(tls));
@@ -99,6 +107,8 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
                 sendXml(exchange, 200, "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>");
             } else if ("PUT".equals(method)) {
                 put(exchange, path);
+            } else if (retirement && "DELETE".equals(method)) {
+                deleteOriginal(exchange, path, query);
             } else if (discovery && "GET".equals(method) && query != null
                     && "2".equals(parameters(query).get("list-type"))) {
                 listCurrent(exchange, path, parameters(query));
@@ -181,6 +191,22 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         exchange.sendResponseHeaders(200, -1);
     }
 
+    private void deleteOriginal(HttpExchange exchange, String path, String query) throws IOException {
+        if (query == null || !query.startsWith("versionId=")) {
+            sendXml(exchange, 400, "<Error><Code>InvalidArgument</Code></Error>");
+            return;
+        }
+        String version = parameters(query).get("versionId");
+        if (historical.remove(new Version(path, version)) == null) {
+            sendXml(exchange, 404, "<Error><Code>NoSuchVersion</Code></Error>");
+            return;
+        }
+        current.computeIfPresent(path, (key, selected) -> selected.version().equals(version) ? null : selected);
+        exchange.getResponseHeaders().set("x-oss-version-id", version);
+        exchange.getResponseHeaders().set("x-oss-delete-marker", "false");
+        exchange.sendResponseHeaders(204, -1);
+    }
+
     private void read(HttpExchange exchange, String method, String path, String query, int[] bounds)
             throws IOException {
         if (query == null || !query.startsWith("versionId=")) {
@@ -202,6 +228,10 @@ public final class OssVersionedObjectFixture implements AutoCloseable {
         if ("HEAD".equals(method)) {
             response.set("Content-Length", Integer.toString(bytes.length));
             exchange.sendResponseHeaders(200, -1);
+        } else if (retirement && "GET".equals(method) && bounds == null) {
+            response.set("x-oss-hash-crc64ecma", Long.toUnsignedString(checksum.applyAsLong(bytes)));
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
         } else {
             if (!"GET".equals(method) || bounds == null
                     || !"standard".equals(exchange.getRequestHeaders().getFirst("x-oss-range-behavior"))) {

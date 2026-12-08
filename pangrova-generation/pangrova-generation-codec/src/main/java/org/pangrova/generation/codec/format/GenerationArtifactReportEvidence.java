@@ -57,8 +57,9 @@ public final class GenerationArtifactReportEvidence {
         return verify(bytes, reportSha256, expected, GenerationArtifactReportEvidence::output);
     }
 
-    /** Only the frozen ordered cohort can select a qualified provider projection. */
-    static VerifiedReport verifyQualifiedOrderedReport(byte[] bytes, String reportSha256, Identity expected,
+    /** Only a frozen, server-owned ordered authority can select this retained report projection. */
+    @org.pangrova.common.api.annotation.Internal
+    public static VerifiedReport verifyQualifiedOrderedReport(byte[] bytes, String reportSha256, Identity expected,
             ArtifactStorageAuthority authority) {
         return verify(bytes, reportSha256, expected, object -> output(object,
                 ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object)));

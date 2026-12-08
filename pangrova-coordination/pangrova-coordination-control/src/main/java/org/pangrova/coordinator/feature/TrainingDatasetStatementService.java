@@ -144,7 +144,8 @@ public final class TrainingDatasetStatementService {
                 read, catalogs, retention, lifecycle, lifecycleClock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
-                this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets)::reclaim, clock);
+                this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets, lifecycle, clock)::reclaim,
+                clock);
     }
 
     /** Shared lifecycle authority used by exact fenced read dispatch. */

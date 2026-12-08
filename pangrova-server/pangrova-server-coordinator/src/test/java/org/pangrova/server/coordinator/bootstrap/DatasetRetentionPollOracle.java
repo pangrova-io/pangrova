@@ -87,7 +87,8 @@ final class DatasetRetentionPollOracle {
                         manifest.generation(), manifest.sourceSnapshot()).orElseThrow(),
                 (version, receipts, ack) -> receipts.forEach(receipt -> {
                     storage.accept(receipt);
-                    ack.accept(receipt);
+                    ack.accept(new TrainingDatasetLifecycleStore.ArtifactReclaimCompletion(receipt,
+                            java.util.Optional.empty()));
                 }), Clock.fixed(now, ZoneOffset.UTC)).poll();
     }
 

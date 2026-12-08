@@ -95,9 +95,16 @@ version through the direct-read carrier. The private Worker owner must be
 installed explicitly in-process and leases only the declared artifact
 route, never an ordinary OSS source or connector write. The ordinary
 bootstrap and public Dataset path remain unchanged. Independent Native
-SDK execution and physical reclamation remain separate qualification
-gates; PostgreSQL receipt, Worker HTTP admission or local file-range tests
-are not proof of a qualified OSS Dataset.
+SDK execution remains a separate qualification gate. The typed artifact
+retirement path joins the existing immutable output seal and retains the
+provider's exact absence observation. It requires both source releases
+and reader/execution drain after the retention deadline, uses bounded
+provider digest verification and exact historical-version deletion, and
+never synthesizes an OSS version into the S3 field. Unpublished successful
+page receipts retain their original ordered report. Local official SDK/TLS
+and PostgreSQL retirement qualification preserve a separately written
+replacement version, but they do not prove the independent Native writer,
+real cloud capacity or full Dataset serving path.
 
 ## What a retained source receipt proves
 

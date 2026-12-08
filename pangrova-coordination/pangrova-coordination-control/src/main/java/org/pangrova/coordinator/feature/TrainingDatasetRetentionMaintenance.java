@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaimCompletion;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
@@ -38,7 +39,7 @@ public final class TrainingDatasetRetentionMaintenance {
 
     @FunctionalInterface
     public interface Reclaimer {
-        void reclaim(Version version, List<ArtifactReclaim> receipts, Consumer<ArtifactReclaim> acknowledged);
+        void reclaim(Version version, List<ArtifactReclaim> receipts, Consumer<ArtifactReclaimCompletion> acknowledged);
     }
 
     /** Uses the same durable lifecycle and authorized source and object owners as SQL retirement. */

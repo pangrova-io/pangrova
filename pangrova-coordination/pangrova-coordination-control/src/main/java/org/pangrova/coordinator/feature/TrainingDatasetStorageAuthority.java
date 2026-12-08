@@ -160,7 +160,7 @@ final class TrainingDatasetStorageAuthority {
         return canonicalRoot(value, false);
     }
 
-    private static URI canonicalRoot(String value, boolean ossCandidate) {
+    static URI canonicalRoot(String value, boolean ossCandidate) {
         if (value == null || value.isBlank() || value.indexOf('%') >= 0 || value.indexOf('\\') >= 0) {
             throw new IllegalArgumentException("Training Dataset storage URI must be an unambiguous absolute path");
         }
