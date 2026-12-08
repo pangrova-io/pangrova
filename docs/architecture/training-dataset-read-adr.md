@@ -416,6 +416,22 @@ example, a full page ending at position 17 resumes on the same file with
 Preparing a page does not dispatch it or persist progress. No public snapshot
 checkpoint or row order is promised.
 
+Ordinary retained Lance snapshot stages derive each selected partition's
+physical projection from its own final named ReadRel, not the overall query
+output schema. A bounded stage-local qualified-source map covers existing
+relational joins, set operations, aggregates and typed Exchange input leaves.
+Upstream exchange rows do not contribute provider read columns for a local
+scan. The Coordinator validates all applicable source projections before
+receipt hydration and the Worker reconstructs that same map once across
+its admitted catalog deployments. Repeated source occurrences still need
+their own explicit occurrence identity. A retained Dataset with an applicable
+original-receipt scan cannot silently use an unhydrated path when its exact
+planner or receipt authority is unavailable. Other ordinary query modes,
+unsupported provider/shape qualifications and public capability admission
+remain unchanged. Actual Calcite stage planning and the scoped Worker
+receipt contract are component evidence; packaged Native/Flight still
+requires end-to-end qualification.
+
 The retained Iceberg connector converts official SDK file-plan batches on
 demand, keeping the exact original file view alive until enumeration ends.
 It does not prebuild every execution descriptor before serving the first

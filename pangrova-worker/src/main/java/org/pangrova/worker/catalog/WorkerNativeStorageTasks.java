@@ -39,12 +39,16 @@ public final class WorkerNativeStorageTasks {
         if (bindings.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
+        PhysicalProjection projection = request.getSplitsList().stream().anyMatch(split ->
+                split.hasFileDetail() && split.getFileDetail().hasScanPartition()
+                        && split.getFileDetail().getScanPartition().hasExactReadReceipts())
+                ? selectedProjection(request) : null;
         for (var entry : bindings.entrySet()) {
             var candidate = candidates.get(entry.getKey());
             try (var lease = candidate == null
                     ? catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue())
                     : catalogs.leaseQualifiedTrainingArtifact(candidate, request.getSecurity())) {
-                requireLocations(request, trainingRead, entry.getKey(), lease, qualification);
+                requireLocations(request, trainingRead, entry.getKey(), lease, qualification, projection);
                 local.addWorkerLocalStorageBindings(lease.storageBinding());
             }
         }
@@ -114,7 +118,8 @@ public final class WorkerNativeStorageTasks {
     }
 
     private static void requireLocations(TaskRequest request, Optional<TrainingReadDetail> trainingRead,
-            CatalogExecutionBinding catalog, CatalogControlLease lease, boolean qualification) {
+            CatalogExecutionBinding catalog, CatalogControlLease lease, boolean qualification,
+            PhysicalProjection projection) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (output.hasLance() && output.getLance().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getLance().getDatasetUri());
@@ -158,20 +163,19 @@ public final class WorkerNativeStorageTasks {
                         requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
                     });
                 });
-        requireSplitLocations(request, catalog, lease);
+        requireSplitLocations(request, catalog, lease, projection);
     }
 
     private static void requireSplitLocations(TaskRequest request, CatalogExecutionBinding catalog,
-            CatalogControlLease lease) {
-        PhysicalProjection frozenProjection = null;
+            CatalogControlLease lease, PhysicalProjection projection) {
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
                 if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()) {
                     var partition = split.getFileDetail().getScanPartition();
                     if (partition.hasExactReadReceipts()) {
-                        if (frozenProjection == null) frozenProjection = selectedProjection(request);
-                        requireSelectedLanceRead(request, split, partition, lease, frozenProjection);
+                        requireSelectedLanceRead(request, split, partition, lease,
+                                java.util.Objects.requireNonNull(projection));
                     } else if (partition.hasAcceptedSnapshot()) {
                         WorkerStorageRevisionScope.requireSourceSnapshot(
                                 partition.getAcceptedSnapshot(), lease.storageBinding());

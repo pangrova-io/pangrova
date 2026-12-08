@@ -19,9 +19,12 @@ import io.substrait.proto.ReadRel;
 import io.substrait.proto.Rel;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 
 /** Same retained partition identity for authenticated metadata planning and selected hydration. */
 public final class NativeDatasetReadPlanCodec {
@@ -59,60 +62,110 @@ public final class NativeDatasetReadPlanCodec {
         return source;
     }
 
-    /** One frozen ordinary scan identity and exact physical projection. The
-     * stage and Worker parse their final plan once, then recheck every split
-     * against that same immutable projection rather than walking it per split. */
-    public static final class PhysicalProjection {
-        private final String catalog;
-        private final String sourceId;
-        private final List<String> columns;
+    private static final int MAX_STAGE_RELATIONS = 4096;
+    private static final int MAX_STAGE_SOURCES = 256;
 
-        private PhysicalProjection(String catalog, String sourceId, List<String> columns) {
-            this.catalog = catalog;
-            this.sourceId = sourceId;
-            this.columns = List.copyOf(columns);
+    /** One frozen stage-local map of ordinary scan identities and their physical base fields. */
+    public static final class PhysicalProjection {
+        private final Map<String, ScanProjection> sources;
+
+        private PhysicalProjection(Map<String, ScanProjection> sources) {
+            this.sources = Map.copyOf(sources);
         }
 
-        /** Verifies that this immutable split belongs to the original final ReadRel. */
+        /** Verifies the split against its own original final ReadRel, not another scan's output. */
         public List<String> requireSplit(DataSplit split) {
+            var source = sources.get(split.getSourceId());
             var detail = split.getFileDetail();
-            if (!"lance".equals(split.getConnectorId()) || !split.hasCatalog()
+            if (source == null || !"lance".equals(split.getConnectorId()) || !split.hasCatalog()
                     || !split.hasFileDetail() || detail.getFileFormat() != FileFormat.FILE_FORMAT_LANCE
                     || !detail.hasScanPartition() || !detail.getScanPartition().hasAcceptedSnapshot()
                     || detail.hasSchemaEvolution() || detail.hasSchemaDescriptorRef()
                     || detail.getIndexEvalHintsCount() != 0 || detail.getRequiredSubfieldsCount() != 0
                     || split.getPartitionValuesCount() != 0
-                    || !catalog.equals(split.getCatalog().getCatalogName())
-                    || !sourceId.equals(split.getSourceId())) {
+                    || !source.catalog().equals(split.getCatalog().getCatalogName())) {
                 throw new IllegalArgumentException("Exact retained read requires its original ordinary scan");
             }
+            return source.requireColumns();
+        }
+    }
+
+    private record ScanProjection(String catalog, List<String> columns, String unsupported) {
+        private static ScanProjection from(String catalog, List<String> fields) {
+            try {
+                return new ScanProjection(catalog, physicalFields(fields), null);
+            } catch (IllegalArgumentException unavailable) {
+                // A different connector read may have a different physical column budget.
+                // Defer that source-specific decision until a Lance split requires it.
+                return new ScanProjection(catalog, List.of(), unavailable.getMessage());
+            }
+        }
+
+        private List<String> requireColumns() {
+            if (unsupported != null) throw new IllegalArgumentException(unsupported);
             return columns;
         }
     }
 
-    /** The Native TableScan reads the complete ReadRel base schema before
-     * Filter/Project, not root SQL outputs or flattened DFS field labels. */
+    /**
+     * The Native TableScan reads each ReadRel's own base schema before Filter/Project/Join,
+     * not stage SQL outputs or another source's fields. The same bounded map is reconstructed
+     * by the Worker. Repeated occurrences of one table still need an explicit occurrence ID.
+     */
     public static PhysicalProjection physicalProjection(Plan plan) {
         SubstraitProtocolVersion.validate(plan);
         if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot()) {
             throw new IllegalArgumentException("Exact retained read requires a single final plan root");
         }
-        ReadRel read = ordinaryRead(plan.getRelations(0).getRoot().getInput());
+        Map<String, ScanProjection> sources = new HashMap<>();
+        var pending = new ArrayDeque<Rel>();
+        pending.push(plan.getRelations(0).getRoot().getInput());
+        int visited = 0;
+        while (!pending.isEmpty()) {
+            if (++visited > MAX_STAGE_RELATIONS) {
+                throw new IllegalArgumentException("Retained read stage exceeds its relation bound");
+            }
+            var relation = pending.pop();
+            if (relation.hasRead()) {
+                addRead(sources, relation.getRead());
+                continue;
+            }
+            var inputs = ordinaryInputs(relation);
+            if (inputs.size() > MAX_STAGE_RELATIONS - visited - pending.size()) {
+                throw new IllegalArgumentException("Retained read stage exceeds its pending input bound");
+            }
+            inputs.forEach(pending::push);
+        }
+        if (sources.isEmpty()) {
+            throw new IllegalArgumentException("Retained read requires an ordinary physical scan");
+        }
+        return new PhysicalProjection(sources);
+    }
+
+    private static void addRead(Map<String, ScanProjection> sources, ReadRel read) {
+        if (read.hasVirtualTable() && read.hasBaseSchema()) return; // Values have no provider split.
         var names = read.getNamedTable().getNamesList();
         if (!read.hasNamedTable() || names.size() != 3 || !read.hasBaseSchema()
                 || names.stream().anyMatch(name -> name.isBlank() || name.contains("."))) {
             throw new IllegalArgumentException("Final ReadRel requires an unambiguous physical source");
         }
         var fields = SubstraitRelationLayout.topLevelNames(read.getBaseSchema());
+        if (sources.size() >= MAX_STAGE_SOURCES || sources.putIfAbsent(String.join(".", names),
+                ScanProjection.from(names.get(0), fields)) != null) {
+            throw new IllegalArgumentException("Exact retained read requires distinct bounded scan identities");
+        }
+    }
+
+    private static List<String> physicalFields(List<String> fields) {
         if (new HashSet<>(fields).size() != fields.size()) {
             throw new IllegalArgumentException("Final ReadRel repeats a physical source field");
         }
         var physical = new ArrayList<String>();
-        boolean rowPosition = false;
+        boolean rowPosition = fields.contains("$pangrova$row_position");
         for (String name : fields) {
             switch (name) {
-                case "$pangrova$row_position" -> rowPosition = true;
-                case "$pangrova$source_id", "$pangrova$source_snapshot", "$pangrova$source_object_id" -> { }
+                case "$pangrova$row_position", "$pangrova$source_id",
+                        "$pangrova$source_snapshot", "$pangrova$source_object_id" -> { }
                 case "$pangrova$retrieval_score" ->
                         throw new IllegalArgumentException("Retrieval overlays require their own read qualification");
                 default -> physical.add(name);
@@ -122,23 +175,43 @@ public final class NativeDatasetReadPlanCodec {
         // the SDK's actual visible physical row position is the bounded carrier.
         if (rowPosition || physical.isEmpty()) physical.add("$pangrova$row_position");
         requireProjection(physical);
-        return new PhysicalProjection(names.get(0), String.join(".", names), physical);
+        return List.copyOf(physical);
     }
 
-    private static ReadRel ordinaryRead(Rel root) {
-        Rel relation = root;
-        for (int depth = 0; depth < 1024; depth++) {
-            if (relation.hasRead()) return relation.getRead();
-            relation = switch (relation.getRelTypeCase()) {
-                case FILTER -> relation.getFilter().getInput();
-                case PROJECT -> relation.getProject().getInput();
-                case FETCH -> relation.getFetch().getInput();
-                case SORT -> relation.getSort().getInput();
-                case EXCHANGE -> relation.getExchange().getInput();
-                default -> throw new IllegalArgumentException("Retained read requires one ordinary relation chain");
-            };
+    private static List<Rel> ordinaryInputs(Rel relation) {
+        return switch (relation.getRelTypeCase()) {
+            case FILTER -> List.of(relation.getFilter().getInput());
+            case PROJECT -> List.of(relation.getProject().getInput());
+            case FETCH -> List.of(relation.getFetch().getInput());
+            case SORT -> List.of(relation.getSort().getInput());
+            case EXCHANGE -> List.of(relation.getExchange().getInput());
+            case AGGREGATE -> List.of(relation.getAggregate().getInput());
+            case WINDOW -> List.of(relation.getWindow().getInput());
+            case EXPAND -> List.of(relation.getExpand().getInput());
+            case TOP_N -> List.of(relation.getTopN().getInput());
+            case JOIN -> List.of(relation.getJoin().getLeft(), relation.getJoin().getRight());
+            case HASH_JOIN -> List.of(relation.getHashJoin().getLeft(), relation.getHashJoin().getRight());
+            case MERGE_JOIN -> List.of(relation.getMergeJoin().getLeft(), relation.getMergeJoin().getRight());
+            case NESTED_LOOP_JOIN -> List.of(relation.getNestedLoopJoin().getLeft(),
+                    relation.getNestedLoopJoin().getRight());
+            case CROSS -> List.of(relation.getCross().getLeft(), relation.getCross().getRight());
+            case SET -> relation.getSet().getInputsList();
+            case EXTENSION_LEAF -> exchangeInput(relation);
+            default -> throw new IllegalArgumentException("Retained read requires an ordinary read stage");
+        };
+    }
+
+    private static List<Rel> exchangeInput(Rel relation) {
+        var detail = relation.getExtensionLeaf().getDetail();
+        try {
+            if (detail.is(org.pangrova.protocol.v2.RelationDetailEnvelope.class)
+                    && detail.unpack(org.pangrova.protocol.v2.RelationDetailEnvelope.class).hasExchangeInput()) {
+                return List.of(); // Upstream already materialized its own independently admitted reads.
+            }
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Malformed retained read exchange input", failure);
         }
-        throw new IllegalArgumentException("Retained read relation chain exceeds its bound");
+        throw new IllegalArgumentException("Other extension operators require their own read qualification");
     }
 
     /** Existing common physical projection bounds, used by metadata and dispatch. */

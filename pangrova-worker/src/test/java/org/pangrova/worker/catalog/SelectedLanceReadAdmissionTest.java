@@ -42,15 +42,20 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class SelectedLanceReadAdmissionTest {
     @Test
     void originalSelectedPartitionUsesExistingCatalogLeaseAndCanonicalReceiptDigest() {
-        verify(false);
+        verify(false, false);
     }
 
     @Test
     void selectedPartitionPageUsesPhysicalPositionAndSameWorkerLocalCatalogLease() {
-        verify(true);
+        verify(true, false);
     }
 
-    private static void verify(boolean page) {
+    @Test
+    void selectedPartitionKeepsItsExactOriginalReceiptInAMixedReadStage() {
+        verify(false, true);
+    }
+
+    private static void verify(boolean page, boolean mixed) {
         String root = "s3://bucket/warehouse/table.lance";
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
                 .setConnectorProvider("lance").setCatalogIncarnationId("instance").setCatalogRevision(2)
@@ -109,10 +114,21 @@ class SelectedLanceReadAdmissionTest {
                     .setInput(sort).setCountExpr(io.substrait.proto.Expression.newBuilder()
                             .setLiteral(io.substrait.proto.Expression.Literal.newBuilder().setI64(1)))).build();
         }
+        if (mixed) {
+            var other = io.substrait.proto.Rel.newBuilder().setRead(
+                    io.substrait.proto.ReadRel.newBuilder()
+                            .setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                                    .addAllNames(List.of("other", "data", "events")))
+                            .setBaseSchema(io.substrait.proto.NamedStruct.newBuilder()
+                                    .addNames("other_key").setStruct(io.substrait.proto.Type.Struct.newBuilder()
+                                            .addTypes(i64)))).build();
+            input = io.substrait.proto.Rel.newBuilder().setCross(io.substrait.proto.CrossRel.newBuilder()
+                    .setLeft(input).setRight(other)).build();
+        }
         var plan = io.substrait.proto.Plan.newBuilder()
                 .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
                 .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
-                        .setInput(input).addAllNames(columns))).build();
+                        .setInput(input).addAllNames(mixed ? List.of("key", "other_key") : columns))).build();
         var request = TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ)
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant")).addSplits(split)
                 .setSubstraitPlan(plan.toByteString()).build();

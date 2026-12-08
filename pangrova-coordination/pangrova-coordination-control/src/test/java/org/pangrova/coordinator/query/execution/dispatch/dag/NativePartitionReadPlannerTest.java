@@ -41,6 +41,53 @@ class NativePartitionReadPlannerTest {
     }
 
     @Test
+    void actualCalciteJoinBindsEachLanceSourceToItsOwnFinalPhysicalFields() throws Exception {
+        var root = org.apache.calcite.jdbc.CalciteSchema.createRootSchema(false);
+        root.plus().add("lake", new org.apache.calcite.schema.impl.AbstractSchema())
+                .add("raw", new org.apache.calcite.schema.impl.AbstractSchema()).add("a", table("score"));
+        root.plus().add("warehouse", new org.apache.calcite.schema.impl.AbstractSchema())
+                .add("raw", new org.apache.calcite.schema.impl.AbstractSchema()).add("b", table("weight"));
+        var planner = new org.pangrova.planner.analysis.PangrovaPlanner(root, java.util.List.of("lake", "raw"));
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(planner,
+                new org.pangrova.planner.substrait.SubstraitConverter(),
+                new org.pangrova.planner.substrait.SubstraitPlanSerializer());
+        var plan = planner.plan("SELECT a.id AS left_id, a.score, b.id AS right_id, b.weight "
+                + "FROM lake.raw.a a JOIN warehouse.raw.b b ON a.id=b.id").toPlannedQuery();
+        var first = ordinarySplit().setSourceId("lake.raw.a").build();
+        var second = ordinarySplit().setSourceId("warehouse.raw.b")
+                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("warehouse")).build();
+        var full = org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalProjection(
+                org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(plan.serializeValidated(compiler)));
+        assertThat(full.requireSplit(first)).containsExactly("id", "score");
+        assertThat(full.requireSplit(second)).containsExactly("id", "weight");
+
+        var observed = new java.util.HashSet<String>();
+        var graph = plan.serializeAuthorizedStageGraph(compiler, 2);
+        for (var stage : graph.stages()) {
+            if (stage.sources().isEmpty()) continue;
+            var projected = org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.physicalProjection(
+                    org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(stage.serializedPlan().planBytes()));
+            for (var scan : stage.sources()) {
+                var selected = scan.qualifiedName().equals("lake.raw.a") ? first : second;
+                assertThat(projected.requireSplit(selected)).isEqualTo(full.requireSplit(selected));
+                observed.add(scan.qualifiedName());
+            }
+        }
+        assertThat(observed).containsExactlyInAnyOrder("lake.raw.a", "warehouse.raw.b");
+    }
+
+    private static org.apache.calcite.schema.impl.AbstractTable table(String dataColumn) {
+        return new org.apache.calcite.schema.impl.AbstractTable() {
+            @Override
+            public org.apache.calcite.rel.type.RelDataType getRowType(
+                    org.apache.calcite.rel.type.RelDataTypeFactory factory) {
+                return factory.builder().add("id", org.apache.calcite.sql.type.SqlTypeName.BIGINT)
+                        .add(dataColumn, org.apache.calcite.sql.type.SqlTypeName.BIGINT).build();
+            }
+        };
+    }
+
+    @Test
     void admitsAnOrdinaryUnplannedLanceSplitWithItsExactRevisionScope() {
         assertThat(NativePartitionReadPlanner.eligible(ordinarySplit().build())).isTrue();
     }

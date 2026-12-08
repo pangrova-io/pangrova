@@ -1,7 +1,10 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 import com.google.protobuf.InvalidProtocolBufferException;
 
@@ -9,6 +12,7 @@ import org.pangrova.coordinator.query.execution.split.QuerySplit;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.execution.BoundExecutionPlan;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.v2.DataSplit;
@@ -16,9 +20,9 @@ import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.query.api.session.QuerySession;
 
 /**
- * Plans the exact Native object receipts of one ordinary retained Lance read
- * stage, after its final bound plan exists and before any task is issued.
- * Stages that are not an ordinary single-source read are returned unchanged.
+ * Plans each ordinary retained Lance scan's exact Native object receipts
+ * against its final bound stage plan before any task is issued. Multi-source
+ * stages use the same per-source projection authority as the Worker.
  */
 final class NativePartitionReadPlanner {
     private final CatalogRegistry registry;
@@ -30,37 +34,23 @@ final class NativePartitionReadPlanner {
     }
 
     List<QuerySplit> plan(QuerySession session, BoundExecutionPlan boundPlan, List<QuerySplit> splits) {
-        if (registry == null || ports == null || session == null || boundPlan == null
-                || !boundPlan.operatorBindings().isEmpty() || splits.isEmpty()
+        if (session == null || boundPlan == null || splits.isEmpty()
                 || splits.stream().noneMatch(split -> eligible(split.data()))) {
             return splits;
         }
-        NativeDatasetReadPlanCodec.PhysicalProjection projection;
-        try {
-            projection = NativeDatasetReadPlanCodec.physicalProjection(
-                    SubstraitPlanCodec.parse(boundPlan.planBytes()));
-        } catch (IllegalArgumentException | InvalidProtocolBufferException notAnOrdinaryRead) {
+        boolean retainedDataset = session.snapshotReadFence().isPresent();
+        if (registry == null || ports == null || !boundPlan.operatorBindings().isEmpty()) {
+            if (retainedDataset) {
+                throw new IllegalStateException("Retained Dataset requires its ordinary Native receipt planner");
+            }
             return splits;
         }
-        var authorities = new java.util.HashMap<String, org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort>();
-        for (QuerySplit split : splits) {
-            DataSplit data = split.data();
-            if (!eligible(data)) {
-                continue;
-            }
-            String catalogName = data.getCatalog().getCatalogName();
-            if (!authorities.containsKey(catalogName)) {
-                var authority = ports
-                        .forCatalog(registry.getCatalog(catalogName).getDescriptor())
-                        .orElse(null);
-                if (authority == null) {
-                    // No Native receipt authority is wired for this deployment, so the stage keeps
-                    // its existing unplanned contract instead of failing an otherwise valid read.
-                    return splits;
-                }
-                authorities.put(catalogName, authority);
-            }
-        }
+        var projected = projection(boundPlan, splits, retainedDataset);
+        if (projected.isEmpty()) return splits;
+        var resolved = authorities(splits, retainedDataset);
+        if (resolved.isEmpty()) return splits;
+        var projection = projected.orElseThrow();
+        var authorities = resolved.orElseThrow();
         var planned = new ArrayList<QuerySplit>(splits.size());
         for (QuerySplit split : splits) {
             DataSplit data = split.data();
@@ -78,6 +68,46 @@ final class NativePartitionReadPlanner {
                     split.filePaths(), split.estimatedPlacementWeight()));
         }
         return List.copyOf(planned);
+    }
+
+    private static Optional<NativeDatasetReadPlanCodec.PhysicalProjection> projection(
+            BoundExecutionPlan plan, List<QuerySplit> splits, boolean retainedDataset) {
+        try {
+            var projection = NativeDatasetReadPlanCodec.physicalProjection(SubstraitPlanCodec.parse(plan.planBytes()));
+            // Resolve every applicable source projection before the first receipt RPC.
+            for (var split : splits) {
+                if (eligible(split.data())) projection.requireSplit(split.data());
+            }
+            return Optional.of(projection);
+        } catch (IllegalArgumentException | InvalidProtocolBufferException notAnOrdinaryRead) {
+            if (retainedDataset) {
+                throw new IllegalStateException("Retained Dataset lacks its exact Native stage projection",
+                        notAnOrdinaryRead);
+            }
+            return Optional.empty();
+        }
+    }
+
+    private Optional<Map<String, NativeDatasetReadReceiptPort>> authorities(
+            List<QuerySplit> splits, boolean retainedDataset) {
+        var authorities = new HashMap<String, NativeDatasetReadReceiptPort>();
+        for (var split : splits) {
+            DataSplit data = split.data();
+            if (!eligible(data)) continue;
+            String catalogName = data.getCatalog().getCatalogName();
+            if (authorities.containsKey(catalogName)) continue;
+            var authority = ports.forCatalog(registry.getCatalog(catalogName).getDescriptor());
+            if (authority.isEmpty()) {
+                // Other ordinary queries keep their previous path. An exact retained Dataset
+                // candidate is not interchangeable with a path-only Native scan.
+                if (retainedDataset) {
+                    throw new IllegalStateException("Retained Dataset lacks its original Native receipt authority");
+                }
+                return Optional.empty();
+            }
+            authorities.put(catalogName, authority.orElseThrow());
+        }
+        return Optional.of(Map.copyOf(authorities));
     }
 
     /** Mirrors the retained read admission predicate; ineligible splits keep their current shape. */
