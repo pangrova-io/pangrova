@@ -28,13 +28,19 @@ import org.pangrova.common.concurrency.NotThreadSafe;
 public final class ExactObjectReadStream extends InputStream {
     private static final int MAX_READ_BYTES = 64 * 1024;
     private final InputStream body;
-    private final Runnable abort;
+    private final AbortAction abort;
     private final AtomicBoolean closing = new AtomicBoolean();
     private final CompletableFuture<Void> release = new CompletableFuture<>();
     private volatile long remaining;
 
+    /** An owned terminal action supports both provider abort and checked local channel close. */
+    @FunctionalInterface
+    public interface AbortAction {
+        void abort() throws IOException;
+    }
+
     /** Takes ownership of the admitted response and its abort action on successful construction. */
-    public ExactObjectReadStream(InputStream body, Runnable abort, long length) {
+    public ExactObjectReadStream(InputStream body, AbortAction abort, long length) {
         this.body = Objects.requireNonNull(body, "body");
         this.abort = Objects.requireNonNull(abort, "abort");
         if (length < 0) throw new IllegalArgumentException("Read length must be nonnegative");
@@ -89,9 +95,9 @@ public final class ExactObjectReadStream extends InputStream {
     private void abortOnFailure(Throwable failure) {
         if (!closing.compareAndSet(false, true)) return;
         try {
-            abort.run();
+            abort.abort();
             release.complete(null);
-        } catch (RuntimeException | Error cleanup) {
+        } catch (IOException | RuntimeException | Error cleanup) {
             release.completeExceptionally(cleanup);
             if (cleanup != failure) failure.addSuppressed(cleanup);
         }
@@ -118,7 +124,7 @@ public final class ExactObjectReadStream extends InputStream {
         }
         try {
             if (remaining == 0) body.close();
-            else abort.run();
+            else abort.abort();
             release.complete(null);
         } catch (IOException | RuntimeException | Error failure) {
             release.completeExceptionally(failure);

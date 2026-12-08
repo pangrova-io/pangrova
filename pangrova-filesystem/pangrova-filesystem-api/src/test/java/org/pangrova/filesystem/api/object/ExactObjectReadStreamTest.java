@@ -35,6 +35,24 @@ class ExactObjectReadStreamTest {
     }
 
     @Test
+    void localChannelCloseFailureRemainsObservableThroughRepeatedClose() throws IOException {
+        var attempts = new AtomicInteger();
+        IOException releaseFailure = new IOException("local channel close failed");
+        var body = new ByteArrayInputStream(new byte[]{1, 2, 3}) {
+            @Override public void close() throws IOException {
+                attempts.incrementAndGet();
+                throw releaseFailure;
+            }
+        };
+        var input = new ExactObjectReadStream(body, body::close, 3);
+        assertThat(input.read()).isEqualTo(1);
+        assertThatThrownBy(input::close).isSameAs(releaseFailure);
+        assertThatThrownBy(input::close).isInstanceOf(IOException.class)
+                .hasCause(releaseFailure);
+        assertThat(attempts).hasValue(1);
+    }
+
+    @Test
     void largeCallerBuffersDoNotEnlargeTheProviderReadWindow() throws IOException {
         byte[] content = new byte[256 * 1024 + 7];
         java.util.Arrays.fill(content, (byte) 42);

@@ -28,6 +28,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
@@ -88,7 +89,8 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
             }
             channel.position(offset);
             InputStream stream = Channels.newInputStream(channel);
-            return new BoundedInputStream(stream, length < 0 ? size - offset : length);
+            // A local channel has no drain-on-close transport; its abort simply closes the same handle.
+            return new ExactObjectReadStream(stream, stream::close, length < 0 ? size - offset : length);
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 channel.close();
@@ -594,45 +596,4 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
         return new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE, message, cause);
     }
 
-    /** Caps a stream at a known length without trusting the underlying channel. */
-    private static final class BoundedInputStream extends InputStream {
-
-        private final InputStream delegate;
-        private long remaining;
-
-        BoundedInputStream(InputStream delegate, long limit) {
-            this.delegate = delegate;
-            this.remaining = limit;
-        }
-
-        @Override
-        public int read() throws IOException {
-            if (remaining <= 0) {
-                return -1;
-            }
-            int value = delegate.read();
-            if (value < 0) throw new java.io.EOFException("Local object ended before its declared range");
-            remaining--;
-            return value;
-        }
-
-        @Override
-        public int read(byte[] buffer, int offset, int length) throws IOException {
-            java.util.Objects.checkFromIndexSize(offset, length, buffer.length);
-            if (length == 0) return 0;
-            if (remaining <= 0) {
-                return -1;
-            }
-            int bounded = (int) Math.min(length, remaining);
-            int read = delegate.read(buffer, offset, bounded);
-            if (read < 0) throw new java.io.EOFException("Local object ended before its declared range");
-            remaining -= read;
-            return read;
-        }
-
-        @Override
-        public void close() throws IOException {
-            delegate.close();
-        }
-    }
 }

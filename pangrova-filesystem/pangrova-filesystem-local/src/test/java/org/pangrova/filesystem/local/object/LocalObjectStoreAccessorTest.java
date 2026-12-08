@@ -85,6 +85,58 @@ class LocalObjectStoreAccessorTest {
     }
 
     @Test
+    void realLargeFileRangeUsesSharedBoundedReadsAndCanBeReopenedAfterEarlyClose() throws IOException {
+        long size = 16L * 1024 * 1024 + 7;
+        var source = new InputStream() {
+            private long remaining = size;
+
+            @Override
+            public int read() {
+                if (remaining == 0) return -1;
+                remaining--;
+                return 42;
+            }
+
+            @Override
+            public int read(byte[] bytes, int offset, int length) {
+                if (length == 0) return 0;
+                if (remaining == 0) return -1;
+                int count = (int) Math.min(remaining, length);
+                java.util.Arrays.fill(bytes, offset, offset + count, (byte) 42);
+                remaining -= count;
+                return count;
+            }
+        };
+        var written = accessor.put(location, "large.bin", source, size, "application/octet-stream");
+        assertThat(written.size()).isEqualTo(size);
+        long offset = 13;
+        long length = size - offset - 5;
+        byte[] buffer = new byte[512 * 1024];
+        var partial = accessor.openRange(location, "large.bin", offset, length, written.providerVersion());
+        try (partial) {
+            assertThat(partial.read(buffer)).isPositive().isLessThanOrEqualTo(64 * 1024);
+        }
+        assertThatThrownBy(partial::read).isInstanceOf(IOException.class);
+
+        try (var reopened = accessor.openRange(location, "large.bin", offset, length, written.providerVersion())) {
+            long total = 0;
+            for (int count; (count = reopened.read(buffer)) != -1;) {
+                assertThat(count).isPositive().isLessThanOrEqualTo(64 * 1024);
+                for (int i = 0; i < count; i++) {
+                    if (buffer[i] != 42) throw new AssertionError("Unexpected streamed byte");
+                }
+                total += count;
+            }
+            assertThat(total).isEqualTo(length);
+            assertThat(reopened.skip(1)).isZero();
+        }
+        try (var empty = accessor.openRange(location, "large.bin", size, 0, written.providerVersion())) {
+            assertThat(empty.read()).isEqualTo(-1);
+            assertThat(empty.read(buffer, 0, 0)).isZero();
+        }
+    }
+
+    @Test
     void sameSizeOverwriteWithRestoredTimestampInvalidatesReadPrecondition() throws IOException {
         FileStat original = accessor.put(location, "same.bin", stream("before"), 6, null);
         Path file = root.resolve(location.baseKey()).resolve("same.bin");

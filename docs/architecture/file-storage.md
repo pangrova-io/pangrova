@@ -86,7 +86,10 @@ Providers sharing canonical parent directories cooperate across overlapping root
 classloaders and JVMs on the same host. JVM admission is acquired before opening the
 OS lock channel; closing a waiting channel must not release another holder's lock.
 Durability requires working file/directory force, atomic publication and advisory
-locks. These tests do not qualify network filesystems or non-cooperating writers.
+locks. LOCAL, S3 and OSS object-range transfers share the bounded response stream:
+each provider-side read consumes at most 64 KiB into the supplied buffer, and early
+close releases the owned response or local channel without consuming the rest of
+the range. These tests do not qualify network filesystems or non-cooperating writers.
 
 <!-- behaviour: storage.canonical-object-key -->
 
