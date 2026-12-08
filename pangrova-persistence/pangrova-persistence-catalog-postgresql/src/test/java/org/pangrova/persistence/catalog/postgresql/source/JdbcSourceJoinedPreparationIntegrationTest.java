@@ -172,6 +172,15 @@ class JdbcSourceJoinedPreparationIntegrationTest {
 
     @Test
     void originalManagedBlobStageUsesTheExistingOwnerAndCatalogTransaction() throws Exception {
+        exerciseOriginalManagedBlob(false);
+    }
+
+    @Test
+    void originalManagedBlobCandidateReopensAndPublishesWithItsExactJournal() throws Exception {
+        exerciseOriginalManagedBlob(true);
+    }
+
+    private static void exerciseOriginalManagedBlob(boolean publish) throws Exception {
         var fixture = fixture(true);
         var reservation = fixture.reservation();
         var authority = fixture.authority();
@@ -221,13 +230,59 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.retireBlobStage(reservation, issued.invocation(), retirement)).isEqualTo(retirement);
         assertThat(authority.reopenBlobRetirement(reservation).orElseThrow()).isEqualTo(retirement);
         var observed = observeRetiredCandidate(reservation, authority, evidence, issued, receipts, retirement);
-        // A normal abort still retains every managed Blob output; publication/cleanup remains closed.
+        if (publish) {
+            assertOriginalBlobPublication(fixture, receipts, observed);
+            return;
+        }
+        // A normal abort still retains every managed Blob output; cleanup remains closed.
         authority.abort(reservation);
         assertThat(authority.reserveCleanup(reservation)).isEmpty();
         assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
         assertThat(authority.reopenBlobCandidate(reservation)).contains(observed);
         assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
         assertThat(authority.load(KEY).orElseThrow().version()).isZero();
+    }
+
+    private static void assertOriginalBlobPublication(Fixture fixture,
+            LanceBlobStageEvidence.StageReceipts receipts, LanceBlobStageAuthority.ObservedCandidate observed)
+            throws Exception {
+        var reservation = fixture.reservation();
+        var authority = fixture.authority();
+        var prepared = authority.prepareBlobPublication(reservation);
+        var replay = authority.prepareBlobPublication(reservation);
+        assertThat(prepared.rows()).isEqualTo(2);
+        assertThat(prepared.candidate().manifestSha256()).isEqualTo(HexFormat.of().parseHex(receipts.manifest().sha256()));
+        assertThat(replay.objectsSha256()).isEqualTo(prepared.objectsSha256());
+        assertThat(count(fixture.source(), "managed_source_objects")).isEqualTo(4);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_receipts")).isEqualTo(3);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isOne();
+        assertThat(authority.acceptedExactClosure(prepared.candidate())).isEmpty();
+        assertThat(authority.load(KEY).orElseThrow().version()).isZero();
+        var journal = new JdbcWriteCommitJournal(fixture.source());
+        assertThat(journal.getEntry(EXECUTION).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
+
+        var base = reservation.base();
+        var next = new org.pangrova.connector.api.metadata.SourceTableState(base.key(), base.tableId(),
+                base.datasetUri(), base.generation(), base.revision() + 1, 1, prepared.rows(),
+                base.schemaSha256(), base.payload());
+        var accepted = authority.accept(reservation, prepared, next);
+        var acceptedReplay = authority.accept(reservation, prepared, next);
+        assertThat(acceptedReplay.reference().membershipId()).isEqualTo(accepted.reference().membershipId());
+        assertThat(authority.load(KEY).orElseThrow().version()).isOne();
+        assertThat(authority.load(KEY).orElseThrow().rows()).isEqualTo(2);
+        var entry = journal.getEntry(EXECUTION).orElseThrow();
+        assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(entry.publication().publishedVersion()).isOne();
+        var closure = authority.acceptedExactClosure(accepted.reference()).orElseThrow();
+        assertThat(closure.manifest()).isEqualTo(receipts.manifest());
+        assertThat(closure.dataObjects()).isEqualTo(2);
+        assertThat(closure.dataMembershipSha256()).isEqualTo(observed.candidate().membershipSha256());
+        var retained = new java.util.ArrayList<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
+        authority.visitAcceptedExactMembers(accepted.reference(), retained::add);
+        assertThat(retained).containsExactlyElementsOf(receipts.dataAndMedia());
+        // Publication is not permission to reclaim the V269/V281 source owners.
+        assertThat(authority.reserveCleanup(reservation)).isEmpty();
+        assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
     }
 
     private static LanceBlobStageAuthority.ObservedCandidate observeRetiredCandidate(

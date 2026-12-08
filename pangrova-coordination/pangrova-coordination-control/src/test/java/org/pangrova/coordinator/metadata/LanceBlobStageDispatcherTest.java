@@ -245,6 +245,12 @@ class LanceBlobStageDispatcherTest {
             assertThat(dispatcher.complete(reservation, GRANT, execution,
                     () -> { throw new AssertionError("Candidate recovery must not schedule another Worker"); },
                     () -> {})).contains(observed);
+            assertThat(dispatcher.completePublication(reservation, GRANT, execution,
+                    () -> { throw new AssertionError("Retired candidate must not schedule another Worker"); },
+                    () -> {})).hasValueSatisfying(prepared -> {
+                        assertThat(prepared.rows()).isEqualTo(observed.getRows());
+                        assertThat(prepared.candidate().manifestRelativePath()).isEqualTo(MANIFEST);
+                    });
         } finally {
             server.stop(0);
         }
@@ -375,6 +381,25 @@ class LanceBlobStageDispatcherTest {
 
         @Override public Optional<ObservedCandidate> reopenBlobCandidate(SourcePublicationReservation reservation) {
             return Optional.ofNullable(candidateObservation);
+        }
+
+        @Override public org.pangrova.connector.api.metadata.PreparedSourcePublication prepareBlobPublication(
+                SourcePublicationReservation reservation) {
+            var candidate = reopenBlobCandidate(reservation).orElseThrow();
+            var base = reservation.base();
+            var manifest = verifiedBlobStage(reservation).manifest();
+            var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment(
+                    "catalog", "incarnation", 1);
+            var prepared = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
+                    deployment, base.key().tenant(), base.tableId(), base.generation(), base.datasetUri(),
+                    candidate.candidate().inventory().getVersion(), reservation.manifestRelativePath(),
+                    HexFormat.of().parseHex(manifest.sha256()), base.schemaSha256(), manifest.revision().sizeBytes(),
+                    "V2", reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+            // The recording authority exercises RPC sequencing only. The
+            // actual object inventory, seal and CAS are covered by PostgreSQL.
+            return new org.pangrova.connector.api.metadata.PreparedSourcePublication(
+                    prepared, candidate.observation().getRows(),
+                    candidate.candidate().inventory().getMembersCount(), bytes("11".repeat(32)).toByteArray(), "");
         }
     }
 }

@@ -63,6 +63,17 @@ final class LanceBlobStageDispatcher {
         return observeCandidate(reservation, execution, worker, requireCurrent);
     }
 
+    /** Prepare source publication only after the original independent Native observation is durable. */
+    Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> completePublication(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
+            Execution execution, Supplier<URI> worker, Runnable requireCurrent) {
+        if (complete(reservation, expected, execution, worker, requireCurrent).isEmpty()) {
+            return Optional.empty();
+        }
+        requireCurrent.run();
+        return Optional.of(authority.prepareBlobPublication(reservation));
+    }
+
     Optional<Prepared> prepare(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
             Execution execution, Supplier<URI> selectWorker, Runnable requireCurrent) {
         requireCurrent.run();

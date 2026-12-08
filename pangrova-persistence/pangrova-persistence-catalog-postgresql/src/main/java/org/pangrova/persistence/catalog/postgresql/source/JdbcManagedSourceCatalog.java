@@ -1138,6 +1138,33 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.candidate(c, reservation));
     }
 
+    @Override public PreparedSourcePublication prepareBlobPublication(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, connection -> {
+            String state = requireReservation(connection, reservation, false);
+            if (!("PREPARING".equals(state) || "PREPARED".equals(state))) {
+                throw new IllegalStateException("Blob publication requires its original unpublished candidate");
+            }
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            if (intent.state() != WriteCommitState.PENDING || intent.publication() != null) {
+                throw new IllegalStateException("Blob publication requires its original pending write");
+            }
+            var binding = parseLanceCreateBinding(intent, reservation);
+            var stage = JdbcLanceBlobStages.reopen(connection, reservation).orElseThrow();
+            var input = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, binding, stage.expected());
+            if (!java.security.MessageDigest.isEqual(stage.invocation().requestSha256(),
+                    ProtocolChecksums.sha256(input.toByteArray()).getDigest().toByteArray())) {
+                throw new IllegalStateException("Blob publication differs from its original elected producer");
+            }
+            var prepared = JdbcLanceBlobPublication.prepare(connection, deployment, reservation, stage);
+            requireCandidateReference(reservation, prepared);
+            if (prepared.rows() != input.getRows()) {
+                throw new IllegalStateException("Blob publication differs from its original elected row count");
+            }
+            return prepared;
+        });
+    }
+
     private <T> T blobStageTransaction(SourcePublicationReservation reservation, SqlOperation<T> operation) {
         ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
         return preparationTransaction(reservation, expected, connection -> {

@@ -154,6 +154,47 @@ final class JdbcSourceExactClosures {
                 original.dataMembershipSha256());
     }
 
+    /** The Blob retirement ACK and independently joined read are separate immutable receipts.
+     * The transaction is retained on its original V269 member; exact read membership contains DATA/MEDIA. */
+    static void adoptBlobClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] retirementDigest,
+            byte[] observationDigest, org.pangrova.protocol.catalog.LanceBlobStageEvidence.StageReceipts receipts)
+            throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!inheritance.isEmpty() || !enrolled(connection, reservation) || reservation.base().version() != 0) {
+            throw new IllegalStateException("Managed Blob closure requires its original enrolled CREATE");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, retirementDigest);
+        var members = receipts.dataAndMedia();
+        var scope = scope(reservation);
+        long count = receipts.membership().objectCount(scope);
+        String digest = receipts.membership().digest(scope);
+        var required = members.stream().map(member -> new Required(member.uri(), member.revision().sizeBytes()))
+                .toList();
+        verifyClosure(reservation, required.iterator(), members.iterator(), count, digest);
+        if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
+            requireReplayedManifest(connection, reservation, receipts.manifest());
+            try (var query = connection.prepareStatement("SELECT data_count,data_sha256,candidate_observation_sha256 "
+                    + "FROM managed_source_exact_closure_seals WHERE fingerprint=?")) {
+                query.setString(1, reservation.fingerprint());
+                try (var row = query.executeQuery()) {
+                    if (!row.next() || row.getLong(1) != count || !digest.equals(row.getString(2))
+                            || !Arrays.equals(observationDigest, row.getBytes(3))) {
+                        throw new IllegalStateException(
+                                "Original Blob closure replay differs from the joined candidate");
+                    }
+                }
+            }
+            return;
+        }
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
+                receipts.manifest());
+        for (var member : members) registerMember(connection, reservation, inheritance, member);
+        insertSeal(connection, reservation, invocation, retirementDigest, count, digest, observationDigest);
+    }
+
     private static void verifyClosure(SourcePublicationReservation reservation, Iterator<Required> selected,
             Iterator<ExactReceipt> receipts, long count, String expectedDigest) {
         var scope = scope(reservation);
@@ -353,15 +394,22 @@ final class JdbcSourceExactClosures {
 
     private static void insertSeal(Connection connection, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] ack, long count, String digest) throws SQLException {
+        insertSeal(connection, reservation, invocation, ack, count, digest, null);
+    }
+
+    private static void insertSeal(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] ack, long count, String digest, byte[] candidateObservation)
+            throws SQLException {
         try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_seals "
-                + "(fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256) "
-                + "VALUES(?,?,?,?,?,?)")) {
+                + "(fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256,"
+                + "candidate_observation_sha256) VALUES(?,?,?,?,?,?,?)")) {
             insert.setString(1, reservation.fingerprint());
             insert.setString(2, reservation.manifestRelativePath());
             insert.setLong(3, count);
             insert.setString(4, digest);
             insert.setString(5, invocation.invocationId());
             insert.setBytes(6, ack);
+            insert.setBytes(7, candidateObservation);
             insert.executeUpdate();
         }
     }

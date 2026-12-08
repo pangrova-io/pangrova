@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
@@ -104,5 +105,9 @@ public interface LanceBlobStageAuthority {
 
     /** Reopen original candidate evidence without rerunning a completed SDK observation. */
     Optional<ObservedCandidate> reopenBlobCandidate(SourcePublicationReservation reservation);
+
+    /** Prepare the original joined candidate in the existing source publication transaction.
+     * No new producer or public capability is admitted; ordinary catalog CAS remains authoritative. */
+    PreparedSourcePublication prepareBlobPublication(SourcePublicationReservation reservation);
 
 }

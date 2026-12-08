@@ -654,14 +654,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var grant = new LanceBlobStageEvidence.Expected(java.util.UUID.randomUUID(), now,
                 stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
         var dispatch = blobStageDispatch(session, reservation);
-        if (dispatch.dispatcher().complete(reservation, grant, dispatch.execution(), this::endpoint,
-                dispatch.current()).isPresent()) {
-            LOG.info("event=managed_blob_candidate_retained executionId={} fingerprint={} "
-                    + "publication=qualification_hold", reservation.executionId(), reservation.fingerprint());
-        }
-        // Full native candidate evidence is durable, but the actual accepted
-        // source CAS and public capability remain gated until qualification.
-        return new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
+        var publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
+                this::endpoint, dispatch.current());
+        // Only the existing catalog CAS can establish a committed source. Public
+        // managed Blob CREATE admission remains independently gated.
+        return publication.isPresent()
+                ? new NativeWritePreparation(NativeWritePreparationOutcome.PREPARED, publication)
+                : new NativeWritePreparation(NativeWritePreparationOutcome.UNKNOWN, Optional.empty());
     }
 
     /** Private mutation request construction. A caller must durably issue the exact request
