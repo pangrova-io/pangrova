@@ -252,5 +252,39 @@ TEST(ExactSourceReadFileTest, OssExactReadRequiresItsLocalCapabilityAndOneOrigin
   budget->stopAndDrain();
 }
 
+TEST(ExactSourceReadFileTest, ExactBorrowedAdjacentReadsJoinWithoutFetchingSkippedBytes) {
+  const auto split = qualifiedOss();
+  auto budget = std::make_shared<TaskObjectReadBudget>(8);
+  auto pool = pangrova::test::testLeafPool("exact-borrowed-adjacent");
+  folly::CancellationSource cancelled;
+  auto probe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory provider = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    return std::make_unique<ProbeReader>(probe);
+  };
+  auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  std::array<char, 2> first{}, last{};
+  std::array<char, 3> second{};
+  std::array<char, 1> third{};
+  const std::vector<folly::Range<char*>> ranges{{first.data(), first.size()}, {second.data(), second.size()},
+      {nullptr, 5}, {third.data(), third.size()}, {last.data(), last.size()}};
+  EXPECT_EQ(reader->preadv(0, ranges), 13);
+  EXPECT_EQ(std::string(first.data(), first.size()), "rr");
+  EXPECT_EQ(std::string(second.data(), second.size()), "rrr");
+  EXPECT_EQ(std::string(third.data(), third.size()), "r");
+  EXPECT_EQ(std::string(last.data(), last.size()), "rr");
+  EXPECT_EQ(probe->calls, 2);
+  EXPECT_EQ(probe->bytes, 8);
+  const auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, 8);
+  EXPECT_EQ(counts.returned_bytes, 8);
+  EXPECT_EQ(counts.payload_calls, 2);
+  EXPECT_EQ(budget->activeReads(), 0);
+  reader.reset();
+  EXPECT_TRUE(probe->destroyed);
+  budget->stopAndDrain();
+}
+
 }  // namespace
 }  // namespace pangrova::resource::test

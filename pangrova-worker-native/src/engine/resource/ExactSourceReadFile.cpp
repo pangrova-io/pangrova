@@ -1,8 +1,11 @@
 #include "engine/resource/ExactSourceReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/TaskReadBuffer.h"
+#include "engine/resource/TaskVectorReadRanges.h"
 #include "engine/resource/WorkerStorageAuthority.h"
+#include "velox/common/base/Exceptions.h"
 
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -130,12 +133,19 @@ uint64_t ExactSourceReadFile::preadv(uint64_t offset, const std::vector<folly::R
   requireExactReadRange(size_, offset, logical);
   auto attempt = budget_->begin(payload);
   bytesRead_ += payload;
-  for (const auto& buffer : buffers) {
-    checkpoint();
-    if (buffer.data()) readRange(offset, buffer.size(), buffer.data(), attempt);
-    offset += buffer.size();
-  }
-  checkpoint();
+  readBoundedExactBorrowedVector(offset, buffers,
+      [&](uint64_t start, uint64_t count, char* destination) {
+        readChunk(start, count, destination, attempt);
+      }, [&](uint64_t count) -> std::unique_ptr<TaskReadBuffer> {
+        try {
+          return std::make_unique<TaskReadBuffer>(pool_, count);
+        } catch (const std::bad_alloc&) {
+          return {};
+        } catch (const facebook::velox::VeloxRuntimeError& failure) {
+          if (failure.errorCode() != facebook::velox::error_code::kMemCapExceeded) throw;
+          return {};
+        }
+      }, [&] { checkpoint(); });
   return logical;
 }
 

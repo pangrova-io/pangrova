@@ -43,3 +43,15 @@ returns the actually joined prefix without a later provider call. The Native
 Velox local-filesystem gtest covers the corresponding synchronous and
 already-joined asynchronous-result wrapper paths. No actual S3 or full
 Native provider throughput claim is made by this component.
+
+The exact-version borrowed-vector path does not fetch coalesced gaps, in
+contrast to the ordinary ReadFile backend contract above. Its actual local
+file test combines adjacent small destinations within a 64 KiB task-pool
+scratch allocation and 1024 descriptor limit; a large destination still
+reads directly in at most 8 MiB joined windows. It checks 3,077 former calls
+reduce to seven actual pread calls, verifies every returned byte, proves no
+skip was read or charged, and charges/releases all scratch to the same
+original task owner. A zero-headroom pool retains the ordinary direct-read
+path without reissuing provider calls. This is a scoped component request-count result, not a
+Native provider or query throughput benchmark. The Native exact-source
+gtest separately covers the adapter wiring when Velox is available.
