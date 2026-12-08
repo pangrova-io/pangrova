@@ -14,6 +14,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 
@@ -152,6 +153,40 @@ final class JdbcSourceExactClosures {
         }
         insertSeal(connection, reservation, invocation, responseDigest, original.dataObjects(),
                 original.dataMembershipSha256());
+    }
+
+    /** Adopt only independently observed members of the original accepted inline mutation source. */
+    static void adoptInlineRowClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] responseDigest,
+            QualifiedObservation observation) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolled(connection, reservation) || !inheritance.equals(baseMembership(reservation))) {
+            throw new IllegalStateException("Row mutation requires its original accepted exact closure");
+        }
+        var proof = observation.proof();
+        var base = reservation.baseSnapshot().orElseThrow();
+        var original = accepted(connection, base).orElseThrow();
+        if (!original.equals(proof.acceptedBase()) || proof.rows() != prepared.rows()) {
+            throw new IllegalStateException("Row candidate differs from its exact original data closure");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, responseDigest);
+        var retained = proof.retainedMembers();
+        var selected = retained.stream().map(r -> new Required(r.uri(), r.revision().sizeBytes())).toList();
+        verifyClosure(reservation, selected.iterator(), retained.iterator(), retained.size(),
+                proof.retainedMembershipSha256());
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(), proof.manifest());
+        for (var member : retained) {
+            String path = relativePath(reservation.base().datasetUri(), member);
+            String owner = inheritedOwner(connection, reservation, inheritance, path, member);
+            if (owner == null) {
+                throw new IllegalStateException("Inline row mutation cannot create a data receipt");
+            }
+            insertMember(connection, reservation.fingerprint(), path, owner);
+        }
+        insertSeal(connection, reservation, invocation, responseDigest, retained.size(),
+                proof.retainedMembershipSha256(), observation.responseDigest());
     }
 
     /** The Blob retirement ACK and independently joined read are separate immutable receipts.
@@ -331,9 +366,14 @@ final class JdbcSourceExactClosures {
             owner = reservation.fingerprint();
             insertOwnedReceipt(connection, owner, path, receipt);
         }
+        insertMember(connection, reservation.fingerprint(), path, owner);
+    }
+
+    private static void insertMember(Connection connection, String fingerprint, String path, String owner)
+            throws SQLException {
         try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_members "
                 + "(fingerprint,relative_path,receipt_fingerprint) VALUES(?,?,?)")) {
-            insert.setString(1, reservation.fingerprint());
+            insert.setString(1, fingerprint);
             insert.setString(2, path);
             insert.setString(3, owner);
             insert.executeUpdate();

@@ -8,9 +8,11 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Request;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Response;
+import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.Optional;
 
 /** Original bounded mutation request and response bytes on the existing source-authority transaction. */
@@ -134,6 +136,48 @@ final class JdbcSourceMutationPreparations {
             statement.setBytes(5, response);
             if (statement.executeUpdate() != 1) {
                 throw new IllegalArgumentException("Mutation response differs from its original joined SDK result");
+            }
+        }
+    }
+
+    static void retainRowObservation(Connection connection, Issuance original, QualifiedObservation observation)
+            throws SQLException {
+        var proof = observation.proof();
+        try (var statement = connection.prepareStatement("""
+                UPDATE managed_source_mutation_preparations
+                SET row_observation_request=?,row_observation_response=?,row_observation_sha256=?,
+                    row_observed_data_count=?,row_observed_data_sha256=?
+                WHERE execution_id=? AND invocation_id=? AND row_observation_sha256 IS NULL
+                """)) {
+            statement.setBytes(1, observation.requestBytes());
+            statement.setBytes(2, observation.responseBytes());
+            statement.setBytes(3, observation.responseDigest());
+            statement.setLong(4, proof.retainedMembers().size());
+            statement.setString(5, proof.retainedMembershipSha256());
+            statement.setString(6, original.reservation().executionId());
+            statement.setString(7, original.invocation().invocationId());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Original row observation could not be retained");
+            }
+        }
+    }
+
+    static void requireRowObservation(Connection connection, Issuance original, QualifiedObservation observation)
+            throws SQLException {
+        var proof = observation.proof();
+        try (var query = connection.prepareStatement("""
+                SELECT row_observation_response,row_observation_sha256,row_observed_data_count,row_observed_data_sha256
+                FROM managed_source_mutation_preparations WHERE execution_id=? AND invocation_id=?
+                """)) {
+            query.setString(1, original.reservation().executionId());
+            query.setString(2, original.invocation().invocationId());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !Arrays.equals(row.getBytes(1), observation.responseBytes())
+                        || !Arrays.equals(row.getBytes(2), observation.responseDigest())
+                        || row.getLong(3) != proof.retainedMembers().size()
+                        || !proof.retainedMembershipSha256().equals(row.getString(4))) {
+                    throw new IllegalStateException("Row observation differs from its original accepted response");
+                }
             }
         }
     }

@@ -49,6 +49,7 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.HostSourceMutationAuthority;
+import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Request;
 import org.pangrova.protocol.catalog.SourceMutationEvidence.Response;
@@ -629,6 +630,58 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
+    @Override public Optional<SourceMutationOutput.Recorded> inspectRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return rowOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.read(c, output));
+    }
+
+    @Override public SourceMutationOutput.Recorded reserveRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return rowOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.reserve(c, output));
+    }
+
+    @Override public void startRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output) {
+        rowOutputTransaction(intent, issued, output, c -> {
+            requireCurrentMutationBase(c, intent.base());
+            JdbcSourceMutationOutputs.start(c, output);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision) {
+        rowOutputTransaction(intent, issued, output, c -> {
+            JdbcSourceMutationOutputs.acknowledge(c, output, revision);
+            return null;
+        });
+    }
+
+    @Override public ExactObjectRevision acknowledgedRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return rowOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.acknowledged(c, output));
+    }
+
+    @Override public CatalogObjectMembership.ExactReceipt confirmRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output,
+            ExactObjectRevision revision, String observedSha256) {
+        return rowOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.confirm(c, output, revision, observedSha256));
+    }
+
+    private <T> T rowOutputTransaction(SourceRowDeletionIntent intent,
+            Issuance issued,
+            SourceMutationOutput output, SqlOperation<T> operation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRowDeletion(connection, intent, expected, issued);
+            if (!original.expectedRowOutput(output.kind()).equals(output)) {
+                throw new IllegalArgumentException("Mutation output differs from the durable original candidate");
+            }
+            return operation.execute(connection);
+        });
+    }
+
     @Override public SourceSnapshot adoptSchemaMutation(SourceSchemaEvolutionIntent intent, Issuance issued,
             LanceSchemaEvolutionCandidateProof proof) {
         ExecutionAnchor expected = currentOwner.apply(intent.executionId());
@@ -667,26 +720,90 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 return accepted.orElseThrow();
             }
             requireCurrentSchemaMutationBase(connection, intent);
-            var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(),
-                            proof.targetManifest().revision().sizeBytes(), SourceObjectPurpose.SOURCE),
-                    new SourceObjectPage.ObjectReference(result.transactionRelativePath(),
-                            proof.targetTransaction().revision().sizeBytes(), SourceObjectPurpose.SOURCE))
-                    .stream().sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath))
-                    .toList();
-            byte[] inventory = SourceObjectPage.digest(objects);
-            var prepared = new PreparedSourcePublication(reference, next.rows(), objects.size(), inventory,
-                    intent.base().reference().membershipId());
-            JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
-                    new SourceObjectPage(0, "", objects, inventory, true));
+            var prepared = registerMutationOutputs(connection, reservation, reference, next.rows(),
+                    proof.targetManifest(), proof.targetTransaction(), result.transactionRelativePath());
             var responseDigest = result.digest();
             JdbcSourceExactClosures.adoptUnchangedSchemaClosure(connection, reservation, prepared,
                     original.invocation(), responseDigest, proof);
             JdbcSourceMutationPreparations.retainTransaction(connection, original,
                     result.transactionRelativePath(), proof.targetTransaction());
             acceptCandidate(connection, reservation, prepared, next);
-            updateSchemaMutationHead(connection, intent);
+            updateMutationHead(connection, intent.base().table(), next);
             return new SourceSnapshot(next, reference);
         });
+    }
+
+    @Override public SourceSnapshot adoptRowDeletion(SourceRowDeletionIntent intent, Issuance issued,
+            QualifiedObservation observation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRowDeletion(connection, intent, expected, issued);
+            var reservation = original.reservation();
+            observation.requireOriginal(original);
+            var proof = observation.proof();
+            var next = intent.target();
+            if (proof.rows() != next.rows()) {
+                throw new IllegalArgumentException("Observed row count differs from original selected target");
+            }
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    original.expectedRowOutput(SourceMutationOutput.Kind.MANIFEST), proof.manifest());
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    original.expectedRowOutput(SourceMutationOutput.Kind.TRANSACTION), proof.transaction());
+            var result = original.joined().orElseThrow();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    result.manifestDigest(), next.schemaSha256(), proof.manifest().revision().sizeBytes(),
+                    intent.base().reference().namingScheme(), reservation.fingerprint(), deployment.revision(),
+                    reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || accepted.orElseThrow().table().rows() != next.rows()
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())) {
+                    throw new IllegalStateException("Row mutation differs from durable accepted publication");
+                }
+                JdbcSourceMutationPreparations.requireRowObservation(connection, original, observation);
+                return accepted.orElseThrow();
+            }
+            requireCurrentMutationBase(connection, intent.base());
+            requireCurrentObservationOwner(observation, expected);
+            JdbcSourceMutationPreparations.retainRowObservation(connection, original, observation);
+            var prepared = registerMutationOutputs(connection, reservation, reference, next.rows(), proof.manifest(),
+                    proof.transaction(), result.transactionRelativePath());
+            JdbcSourceExactClosures.adoptInlineRowClosure(connection, reservation, prepared, original.invocation(),
+                    result.digest(), observation);
+            JdbcSourceMutationPreparations.retainTransaction(connection, original,
+                    result.transactionRelativePath(), proof.transaction());
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, intent.base().table(), next);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    private static void requireCurrentObservationOwner(QualifiedObservation observation, ExecutionAnchor expected) {
+        if (observation.fencingToken() != expected.fencingToken()
+                || !observation.ownerId().equals(expected.ownerId())
+                || !observation.ownerIncarnation().equals(expected.ownerIncarnation())
+                || observation.deadlineEpochMs() > expected.expiresAt().toEpochMilli()) {
+            throw new IllegalStateException("Row observation requires the current catalog mutation owner");
+        }
+    }
+
+    private PreparedSourcePublication registerMutationOutputs(Connection connection,
+            SourcePublicationReservation reservation, AcceptedSourceSnapshot reference, long rows,
+            ExactReceipt manifest, ExactReceipt transaction, String transactionPath) throws SQLException {
+        var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(),
+                        manifest.revision().sizeBytes(), SourceObjectPurpose.SOURCE),
+                new SourceObjectPage.ObjectReference(transactionPath,
+                        transaction.revision().sizeBytes(), SourceObjectPurpose.SOURCE))
+                .stream().sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath))
+                .toList();
+        byte[] inventory = SourceObjectPage.digest(objects);
+        var prepared = new PreparedSourcePublication(reference, rows, objects.size(), inventory,
+                reservation.baseSnapshot().orElseThrow().membershipId());
+        JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
+                new SourceObjectPage(0, "", objects, inventory, true));
+        return prepared;
     }
 
     private <T> T schemaMutationTransaction(SourceSchemaEvolutionIntent intent, ExecutionAnchor expected,
@@ -812,10 +929,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         }
     }
 
-    private void updateSchemaMutationHead(Connection connection, SourceSchemaEvolutionIntent intent)
+    private void updateMutationHead(Connection connection, SourceTableState previous, SourceTableState next)
             throws SQLException {
-        var next = intent.target();
-        var previous = intent.base().table();
         try (var statement = connection.prepareStatement("UPDATE managed_source_heads SET revision=?,visible_version=?,"
                 + "row_count=?,schema_sha256=?,payload=? WHERE " + HEAD_KEY
                 + " AND revision=? AND visible_version=?")) {
@@ -833,7 +948,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             statement.setLong(p++, previous.revision());
             statement.setLong(p, previous.version());
             if (statement.executeUpdate() != 1) {
-                throw new IllegalStateException("Schema mutation lost its original head CAS");
+                throw new IllegalStateException("Source mutation lost its original head CAS");
             }
         }
     }

@@ -1,6 +1,8 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
@@ -34,4 +36,20 @@ public interface SourceRowDeletionAuthority {
 
     /** Retain the actual joined candidate bytes from the original invocation. */
     Issued joinRowDeletion(SourceRowDeletionIntent intent, Issued issued, PrepareRowDeleteResult result);
+
+    Optional<SourceMutationOutput.Recorded> inspectRowOutput(SourceRowDeletionIntent intent, Issued issued,
+            SourceMutationOutput output);
+    SourceMutationOutput.Recorded reserveRowOutput(SourceRowDeletionIntent intent, Issued issued,
+            SourceMutationOutput output);
+    void startRowOutput(SourceRowDeletionIntent intent, Issued issued, SourceMutationOutput output);
+    void acknowledgeRowOutput(SourceRowDeletionIntent intent, Issued issued, SourceMutationOutput output,
+            ExactObjectRevision revision);
+    ExactObjectRevision acknowledgedRowOutput(SourceRowDeletionIntent intent, Issued issued,
+            SourceMutationOutput output);
+    CatalogObjectMembership.ExactReceipt confirmRowOutput(SourceRowDeletionIntent intent, Issued issued,
+            SourceMutationOutput output, ExactObjectRevision revision, String observedSha256);
+
+    /** Private atomic accepted publication, only after independent SDK visibility and exact output readback. */
+    SourceSnapshot adoptRowDeletion(SourceRowDeletionIntent intent, Issued issued,
+            NativeRowDeletionObservationCodec.QualifiedObservation observation);
 }

@@ -96,4 +96,49 @@ public interface HostSourceMutationAuthority extends SourceSchemaMutationAuthori
             SourceSchemaMutationAuthority.Issued issued, LanceSchemaEvolutionCandidateProof proof) {
         return adoptSchemaMutation(intent, Issuance.schema(intent, issued), proof);
     }
+
+    Optional<SourceMutationOutput.Recorded> inspectRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output);
+    SourceMutationOutput.Recorded reserveRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output);
+    void startRowOutput(SourceRowDeletionIntent intent, Issuance issued, SourceMutationOutput output);
+    void acknowledgeRowOutput(SourceRowDeletionIntent intent, Issuance issued, SourceMutationOutput output,
+            ExactObjectRevision revision);
+    ExactObjectRevision acknowledgedRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output);
+    CatalogObjectMembership.ExactReceipt confirmRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision, String observedSha256);
+    SourceSnapshot adoptRowDeletion(SourceRowDeletionIntent intent, Issuance issued,
+            NativeRowDeletionObservationCodec.QualifiedObservation observation);
+
+    @Override default Optional<SourceMutationOutput.Recorded> inspectRowOutput(SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued, SourceMutationOutput output) {
+        return inspectRowOutput(intent, Issuance.row(intent, issued), output);
+    }
+    @Override default SourceMutationOutput.Recorded reserveRowOutput(SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued, SourceMutationOutput output) {
+        return reserveRowOutput(intent, Issuance.row(intent, issued), output);
+    }
+    @Override default void startRowOutput(SourceRowDeletionIntent intent, SourceRowDeletionAuthority.Issued issued,
+            SourceMutationOutput output) {
+        startRowOutput(intent, Issuance.row(intent, issued), output);
+    }
+    @Override default void acknowledgeRowOutput(SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued, SourceMutationOutput output, ExactObjectRevision revision) {
+        acknowledgeRowOutput(intent, Issuance.row(intent, issued), output, revision);
+    }
+    @Override default ExactObjectRevision acknowledgedRowOutput(SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued, SourceMutationOutput output) {
+        return acknowledgedRowOutput(intent, Issuance.row(intent, issued), output);
+    }
+    @Override default CatalogObjectMembership.ExactReceipt confirmRowOutput(SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued, SourceMutationOutput output, ExactObjectRevision revision,
+            String observedSha256) {
+        return confirmRowOutput(intent, Issuance.row(intent, issued), output, revision, observedSha256);
+    }
+    @Override default SourceSnapshot adoptRowDeletion(SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued,
+            NativeRowDeletionObservationCodec.QualifiedObservation observation) {
+        return adoptRowDeletion(intent, Issuance.row(intent, issued), observation);
+    }
 }

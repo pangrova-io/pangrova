@@ -25,13 +25,22 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec;
+import org.pangrova.protocol.catalog.SourceMutationOutput;
+import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.LanceMutationCandidate;
 import org.pangrova.protocol.v2.LanceMutationIntent;
 import org.pangrova.protocol.v2.LanceMutationSource;
+import org.pangrova.protocol.v2.LanceObservedMutationManifest;
+import org.pangrova.protocol.v2.LanceObservedMutationMember;
+import org.pangrova.protocol.v2.LanceObservedSchemaField;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.ObserveRowDeletionResult;
 import org.pangrova.protocol.v2.LanceRenameField;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
@@ -51,6 +60,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -78,7 +88,67 @@ class JdbcSourceMutationIssuanceIntegrationTest {
 
     @Test
     void rowDeletionReopensExactOriginalSelectionAndJoinedBytesAfterOwnerChange() throws Exception {
-        var fixture = fixture("row-deletion");
+        var setup = prepareRow("row-deletion");
+        var fixture = setup.fixture();
+        var issued = setup.issued();
+        fixture.moveOwner();
+        var recovered = fixture.catalog().reopenRowDeletion(setup.intent()).orElseThrow();
+        assertThat(recovered.request()).isEqualTo(issued.request());
+        assertThat(recovered.joined()).isEqualTo(issued.joined());
+        assertThat(recovered.firstDispatch()).isFalse();
+        assertThat(fixture.catalog().load(KEY).orElseThrow().version()).isOne();
+        requireStored(fixture.source(), setup.intent().executionId(), "DELETE_ROWS", 1L);
+    }
+
+    @Test
+    void observedInlineDeletionPublishesSurvivingOriginalMemberAndReopensIdentically() throws Exception {
+        var setup = prepareRow("row-publication");
+        var fixture = setup.fixture();
+        var intent = setup.intent();
+        var issued = setup.issued();
+        var catalog = fixture.catalog();
+        fixture.moveOwner();
+        var recovered = catalog.reopenRowDeletion(intent).orElseThrow();
+        var manifest = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutput.Kind.MANIFEST);
+        var transaction = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutput.Kind.TRANSACTION);
+        var old = catalog.acceptedExactClosure(intent.base().reference()).orElseThrow();
+        var baseMembers = members(catalog, intent.base().reference());
+        assertThat(baseMembers).hasSize(2);
+        assertThat(old.dataObjects()).isEqualTo(2);
+        var kept = baseMembers.get(1);
+        var request = NativeRowDeletionObservationCodec.bind(issued.reservation(), issued.request(),
+                issued.joined().orElseThrow(), manifest, transaction, owner(fixture), 2,
+                fixture.owner().get().expiresAt().toEpochMilli());
+        var response = ObserveRowDeletionResult.newBuilder()
+                .setJoinedResponseSha256(request.getJoinedResponseSha256())
+                .setBase(wireManifest(1, 2, request.getPreparation().getSource().getExactReceipts().getManifest(),
+                        baseMembers))
+                .setCandidate(wireManifest(2, 1, request.getCandidateManifest(), List.of(kept)))
+                .setTransaction(request.getCandidateTransaction()).addAllRemovedStableIds(intent.stableRowIds())
+                .setSdkJoined(true).build();
+        var observation = NativeRowDeletionObservationCodec.qualify(recovered, request, response, catalog);
+        // Actual PostgreSQL adoption; the provider/native bytes above are bounded wire test fixtures.
+        var published = catalog.adoptRowDeletion(intent, recovered, observation);
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
+        assertThat(published.table().rows()).isOne();
+        assertThat(published.reference().schemaSha256()).containsExactly(intent.base().reference().schemaSha256());
+        assertThat(members(catalog, published.reference())).containsExactly(kept);
+        assertThat(members(catalog, intent.base().reference())).containsExactlyElementsOf(baseMembers);
+        var newClosure = catalog.acceptedExactClosure(published.reference()).orElseThrow();
+        assertThat(newClosure.dataObjects()).isOne();
+        assertThat(newClosure.manifest()).isEqualTo(manifest);
+        assertThat(newClosure.dataMembershipSha256()).isEqualTo(observation.proof().retainedMembershipSha256());
+        fixture.moveOwner();
+        var replay = catalog.adoptRowDeletion(intent, catalog.reopenRowDeletion(intent).orElseThrow(), observation);
+        assertThat(replay.reference().membershipId()).isEqualTo(published.reference().membershipId());
+        assertThat(replay.table().rows()).isOne();
+        requireObserved(fixture.source(), intent.executionId(), request.toByteArray(), response.toByteArray());
+    }
+
+    private record RowFixture(Fixture fixture, SourceRowDeletionIntent intent, SourceRowDeletionAuthority.Issued issued) {}
+
+    private static RowFixture prepareRow(String execution) throws Exception {
+        var fixture = fixture(execution);
         var base = fixture.catalog().snapshot(fixture.catalog().load(KEY).orElseThrow());
         var target = new SourceTableState(KEY, "table-id", ROOT, 1, 3, 2, 1, SCHEMA, new byte[]{2});
         var intent = new SourceRowDeletionIntent(fixture.owner().get().executionId(), base, target, List.of(15L));
@@ -105,14 +175,66 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var result = PrepareRowDeleteResult.newBuilder().setTransactionBytes(TRANSACTION)
                 .setManifestSha256(request.getManifestSha256()).setNewVersion(2).setCandidate(candidate)
                 .setSdkJoined(true).build();
-        assertThat(fixture.catalog().joinRowDeletion(intent, issued, result).joined()).contains(result);
-        fixture.moveOwner();
-        var recovered = fixture.catalog().reopenRowDeletion(intent).orElseThrow();
-        assertThat(recovered.request()).isEqualTo(request);
-        assertThat(recovered.joined()).contains(result);
-        assertThat(recovered.firstDispatch()).isFalse();
-        assertThat(fixture.catalog().load(KEY).orElseThrow().version()).isOne();
-        requireStored(fixture.source(), intent.executionId(), "DELETE_ROWS", 1L);
+        var joined = fixture.catalog().joinRowDeletion(intent, issued, result);
+        assertThat(joined.joined()).contains(result);
+        return new RowFixture(fixture, intent, joined);
+    }
+
+    private static List<ExactReceipt> members(JdbcManagedSourceCatalog catalog, AcceptedSourceSnapshot reference) {
+        var members = new ArrayList<ExactReceipt>();
+        catalog.visitAcceptedExactMembers(reference, members::add);
+        return List.copyOf(members);
+    }
+
+    private static ExactReceipt verifyFixtureOutput(JdbcManagedSourceCatalog catalog, SourceRowDeletionIntent intent,
+            SourceRowDeletionAuthority.Issued issued, SourceMutationOutput.Kind kind) {
+        var output = SourceMutationOutput.frozenRowDeletion(
+                issued.reservation(), issued.request(), issued.joined().orElseThrow(), kind).output();
+        catalog.reserveRowOutput(intent, issued, output);
+        catalog.startRowOutput(intent, issued, output);
+        var revision = output.target().acknowledged("fixture-" + kind.name().toLowerCase(java.util.Locale.ROOT));
+        catalog.acknowledgeRowOutput(intent, issued, output, revision);
+        assertThat(catalog.acknowledgedRowOutput(intent, issued, output)).isEqualTo(revision);
+        return catalog.confirmRowOutput(intent, issued, output, revision, output.sha256());
+    }
+
+    private static LanceObservedMutationManifest wireManifest(long version, long rows, LanceReadObjectReceipt manifest,
+            List<ExactReceipt> members) {
+        return LanceObservedMutationManifest.newBuilder().setVersion(version).setRows(rows)
+                .setSchemaSha256(checksum(HexFormat.of().formatHex(SCHEMA)))
+                .setFieldCodecSha256(checksum(Sha256Digests.sha256Hex("field codec")))
+                .setManifest(manifest)
+                .addFields(LanceObservedSchemaField.newBuilder().setFieldId(0).setParentFieldId(-1).setName("label")
+                        .setSemanticSha256(checksum(Sha256Digests.sha256Hex("string"))))
+                .addAllMembers(members.stream().map(receipt -> LanceObservedMutationMember.newBuilder()
+                        .setRelativePath(receipt.uri().substring(ROOT.length() + 1))
+                        .setBytes(receipt.revision().sizeBytes()).build()).toList()).build();
+    }
+
+    private static Checksum checksum(String hex) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(hex))).build();
+    }
+
+    private static void requireObserved(DataSource source, String execution, byte[] request, byte[] response)
+            throws Exception {
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT m.row_observation_request,m.row_observation_response,m.row_observation_sha256,
+                       s.candidate_observation_sha256,s.data_count,s.data_sha256
+                FROM managed_source_mutation_preparations m
+                JOIN managed_source_exact_closure_seals s USING(fingerprint) WHERE m.execution_id=?
+                """)) {
+            query.setString(1, execution);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBytes(1)).containsExactly(request);
+                assertThat(row.getBytes(2)).containsExactly(response);
+                assertThat(row.getBytes(3)).containsExactly(Sha256Digests.sha256().digest(response));
+                assertThat(row.getBytes(4)).containsExactly(row.getBytes(3));
+                assertThat(row.getLong(5)).isOne();
+                assertThat(row.next()).isFalse();
+            }
+        }
     }
 
     @Test
@@ -232,7 +354,8 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var snapshot = new AcceptedSourceSnapshot(DEPLOYMENT, "tenant", "table-id", 1, ROOT, 1, path,
                 HexFormat.of().parseHex(manifestDigest), SCHEMA, 7, "V2", fingerprint, 1, scope);
         var objects = List.of(new SourceObjectPage.ObjectReference(path, 7, SourceObjectPurpose.SOURCE),
-                new SourceObjectPage.ObjectReference("data/first.lance", 13, SourceObjectPurpose.SOURCE));
+                new SourceObjectPage.ObjectReference("data/first.lance", 13, SourceObjectPurpose.SOURCE),
+                new SourceObjectPage.ObjectReference("data/second.lance", 17, SourceObjectPurpose.SOURCE));
         var digest = SourceObjectPage.digest(objects);
         var publication = new PreparedSourcePublication(snapshot, 2, objects.size(), digest, "");
         JdbcSourceExactClosures.enroll(connection, DEPLOYMENT, reservation);
@@ -248,14 +371,18 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var data = new ExactReceipt(ROOT + "/data/first.lance",
                 new ExactObjectRevision(StorageType.S3, scope, "warehouse/table.lance/data/first.lance",
                         "fixture-data", 13), Sha256Digests.sha256Hex("fixture data"));
+        var second = new ExactReceipt(ROOT + "/data/second.lance",
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/table.lance/data/second.lance",
+                        "fixture-data-second", 17), Sha256Digests.sha256Hex("fixture data second"));
         var exact = new CatalogObjectMembership.Scope(scope, ROOT);
-        var required = List.of(new CatalogObjectMembership.Required(data.uri(), data.revision().sizeBytes()));
-        var membership = CatalogObjectMembership.verifyExact(exact, required.iterator(), List.of(data).iterator())
-                .digest(exact);
+        var owned = List.of(data, second);
+        var required = owned.stream().map(receipt ->
+                new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes())).toList();
+        var membership = CatalogObjectMembership.verifyExact(exact, required.iterator(), owned.iterator()).digest(exact);
         JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation,
-                SourceExactClosureAck.digest(reservation, publication, invocation, manifest, 1, membership));
-        JdbcSourceExactClosures.admit(connection, reservation, publication, invocation, manifest, 1, membership,
-                required.iterator(), List.of(data).iterator());
+                SourceExactClosureAck.digest(reservation, publication, invocation, manifest, 2, membership));
+        JdbcSourceExactClosures.admit(connection, reservation, publication, invocation, manifest, 2, membership,
+                required.iterator(), owned.iterator());
         try (var update = connection.prepareStatement(
                 "UPDATE managed_source_publications SET state='ACCEPTED',payload=decode('01','hex') WHERE fingerprint=?")) {
             update.setString(1, fingerprint);

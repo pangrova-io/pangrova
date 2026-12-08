@@ -242,6 +242,12 @@ public final class SourceMutationEvidence {
         public SourceMutationOutput expectedSchemaOutput(SourceMutationOutput.Kind kind) {
             return SourceMutationOutput.expected(schema(), kind);
         }
+
+        public SourceMutationOutput expectedRowOutput(SourceMutationOutput.Kind kind) {
+            var issued = row();
+            return SourceMutationOutput.frozenRowDeletion(reservation, issued.request(),
+                    issued.joined().orElseThrow(), kind).output();
+        }
     }
 
     public static Response joinSchema(Issuance original, PrepareSchemaEvolutionResult result) {

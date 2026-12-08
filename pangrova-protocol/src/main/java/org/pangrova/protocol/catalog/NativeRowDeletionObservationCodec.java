@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -10,6 +11,7 @@ import org.pangrova.protocol.v2.ObserveRowDeletionResult;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Optional;
@@ -121,6 +123,50 @@ public final class NativeRowDeletionObservationCodec {
                 || !base.fields().equals(candidate.fields())) {
             throw new IllegalArgumentException("Observed deletion changed unrelated schema or stable visibility");
         }
+    }
+
+    /**
+     * Exact original Native observation, qualified against the durable base. The private catalog
+     * authority may persist the original observation and adopt only its independently observed members.
+     */
+    public static final class QualifiedObservation {
+        private final ObserveRowDeletionRequest request;
+        private final ObserveRowDeletionResult result;
+        private final LanceInlineRowDeletionProof proof;
+
+        private QualifiedObservation(ObserveRowDeletionRequest request, ObserveRowDeletionResult result,
+                LanceInlineRowDeletionProof proof) {
+            this.request = request;
+            this.result = result;
+            this.proof = proof;
+        }
+
+        public LanceInlineRowDeletionProof proof() { return proof; }
+        public byte[] requestBytes() { return request.toByteArray(); }
+        public byte[] responseBytes() { return result.toByteArray(); }
+        public byte[] responseDigest() { return Sha256Digests.sha256().digest(responseBytes()); }
+        public String ownerId() { return request.getExecutionOwner().getOwnerId(); }
+        public String ownerIncarnation() { return request.getExecutionOwner().getOwnerIncarnation(); }
+        public long fencingToken() { return request.getExecutionOwner().getFencingToken(); }
+        public long deadlineEpochMs() { return request.getDeadlineEpochMs(); }
+
+        /** Tie observation to the actual original preparation and joined immutable SDK response. */
+        public void requireOriginal(SourceMutationEvidence.Issuance issued) {
+            if (!Arrays.equals(request.getPreparation().toByteArray(), issued.request().bytes())
+                    || !Arrays.equals(request.getJoinedResponseSha256().getDigest().toByteArray(),
+                        issued.joined().orElseThrow().digest())
+                    || !proof.reservation().fingerprint().equals(issued.reservation().fingerprint())) {
+                throw new IllegalArgumentException("Row observation differs from original durable issuance");
+            }
+        }
+    }
+
+    /** Qualify only the original, actual Worker observation before entering the private catalog transaction. */
+    public static QualifiedObservation qualify(SourceRowDeletionAuthority.Issued issued,
+            ObserveRowDeletionRequest request, ObserveRowDeletionResult result, SourceExactClosureAuthority authority) {
+        var proof = proof(issued.reservation(), issued.request(), issued.joined().orElseThrow(),
+                request, result, authority);
+        return new QualifiedObservation(request, result, proof);
     }
 
     /** Join the independent observation to the actual retained original request and catalog base seal. */
