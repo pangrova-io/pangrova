@@ -388,7 +388,7 @@ pub(crate) async fn prepare_managed_blob_create(
     let original = ManagedBlobCandidateExpectation {
         intent: intent_id, transaction_id, timestamp_nanos, rows: expected.len() as u64,
         manifest_sha256, transaction_sha256, physical_schema_sha256, semantic_schema_sha256,
-        blob_field_id, metadata_budget,
+        blob_field_id: blob_field, metadata_budget,
     };
     let actual = observe_managed_blob_candidate(stage.root(), manifest_object,
         transaction_object, receipts, &original).await?;

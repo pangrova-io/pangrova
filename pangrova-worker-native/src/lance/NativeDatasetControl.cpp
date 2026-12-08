@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 
+#include <arrow/buffer.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/io/memory.h>

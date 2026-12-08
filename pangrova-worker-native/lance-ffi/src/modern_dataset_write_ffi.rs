@@ -345,10 +345,12 @@ fn join_writer(writer: &mut LanceCWriter) -> Result<Option<Transaction>, String>
     match writer.writer_thread.take() {
         Some(thread) => match thread.join() {
             Ok(result) => {
-                // The owned SDK retains and explicitly drains every writer on
-                // operation errors before this thread returns its Result.
-                writer.drained = true;
-                if let Err(error) = &result {
+                // Only a successful close proves that SDK encoders and multipart uploads joined.
+                // An error path drops the unfinished writer, and its Drop only schedules the
+                // multipart abort asynchronously, so that path stays drain-unconfirmed.
+                if result.is_ok() {
+                    writer.drained = true;
+                } else if let Err(error) = &result {
                     writer.drain_failure = Some(error.clone());
                 }
                 result.map(Some)
