@@ -4,6 +4,7 @@
 #include "engine/resource/RetainedPoolBuffer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/TaskPayloadReadRanges.h"
+#include "engine/resource/TaskVectorReadRanges.h"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 using namespace pangrova::resource;
@@ -191,6 +193,90 @@ ssize_t readLocal(int descriptor, char* destination, size_t bytes, off_t offset)
   return received;
 }
 
+struct BorrowedRange {
+  BorrowedRange(char* data, size_t size) : data_(data), size_(size) {}
+  char* data() const noexcept { return data_; }
+  size_t size() const noexcept { return size_; }
+  char* data_;
+  size_t size_;
+};
+
+uint64_t actualVectorRead(int descriptor, uint64_t offset, const std::vector<BorrowedRange>& ranges) {
+  std::array<char, 64 * 1024> skipped{};
+  std::vector<iovec> vectors;
+  uint64_t span = 0;
+  for (const auto& range : ranges) {
+    span += range.size();
+    if (range.data()) {
+      vectors.push_back({range.data(), range.size()});
+    } else {
+      for (size_t remaining = range.size(); remaining != 0;) {
+        const auto count = std::min(skipped.size(), remaining);
+        vectors.push_back({skipped.data(), count});
+        remaining -= count;
+      }
+    }
+  }
+  require(span <= kExactReadRangeBytes, "Actual vector transfer exceeded its bounded span");
+  ssize_t observed;
+  do {
+    observed = ::preadv(descriptor, vectors.data(), static_cast<int>(vectors.size()), offset);
+  } while (observed < 0 && errno == EINTR);
+  require(observed >= 0, "Actual local preadv failed");
+  return static_cast<uint64_t>(observed);
+}
+
+void actualBorrowedVector(int descriptor, uint64_t start, size_t bytes) {
+  constexpr size_t mib = 1024 * 1024;
+  constexpr size_t prefix = 6 * mib;
+  constexpr size_t gap = 3 * mib;
+  std::vector<char> first(prefix), second(bytes - prefix - gap);
+  const std::vector<BorrowedRange> ranges{{first.data(), first.size()}, {nullptr, gap},
+      {second.data(), second.size()}};
+  auto budget = std::make_shared<TaskObjectReadBudget>(bytes);
+  unsigned calls = 0;
+  {
+    auto operation = budget->begin(bytes);
+    const auto count = readBoundedTaskVector(start, ranges, operation,
+        [&](uint64_t offset, const std::vector<BorrowedRange>& window) {
+          require(offset == start + calls * kExactReadRangeBytes && budget->activeReads() == 1,
+              "Actual vector lost its logical position or owner");
+          ++calls;
+          return actualVectorRead(descriptor, offset, window);
+        }, [&] { require(budget->activeReads() == 1, "Vector owner was released before completion"); });
+    require(count == bytes, "Actual borrowed vector span differs");
+  }
+  for (size_t i = 0; i < first.size(); ++i) {
+    require(first[i] == static_cast<char>((start + i) % 251), "Actual vector first destination differs");
+  }
+  for (size_t i = 0; i < second.size(); ++i) {
+    require(second[i] == static_cast<char>((start + prefix + gap + i) % 251),
+        "Actual vector second destination lost skipped range");
+  }
+  const auto counters = budget->snapshot();
+  require(calls == 3 && counters.requested_bytes == bytes && counters.returned_bytes == bytes
+      && counters.payload_calls == 3 && counters.failed_calls == 0 && budget->activeReads() == 0,
+      "Actual vector joined request/return accounting differs");
+  // Ordinary EOF is part of the original borrowed-vector API. Preserve the
+  // first short physical result and do not open the next bounded window.
+  auto eofBudget = std::make_shared<TaskObjectReadBudget>(bytes);
+  calls = 0;
+  {
+    auto operation = eofBudget->begin(bytes);
+    const auto count = readBoundedTaskVector(start + bytes - 1, ranges, operation,
+        [&](uint64_t offset, const std::vector<BorrowedRange>& window) {
+          ++calls;
+          return actualVectorRead(descriptor, offset, window);
+        }, [] {});
+    require(count == 1, "Actual short EOF vector result differs");
+  }
+  require(calls == 1 && eofBudget->requestedBytes() == bytes && eofBudget->completedReturnedBytes() == 1
+      && eofBudget->snapshot().payload_calls == 1 && eofBudget->activeReads() == 0,
+      "Short ordinary vector read started a later window or lost original accounting");
+  std::cout << "PASS real POSIX preadv 19 MiB + 137 logical vector, 3 MiB skipped, "
+               "3 bounded joined calls, correct borrower positions and ordinary EOF" << '\n';
+}
+
 void actualBorrowedPayload() {
   constexpr uint64_t start = 13;
   constexpr size_t bytes = 2 * kExactReadRangeBytes + 3 * 1024 * 1024 + 137;
@@ -254,6 +340,7 @@ void actualBorrowedPayload() {
       "Actual alternate backend result view did not complete caller destination");
   std::cout << "PASS actual borrowed 19 MiB + 137 file read: 3 joined <=8 MiB ranges, "
                "one caller payload, exact accounting and alternate view" << '\n';
+  actualBorrowedVector(descriptor, start, bytes);
 }
 
 void completeRegionPreflight() {

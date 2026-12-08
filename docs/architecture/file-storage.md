@@ -197,8 +197,15 @@ reports its actual returned bytes, and the owner remains active through private
 output consumption and the final digest checkpoint. Large contiguous Native
 task-file reads also fill the caller's existing payload in joined ranges of at
 most 8 MiB under one prospective reservation, reusing the task-owned region
-range transfer. Small reads keep their single-call path and coalescible
-borrowed vectors retain their backend behavior. This bounds the individual
+range transfer. Small reads keep their single-call path. Large borrowed
+vectors keep ordering and skipped spans but join coalescible windows of at
+most 8 MiB and 1024 descriptors; short EOF results retain the original
+borrowed-vector semantics. The pinned
+[Velox S3 implementation](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/connectors/hive/storage_adapters/s3fs/S3ReadFile.cpp)
+allocates a coalesced temporary payload, so bounding each call bounds that
+allocation without discarding the within-window coalescing. This may increase
+the request count for large vectors; the provider's actual throughput and
+request-cost tradeoff still requires measurement. This bounds the individual
 backend transfer, not the size of the output already owned by the caller.
 Provider closure joins the synchronous reader and preserves the original cleanup failure on repeated close,
 rather than reporting a false successful drain. S3 and OSS

@@ -33,3 +33,13 @@ caller span. Run `./run.sh bounded-payload` for only this component. The Native
 gtest exercises the corresponding production `TaskBudgetReadFile::pread`
 through the actual Velox local filesystem; compile/run its CI target
 separately when the pinned Velox/Folly toolchain is available.
+
+
+The same actual large local file exercises POSIX `preadv` with a 3 MiB skipped
+interval crossing a group boundary. Three bounded coalesced groups preserve
+both payload destinations and their logical offsets, with one reservation
+covering the original span (including skips). An ordinary EOF short read
+returns the actually joined prefix without a later provider call. The Native
+Velox local-filesystem gtest covers the corresponding synchronous and
+already-joined asynchronous-result wrapper paths. No actual S3 or full
+Native provider throughput claim is made by this component.

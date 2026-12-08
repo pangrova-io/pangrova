@@ -3,6 +3,7 @@
 #include "engine/resource/TaskBudgetFileRanges.h"
 #include "engine/resource/TaskReadBuffer.h"
 #include "engine/resource/TaskPayloadReadRanges.h"
+#include "engine/resource/TaskVectorReadRanges.h"
 
 #include <array>
 #include <exception>
@@ -129,11 +130,21 @@ uint64_t TaskBudgetReadFile::preadv(uint64_t offset,
   const auto bytes = requested(buffers);
   addLength(offset, bytes);
   const auto s3_context = s3ReadContext(context);
-  auto attempt = budget_->beginCall(bytes);
-  const auto output = input_->preadv(offset, buffers, s3_context ? *s3_context : context);
-  attempt.completeCall(output);
-  checkpoint(cancellation_, *budget_);
-  return output;
+  const auto& read_context = s3_context ? *s3_context : context;
+  if (bytes <= kExactReadRangeBytes) {
+    auto attempt = budget_->beginCall(bytes);
+    const auto output = input_->preadv(offset, buffers, read_context);
+    attempt.completeCall(output);
+    checkpoint(cancellation_, *budget_);
+    return output;
+  }
+  // The pinned ReadFile borrowed-vector contract permits a short EOF read.
+  // Retain that backend result rather than converting the span into an exact region.
+  auto attempt = budget_->begin(bytes);
+  return readBoundedTaskVector(offset, buffers, attempt,
+      [&](uint64_t start, const std::vector<folly::Range<char*>>& window) {
+        return input_->preadv(start, window, read_context);
+      }, [&] { checkpoint(cancellation_, *budget_); });
 }
 
 uint64_t TaskBudgetReadFile::preadv(
@@ -193,6 +204,10 @@ folly::SemiFuture<uint64_t> TaskBudgetReadFile::preadvAsync(uint64_t offset,
     }
     const auto bytes = requested(buffers);
     addLength(offset, bytes);
+    if (bytes > kExactReadRangeBytes) {
+      // Borrowed destinations never outlive this synchronous bounded transfer.
+      return folly::SemiFuture<uint64_t>(preadv(offset, buffers, context));
+    }
     // SDK hasPreadvAsync=false guarantees this branch is synchronous. Never
     // delegate a native async read whose caller-owned buffers may be released.
     const auto s3_context = s3ReadContext(context);
