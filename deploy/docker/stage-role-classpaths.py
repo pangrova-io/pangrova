@@ -319,7 +319,176 @@ def verify_filesystem_roles(role, role_dir, names):
                        env=env, cwd=work, check=True, timeout=120)
 
 
-def stage(project, library):
+LANCE_MODULE = Path("pangrova-connector/pangrova-connector-lance")
+ISOLATED_LANCE_PROBE = """import java.lang.reflect.Proxy;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+
+public class ReleaseIsolatedLanceProbe {
+    private static final String FACTORY = "org.pangrova.connector.lance.LanceConnectorFactory";
+    private static final String CATALOG = "release_isolated_lance";
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new IllegalStateException(message);
+    }
+
+    private static ClassLoader requirePluginLoader(ClassLoader host, Path pluginArtifact) {
+        ClassLoader plugin = Thread.currentThread().getContextClassLoader();
+        require(plugin != host, "Lance did not enter its installed plugin scope");
+        try {
+            require(plugin.loadClass(ManagedSourceCatalog.class.getName()) == ManagedSourceCatalog.class,
+                    "Managed source API identity differs between host and plugin");
+            var origin = Path.of(plugin.loadClass(FACTORY).getProtectionDomain()
+                    .getCodeSource().getLocation().toURI()).toRealPath();
+            require(origin.equals(pluginArtifact), "Lance resolved outside its actual staged artifact");
+            require(plugin.loadClass("com.fasterxml.jackson.databind.ObjectMapper").getClassLoader() == plugin,
+                    "Lance Jackson dependency did not remain private under NARROW policy");
+            return plugin;
+        } catch (ReflectiveOperationException | java.net.URISyntaxException | java.io.IOException failure) {
+            throw new IllegalStateException("Cannot verify Lance private loader", failure);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path pluginRoot = Path.of(args[0]).toRealPath();
+        Path pluginArtifact = Path.of(args[1]).toRealPath();
+        ClassLoader host = ConnectorPluginInventory.class.getClassLoader();
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try {
+            host.loadClass(FACTORY);
+            throw new IllegalStateException("Lance is still bundled in the candidate host");
+        } catch (ClassNotFoundException expected) {
+            // The private installed artifact must supply the factory.
+        }
+        ConnectorSession session = new ConnectorSession() {
+            public String getUser() { return "release-probe"; }
+            public Optional<String> getCatalog() { return Optional.of(CATALOG); }
+            public Optional<String> getSchema() { return Optional.empty(); }
+            public Map<String, String> getProperties() { return Map.of("tenant_id", "release-probe"); }
+            public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
+        };
+        var seen = new java.util.concurrent.atomic.AtomicReference<ClassLoader>();
+        // This positive, read-only callback represents the host SPI, not a durable catalog
+        // proof. Calling actual Lance metadata exercises the plugin's private dependencies.
+        ManagedSourceCatalog catalog = (ManagedSourceCatalog) Proxy.newProxyInstance(host,
+                new Class<?>[] {ManagedSourceCatalog.class}, (object, method, arguments) -> {
+            return switch (method.getName()) {
+                case "deployment" -> new SourceCatalogDeployment(CATALOG, "release-probe", 1);
+                case "listSchemas" -> {
+                    require(requirePluginLoader(host, pluginArtifact) == seen.get(),
+                            "Metadata and factory entered different plugin owners");
+                    require(arguments[0].equals("release-probe") && arguments[1].equals("")
+                            && ((Integer) arguments[2]) > 0, "Unexpected catalog SPI listing contract");
+                    yield List.of("schema_probe");
+                }
+                default -> throw new UnsupportedOperationException(method.getName());
+            };
+        });
+        for (int i = 2; i < args.length; i++) {
+            ConnectorRole role = ConnectorRole.valueOf(args[i]);
+            var context = new ConnectorContext() {
+                public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane>
+                        nativeDatasetControlPlane() {
+                    seen.set(requirePluginLoader(host, pluginArtifact));
+                    return Optional.empty();
+                }
+                public Optional<ManagedSourceCatalog> managedSourceCatalog() {
+                    return role == ConnectorRole.COORDINATOR ? Optional.of(catalog) : Optional.empty();
+                }
+            };
+            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot))) {
+                var factory = inventory.registry().require("lance");
+                Map<String, String> properties = Map.of("warehouse", "file:///release-probe/warehouse");
+                require(factory.storageContract().provider().equals("lance"), "Unexpected Lance storage contract");
+                factory.validateConfiguration(properties);
+                seen.set(null);
+                var connector = factory.create(CATALOG, properties, context);
+                require(Thread.currentThread().getContextClassLoader() == caller, "Factory context was not restored");
+                try {
+                    require(seen.get() != null, "Lance factory never reached the host SPI context");
+                    if (role == ConnectorRole.COORDINATOR) {
+                        require(connector.getMetadata(session).listSchemaNames(session).equals(List.of("schema_probe")),
+                                "Lance metadata did not traverse the actual SPI");
+                    } else {
+                        // A Worker has no managed catalog authority; initialize its decoding interfaces only.
+                        require(connector.getMetadata(session) != null, "Worker metadata service did not initialize");
+                    }
+                    var codec = connector.getOutputHandleCodec();
+                    require(codec.codecVersion() > 0 && codec.typeUrl().contains("lance"),
+                            "Lance output codec did not initialize");
+                    require(connector.getSplitManager() != null, "Lance split manager did not initialize");
+                } finally {
+                    connector.shutdown();
+                }
+                require(Thread.currentThread().getContextClassLoader() == caller,
+                        "Connector invocation did not restore host context");
+            }
+            System.out.println("Isolated Lance artifact and metadata SPI verified: " + role);
+        }
+    }
+}
+"""
+
+
+def lance_runtime_closure(project):
+    """Use the plugin's resolved Maven runtime rather than its server-mediated classpath."""
+    target = project / LANCE_MODULE / "target"
+    properties = dict(line.split("=", 1) for line in
+                      (target / "maven-archiver/pom.properties").read_text().splitlines()
+                      if line and not line.startswith("#"))
+    application = target / f"{properties['artifactId']}-{properties['version']}.jar"
+    entries = (target / "runtime-classpath.txt").read_text().strip().split(os.pathsep)
+    closure = [application, *(Path(entry) for entry in entries if entry)]
+    names = set()
+    for artifact in closure:
+        if (not artifact.is_file() or artifact.suffix != ".jar" or artifact.name in names
+                or artifact.name.startswith(("pangrova-testing-", "pangrova-server-", "pangrova-worker-"))
+                or any(character in artifact.name for character in ":\r\n")):
+            raise ValueError(f"Invalid Lance plugin runtime dependency: {artifact}")
+        names.add(artifact.name)
+    return closure
+
+
+def verify_isolated_lance(project, role_dir):
+    """Qualify a private candidate using the actual staged standalone role and Maven module closure."""
+    role_dir = role_dir.resolve()
+    application, *dependencies = lance_runtime_closure(project)
+    names = (role_dir / "classpath.list").read_text().splitlines()
+    if application.name not in names or not filecmp.cmp(application, role_dir / application.name, shallow=False):
+        raise ValueError("Lance plugin module differs from the staged standalone artifact")
+    host = os.pathsep.join(str(role_dir / name) for name in names if name != application.name)
+    env = dict(os.environ)
+    for key in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
+        env.pop(key, None)
+    java = str(Path(env["JAVA_HOME"]) / "bin/java") if env.get("JAVA_HOME") else "java"
+    with tempfile.TemporaryDirectory(prefix="pangrova-lance-plugin-probe-") as work:
+        root = Path(work) / "plugins"
+        plugin = root / "lance"
+        plugin.mkdir(parents=True)
+        # Temporary qualification only. No second runtime inventory is installed in
+        # the shipped role and the default serving classpath is not changed.
+        for artifact in (application, *dependencies):
+            target = plugin / artifact.name
+            try:
+                os.link(artifact, target)
+            except OSError:
+                shutil.copyfile(artifact, target)
+        source = Path(work) / "ReleaseIsolatedLanceProbe.java"
+        source.write_text(ISOLATED_LANCE_PROBE)
+        subprocess.run([java, "-cp", host, str(source), str(root), str(plugin / application.name),
+                        *CONNECTOR_ROLES["standalone"]], env=env, cwd=work, check=True, timeout=120)
+
+
+def stage(project, library, qualify_lance=False):
     iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
     for role, module in ROLES.items():
@@ -367,11 +536,15 @@ def stage(project, library):
         (role_dir / "classpath.list").write_text("\n".join(names) + "\n")
         verify_connector_roles(role, role_dir, names)
         verify_filesystem_roles(role, role_dir, names)
+    if qualify_lance:
+        verify_isolated_lance(project, library / "standalone")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
     parser.add_argument("library", type=Path)
+    parser.add_argument("--qualify-isolated-lance", action="store_true",
+                        help="Verify the actual private Lance candidate without changing the release layout")
     args = parser.parse_args()
-    stage(args.project, args.library)
+    stage(args.project, args.library, args.qualify_isolated_lance)

@@ -50,6 +50,20 @@ and Worker, including the two Standalone roles. This verifies service linkage
 and role admission; it does not qualify catalog operations, Native execution,
 or independent first-party plugin installations.
 
+The Lance module also records its own Maven-resolved runtime closure at package
+time. To qualify an isolated candidate against the actual staged Standalone
+role, run the existing stager with `--qualify-isolated-lance` after packaging
+and installing the Maven cohort. This creates a temporary independent plugin
+installation, removes only the original Lance provider JAR from the candidate
+host classpath, and uses the real NARROW inventory for both roles. A positive
+Coordinator catalog metadata callback and role creation verify the host SPI
+identity, the private Jackson dependency and the exact artifact origin. The
+Worker has no managed catalog authority; both roles initialize the real output
+codec and split manager and shut down in their original loader context. The
+temporary candidate is discarded. This does not change the shipped runtime
+layout, qualify a durable catalog or Native operation, or enable isolated
+first-party serving by default.
+
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
 and cleanup to the same state-bound query owner. Metadata consumers require that

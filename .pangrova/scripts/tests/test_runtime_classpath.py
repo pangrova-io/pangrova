@@ -157,6 +157,47 @@ class RuntimeClasspathTest(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 stage.verify_filesystem_roles("coordinator", role_dir, names)
 
+    def test_isolated_lance_probe_uses_exact_plugin_manifest_not_host_mediation(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        private = self.home / "lance-private.jar"
+        private.write_bytes(b"independently resolved dependency")
+        application = self.package(stage.LANCE_MODULE, "pangrova-connector-lance", [private])
+        application.write_bytes(b"actual staged provider bytes")
+        role = self.home / "lib/standalone"
+        role.mkdir(parents=True)
+        (role / application.name).write_bytes(application.read_bytes())
+        (role / "server.jar").write_bytes(b"serving host")
+        manifest = f"server.jar\n{application.name}\n"
+        (role / "classpath.list").write_text(manifest)
+        java = self.home / "jdk/bin/java"
+        java.parent.mkdir(parents=True)
+        evidence = self.home / "isolated-probe.json"
+        java.write_text(f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
+                        "root = pathlib.Path(sys.argv[4]) / 'lance'\n"
+                        "pathlib.Path(os.environ['PROBE_EVIDENCE']).write_text(json.dumps({"
+                        "'args': sys.argv[1:], 'source': pathlib.Path(sys.argv[3]).read_text(), "
+                        "'files': {p.name:p.read_text() for p in root.iterdir()}, "
+                        "'classpath': os.environ.get('CLASSPATH')}))\n")
+        java.chmod(0o755)
+        with patch.dict(os.environ, {"JAVA_HOME": str(java.parents[1]), "CLASSPATH": "unrelated",
+                                     "PROBE_EVIDENCE": str(evidence)}):
+            stage.verify_isolated_lance(self.home, role)
+            record = json.loads(evidence.read_text())
+            self.assertEqual(record["args"][:2], ["-cp", str(role / "server.jar")])
+            self.assertEqual(record["args"][5:], ["COORDINATOR", "WORKER"])
+            self.assertEqual(record["files"], {
+                application.name: "actual staged provider bytes",
+                private.name: "independently resolved dependency"})
+            self.assertIn("getMetadata(session).listSchemaNames(session)", record["source"])
+            self.assertIsNone(record["classpath"])
+            self.assertEqual((role / "classpath.list").read_text(), manifest)
+            self.assertFalse(Path(record["args"][3]).exists())
+            (role / application.name).write_bytes(b"unrelated role artifact")
+            with self.assertRaisesRegex(ValueError, "differs from the staged standalone"):
+                stage.verify_isolated_lance(self.home, role)
+
     def test_stager_checks_binary_contents_even_under_unrelated_artifact_names(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
         stage = importlib.util.module_from_spec(spec)
