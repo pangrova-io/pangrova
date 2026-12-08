@@ -36,6 +36,7 @@ import org.pangrova.common.concurrency.NotThreadSafe;
 @ThreadSafe
 final class OssHttpTransport implements HttpClient, AutoCloseable {
     private static final int MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
+    private static final int MAX_CAUSE_DEPTH = 16;
     private static final int POOL_WAIT_MILLIS = 5000;
     private static final Set<String> SINGLETON_HEADERS = Set.of("content-length", "content-range",
             "content-encoding", "transfer-encoding", "etag", "last-modified", "x-oss-version-id",
@@ -98,7 +99,7 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
                         byte[] bytes = body.readNBytes(MAX_CONTROL_RESPONSE_BYTES + 1);
                         if (bytes.length > MAX_CONTROL_RESPONSE_BYTES) {
                             body.abort();
-                            throw new IOException("OSS control response exceeds its byte limit");
+                            throw controlResponseLimit(response.getCode());
                         }
                         data = BinaryData.fromBytes(bytes);
                     }
@@ -115,6 +116,29 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
             }
         } catch (IOException failure) {
             throw new RequestException("OSS HTTP request failed", failure);
+        }
+    }
+
+    private static IOException controlResponseLimit(int status) {
+        return status / 100 == 2 ? new OversizedControlResponse()
+                : new IOException("OSS control response exceeds its byte limit");
+    }
+
+    /** Only a successful control response exceeded the existing buffer budget. */
+    static boolean oversizedControlResponse(Throwable failure) {
+        if (Thread.currentThread().isInterrupted()) return false;
+        for (int depth = 0; failure != null && depth < MAX_CAUSE_DEPTH; depth++, failure = failure.getCause()) {
+            if (failure instanceof InterruptedException) return false;
+            if (failure instanceof OversizedControlResponse) return true;
+        }
+        return false;
+    }
+
+    private static final class OversizedControlResponse extends IOException {
+        private static final long serialVersionUID = 1L;
+
+        private OversizedControlResponse() {
+            super("OSS control response exceeds its byte limit");
         }
     }
 

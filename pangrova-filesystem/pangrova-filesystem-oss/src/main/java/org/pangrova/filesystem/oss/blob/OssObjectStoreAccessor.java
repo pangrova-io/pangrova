@@ -399,19 +399,28 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         if (pageSize < 1 || pageSize > MAX_PAGE_SIZE) throw new IllegalArgumentException("Invalid OSS page size");
         String root = key(location, prefix == null ? "" : prefix);
         String scoped = root.isEmpty() ? "" : root + "/";
-        try {
-            var request = ListObjectsV2Request.newBuilder().bucket(profile.bucket()).prefix(scoped)
-                    .maxKeys((long) pageSize);
-            if (pageToken != null && !pageToken.isBlank()) request.continuationToken(pageToken);
-            var result = client.listObjectsV2(request.build(), ONCE);
-            if (result.contents().size() > pageSize) {
-                throw unavailable("OSS list exceeded the requested page size", null);
+        // pageSize is a maximum, not a guaranteed count. A valid provider XML page
+        // with long names can exceed our fixed control-response byte budget. Retry
+        // only that read-only page, keeping its original opaque continuation token.
+        int limit = pageSize;
+        while (true) {
+            try {
+                var request = ListObjectsV2Request.newBuilder().bucket(profile.bucket()).prefix(scoped)
+                        .maxKeys((long) limit);
+                if (pageToken != null && !pageToken.isBlank()) request.continuationToken(pageToken);
+                var result = client.listObjectsV2(request.build(), ONCE);
+                if (result.contents().size() > limit) {
+                    throw unavailable("OSS list exceeded the requested page size", null);
+                }
+                return listedFiles(location, scoped, result);
+            } catch (PangrovaException failure) {
+                throw failure;
+            } catch (RuntimeException failure) {
+                if (limit == 1 || !OssHttpTransport.oversizedControlResponse(failure)) {
+                    throw translate("OSS list failed", failure);
+                }
+                limit = Math.max(1, limit / 2);
             }
-            return listedFiles(location, scoped, result);
-        } catch (PangrovaException failure) {
-            throw failure;
-        } catch (RuntimeException failure) {
-            throw translate("OSS list failed", failure);
         }
     }
 

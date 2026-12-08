@@ -78,6 +78,11 @@ final class OssHttpFixture implements AutoCloseable {
 
     final ConcurrentLinkedQueue<ExactGet> exactGets = new ConcurrentLinkedQueue<>();
     final AtomicInteger exactGetRequests = new AtomicInteger();
+
+    record ListRequest(String token, int maxKeys, int responseBytes) {}
+
+    final ConcurrentLinkedQueue<ListRequest> listRequests = new ConcurrentLinkedQueue<>();
+    volatile int listErrorStatus;
     volatile String lastExactGetVersion;
     final AtomicInteger puts = new AtomicInteger();
     final AtomicInteger gets = new AtomicInteger();
@@ -173,6 +178,8 @@ final class OssHttpFixture implements AutoCloseable {
         loseExactDeleteResponse = false;
         exactGetRequests.set(0);
         exactGets.clear();
+        listRequests.clear();
+        listErrorStatus = 0;
         lastExactGetVersion = null;
         puts.set(0);
         gets.set(0);
@@ -441,19 +448,41 @@ final class OssHttpFixture implements AutoCloseable {
             return true;
         }
         if (params.containsKey("list-type")) {
-            String prefix = "/test-bucket/" + params.getOrDefault("prefix", "");
-            StringBuilder xml = new StringBuilder("<ListBucketResult><IsTruncated>false</IsTruncated>");
-            objects.entrySet().stream().filter(entry -> entry.getKey().startsWith(prefix)).forEach(entry -> {
-                var obj = entry.getValue();
-                xml.append("<Contents><Key>").append(entry.getKey().substring("/test-bucket/".length()))
-                        .append("</Key><LastModified>2026-11-30T00:00:00.000Z</LastModified><ETag>")
-                        .append(etag(obj.bytes())).append("</ETag><Size>").append(obj.length())
-                        .append("</Size></Contents>");
-            });
-            send(exchange, 200, xml.append("</ListBucketResult>").toString());
+            listObjects(exchange, params);
             return true;
         }
         return false;
+    }
+
+    private void listObjects(HttpExchange exchange, Map<String, String> params) throws IOException {
+        String prefix = "/test-bucket/" + params.getOrDefault("prefix", "");
+        int limit = Integer.parseInt(params.getOrDefault("max-keys", "1000"));
+        String token = params.get("continuation-token");
+        if (listErrorStatus != 0) {
+            listRequests.add(new ListRequest(token, limit, 0));
+            error(exchange, listErrorStatus, "ServiceUnavailable");
+            return;
+        }
+        String cursorPrefix = "listing+cursor/";
+        int start = token == null ? 0 : Integer.parseInt(token.substring(cursorPrefix.length()));
+        var selected = objects.entrySet().stream().filter(entry -> entry.getKey().startsWith(prefix))
+                .sorted(Map.Entry.comparingByKey()).toList();
+        int end = Math.min(start + limit, selected.size());
+        StringBuilder xml = new StringBuilder("<ListBucketResult><IsTruncated>")
+                .append(end < selected.size()).append("</IsTruncated>");
+        if (end < selected.size()) {
+            xml.append("<NextContinuationToken>").append(cursorPrefix).append(end).append("</NextContinuationToken>");
+        }
+        for (var entry : selected.subList(start, end)) {
+            var obj = entry.getValue();
+            xml.append("<Contents><Key>").append(entry.getKey().substring("/test-bucket/".length()))
+                    .append("</Key><LastModified>2026-11-30T00:00:00.000Z</LastModified><ETag>")
+                    .append(etag(obj.bytes())).append("</ETag><Size>").append(obj.length())
+                    .append("</Size></Contents>");
+        }
+        String body = xml.append("</ListBucketResult>").toString();
+        listRequests.add(new ListRequest(token, limit, body.getBytes(StandardCharsets.UTF_8).length));
+        send(exchange, 200, body);
     }
 
     private void initiateMultipart(HttpExchange exchange, String key) throws IOException {
