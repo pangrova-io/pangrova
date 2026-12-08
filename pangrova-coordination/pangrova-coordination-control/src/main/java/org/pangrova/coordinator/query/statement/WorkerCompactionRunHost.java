@@ -47,6 +47,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     private final CountDownLatch shutdown = new CountDownLatch(1);
     private final Duration leaseTtl;
     private final int maxActiveRuns;
+    private boolean installed;
     private final Map<UUID, Session> active = new HashMap<>();
 
     /** Host is installed only by an explicitly qualified serving deployment. */
@@ -65,6 +66,18 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             throw new IllegalArgumentException("Distributed compaction requires bounded host ownership");
         }
         this.maxActiveRuns = maxActiveRuns;
+    }
+
+    /** Registers the sole report route before this host can acquire a run or dispatch work. */
+    synchronized void install() {
+        if (isClosed() || installed) throw new IllegalStateException("Compaction host cannot be installed");
+        coordinator.installReportRoute();
+        installed = true;
+    }
+
+    private synchronized void requireServing() {
+        if (isClosed()) throw new IllegalStateException("Distributed compaction host is closed");
+        if (!installed) throw new IllegalStateException("Compaction report route is not installed");
     }
 
     /** Existing deployment-owned persistence and process authority; no second coordination backend. */
@@ -133,6 +146,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
      * existing governed connector path. An admitted run can never switch to that path.
      */
     public Optional<Outcome> execute(Target target) {
+        requireServing();
         target.requireAuthority().run();
         var pending = history.findPendingWorkerCompaction(target.table().tableId());
         if (pending.filter(run -> run.operation() != target.operation()

@@ -14,6 +14,8 @@ import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.testinfra.QueryControlPlaneFixture;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.query.memory.coordination.InMemoryExecutionAnchorStore;
@@ -44,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 class WorkerCompactionRunHostTest {
     @Test
@@ -70,9 +73,35 @@ class WorkerCompactionRunHostTest {
             var limits = new WorkerCompactionRunHost.Limits(budget, Duration.ofSeconds(30), 2, 2,
                     Duration.ofMillis(100), Duration.ofMillis(1));
             var authorities = new WorkerCompactionRunHost.Authorities(coordination, leases, history, "coordinator");
+            var owner = new ControlledTableMaintenance(new CatalogRegistry(memoryTableStores(), null),
+                    history, leases, "coordinator", new OtelExecutionTraceContextFactory());
+            try (var discarded = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
+                    Clock.systemUTC(), Duration.ofSeconds(5), 1)) {
+                discarded.close();
+                assertThatThrownBy(() -> owner.installWorkerCompaction(discarded))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("cannot be installed");
+            }
             try (var host = new WorkerCompactionRunHost(coordinator, authorities, target -> Optional.of(limits),
                     Clock.systemUTC(), Duration.ofSeconds(5), 1)) {
                 var target = target(history, calls);
+                assertThatThrownBy(() -> host.execute(target))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("report route is not installed");
+                assertThat(history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
+                assertThat(leases.currentHolder("table-maintenance:" + target.table().tableId())).isEmpty();
+                owner.installWorkerCompaction(host);
+                assertThatThrownBy(() -> owner.installWorkerCompaction(host))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("execution owner");
+                try (var competitor = new WorkerCompactionRunHost(coordinator, authorities,
+                        unusedTarget -> Optional.of(limits), Clock.systemUTC(), Duration.ofSeconds(5), 1)) {
+                    var other = new ControlledTableMaintenance(new CatalogRegistry(memoryTableStores(), null),
+                            history, leases, "coordinator", new OtelExecutionTraceContextFactory());
+                    assertThatThrownBy(() -> other.installWorkerCompaction(competitor))
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("report owner");
+                    assertThatThrownBy(() -> competitor.execute(target))
+                            .isInstanceOf(IllegalStateException.class).hasMessageContaining("report route");
+                    // Failed report installation did not publish an execution owner on the competing route.
+                    other.setCompactionPageAuthority(pages);
+                }
                 assertThatThrownBy(() -> host.execute(target))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("metadata unavailable");
                 var first = history.findPendingWorkerCompaction(target.table().tableId()).orElseThrow();

@@ -105,7 +105,8 @@ public final class ControlledTableMaintenance {
         if (workerCompaction != null || compactionAuthority != null) {
             throw new IllegalStateException("A compaction execution owner is already installed");
         }
-        workerCompaction = java.util.Objects.requireNonNull(host);
+        java.util.Objects.requireNonNull(host).install();
+        workerCompaction = host;
     }
 
     public ControlledTableMaintenance(CatalogRegistry catalogs,
@@ -142,7 +143,7 @@ public final class ControlledTableMaintenance {
      * Explicit synchronous candidate composition. Production bootstrap must not wire
      * this local-stage path to the durable Worker authority before qualification.
      */
-    void setCompactionPageAuthority(
+    synchronized void setCompactionPageAuthority(
             CompactionPageAuthority authority) {
         if (workerCompaction != null) throw new IllegalStateException("Worker compaction already installed");
         this.compactionAuthority = java.util.Objects.requireNonNull(authority, "compaction authority");

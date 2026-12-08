@@ -18,6 +18,7 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartit
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.deadline.StageTaskDeadline;
 import org.pangrova.execution.api.enums.TaskPurpose;
 import org.pangrova.execution.api.stage.TaskStage;
@@ -44,6 +45,7 @@ import org.pangrova.query.lifecycle.QueryExecutionPort;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
+import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -60,6 +62,7 @@ import java.util.function.BiFunction;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.function.Predicate;
 
 /** Training range admission borrows the normal query owner and exact Worker issuance/drain path. */
 @Internal
@@ -484,10 +487,10 @@ public final class TrainingDatasetReadService {
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
-        var worker = selector.selectMatching(read.session().tenantId(),
-                candidate -> PhysicalLocatorPagePlan.supportsPage(candidate.capabilityInventory()));
-        var grant = selector.computeResourceLimit(1, 1, worker).toBuilder().setCpuSlots(1)
-                .setObjectStoreWriteBytes(0).build();
+        var placement = selectPageWorker(selector, read.session().tenantId(),
+                page.member().file().revision().sizeBytes(), PhysicalLocatorPagePlan::supportsPage);
+        var worker = placement.worker();
+        var grant = placement.grant();
         var logicalTypes = read.relation().stageGraph().stages().get(0).resultColumnTypes();
         var exact = physicalPageTask(read.session(), page, grant, lease, logicalTypes, clock.instant());
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
@@ -520,8 +523,7 @@ public final class TrainingDatasetReadService {
             StageResourceGrant grant, ReadRequest lease, List<ResultColumnLogicalType> originalTypes, Instant now) {
         var split = page.member().file().descriptor();
         var revision = ExactSourceReadContract.require(split);
-        if (grant.getNativeMemoryBytes() <= 0 || grant.getShuffleBufferBytes() <= 0
-                || grant.getObjectStoreReadBytes() < revision.sizeBytes() || grant.getObjectStoreWriteBytes() != 0) {
+        if (!fitsPage(grant, revision.sizeBytes()) || grant.getObjectStoreWriteBytes() != 0) {
             throw new IllegalArgumentException("Physical Dataset object exceeds the admitted Worker resource grant");
         }
         if (lease.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
@@ -571,14 +573,10 @@ public final class TrainingDatasetReadService {
         // Require the actual Native-configured cache ceiling in its admitted
         // immutable inventory. This is not free bytes or a reservation; Worker
         // runtime cache admission remains authoritative under concurrent reads.
-        var worker = selector.selectMatching(session.tenantId(), candidate ->
-                canReadPage(candidate.capabilityInventory(), plan.objectBytes()));
-        var grant = selector.computeResourceLimit(1, 1, worker).toBuilder().setCpuSlots(1).build();
-        if (grant.getNativeMemoryBytes() <= 0 || grant.getShuffleBufferBytes() <= 0
-                || grant.getObjectStoreReadBytes() < plan.objectBytes()) {
-            throw new IllegalArgumentException("Training range exceeds its admitted Worker resource grant");
-        }
-        grant = grant.toBuilder().setObjectStoreReadBytes(plan.objectBytes()).setObjectStoreWriteBytes(0).build();
+        var placement = selectPageWorker(selector, session.tenantId(), plan.objectBytes(),
+                inventory -> canReadPage(inventory, plan.objectBytes()));
+        var worker = placement.worker();
+        var grant = placement.grant().toBuilder().setObjectStoreReadBytes(plan.objectBytes()).build();
         Instant now = clock.instant();
         Instant expires = Instant.ofEpochMilli(Math.min(now.plus(timeout).toEpochMilli(),
                 Math.min(anchor.expiresAt().toEpochMilli(),
@@ -643,6 +641,32 @@ public final class TrainingDatasetReadService {
             }
             return QueryDispatchOutcome.stream(ack.resultEndpoint());
         });
+    }
+
+    record PageWorker(WorkerInfo worker, StageResourceGrant grant) {}
+
+    static PageWorker selectPageWorker(WorkerSelector selector, String tenant, long objectBytes,
+            Predicate<CapabilityInventory> supportsPage) {
+        var worker = selector.selectMatching(tenant, candidate -> {
+            if (!supportsPage.test(candidate.capabilityInventory())) return false;
+            try {
+                return fitsPage(selector.computeResourceLimit(1, 1, candidate), objectBytes);
+            } catch (NoAvailableWorkerException departed) {
+                // The active-worker listing and live grant are separate observations.
+                return false;
+            }
+        });
+        // Filtering is not a reservation. Recheck the exact selected incarnation before issuing work.
+        var grant = selector.computeResourceLimit(1, 1, worker);
+        if (!fitsPage(grant, objectBytes)) {
+            throw new NoAvailableWorkerException("Dataset page no longer fits the selected Worker's resource grant");
+        }
+        return new PageWorker(worker, grant.toBuilder().setCpuSlots(1).setObjectStoreWriteBytes(0).build());
+    }
+
+    static boolean fitsPage(StageResourceGrant grant, long objectBytes) {
+        return objectBytes >= 0 && grant.getCpuSlots() > 0 && grant.getNativeMemoryBytes() > 0
+                && grant.getShuffleBufferBytes() > 0 && grant.getObjectStoreReadBytes() >= objectBytes;
     }
 
     static boolean canReadPage(CapabilityInventory inventory, long requiredBytes) {

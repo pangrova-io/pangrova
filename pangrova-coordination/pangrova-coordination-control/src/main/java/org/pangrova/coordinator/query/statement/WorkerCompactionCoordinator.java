@@ -34,6 +34,8 @@ import java.util.function.LongSupplier;
 @Internal
 public final class WorkerCompactionCoordinator {
     private final WorkerCompactionStageDispatcher stages;
+    private final TaskStatusReceiver receiver;
+    private final CompactionStageReports reportRoute;
     private final TaskDispatcher transport;
     private final CompactionPageAuthority pages;
     private final WorkerSelector workers;
@@ -41,7 +43,7 @@ public final class WorkerCompactionCoordinator {
     private final LongSupplier controlEpoch;
     private final Clock clock;
 
-    /** Installs the sole ordinary distributed compaction coordinator and report route. */
+    /** Prepares the durable stage route without changing the running report receiver. */
     public WorkerCompactionCoordinator(TaskDispatcher transport, QueryStateJournal journal,
             RecoveredTaskDrainJournal recovered, CompactionWorkerTaskAuthority authority,
             CompactionPageAuthority pages, CoordinatorTaskTracker tracker, TaskStatusReceiver reports,
@@ -54,15 +56,20 @@ public final class WorkerCompactionCoordinator {
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
         this.clock = Objects.requireNonNull(clock);
         stages = new WorkerCompactionStageDispatcher(transport, journal, recovered, authority, tracker);
-        // Install the same durable stage owner before allowing the actual scheduler to dispatch.
-        Objects.requireNonNull(reports).setCompactionStageReports(new CompactionStageReports(tracker, stages));
+        receiver = Objects.requireNonNull(reports);
+        reportRoute = new CompactionStageReports(tracker, stages);
+    }
+
+    /** Called only when the shared SQL/scheduler owner installs its qualified host. */
+    void installReportRoute() {
+        receiver.setCompactionStageReports(reportRoute);
     }
 
     /**
      * Records the already reserved execution identity before any format planning or dispatch.
      * The host owns the actual existing table lease and query execution anchor.
      */
-    public org.pangrova.table.api.maintenance.TableMaintenanceRun admitRecordedRun(RecordedRun context,
+    org.pangrova.table.api.maintenance.TableMaintenanceRun admitRecordedRun(RecordedRun context,
             org.pangrova.table.api.ownership.TableControlRecord table,
             org.pangrova.table.api.enums.MaintenanceOperation operation, String mode, String version,
             TableIdentity physical, CompactionPlan.Budget budget, Instant deadline) {
@@ -95,7 +102,7 @@ public final class WorkerCompactionCoordinator {
      * process-owned execution anchor. The format recomputes its original repeatable plan
      * from the exact source version and persisted budget before any dispatch.
      */
-    public WorkerCompactionRunExecution openRecordedExecution(RecordedRun context,
+    WorkerCompactionRunExecution openRecordedExecution(RecordedRun context,
             CompactionMaintenance connector, TableIdentity admittedTable, int maxWorkerActionsPerVisit) {
         var run = context.history().requireRun(context.runId());
         var admission = WorkerCompactionRunAdmission.reopen(run);
@@ -125,21 +132,12 @@ public final class WorkerCompactionCoordinator {
     }
 
     /** Host-owned exact maintenance identity and actual existing authorities; no fallback. */
-    public record RecordedRun(java.util.UUID runId, TableControlMaintenanceService history, DistributedLease leases,
+    record RecordedRun(java.util.UUID runId, TableControlMaintenanceService history, DistributedLease leases,
             LeaseEntry lease, HighAvailabilityCoordinationService coordination, CatalogExecutionBinding catalog,
             String schema, String table, SecurityContext security, Runnable requireAuthority) {}
 
-    /** Opens the actual bounded run and publication continuation under the borrowed live ownership. */
-    public WorkerCompactionRunExecution openExecution(CompactionPlan plan, CompactionMaintenance connector,
-            CatalogExecutionBinding catalog, String schema, String table, ExecutionAnchor anchor,
-            SecurityContext security, Instant deadline, int maxWorkerActionsPerVisit) {
-        return new WorkerCompactionRunExecution(plan,
-                open(plan, connector, catalog, schema, table, anchor, security, deadline, maxWorkerActionsPerVisit),
-                connector, pages);
-    }
-
     /** Opens the lower-level scheduler for a host-owned original plan. */
-    public WorkerCompactionRunScheduler open(CompactionPlan plan, CompactionMaintenance connector,
+    private WorkerCompactionRunScheduler open(CompactionPlan plan, CompactionMaintenance connector,
             CatalogExecutionBinding catalog, String schema, String table, ExecutionAnchor anchor,
             SecurityContext security, Instant deadline, int maxWorkerActionsPerVisit) {
         var selector = new WorkerCompactionAdmissionSelector(workers, transport, grants, anchor, security, deadline,
