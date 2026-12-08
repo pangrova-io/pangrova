@@ -7,8 +7,8 @@ use std::sync::Arc;
 use lance::dataset::transaction::{Operation, Transaction};
 use lance::dataset::CommitBuilder;
 use lance_io::object_store::{ObjectStore as LanceStore, ObjectStoreParams, ObjectStoreRegistry};
-use lance_table::format::pb;
-use lance_table::format::Manifest;
+use lance_table::format::{pb, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
+use lance_table::rowids::{read_row_ids, version::build_version_meta, RowIdSequence};
 use object_store::{path::Path, GetOptions};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -221,18 +221,24 @@ fn transaction_row_count(transaction: &Transaction) -> Result<u64, String> {
         })
 }
 
-pub(crate) fn data_objects(
-    fragments: &[lance_table::format::Fragment],
-) -> Result<HashSet<String>, String> {
+/// Ordinary winning Worker transactions have no row-ID allocation yet. The
+/// official SDK assigns lineage once, while assembling the aggregate manifest.
+fn winner_data_objects(fragments: &[Fragment]) -> Result<HashSet<String>, String> {
+    for fragment in fragments {
+        if fragment.deletion_file.is_some()
+            || fragment.row_id_meta.is_some()
+            || fragment.created_at_version_meta.is_some()
+            || fragment.last_updated_at_version_meta.is_some()
+        {
+            return Err("Ordinary winning fragments must contain only unassigned data files".into());
+        }
+    }
+    file_data_objects(fragments)
+}
+
+fn file_data_objects(fragments: &[Fragment]) -> Result<HashSet<String>, String> {
     let mut objects = HashSet::new();
     for fragment in fragments {
-        // SQL CREATE/APPEND/OVERWRITE emits only immutable data files. Other SDK
-        // operations must supply a complete object contract before they can be accepted.
-        if fragment.deletion_file.is_some() || fragment.row_id_meta.is_some() {
-            return Err(
-                "SQL candidate contains unsupported deletion or external row-id objects".into(),
-            );
-        }
         for file in &fragment.files {
             validate_relative_object_key(&file.path, "Lance data file")?;
             let path = format!("data/{}", file.path);
@@ -250,7 +256,104 @@ fn managed_data_objects(manifest: &Manifest) -> Result<HashSet<String>, String> 
     }
     let schema: arrow_schema::Schema = (&manifest.schema).into();
     blob_contract::require_managed_dataset_schema(&schema)?;
-    data_objects(&manifest.fragments)
+    if !manifest.uses_stable_row_ids() {
+        // The SDK preserves the setting of an existing unqualified base.
+        // A new ordinary source will be stable; no implicit migration of an
+        // older base is attempted here.
+        return winner_data_objects(&manifest.fragments);
+    }
+    require_stable_manifest_shape(manifest)?;
+    file_data_objects(&manifest.fragments)
+}
+
+fn require_stable_manifest_shape(manifest: &Manifest) -> Result<(), String> {
+    if manifest.index_section.is_some() || manifest.has_managed_blobs()
+        || !manifest.base_paths.is_empty() || manifest.branch.is_some()
+    {
+        return Err("Ordinary stable publication requires its single original source root".into());
+    }
+    for fragment in manifest.fragments.iter() {
+        let rows = fragment.physical_rows.ok_or("Stable fragment lacks physical row count")?;
+        if fragment.deletion_file.is_some()
+            || !fragment.overlays.is_empty()
+            || fragment.files.iter().any(|file| file.base_id.is_some())
+            || !matches!(fragment.row_id_meta.as_ref(), Some(RowIdMeta::Inline(_)))
+            || !inline_version_lineage(fragment.created_at_version_meta.as_ref(), rows)
+            || !inline_version_lineage(fragment.last_updated_at_version_meta.as_ref(), rows)
+        {
+            return Err("Ordinary stable publication requires the qualified inline lineage cohort".into());
+        }
+    }
+    Ok(())
+}
+
+fn inline_version_lineage(value: Option<&RowDatasetVersionMeta>, rows: usize) -> bool {
+    if rows == 0 {
+        value.is_none()
+    } else {
+        matches!(value, Some(RowDatasetVersionMeta::Inline(_)))
+    }
+}
+
+/// Reopen the SDK's actual aggregate manifest and prove new stable allocation
+/// against the original ordered winners and the exact historical high-water
+/// mark. No per-row set or materialized ID vector is built: fresh SDK sequences
+/// are compressed contiguous ranges. An inherited stable fragment retains
+/// exactly its original metadata, regardless of the new publication version.
+fn require_stable_publication(
+    operation: LanceWriteOperation,
+    base: Option<&Manifest>,
+    winners: &[Fragment],
+    candidate: &Manifest,
+) -> Result<(), String> {
+    let expected_stable = base.map_or(true, |manifest| manifest.uses_stable_row_ids());
+    if candidate.uses_stable_row_ids() != expected_stable {
+        return Err("SDK candidate changed the original stable row-ID mode".into());
+    }
+    if !expected_stable {
+        return Ok(());
+    }
+    let inherited: &[Fragment] = if operation == LanceWriteOperation::Append {
+        base.ok_or("Stable APPEND requires its exact original manifest")?
+            .fragments.as_slice()
+    } else {
+        &[]
+    };
+    let total_fragments = inherited.len()
+        .checked_add(winners.len())
+        .ok_or("Stable publication fragment count overflow")?;
+    if candidate.fragments.len() != total_fragments
+        || &candidate.fragments[..inherited.len()] != inherited
+    {
+        return Err("SDK candidate differs from its original retained fragments and winners".into());
+    }
+    let mut next_id = base.map_or(0, |manifest| manifest.next_row_id);
+    for (actual, winner) in candidate.fragments[inherited.len()..].iter().zip(winners) {
+        if actual.files != winner.files || actual.physical_rows != winner.physical_rows {
+            return Err("SDK stable allocation differs from its original ordered winning file metadata".into());
+        }
+        let rows = u64::try_from(winner.physical_rows.ok_or("Winning fragment lacks physical rows")?)
+            .map_err(|_| "Stable row count exceeds u64")?;
+        let end = next_id.checked_add(rows).ok_or("Stable row-ID high-water overflow")?;
+        let Some(RowIdMeta::Inline(bytes)) = actual.row_id_meta.as_ref() else {
+            return Err("SDK fresh stable-row allocation lacks inline identity".into());
+        };
+        let sequence = read_row_ids(bytes).map_err(|error| error.to_string())?;
+        if sequence != RowIdSequence::from(next_id..end) {
+            return Err("SDK stable allocation differs from its next unused row-ID range".into());
+        }
+        let expected_version = build_version_meta(actual, candidate.version);
+        if actual.created_at_version_meta != expected_version
+            || actual.last_updated_at_version_meta != expected_version
+        {
+            return Err("SDK fresh stable row version differs from its aggregate publication".into());
+        }
+        next_id = end;
+    }
+    if candidate.next_row_id != next_id {
+        return Err("SDK candidate advanced beyond its exact stable row-ID allocation".into());
+    }
+    Ok(())
 }
 
 struct Inputs {
@@ -462,7 +565,7 @@ async fn aggregate(
             _ => return Err("Sidecar operation differs from allocation".into()),
         }
         owned.insert(reference.relative_object_key.clone());
-        for path in data_objects(operation_fragments(&transaction.operation)?)? {
+        for path in winner_data_objects(operation_fragments(&transaction.operation)?)? {
             if !owned.insert(path) {
                 return Err("Winning attempts reuse a data object".into());
             }
@@ -600,18 +703,37 @@ pub(crate) async fn prepare(
     .map_err(|error| error.to_string())?;
     let (transaction, mut owned) = aggregate(storage, &inputs, &request.commit_fingerprint).await?;
     let mut reference = candidate_reference(&store, &base, &inputs, &request.commit_fingerprint).await?;
+    let handler = Arc::new(CatalogCommitHandler {
+        accepted: inputs.reservation.base_snapshot.clone(),
+        candidate: Some((
+            inputs.reservation.manifest_relative_path.clone(),
+            inputs.binding.expected_read_version + 1,
+            request.commit_fingerprint.clone(),
+        )),
+    });
+    // One admitted immutable base also supplies the independent lineage
+    // comparison below. Full replacement must inherit its high-water mark,
+    // even though no original data file becomes a member of the new version.
+    let base_dataset = match inputs.reservation.base_snapshot.as_ref() {
+        Some(accepted) => {
+            let dataset = if reference.is_none() {
+                managed::open_with_handler(storage, accepted, handler.clone()).await?
+            } else {
+                managed::open(storage, accepted).await?
+            };
+            if dataset.manifest().uses_stable_row_ids() {
+                // This slice is deliberately before the first row mutation;
+                // inline visibility and other mutation carriers need their
+                // separate positive data/lifecycle proof before use.
+                require_stable_manifest_shape(dataset.manifest())?;
+            }
+            Some(Arc::new(dataset))
+        }
+        None => None,
+    };
     if reference.is_none() {
-        let handler = Arc::new(CatalogCommitHandler {
-            accepted: inputs.reservation.base_snapshot.clone(),
-            candidate: Some((
-                inputs.reservation.manifest_relative_path.clone(),
-                inputs.binding.expected_read_version + 1,
-                request.commit_fingerprint.clone(),
-            )),
-        });
-        let result = if let Some(accepted) = inputs.reservation.base_snapshot.as_ref() {
-            let dataset = managed::open_with_handler(storage, accepted, handler).await?;
-            CommitBuilder::new(Arc::new(dataset))
+        let result = if let Some(dataset) = base_dataset.as_ref() {
+            CommitBuilder::new(dataset.clone())
                 .with_max_retries(1)
                 .execute(transaction.clone())
                 .await
@@ -619,6 +741,7 @@ pub(crate) async fn prepare(
             let mut immutable_params = params;
             immutable_params.object_store = Some(managed::preparation_store(&store, &base)?);
             CommitBuilder::new(inputs.binding.dataset_uri.as_str())
+                .use_stable_row_ids(true)
                 .with_store_params(immutable_params)
                 .with_commit_handler(handler)
                 .with_max_retries(1)
@@ -650,16 +773,12 @@ pub(crate) async fn prepare(
         return Err("Reserved candidate contains a different canonical winning transaction".into());
     }
     let actual_data = managed_data_objects(candidate.manifest())?;
-    let new_data = data_objects(operation_fragments(&transaction.operation)?)?;
-    let mut expected_data = new_data;
+    let winners = operation_fragments(&transaction.operation)?;
+    let mut expected_data = winner_data_objects(winners)?;
+    let base_manifest = base_dataset.as_ref().map(|dataset| dataset.manifest());
+    require_stable_publication(inputs.operation, base_manifest, winners, candidate.manifest())?;
     if inputs.operation == LanceWriteOperation::Append {
-        let accepted = inputs
-            .reservation
-            .base_snapshot
-            .as_ref()
-            .ok_or("APPEND has no accepted base")?;
-        let base_dataset = managed::open(storage, accepted).await?;
-        let actual_base = managed_data_objects(base_dataset.manifest())?;
+        let actual_base = managed_data_objects(base_manifest.ok_or("APPEND has no accepted base")?)?;
         for path in actual_base {
             if !expected_data.insert(path) {
                 return Err("APPEND winner aliases an accepted data object".into());
@@ -900,201 +1019,310 @@ mod tests {
         assert!(proof(&foreign_purpose, &mut digest).is_err());
     }
 
+    struct OrdinaryWriterFixture {
+        root: std::path::PathBuf,
+        uri: String,
+        catalog: wire::CatalogExecutionBinding,
+        owner: wire::ExecutionOwnerIdentity,
+        schema: Arc<arrow_schema::Schema>,
+        fence: [u8; SHA256_DIGEST_SIZE],
+        storage: StorageContext,
+        native: *mut LanceCStorage,
+    }
+
+    impl Drop for OrdinaryWriterFixture {
+        fn drop(&mut self) {
+            unsafe { crate::modern_storage_ffi::lance_ffi_storage_close(self.native); }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl OrdinaryWriterFixture {
+        fn new() -> Self {
+            use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+
+            let root = std::env::temp_dir().join(format!("pangrova-stable-writer-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root).expect("temporary dataset root");
+            let uri = root.join("table.lance").to_string_lossy().into_owned();
+            let catalog = wire::CatalogExecutionBinding {
+                catalog_name: "cat".into(),
+                connector_provider: "lance".into(),
+                catalog_incarnation_id: "incarnation".into(),
+                catalog_revision: 7,
+                configuration_fingerprint: Some(checksum(vec![9_u8; SHA256_DIGEST_SIZE])),
+            };
+            let binding = wire::ObjectStoreExecutionBinding {
+                catalog: Some(catalog.clone()),
+                tenant_id: "tenant".into(),
+                warehouse_uri: root.to_string_lossy().into_owned(),
+                ..Default::default()
+            }.encode_to_vec();
+            let native = unsafe { crate::modern_storage_ffi::lance_ffi_storage_open(binding.as_ptr(), binding.len()) };
+            assert!(!native.is_null(), "local storage authority");
+            let schema = Arc::new(ArrowSchema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("value", DataType::Float64, true),
+            ]));
+            let fence = crate::physical_schema_identity::try_fingerprint(schema.as_ref()).expect("V1 schema fence");
+            let owner = wire::ExecutionOwnerIdentity {
+                owner_id: "owner".into(),
+                owner_incarnation: "incarnation".into(),
+                fencing_token: 1,
+            };
+            Self { root, uri, catalog, owner, schema, fence, native,
+                storage: StorageContext::decode(&binding).expect("decoded storage authority") }
+        }
+
+        fn write_winner(&self, binding: &wire::LanceWriteBinding,
+                attempt: &wire::TaskAttemptId, values: &[i64]) -> wire::DistributedWriteFragment {
+            use crate::modern_dataset_write_ffi as writer;
+            use crate::modern_storage_ffi::lance_ffi_buffer_free;
+            use arrow_array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch};
+            use std::ffi::CString;
+
+            let attempt_bytes = attempt.encode_to_vec();
+            let accepted_bytes = binding.base_snapshot.as_ref().map(|base| base.encode_to_vec()).unwrap_or_default();
+            let attempt_prefix = format!("{}/attempt-{}", binding.allocation_staging_prefix,
+                crate::write_identity::hex_digest(&sha256(&attempt_bytes)));
+            let uri = CString::new(self.uri.as_str()).unwrap();
+            let write_id = CString::new(binding.write_id.as_str()).unwrap();
+            let tenant = CString::new("tenant").unwrap();
+            let generation = CString::new(binding.generation.as_str()).unwrap();
+            let staging = CString::new(attempt_prefix).unwrap();
+            let ffi_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(self.schema.as_ref()).expect("exported schema");
+            let handle = unsafe {
+                writer::lance_ffi_writer_open(
+                    self.native, uri.as_ptr(), &ffi_schema, binding.operation, binding.expected_read_version,
+                    if accepted_bytes.is_empty() { std::ptr::null() } else { accepted_bytes.as_ptr() },
+                    accepted_bytes.len(), self.fence.as_ptr(), self.fence.len(), write_id.as_ptr(),
+                    tenant.as_ptr(), generation.as_ptr(), staging.as_ptr(), attempt_bytes.as_ptr(), attempt_bytes.len(),
+                )
+            };
+            assert!(!handle.is_null(), "ordinary writer must open");
+            if !values.is_empty() {
+                let batch = RecordBatch::try_new(self.schema.clone(), vec![
+                    Arc::new(Int64Array::from(values.to_vec())) as ArrayRef,
+                    Arc::new(Float64Array::from(values.iter().enumerate().map(|(index, value)| {
+                        (index % 2 == 0).then_some(*value as f64)
+                    }).collect::<Vec<_>>())),
+                ]).expect("batch");
+                let struct_array = arrow_array::StructArray::from(batch);
+                let (mut array, mut batch_schema) = arrow_array::ffi::to_ffi(&struct_array.to_data()).unwrap();
+                assert_eq!(unsafe { writer::lance_ffi_writer_write_batch(handle, &mut array, &mut batch_schema) }, 0);
+            }
+            let mut fragment = LanceCBuffer::empty();
+            assert_eq!(unsafe { writer::lance_ffi_writer_finish(handle, &mut fragment) }, 0);
+            let commit_metadata = unsafe { std::slice::from_raw_parts(fragment.data, fragment.len) }.to_vec();
+            unsafe { lance_ffi_buffer_free(fragment); }
+            let mut evidence = crate::write_drain::LanceCWriteDrainEvidence::default();
+            assert_eq!(unsafe { writer::lance_ffi_writer_drain(handle, &mut evidence) }, 0);
+            assert_eq!(unsafe { writer::lance_ffi_writer_destroy(handle) }, 0);
+            wire::DistributedWriteFragment {
+                task_attempt: Some(attempt.clone()),
+                sha256: Some(checksum(sha256(&commit_metadata))),
+                commit_metadata,
+            }
+        }
+
+        fn prepare(&self, label: &str, operation: LanceWriteOperation,
+                base: Option<&wire::AcceptedSourceSnapshotRef>, groups: &[&[i64]]) -> wire::PreparedSourcePublication {
+            let execution_id = format!("query-{label}");
+            let allocation = format!("allocation-{label}");
+            let fingerprint = format!("{:x}", Sha256::digest(label.as_bytes()));
+            let binding = wire::LanceWriteBinding {
+                dataset_uri: self.uri.clone(),
+                operation: operation as i32,
+                expected_read_version: base.map_or(0, |snapshot| snapshot.version),
+                base_snapshot: base.cloned(),
+                schema_fence_sha256: Some(checksum(self.fence.to_vec())),
+                write_id: format!("write-{label}"),
+                transaction_staging_prefix: allocation.clone(),
+                generation: format!("generation-{label}"),
+                catalog: Some(self.catalog.clone()),
+                allocation_staging_prefix: allocation,
+                ..Default::default()
+            };
+            let mut fragments = Vec::new();
+            for (partition, values) in groups.iter().enumerate() {
+                let attempt = wire::TaskAttemptId {
+                    query_or_job_id: execution_id.clone(),
+                    stage_id: 0,
+                    partition_id: i32::try_from(partition).unwrap(),
+                    plan_epoch: 1,
+                    attempt_id: 0,
+                    fencing_token: 1,
+                    task_id: format!("task-{label}-{partition}"),
+                    control_epoch: 1,
+                    execution_owner: Some(self.owner.clone()),
+                    worker_execution_identity: None,
+                };
+                fragments.push(self.write_winner(&binding, &attempt, values));
+            }
+            let request = wire::PrepareDistributedWriteRequest {
+                security: Some(wire::SecurityContext {
+                    tenant_id: "tenant".into(),
+                    principal: "principal".into(),
+                    ..Default::default()
+                }),
+                output_binding: Some(wire::WriteOutputBinding {
+                    binding: Some(wire::write_output_binding::Binding::Lance(binding)),
+                }),
+                execution_id,
+                commit_fingerprint: fingerprint.clone(),
+                execution_owner: Some(self.owner.clone()),
+                control_epoch: 1,
+                deadline_epoch_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock").as_millis() as u64 + 60_000,
+                fragments,
+                intent_execution_owner: Some(self.owner.clone()),
+                reservation: Some(wire::SourcePublicationReservation {
+                    table_id: "table".into(),
+                    table_generation: 1,
+                    tenant_id: "tenant".into(),
+                    manifest_relative_path: format!("_pangrova/prepared/{fingerprint}.manifest"),
+                    base_snapshot: base.cloned(),
+                    exact_revision_scope_sha256: Vec::new(),
+                }),
+                object_page_index: 0,
+                after_object_path: String::new(),
+                object_page_size: PAGE_SIZE as u32,
+                invocation_id: "b".repeat(32),
+            };
+            let runtime = crate::modern_read_ffi::runtime().expect("runtime");
+            let expected_inputs = request.clone();
+            let result = runtime.block_on(prepare(&self.storage, request)).expect("prepared candidate");
+            assert_eq!(result.outcome, wire::WritePreparationOutcome::Prepared as i32);
+            assert!(result.sdk_joined);
+            // Reopen the same durable candidate. The selected winners may arrive
+            // in transport order different from the canonical aggregation order.
+            let mut replay_inputs = expected_inputs;
+            replay_inputs.fragments.reverse();
+            let replay = runtime.block_on(prepare(&self.storage, replay_inputs)).expect("candidate replay");
+            assert_eq!(replay.publication, result.publication);
+            assert_eq!(replay.object_page, result.object_page);
+            let publication = result.publication.expect("publication");
+            let candidate = publication.candidate.as_ref().expect("candidate reference");
+            assert_eq!(candidate.version, base.map_or(1, |snapshot| snapshot.version + 1));
+            assert_eq!(candidate.membership_id, fingerprint);
+            assert!(publication.objects_count >= 2);
+            let manifest = std::path::Path::new(&self.uri).join(&candidate.manifest_relative_path);
+            assert!(manifest.is_file(), "reserved candidate manifest must exist");
+            publication
+        }
+
+        fn snapshot(&self, publication: &wire::PreparedSourcePublication) -> Manifest {
+            let runtime = crate::modern_read_ffi::runtime().expect("runtime");
+            runtime.block_on(managed::open(&self.storage, publication.candidate.as_ref().unwrap()))
+                .expect("reopen actual SDK manifest").manifest().clone()
+        }
+
+        /// Read actual values and the SDK's logical row-ID column from the
+        /// exact frozen version, independently of the manifest proof above.
+        fn rows(&self, publication: &wire::PreparedSourcePublication)
+                -> BTreeMap<i64, (u64, Option<f64>)> {
+            use arrow_array::{Array, Float64Array, Int64Array, UInt64Array};
+            use futures::StreamExt;
+
+            let runtime = crate::modern_read_ffi::runtime().expect("runtime");
+            runtime.block_on(async {
+                let dataset = managed::open(&self.storage, publication.candidate.as_ref().unwrap())
+                    .await.expect("reopen original SDK version for reading");
+                let mut scanner = dataset.scan();
+                scanner.with_row_id().batch_size(2).batch_readahead(1).fragment_readahead(1);
+                let mut stream = scanner.try_into_stream().await.expect("SDK row-ID scan");
+                let mut rows = BTreeMap::new();
+                while let Some(batch) = stream.next().await {
+                    let batch = batch.expect("read actual Arrow batch");
+                    let ids = batch.column_by_name("id").unwrap().as_any()
+                        .downcast_ref::<Int64Array>().unwrap();
+                    let values = batch.column_by_name("value").unwrap().as_any()
+                        .downcast_ref::<Float64Array>().unwrap();
+                    let stable = batch.column_by_name(lance_core::ROW_ID).unwrap().as_any()
+                        .downcast_ref::<UInt64Array>().unwrap();
+                    for index in 0..batch.num_rows() {
+                        assert!(!ids.is_null(index));
+                        assert!(!stable.is_null(index));
+                        let value = (!values.is_null(index)).then(|| values.value(index));
+                        assert!(rows.insert(ids.value(index), (stable.value(index), value)).is_none());
+                    }
+                }
+                rows
+            })
+        }
+    }
+
+    fn assert_sdk_row_ids(manifest: &Manifest, expected: &[u64], next_id: u64) {
+        let mut actual = Vec::new();
+        assert!(manifest.uses_stable_row_ids());
+        for fragment in manifest.fragments.iter() {
+            let Some(RowIdMeta::Inline(bytes)) = fragment.row_id_meta.as_ref() else {
+                panic!("New stable SDK fragment must have inline row IDs");
+            };
+            actual.extend(read_row_ids(bytes).unwrap().iter());
+        }
+        // This independently checks the small real fixture. Production
+        // validation compares compact sequences without enumerating each row.
+        assert_eq!(actual, expected);
+        assert_eq!(manifest.next_row_id, next_id);
+    }
+
+    fn assert_visible_rows(rows: &BTreeMap<i64, (u64, Option<f64>)>,
+            expected_values: &[(i64, Option<f64>)], expected_ids: &[u64]) {
+        let values: Vec<_> = rows.iter().map(|(key, (_, value))| (*key, *value)).collect();
+        assert_eq!(values, expected_values);
+        let mut ids: Vec<_> = rows.values().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected_ids);
+    }
+
     #[test]
     fn prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar() {
-        use crate::modern_dataset_write_ffi as writer;
-        use crate::modern_storage_ffi::{lance_ffi_buffer_free, lance_ffi_storage_close, lance_ffi_storage_open};
-        use arrow_array::{Array, ArrayRef, Float64Array, Int64Array, RecordBatch};
-        use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-        use std::ffi::CString;
+        let fixture = OrdinaryWriterFixture::new();
+        let first = fixture.prepare("create", LanceWriteOperation::Create, None, &[&[1, 2], &[3]]);
+        assert_eq!(first.row_count, 3);
+        let original = fixture.snapshot(&first);
+        assert_sdk_row_ids(&original, &[0, 1, 2], 3);
+        let original_rows = fixture.rows(&first);
+        assert_visible_rows(&original_rows, &[(1, Some(1.0)), (2, None), (3, Some(3.0))], &[0, 1, 2]);
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock")
-            .as_nanos();
-        let mut root = std::env::temp_dir();
-        root.push(format!("pangrova-m3-prepare-{}-{}", std::process::id(), nanos));
-        std::fs::create_dir_all(&root).expect("temporary dataset root");
-        let uri = root.join("table.lance").to_string_lossy().into_owned();
+        let appended = fixture.prepare("append", LanceWriteOperation::Append, first.candidate.as_ref(), &[&[4, 5]]);
+        assert_eq!(appended.row_count, 5);
+        let extended = fixture.snapshot(&appended);
+        assert_sdk_row_ids(&extended, &[0, 1, 2, 3, 4], 5);
+        assert_eq!(&extended.fragments[..original.fragments.len()], original.fragments.as_slice());
+        let extended_rows = fixture.rows(&appended);
+        assert_visible_rows(&extended_rows,
+            &[(1, Some(1.0)), (2, None), (3, Some(3.0)), (4, Some(4.0)), (5, None)],
+            &[0, 1, 2, 3, 4]);
+        for (key, row) in &original_rows {
+            assert_eq!(extended_rows.get(key), Some(row));
+        }
 
-        let catalog = wire::CatalogExecutionBinding {
-            catalog_name: "cat".into(),
-            connector_provider: "lance".into(),
-            catalog_incarnation_id: "incarnation".into(),
-            catalog_revision: 7,
-            configuration_fingerprint: Some(checksum(vec![9_u8; SHA256_DIGEST_SIZE])),
-        };
-        let binding = wire::ObjectStoreExecutionBinding {
-            catalog: Some(catalog.clone()),
-            tenant_id: "tenant".into(),
-            warehouse_uri: root.to_string_lossy().into_owned(),
-            ..Default::default()
-        };
-        let binding_bytes = binding.encode_to_vec();
-        let handle = unsafe { lance_ffi_storage_open(binding_bytes.as_ptr(), binding_bytes.len()) };
-        assert!(!handle.is_null(), "local storage authority");
-
-        let schema = Arc::new(ArrowSchema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("value", DataType::Float64, true),
-        ]));
-        let fence = crate::physical_schema_identity::try_fingerprint(schema.as_ref())
-            .expect("V1 schema fence");
-        let owner = wire::ExecutionOwnerIdentity {
-            owner_id: "owner".into(),
-            owner_incarnation: "incarnation".into(),
-            fencing_token: 1,
-        };
-        let attempt = wire::TaskAttemptId {
-            query_or_job_id: "query-1".into(),
-            stage_id: 0,
-            partition_id: 0,
-            plan_epoch: 1,
-            attempt_id: 0,
-            fencing_token: 1,
-            task_id: "task-1".into(),
-            control_epoch: 1,
-            execution_owner: Some(owner.clone()),
-            worker_execution_identity: None,
-        };
-        let attempt_bytes = attempt.encode_to_vec();
-        let allocation = "allocation-1";
-        let attempt_prefix = format!(
-            "{allocation}/attempt-{}",
-            crate::write_identity::hex_digest(&sha256(&attempt_bytes))
-        );
-
-        let uri_c = CString::new(uri.clone()).unwrap();
-        let write_id_c = CString::new("write-1").unwrap();
-        let tenant_c = CString::new("tenant").unwrap();
-        let generation_c = CString::new("generation-1").unwrap();
-        let staging_c = CString::new(attempt_prefix.clone()).unwrap();
-        let ffi_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(schema.as_ref())
-            .expect("exported schema");
-        let handle_ref = unsafe {
-            writer::lance_ffi_writer_open(
-                handle,
-                uri_c.as_ptr(),
-                &ffi_schema,
-                LanceWriteOperation::Create as i32,
-                0,
-                std::ptr::null(),
-                0,
-                fence.as_ptr(),
-                fence.len(),
-                write_id_c.as_ptr(),
-                tenant_c.as_ptr(),
-                generation_c.as_ptr(),
-                staging_c.as_ptr(),
-                attempt_bytes.as_ptr(),
-                attempt_bytes.len(),
-            )
-        };
-        assert!(!handle_ref.is_null(), "writer must open for a local CREATE");
-
-        let batch = RecordBatch::try_new(
-            schema.clone(),
-            vec![
-                Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef,
-                Arc::new(Float64Array::from(vec![Some(1.5), None])),
-            ],
-        )
-        .expect("batch");
-        let struct_array = arrow_array::StructArray::from(batch);
-        let (mut array, mut batch_schema) =
-            arrow_array::ffi::to_ffi(&struct_array.to_data()).unwrap();
-        assert_eq!(
-            unsafe { writer::lance_ffi_writer_write_batch(handle_ref, &mut array, &mut batch_schema) },
-            0
-        );
-        let mut fragment = LanceCBuffer {
-            data: std::ptr::null_mut(),
-            len: 0,
-            capacity: 0,
-        };
-        assert_eq!(
-            unsafe { writer::lance_ffi_writer_finish(handle_ref, &mut fragment) },
-            0
-        );
-        let fragment_bytes =
-            unsafe { std::slice::from_raw_parts(fragment.data, fragment.len) }.to_vec();
-        unsafe { lance_ffi_buffer_free(fragment) };
-        let mut evidence = crate::write_drain::LanceCWriteDrainEvidence::default();
-        assert_eq!(
-            unsafe { writer::lance_ffi_writer_drain(handle_ref, &mut evidence) },
-            0
-        );
-        assert_eq!(
-            unsafe { writer::lance_ffi_writer_destroy(handle_ref) },
-            0
-        );
-
-        let fingerprint = "a".repeat(64);
-        let request = wire::PrepareDistributedWriteRequest {
-            security: Some(wire::SecurityContext {
-                tenant_id: "tenant".into(),
-                principal: "principal".into(),
-                ..Default::default()
-            }),
-            output_binding: Some(wire::WriteOutputBinding {
-                binding: Some(wire::write_output_binding::Binding::Lance(
-                    wire::LanceWriteBinding {
-                        dataset_uri: uri.clone(),
-                        operation: LanceWriteOperation::Create as i32,
-                        expected_read_version: 0,
-                        schema_fence_sha256: Some(checksum(fence.to_vec())),
-                        write_id: "write-1".into(),
-                        transaction_staging_prefix: allocation.into(),
-                        generation: "generation-1".into(),
-                        catalog: Some(catalog.clone()),
-                        allocation_staging_prefix: allocation.into(),
-                        ..Default::default()
-                    },
-                )),
-            }),
-            execution_id: "query-1".into(),
-            commit_fingerprint: fingerprint.clone(),
-            execution_owner: Some(owner.clone()),
-            control_epoch: 1,
-            deadline_epoch_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_millis() as u64
-                + 60_000,
-            fragments: vec![wire::DistributedWriteFragment {
-                task_attempt: Some(attempt.clone()),
-                commit_metadata: fragment_bytes.clone(),
-                sha256: Some(checksum(sha256(&fragment_bytes))),
-            }],
-            intent_execution_owner: Some(owner.clone()),
-            reservation: Some(wire::SourcePublicationReservation {
-                table_id: "table".into(),
-                table_generation: 1,
-                tenant_id: "tenant".into(),
-                manifest_relative_path: format!("_pangrova/prepared/{fingerprint}.manifest"),
-                base_snapshot: None,
-                exact_revision_scope_sha256: Vec::new(),
-            }),
-            object_page_index: 0,
-            after_object_path: String::new(),
-            object_page_size: PAGE_SIZE as u32,
-            invocation_id: "b".repeat(32),
-        };
-        let storage = StorageContext::decode(&binding_bytes).expect("decoded storage authority");
-        let runtime = crate::modern_read_ffi::runtime().expect("runtime");
-        let result = runtime
-            .block_on(prepare(&storage, request))
-            .expect("prepared candidate");
-        assert_eq!(result.outcome, wire::WritePreparationOutcome::Prepared as i32);
-        assert!(result.sdk_joined);
-        let publication = result.publication.expect("publication");
-        let candidate = publication.candidate.expect("candidate reference");
-        assert_eq!(candidate.version, 1);
-        assert_eq!(candidate.membership_id, fingerprint);
-        assert_eq!(publication.row_count, 2);
-        assert!(publication.objects_count >= 2);
-        let manifest = std::path::Path::new(&uri).join(&candidate.manifest_relative_path);
-        assert!(manifest.is_file(), "reserved candidate manifest must exist");
-        unsafe { lance_ffi_storage_close(handle) };
+        let replaced = fixture.prepare("replace", LanceWriteOperation::Overwrite,
+            appended.candidate.as_ref(), &[&[6], &[7, 8]]);
+        assert_eq!(replaced.row_count, 3);
+        assert_sdk_row_ids(&fixture.snapshot(&replaced), &[5, 6, 7], 8);
+        assert_visible_rows(&fixture.rows(&replaced),
+            &[(6, Some(6.0)), (7, Some(7.0)), (8, None)], &[5, 6, 7]);
+        assert_sdk_row_ids(&fixture.snapshot(&first), &[0, 1, 2], 3);
+        assert_sdk_row_ids(&fixture.snapshot(&appended), &[0, 1, 2, 3, 4], 5);
+        assert_eq!(fixture.rows(&first), original_rows);
+        assert_eq!(fixture.rows(&appended), extended_rows);
     }
+
+    #[test]
+    fn empty_ordinary_create_preserves_stable_allocation_for_first_append() {
+        let fixture = OrdinaryWriterFixture::new();
+        let empty = fixture.prepare("empty", LanceWriteOperation::Create, None, &[&[]]);
+        assert_eq!(empty.row_count, 0);
+        assert_sdk_row_ids(&fixture.snapshot(&empty), &[], 0);
+        assert!(fixture.rows(&empty).is_empty());
+        let appended = fixture.prepare("first-append", LanceWriteOperation::Append,
+            empty.candidate.as_ref(), &[&[1]]);
+        assert_eq!(appended.row_count, 1);
+        assert_sdk_row_ids(&fixture.snapshot(&appended), &[0], 1);
+        assert_visible_rows(&fixture.rows(&appended), &[(1, Some(1.0))], &[0]);
+        assert!(fixture.rows(&empty).is_empty());
+    }
+
 }

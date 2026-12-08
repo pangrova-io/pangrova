@@ -157,6 +157,14 @@ jobs:
               --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
           done
+          for test in \
+            modern_preparation::tests::prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar \
+            modern_preparation::tests::empty_ordinary_create_preserves_stable_allocation_for_first_append; do
+            log="$work/${test##*::}.log"
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
           "$work/modern-managed-abi-probe" "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT" \
             | tee "$work/ordinary-dataset-cpp.log"
           export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/physical-abi"
@@ -184,6 +192,8 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-artifact.log
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_write.log
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_lease_ffi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar.log
+            ${{ runner.temp }}/lance-ordinary-dataset/empty_ordinary_create_preserves_stable_allocation_for_first_append.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-fixture.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-cpp.log
