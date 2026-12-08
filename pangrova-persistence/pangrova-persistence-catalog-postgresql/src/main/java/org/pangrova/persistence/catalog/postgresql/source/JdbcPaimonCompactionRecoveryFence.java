@@ -1,6 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
-import org.pangrova.protocol.catalog.PaimonCompactionAuthority.PublicationRecoveryGrant;
+import org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority.Recorded;
 
 import java.sql.Connection;

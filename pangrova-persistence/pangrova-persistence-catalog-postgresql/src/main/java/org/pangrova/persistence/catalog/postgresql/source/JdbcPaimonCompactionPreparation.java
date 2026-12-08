@@ -5,6 +5,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonHostCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
 
@@ -247,7 +248,7 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
 
     /** Recovered publication never calls begin, reserve or any SDK physical staging operation. */
     PaimonRetainedPublication publishRecovered(Connection c, PaimonCatalogProposal proposal,
-            PaimonCompactionAuthority.PublicationRecoveryGrant grant) throws SQLException {
+            PaimonHostCompactionAuthority.PublicationRecoveryGrant grant) throws SQLException {
         var original = completed.recorded();
         var source = original.admission().publication();
         JdbcPaimonCompactionRecoveryFence.require(c, original, grant, source.revision(), source.snapshot());

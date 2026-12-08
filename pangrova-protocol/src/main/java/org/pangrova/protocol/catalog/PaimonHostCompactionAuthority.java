@@ -1,7 +1,13 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.v2.TaskRequest;
+
+import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Host-only extension of the shared compaction contract. It owns the canonical
@@ -20,4 +26,24 @@ public interface PaimonHostCompactionAuthority extends PaimonCompactionAuthority
 
     /** Host transaction receives only the typed catalog projection, not a generated task envelope. */
     StageReservations openStage(Recorded recorded, PaimonCompactionStageRequest request);
+
+    /** Backend-issued successor execution and maintenance grants; neither is a physical write grant. */
+    record PublicationRecoveryGrant(ExecutionAnchor execution, String maintenanceHolder, long maintenanceEpoch) {
+        public PublicationRecoveryGrant {
+            Objects.requireNonNull(execution);
+            if (maintenanceHolder == null || maintenanceHolder.isBlank() || maintenanceEpoch <= 0) {
+                throw new IllegalArgumentException("Paimon publication recovery requires an exact successor lease");
+            }
+        }
+    }
+
+    /**
+     * Finish only an already sealed original SDK proposal under the exact newer recovery grants.
+     * An incomplete preparation is not eligible; this path may never plan, dispatch, reserve,
+     * write new objects, or rebase the original source. The backend must prove every original drain.
+     */
+    default Optional<PaimonRetainedPublication> recoverPreparedPublication(SourceTableKey key, String principal,
+            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, PaimonCatalogFormat format) {
+        throw new UnsupportedOperationException("Paimon prepared publication recovery is unavailable");
+    }
 }

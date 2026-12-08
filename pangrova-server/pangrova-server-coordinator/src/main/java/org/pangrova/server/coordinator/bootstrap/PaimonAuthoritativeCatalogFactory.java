@@ -270,7 +270,7 @@ public final class PaimonAuthoritativeCatalogFactory {
         var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
                 data, deployment);
         return Optional.of((claim, lease) -> authority.recoverPreparedPublication(key, run.actor(), original,
-                new org.pangrova.protocol.catalog.PaimonCompactionAuthority.PublicationRecoveryGrant(
+                new org.pangrova.protocol.catalog.PaimonHostCompactionAuthority.PublicationRecoveryGrant(
                         claim, lease.holderId(), lease.epoch()), format).isPresent());
     }
 

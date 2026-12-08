@@ -42,7 +42,8 @@ class CatalogSignatureIdentityTest {
                 "PaimonCompactionAuthority", "PaimonFixedIssuedOutputs", "PaimonFixedWorkerWriteReceipt",
                 "PaimonInitialSchema", "PaimonIssuedWrite", "PaimonObjectReservationAuthority",
                 "PaimonRetainedFileRead", "PaimonRetainedPublication", "PaimonServingCatalog",
-                "PaimonStageOutputCommitment", "PaimonStagedObject", "PaimonTaskReadAccess", "PaimonWorkerWriteReceipt");
+                "PaimonStageOutputCommitment", "PaimonStagedObject", "PaimonTaskReadAccess",
+                "PaimonWorkerWriteReceipt", "CatalogWriteObjectState");
         Path jar = root.resolve("catalog-signatures.jar");
         try (var output = new JarOutputStream(Files.newOutputStream(jar))) {
             for (var type : types) writeClass(output, type);
@@ -59,6 +60,7 @@ class CatalogSignatureIdentityTest {
                 verifyPublicSignature(type);
             }
             for (var hostOnly : List.of(CatalogStorageRoutingContract.class, PaimonHostCompactionAuthority.class,
+                    PaimonHostCompactionAuthority.PublicationRecoveryGrant.class,
                     PaimonCompactionStageRequest.class, LanceBlobCandidateCodec.class, LanceBlobStageAuthority.class,
                     LanceBlobCandidateCodec.OriginalSelection.class)) {
                 assertThat(loader.loadClass(hostOnly.getName()).getClassLoader()).isSameAs(loader);
@@ -96,9 +98,12 @@ class CatalogSignatureIdentityTest {
         if (type instanceof Class<?> clazz) {
             if (clazz.isArray()) {
                 verifyCatalogType(clazz.getComponentType());
-            } else if (clazz.getPackageName().equals("org.pangrova.protocol.catalog")) {
+            } else if (clazz.getName().startsWith("org.pangrova.")) {
                 while (clazz.getEnclosingClass() != null) clazz = clazz.getEnclosingClass();
-                assertThat(SharedPackagePolicy.SPI_TYPES).contains(clazz.getName());
+                String name = clazz.getName();
+                boolean shared = SharedPackagePolicy.SPI_TYPES.contains(name)
+                        || SharedPackagePolicy.SPI_PACKAGES.stream().anyMatch(prefix -> name.startsWith(prefix + "."));
+                assertThat(shared).as("Catalog SPI signature dependency %s", name).isTrue();
             }
         } else if (type instanceof ParameterizedType parameterized) {
             verifyCatalogType(parameterized.getRawType());
