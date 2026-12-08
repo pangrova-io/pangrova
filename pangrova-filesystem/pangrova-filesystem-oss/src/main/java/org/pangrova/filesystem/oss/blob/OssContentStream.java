@@ -18,7 +18,6 @@ final class OssContentStream extends InputStream {
     private final MessageDigest sha256 = OssPublicationDraft.digest("SHA-256");
     private long count;
     private boolean closed;
-    private IOException failure;
 
     OssContentStream(BlobInputStream body, BlobObjectId object) throws IOException {
         this.body = body;
@@ -30,12 +29,17 @@ final class OssContentStream extends InputStream {
     public int read() throws IOException {
         requireOpen();
         if (count == object.size()) return -1;
-        int value = body.read();
-        if (value == -1) throw fail("OSS object body is truncated");
-        sha256.update((byte) value);
-        count++;
-        verifyComplete();
-        return value;
+        try {
+            int value = body.read();
+            if (value == -1) throw new IOException("OSS object body is truncated");
+            sha256.update((byte) value);
+            count++;
+            verifyComplete();
+            return value;
+        } catch (IOException | RuntimeException | Error failure) {
+            abortOnFailure(failure);
+            throw failure;
+        }
     }
 
     @Override
@@ -44,32 +48,37 @@ final class OssContentStream extends InputStream {
         requireOpen();
         if (length == 0) return 0;
         if (count == object.size()) return -1;
-        int read = body.read(buffer, offset, (int) Math.min(length, object.size() - count));
-        if (read == -1) throw fail("OSS object body is truncated");
-        sha256.update(buffer, offset, read);
-        count += read;
-        verifyComplete();
-        return read;
+        int limit = (int) Math.min(length, object.size() - count);
+        try {
+            int read = body.read(buffer, offset, limit);
+            if (read == -1) throw new IOException("OSS object body is truncated");
+            if (read <= 0 || read > limit) throw new IOException("OSS object body returned an invalid byte count");
+            sha256.update(buffer, offset, read);
+            count += read;
+            verifyComplete();
+            return read;
+        } catch (IOException | RuntimeException | Error failure) {
+            abortOnFailure(failure);
+            throw failure;
+        }
     }
 
     private void verifyComplete() throws IOException {
         if (count == object.size() && !HexFormat.of().formatHex(sha256.digest()).equals(object.checksum())) {
-            throw fail("OSS object body does not match its SHA-256");
+            throw new IOException("OSS object body does not match its SHA-256");
         }
     }
 
-    private IOException fail(String message) {
-        failure = new IOException(message);
+    private void abortOnFailure(Throwable failure) {
+        closed = true;
         try {
             body.abort();
         } catch (RuntimeException | Error cleanup) {
-            failure.addSuppressed(cleanup);
+            if (cleanup != failure) failure.addSuppressed(cleanup);
         }
-        return failure;
     }
 
     private void requireOpen() throws IOException {
-        if (failure != null) throw failure;
         if (closed) throw new IOException("OSS object stream is closed");
     }
 
@@ -77,7 +86,7 @@ final class OssContentStream extends InputStream {
     public void close() throws IOException {
         if (closed) return;
         closed = true;
-        if (count != object.size() || failure != null) body.abort();
+        if (count != object.size()) body.abort();
         else body.close();
     }
 }

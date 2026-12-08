@@ -11,6 +11,8 @@ import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
 
@@ -18,6 +20,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RedisCacheStoreTest {
+    @Test void utf8AdmissionMatchesTheJedisWireEncodingAtByteBoundaries() {
+        for (String value : List.of("", "A", "ø", "表", "🎥", "a表🎥", "\uD800x", "x\uDC00")) {
+            int bytes = value.getBytes(StandardCharsets.UTF_8).length;
+            for (int limit = 0; limit <= bytes + 1; limit++) {
+                assertThat(RedisCacheStore.fitsUtf8(value, limit)).isEqualTo(bytes <= limit);
+            }
+        }
+    }
+
+    @Test void requiresPositiveValueBudgetBeforeConnecting() {
+        assertThatThrownBy(() -> new RedisCacheStoreFactory().open(Map.of(
+                "url", "redis://localhost", "namespace", "ns", "max-value-bytes", "0")))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("max-value-bytes");
+    }
+
     @Test void independentClientsRejectStaleFillsPreserveOtherNamespacesAndPropagateFailures() throws Exception {
         var factory = ServiceLoader.load(CacheStoreFactory.class).findFirst().orElseThrow();
         assertThat(factory.id()).isEqualTo("redis");
@@ -47,6 +64,10 @@ class RedisCacheStoreTest {
                 assertThat(writer.putIfCurrent(writer.read(key), "new", ttl)).isTrue();
                 assertThat(other.read(key).value()).contains("isolated");
                 raceInvalidationWithOldFill(writer, reader);
+                try (var bounded = factory.open(Map.of("url", options.get("url"),
+                        "namespace", options.get("namespace"), "max-value-bytes", "4"))) {
+                    verifyBoundedTransfers(writer, bounded, ttl);
+                }
                 writer.close();
                 assertThat(reader.read(key).value()).contains("new");
                 assertThatThrownBy(() -> writer.read(key)).isInstanceOf(RuntimeException.class);
@@ -56,6 +77,23 @@ class RedisCacheStoreTest {
             }
         }
     }
+    private static void verifyBoundedTransfers(CacheStore writer, CacheStore bounded, Duration ttl) {
+        var key = new CacheKey("bounded", "table", "latest");
+        var fence = writer.read(key);
+        assertThat(writer.putIfCurrent(fence, "a🎥", ttl)).isTrue();
+        assertThat(bounded.read(key).value()).isEmpty();
+        // A narrow reader cannot remove another client's value merely by observing it.
+        assertThat(writer.read(key).value()).contains("a🎥");
+        assertThat(bounded.putIfCurrent(fence, "🎥", ttl)).isTrue();
+        assertThat(bounded.read(key).value()).contains("🎥");
+        assertThat(bounded.putIfCurrent(fence, "a🎥", ttl)).isTrue();
+        assertThat(writer.read(key).value()).isEmpty();
+        writer.invalidateGroup(key.group());
+        assertThat(writer.putIfCurrent(writer.read(key), "", ttl)).isTrue();
+        assertThat(bounded.putIfCurrent(fence, "a🎥", ttl)).isFalse();
+        assertThat(bounded.read(key).value()).contains("");
+    }
+
     private static void raceInvalidationWithOldFill(CacheStore first, CacheStore second) throws Exception {
         var work = Executors.newFixedThreadPool(2);
         var key = new CacheKey("race", "entry", "revision");

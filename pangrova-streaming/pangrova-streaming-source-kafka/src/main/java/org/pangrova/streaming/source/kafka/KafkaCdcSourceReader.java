@@ -122,6 +122,7 @@ final class KafkaCdcSourceReader implements CdcSourceReader {
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, ByteArrayDeserializer.class.getName());
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
+        props.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, KafkaCdcSourceFactory.requiredIsolation(extraConfig));
         // The reader explicitly chooses positions. A later retention/truncation must surface as an error.
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "none");
         // A missing configured physical source must never be silently created.

@@ -11,6 +11,7 @@ import java.util.Map;
 /** Creates a dedicated byte-record Kafka consumer with publication-controlled offset commits. */
 public final class KafkaCdcSourceFactory implements CdcSourceFactory {
     static final String IDENTIFIER = "kafka";
+    private static final String READ_COMMITTED = "read_committed";
 
     @Override
     public String identifier() {
@@ -31,10 +32,20 @@ public final class KafkaCdcSourceFactory implements CdcSourceFactory {
         }
         validateDeserializer(properties, ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG);
         validateDeserializer(properties, ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG);
+        requiredIsolation(properties);
         KafkaCdcSourceReader.initialPolicy(properties);
         if (!"false".equalsIgnoreCase(properties.getOrDefault("enable.auto.commit", "false"))) {
             throw new IllegalArgumentException("Kafka CDC requires enable.auto.commit=false");
         }
+    }
+
+    /** Snapshot admission and records consumed by a Worker must both exclude aborted transactions. */
+    static String requiredIsolation(Map<String, String> properties) {
+        if (properties != null && !READ_COMMITTED.equals(
+                properties.getOrDefault(ConsumerConfig.ISOLATION_LEVEL_CONFIG, READ_COMMITTED))) {
+            throw new IllegalArgumentException("Kafka CDC requires isolation.level=read_committed");
+        }
+        return READ_COMMITTED;
     }
 
     private static void validateDeserializer(Map<String, String> properties, String key) {

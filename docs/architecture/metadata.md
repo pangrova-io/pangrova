@@ -457,7 +457,7 @@ A cache entry identifies the catalog, schema, table and deployment incarnation/r
 |---|---|
 | `disabled` (default) | Uses only local L1. Provider settings must be absent. |
 | `memory` | In-process Caffeine store. Optional `metadata.cache.l2.properties.max-entries` defaults to 50000 and `metadata.cache.l2.properties.max-payload-bytes` defaults to 67108864 (64 MiB). The weighted value cache conservatively charges two bytes per UTF-16 code unit, with a minimum weight to preserve the entry-count cap. Oversized values are not retained. These limits cover serialized payloads, not exact JVM heap usage or decoded L1 objects. Each serialized entry expires after five minutes. |
-| `redis` | Requires `metadata.cache.l2.properties.url` and `metadata.cache.l2.properties.namespace`. Use a unique namespace per independent cluster. A standalone Redis server supports `redis://` and TLS `rediss://`. Jedis is packaged with this provider. Startup checks connectivity. Redis errors propagate to the operation. |
+| `redis` | Requires `metadata.cache.l2.properties.url` and `metadata.cache.l2.properties.namespace`. Use a unique namespace per independent cluster. A standalone Redis server supports `redis://` and TLS `rediss://`. Jedis is packaged with this provider. Startup checks connectivity. Redis errors propagate to the operation. The optional `metadata.cache.l2.properties.max-value-bytes` setting (default 67108864 bytes) bounds a single cached value, not the server memory limit. |
 
 The Java `getStats()` and `getCatalogIndexStats()` methods expose local Caffeine statistics. Redis hit/miss metric exports and a SQL cache statistics system table are pending.
 

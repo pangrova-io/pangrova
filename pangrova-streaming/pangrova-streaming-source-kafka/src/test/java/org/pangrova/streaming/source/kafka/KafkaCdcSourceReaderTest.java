@@ -44,6 +44,27 @@ class KafkaCdcSourceReaderTest {
     }
 
     @Test
+    void admissionAndDataConsumerRequireCommittedTransactionVisibility() {
+        var factory = new KafkaCdcSourceFactory();
+        var required = Map.of("bootstrap.servers", "localhost:9092", "topic", TOPIC);
+        factory.validate(required);
+        assertThat(KafkaCdcSourceReader.consumerProperties("local", "group", required))
+                .containsEntry(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+
+        var explicit = new java.util.HashMap<>(required);
+        explicit.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+        factory.validate(explicit);
+        assertThat(KafkaCdcSourceReader.consumerProperties("local", "group", explicit))
+                .containsEntry(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_committed");
+
+        explicit.put(ConsumerConfig.ISOLATION_LEVEL_CONFIG, "read_uncommitted");
+        assertThatThrownBy(() -> factory.validate(explicit))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("isolation.level");
+        assertThatThrownBy(() -> KafkaCdcSourceReader.consumerProperties("local", "group", explicit))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("isolation.level");
+    }
+
+    @Test
     void firstReadChoosesOnlyExplicitInitialPolicy() {
         var earliest = consumer(3, 10);
         try (var reader = reader(earliest, InitialOffsetPolicy.EARLIEST)) {

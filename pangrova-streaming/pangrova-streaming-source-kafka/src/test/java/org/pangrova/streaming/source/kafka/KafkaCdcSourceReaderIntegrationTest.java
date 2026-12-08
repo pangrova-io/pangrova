@@ -287,12 +287,13 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
     }
 
     @Test
-    void actualReadCommittedAbortedTailAdvancesPositionWithoutVisibleRecords() throws Exception {
+    void defaultReaderExcludesOpenTransactionsAndTraversesAbortedTail() throws Exception {
         Map<String, Object> transactional = Map.of(
                 ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers(),
                 ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName(),
                 ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, ByteArraySerializer.class.getName(),
                 ProducerConfig.TRANSACTIONAL_ID_CONFIG, "cdc-abort-" + UUID.randomUUID());
+        var key = new TopicPartitionOffset(topic, 0);
         try (var transaction = new KafkaProducer<byte[], byte[]>(transactional)) {
             transaction.initTransactions();
             transaction.beginTransaction();
@@ -300,12 +301,10 @@ class KafkaCdcSourceReaderIntegrationTest extends ContainerTestBase {
                 transaction.send(new ProducerRecord<>(topic, 0, null, new byte[]{(byte) i}))
                         .get(30, TimeUnit.SECONDS);
             }
+            // Acknowledged writes are not yet a usable checkpoint while their transaction is open.
+            assertThat(reader.endOffsets(List.of(key)).get(key)).isZero();
             transaction.abortTransaction();
         }
-        reader.close();
-        reader = new KafkaCdcSourceReader(KAFKA.getBootstrapServers(), topic, groupId,
-                Map.of("auto.offset.reset", "earliest", "isolation.level", "read_committed"));
-        var key = new TopicPartitionOffset(topic, 0);
         long end = reader.endOffsets(List.of(key)).get(key);
         assertThat(end).isGreaterThan(0L);
         reader.seekToOffsets(Map.of(key, 0L));
