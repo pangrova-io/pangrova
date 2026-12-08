@@ -70,17 +70,7 @@ public final class JdbcCdcPreparedExecutionStore {
                     connection.rollback();
                     return false;
                 }
-                boolean confirmed;
-                try (var statement = connection.prepareStatement(
-                        "SELECT confirm_cdc_prepared_worker_recovery(?,?,?,?)")) {
-                    statement.setString(1, claim.executionId());
-                    statement.setString(2, claim.ownerId());
-                    statement.setString(3, claim.ownerIncarnation());
-                    statement.setLong(4, claim.fencingToken());
-                    try (var result = statement.executeQuery()) {
-                        confirmed = result.next() && result.getBoolean(1);
-                    }
-                }
+                boolean confirmed = confirmRecovery(connection, claim);
                 connection.commit();
                 return confirmed;
             } catch (SQLException | RuntimeException | Error failure) {
@@ -89,6 +79,19 @@ public final class JdbcCdcPreparedExecutionStore {
             }
         } catch (SQLException failure) {
             throw new IllegalStateException("Failed to confirm prepared CDC Worker recovery", failure);
+        }
+    }
+
+    private static boolean confirmRecovery(Connection connection, ExecutionAnchor claim) throws SQLException {
+        try (var statement = connection.prepareStatement(
+                "SELECT confirm_cdc_prepared_worker_recovery(?,?,?,?)")) {
+            statement.setString(1, claim.executionId());
+            statement.setString(2, claim.ownerId());
+            statement.setString(3, claim.ownerIncarnation());
+            statement.setLong(4, claim.fencingToken());
+            try (var result = statement.executeQuery()) {
+                return result.next() && result.getBoolean(1);
+            }
         }
     }
 
