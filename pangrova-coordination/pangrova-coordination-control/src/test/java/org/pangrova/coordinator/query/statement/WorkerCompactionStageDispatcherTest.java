@@ -324,6 +324,7 @@ class WorkerCompactionStageDispatcherTest {
         assertEquals(1, progress.completedPages());
         assertTrue(progress.pending());
         assertEquals(0, selections.get());
+        assertTrue(scheduler.hasUnvisitedPendingGroups(progress));
         assertEquals(1, firstStore.settlements);
         assertEquals(0, secondStore.settlements);
 
@@ -332,6 +333,7 @@ class WorkerCompactionStageDispatcherTest {
         assertEquals(Optional.of(second), resumed.next());
         assertEquals(0, resumed.completedPages());
         assertTrue(resumed.pending());
+        assertTrue(!scheduler.hasUnvisitedPendingGroups(resumed));
         assertEquals(1, selections.get());
     }
 
@@ -504,11 +506,23 @@ class WorkerCompactionStageDispatcherTest {
                     visited.add(work.attempt().group().ordinal());
                     return Optional.empty();
                 }, 2);
-        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
+        var authority = new SchedulerPage(issued);
+        var scheduler = new WorkerCompactionRunScheduler(plan, authority, authority, executor);
+        var execution = new WorkerCompactionRunExecution(plan, scheduler, authority, authority);
+        var first = execution.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        assertTrue(first.pending());
         assertEquals(2, selected.get());
-        assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
-        assertEquals(4, selected.get());
+        assertTrue(!execution.shouldWaitForWorker(first));
+        var second = execution.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        assertTrue(second.pending());
+        assertEquals(3, selected.get()); // complete this original sweep, no duplicate placement probe
+        assertTrue(execution.shouldWaitForWorker(second));
         assertEquals(java.util.Set.of(0L, 1L, 2L), visited);
+        // The next ordinary report/poll visit starts a fresh, again bounded sweep.
+        var later = execution.visit(1, java.time.Duration.ofSeconds(1), () -> {});
+        assertTrue(later.pending());
+        assertEquals(5, selected.get());
+        assertTrue(!execution.shouldWaitForWorker(later));
         assertTrue(f.calls.isEmpty());
     }
 
@@ -551,6 +565,7 @@ class WorkerCompactionStageDispatcherTest {
         f.originalReads.clear();
         assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
         assertEquals(List.of(1L), selected);
+        assertTrue(executor.hasUnvisitedPendingGroups(issued.page().cursor()));
         assertEquals(List.of(attempts.get(0).attemptId(), attempts.get(1).attemptId()),
                 f.originalReads.stream().distinct().toList());
         int originalEvidenceReads = f.stageEvidenceReads;
@@ -559,6 +574,7 @@ class WorkerCompactionStageDispatcherTest {
         f.originalReads.clear();
         assertEquals(Optional.empty(), executor.stageOrReplayAvailable(issued, () -> {}));
         assertEquals(List.of(1L, 2L, 3L), selected);
+        assertTrue(!executor.hasUnvisitedPendingGroups(issued.page().cursor()));
         assertEquals(List.of(attempts.get(2).attemptId(), attempts.get(3).attemptId()),
                 f.originalReads.stream().distinct().toList());
         assertEquals(originalEvidenceReads, f.stageEvidenceReads);
@@ -588,6 +604,7 @@ class WorkerCompactionStageDispatcherTest {
         var result = executor.stageOrReplayAvailable(issued, () -> {});
         if (result.isEmpty()) result = executor.stageOrReplayAvailable(issued, () -> {});
         assertEquals(Optional.of(List.of(receipt, firstReceipt, secondReceipt, thirdReceipt)), result);
+        assertTrue(!executor.hasUnvisitedPendingGroups(issued.page().cursor()));
         assertEquals(result.orElseThrow(), issued.page().verifyStaged(attempts, result.orElseThrow()));
     }
 

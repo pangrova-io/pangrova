@@ -85,6 +85,14 @@ public final class WorkerCompactionRunExecution {
         }
     }
 
+    /** Caller-owned scheduling hint after a visit, never another admission or settlement authority. */
+    synchronized boolean shouldWaitForWorker(CompactionPageExecution.VisitProgress progress) {
+        if (inProgress || !next.equals(progress.next())) {
+            throw new IllegalStateException("Compaction wait requires the just-completed continuation");
+        }
+        return progress.pending() && !scheduler.hasUnvisitedPendingGroups(progress);
+    }
+
     private synchronized void acceptSettlement(CompactionPageAuthority.State state) {
         settlements.append(state);
         var page = state.issued().page();

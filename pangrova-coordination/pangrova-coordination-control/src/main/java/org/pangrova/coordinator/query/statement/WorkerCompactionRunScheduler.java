@@ -47,6 +47,11 @@ public final class WorkerCompactionRunScheduler {
 
     CompactionPlan plan() { return plan; }
 
+    /** True only while this exact pending page still has original groups not visited in the current sweep. */
+    boolean hasUnvisitedPendingGroups(CompactionPageExecution.VisitProgress progress) {
+        return progress.pending() && progress.next().filter(stages::hasUnvisitedPendingGroups).isPresent();
+    }
+
     CompactionPageExecution.VisitProgress visit(CompactionPlanPage.Cursor requested, int pageLimit,
             Duration elapsedLimit, Runnable requireAuthority,
             java.util.function.Consumer<CompactionPageAuthority.State> onSettled) {

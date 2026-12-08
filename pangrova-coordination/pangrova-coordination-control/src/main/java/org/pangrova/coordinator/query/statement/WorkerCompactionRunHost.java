@@ -473,7 +473,9 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
                     }
                     var visited = execution.visit(limits.pagesPerVisit(), limits.visitTimeout(),
                             target.requireAuthority());
-                    if (visited.pending()) awaitNextVisit(progress, deadline, limits.pollInterval());
+                    if (execution.shouldWaitForWorker(visited)) {
+                        awaitNextVisit(progress, deadline, limits.pollInterval());
+                    }
                 }
                 if (isClosed() || expired()) {
                     throw new IllegalStateException("Compaction host closed or run expired before publication");

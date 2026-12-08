@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.coordinator.maintenance.CompactionPageExecution;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -64,6 +65,12 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
         return (issued, requireAuthority) -> stagePage(issued, requireAuthority, budget);
     }
 
+    /** A partial finite sweep has never visited every currently pending original group. */
+    synchronized boolean hasUnvisitedPendingGroups(CompactionPlanPage.Cursor cursor) {
+        return current != null && current.issued.page().cursor().equals(cursor)
+                && current.unvisited > 0 && !current.pending.isEmpty();
+    }
+
     private synchronized Optional<List<CompactionStage.Receipt>> stagePage(
             CompactionPageAuthority.Issued issued, Runnable requireAuthority, VisitBudget budget) {
         requireRun(issued.page().cursor().plan());
@@ -74,9 +81,11 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
             throw new IllegalStateException("Compaction pending page differs from its original issuance");
         }
 
-        // A visit checks each pending group at most once. Observations and possible
-        // transport operations consume the same visit budget, including across pages.
-        int allowance = Math.min(budget.remaining, current.pending.size());
+        // Start a new finite sweep on a later visit only after the previous sweep completed.
+        // Split it across visit budgets without revisiting an already checked pending group.
+        // The host can continue unvisited work immediately, but a completed sweep must yield.
+        if (current.unvisited == 0) current.unvisited = current.pending.size();
+        int allowance = Math.min(budget.remaining, current.unvisited);
         for (int i = 0; i < allowance; i++) {
             requireAuthority.run();
             if (!budget.take()) break;
@@ -91,6 +100,7 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
             // Rotate only after the ordinary visit returns. Keep the original pending
             // index if the authority/transport call throws before producing evidence.
             current.pending.removeFirst();
+            current.unvisited--;
             if (receipt.isPresent()) {
                 current.receipts[index] = receipt.orElseThrow();
             } else {
@@ -108,10 +118,12 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
         private final CompactionPageAuthority.Issued issued;
         private final CompactionStage.Receipt[] receipts;
         private final ArrayDeque<Integer> pending = new ArrayDeque<>();
+        private int unvisited;
 
         PageProgress(CompactionPageAuthority.Issued issued) {
             this.issued = issued;
             receipts = new CompactionStage.Receipt[issued.attempts().size()];
+            unvisited = receipts.length;
             for (int i = 0; i < receipts.length; i++) {
                 pending.addLast(i);
             }
