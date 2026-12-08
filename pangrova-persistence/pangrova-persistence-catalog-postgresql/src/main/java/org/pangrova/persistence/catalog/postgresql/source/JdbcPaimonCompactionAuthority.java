@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonHostCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
@@ -24,7 +25,7 @@ import java.util.UUID;
 
 /** Original Paimon maintenance admission on the same locked catalog head and lease authorities. */
 @Internal
-public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuthority {
+public final class JdbcPaimonCompactionAuthority implements PaimonHostCompactionAuthority {
     private final SourceCatalogDeployment deployment;
     private final JdbcPaimonCatalogSelection selection;
 
@@ -131,16 +132,17 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
         var proposal = candidate.proposal();
         var accepted = preparation.confirmedPublication(recorded, proposal);
         if (accepted.isPresent()) return accepted;
-        return Optional.of(JdbcPaimonCommitAcknowledgement.confirm(() -> selection.read(key.tenant(), (c, declaration) -> {
-            var reopened = JdbcPaimonCompactionAdmissions.reopen(c,
-                    observeRetainedOriginal(c, declaration, key, principal, original));
-            if (!recorded.equals(reopened)) {
-                throw new IllegalStateException("Paimon recovery differs from its exact original admission");
-            }
-            // This transaction verifies the real successor grants, the original complete SDK preparation,
-            // all original Worker drains and the unchanged parent before a single pointer+terminal decision.
-            return preparation.publishRecovered(c, proposal, grant);
-        }), () -> preparation.confirmedPublication(recorded, proposal)));
+        return Optional.of(JdbcPaimonCommitAcknowledgement.confirm(
+                () -> selection.read(key.tenant(), (c, declaration) -> {
+                    var reopened = JdbcPaimonCompactionAdmissions.reopen(c,
+                            observeRetainedOriginal(c, declaration, key, principal, original));
+                    if (!recorded.equals(reopened)) {
+                        throw new IllegalStateException("Paimon recovery differs from its exact original admission");
+                    }
+                    // Verify the real successor grants, original preparation, complete drains and unchanged parent
+                    // before the single pointer+terminal decision.
+                    return preparation.publishRecovered(c, proposal, grant);
+                }), () -> preparation.confirmedPublication(recorded, proposal)));
     }
 
     private Optional<RecoveryCandidate> recoverCandidate(Connection c, SourceCatalogDeclaration declaration,

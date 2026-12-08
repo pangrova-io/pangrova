@@ -4,8 +4,10 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
-import org.pangrova.protocol.catalog.PaimonCatalogFormat;
-import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
+import org.pangrova.protocol.catalog.PaimonHostCompactionAuthority;
 
 import java.io.IOException;
 import java.lang.reflect.GenericArrayType;
@@ -30,11 +32,25 @@ class CatalogSignatureIdentityTest {
         List<Class<?>> types = SharedPackagePolicy.SPI_TYPES.stream()
                 .filter(name -> name.startsWith("org.pangrova.protocol.catalog."))
                 .sorted().<Class<?>>map(name -> load(parent, name)).toList();
-        assertThat(types).contains(PaimonCatalogFormat.class, PaimonRetainedPublication.class).hasSize(22);
+        // Explicitly list the existing shared DTO roots, including later
+        // original write and fixed-output catalog contracts, not a count-only allowlist.
+        assertThat(types).extracting(Class::getSimpleName).containsExactly(
+                "CatalogObjectMembership", "CatalogWriteObjectReservation", "IcebergCatalogPublication",
+                "IcebergCompactionAdmission", "IcebergIssuedWrite", "OriginalSdkWriteAdmission",
+                "OriginalSdkWriteIssuance", "PaimonAcceptedRequest", "PaimonAppendAuthority",
+                "PaimonAppendSelection", "PaimonCatalogCommit", "PaimonCatalogFormat", "PaimonCatalogProposal",
+                "PaimonCompactionAuthority", "PaimonFixedIssuedOutputs", "PaimonFixedWorkerWriteReceipt",
+                "PaimonInitialSchema", "PaimonIssuedWrite", "PaimonObjectReservationAuthority",
+                "PaimonRetainedFileRead", "PaimonRetainedPublication", "PaimonServingCatalog",
+                "PaimonStageOutputCommitment", "PaimonStagedObject", "PaimonTaskReadAccess", "PaimonWorkerWriteReceipt");
         Path jar = root.resolve("catalog-signatures.jar");
         try (var output = new JarOutputStream(Files.newOutputStream(jar))) {
             for (var type : types) writeClass(output, type);
             writeClass(output, CatalogStorageRoutingContract.class);
+            writeClass(output, PaimonHostCompactionAuthority.class);
+            writeClass(output, PaimonCompactionStageRequest.class);
+            writeClass(output, LanceBlobCandidateCodec.class);
+            writeClass(output, LanceBlobStageAuthority.class);
         }
         try (var loader = new PluginClassLoader("catalog-signatures", new URL[] {jar.toUri().toURL()},
                 parent, SharedPackagePolicy.NARROW.resolveSharedPackages(null))) {
@@ -42,8 +58,11 @@ class CatalogSignatureIdentityTest {
                 verifyIdentity(loader, type);
                 verifyPublicSignature(type);
             }
-            assertThat(loader.loadClass(CatalogStorageRoutingContract.class.getName()).getClassLoader())
-                    .isSameAs(loader);
+            for (var hostOnly : List.of(CatalogStorageRoutingContract.class, PaimonHostCompactionAuthority.class,
+                    PaimonCompactionStageRequest.class, LanceBlobCandidateCodec.class, LanceBlobStageAuthority.class,
+                    LanceBlobCandidateCodec.OriginalSelection.class)) {
+                assertThat(loader.loadClass(hostOnly.getName()).getClassLoader()).isSameAs(loader);
+            }
         }
     }
 

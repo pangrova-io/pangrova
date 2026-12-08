@@ -25,6 +25,7 @@ import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
+import org.pangrova.protocol.catalog.PaimonHostCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
@@ -42,6 +43,7 @@ import org.pangrova.worker.catalog.PaimonStageControlClient;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
+import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.net.URI;
@@ -104,18 +106,23 @@ class PaimonCompactionDeploymentFactoryTest {
                 var invalid = CoordinatorCompactionDeployments.prepare(configured, conflicting).orElseThrow();
                 assertThatThrownBy(() -> invalid.stageControl().start(operations))
                         .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independently provisioned");
-                try (var transport = deployment.stageControl().start(operations)) {
-                    assertThat(transport).isInstanceOf(PaimonStageControlTransport.class);
-                    assertThat(((PaimonStageControlTransport) transport).address().getPort()).isEqualTo(port);
-                    try (var client = new PaimonStageControlClient(URI.create("https://localhost:" + port),
-                            peerCredential, 1, PemTlsTrust.context(ca.root()))) {
-                        var stage = client.access(original.declaration()).openIssuedStage(original.request());
-                        assertThat(stage.recorded()).isEqualTo(original.recorded());
-                        stage.requireActive();
-                        assertThat(original.checkpoints()).hasValue(2);
-                    }
-                }
+                verifyControlRoundTrip(deployment, operations, original, port, peerCredential, ca.root());
             }
+        }
+    }
+
+    private static void verifyControlRoundTrip(CoordinatorCompactionDeployment deployment,
+            PaimonWorkerStageOperations operations, OriginalWire original, int port,
+            String peerCredential, Path trustRoot) throws Exception {
+        try (var transport = deployment.stageControl().start(operations);
+                var client = new PaimonStageControlClient(URI.create("https://localhost:" + port),
+                        peerCredential, 1, PemTlsTrust.context(trustRoot))) {
+            assertThat(transport).isInstanceOf(PaimonStageControlTransport.class);
+            assertThat(((PaimonStageControlTransport) transport).address().getPort()).isEqualTo(port);
+            var stage = client.access(original.declaration()).openIssuedStage(original.request());
+            assertThat(stage.recorded()).isEqualTo(original.recorded());
+            stage.requireActive();
+            assertThat(original.checkpoints()).hasValue(2);
         }
     }
 
@@ -134,6 +141,42 @@ class PaimonCompactionDeploymentFactoryTest {
         var retained = PaimonCompactionStageRequest.retainedAttempt(original.request().toByteArray());
         assertThat(retained.attempt()).isEqualTo(projected.attempt());
         assertThat(retained.pageOrdinal()).isEqualTo(projected.pageOrdinal());
+    }
+
+    @Test
+    void hostOnlyCatalogProjectionReopensTheSameRecordedTaskWithoutExportingItsType() {
+        var original = originalWire(worker(directory.resolve("provisioned")));
+        var stage = (PaimonCompactionAuthority.StageReservations) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {PaimonCompactionAuthority.StageReservations.class},
+                (proxy, method, arguments) -> {
+                    throw new AssertionError("Unexpected stage access: " + method);
+                });
+        var calls = new AtomicInteger();
+        var host = (PaimonHostCompactionAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] {PaimonHostCompactionAuthority.class}, (proxy, method, arguments) -> {
+                    return switch (method.getName()) {
+                        case "openIssuedStage" -> InvocationHandler.invokeDefault(proxy, method, arguments);
+                        case "reopenRecorded" -> {
+                            var admitted = original.recorded().admission();
+                            assertThat(arguments).containsExactly(
+                                    admitted.key(), admitted.principal(), admitted.run());
+                            calls.incrementAndGet();
+                            yield original.recorded();
+                        }
+                        case "openStage" -> {
+                            assertThat(arguments[0]).isSameAs(original.recorded());
+                            var projection = (PaimonCompactionStageRequest) arguments[1];
+                            projection.requireOriginal(original.recorded(), original.declaration().deployment());
+                            assertThat(projection.matchesCanonicalBytes(original.request().toByteArray())).isTrue();
+                            calls.incrementAndGet();
+                            yield stage;
+                        }
+                        default -> throw new AssertionError("Unexpected host operation: " + method);
+                    };
+                });
+        PaimonCompactionAuthority.WorkerAccess workerPort = host::openIssuedStage;
+        assertThat(workerPort.openIssuedStage(original.request())).isSameAs(stage);
+        assertThat(calls).hasValue(2);
     }
 
     @Test
@@ -175,19 +218,23 @@ class PaimonCompactionDeploymentFactoryTest {
                     new TaskIssuance("localhost", 8080, "coordinator-incarnation", 1,
                             CanonicalTaskAdmissionSeals.create(request).toByteArray()));
             var authority = (CompactionWorkerTaskAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
-                    new Class<?>[] {CompactionWorkerTaskAuthority.class}, (proxy, method, arguments) ->
-                            switch (method.getName()) {
-                                case "original" -> Optional.of(new CompactionWorkerTaskAuthority.Original(
-                                        1, Optional.of(event), true, false));
-                                case "originalRequest" -> Optional.of(
-                                        new CompactionWorkerTaskAuthority.CanonicalRequest(request.toByteArray()));
-                                default -> throw new AssertionError("Unexpected stage lookup: " + method);
-                            });
+                    new Class<?>[] {CompactionWorkerTaskAuthority.class}, (proxy, method, arguments) -> {
+                        return switch (method.getName()) {
+                            case "original" -> Optional.of(new CompactionWorkerTaskAuthority.Original(
+                                    1, Optional.of(event), true, false));
+                            case "originalRequest" -> Optional.of(
+                                    new CompactionWorkerTaskAuthority.CanonicalRequest(request.toByteArray()));
+                            default -> throw new AssertionError("Unexpected stage lookup: " + method);
+                        };
+                    });
             var stage = (PaimonCompactionAuthority.StageReservations) Proxy.newProxyInstance(
                     getClass().getClassLoader(), new Class<?>[]{PaimonCompactionAuthority.StageReservations.class},
                     (proxy, method, arguments) -> switch (method.getName()) {
                         case "recorded" -> recorded;
-                        case "requireActive" -> { checkpoints.incrementAndGet(); yield null; }
+                        case "requireActive" -> {
+                            checkpoints.incrementAndGet();
+                            yield null;
+                        }
                         default -> throw new AssertionError("Unexpected stage operation: " + method);
                     });
             return new PaimonWorkerStageOperations(authority, deployment -> {

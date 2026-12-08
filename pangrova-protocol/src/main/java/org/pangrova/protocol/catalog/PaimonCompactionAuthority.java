@@ -63,9 +63,7 @@ public interface PaimonCompactionAuthority {
 
     /** Host-only selection of the trusted deployment precedes this exact durable task lookup. */
     default StageReservations openIssuedStage(TaskRequest request) {
-        var original = PaimonCompactionStageRequest.admitted(request);
-        var recorded = reopenRecorded(original.key(), original.principal(), original.attempt().plan().run());
-        return openStage(recorded, original);
+        throw new UnsupportedOperationException("Paimon physical stage authority is unavailable");
     }
 
     /** Read only the already selected source, not a caller-selected version or arbitrary table. */
@@ -73,11 +71,6 @@ public interface PaimonCompactionAuthority {
         Recorded recorded();
         void requireActive();
         List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit);
-    }
-
-    /** Open only for the authenticated, canonically issued Worker task, not a generic maintenance observation. */
-    default StageReservations openStage(Recorded recorded, PaimonCompactionStageRequest request) {
-        throw new UnsupportedOperationException("Paimon physical stage authority is unavailable");
     }
 
     /**
