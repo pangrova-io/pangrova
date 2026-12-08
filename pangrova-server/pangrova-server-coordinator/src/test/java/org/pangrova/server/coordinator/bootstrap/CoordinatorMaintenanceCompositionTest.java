@@ -15,11 +15,13 @@ class CoordinatorMaintenanceCompositionTest {
         var catalogs = new CatalogRegistry(memoryTableStores(), null);
         var config = config(CoordinatorDeploymentRole.QUERY, false);
         try (var modules = new ModuleIntegrationBootstrap()) {
-            modules.setDistributedLease(new InMemoryDistributedLease());
+            var lease = new InMemoryDistributedLease();
+            modules.setDistributedLease(lease);
             modules.setCatalogRegistry(catalogs);
 
             var owner = modules.controlledMaintenance(catalogs, config.coordinatorId());
-            modules.startStreaming(config, null, catalogs);
+            modules.startStreaming(config, null);
+            assertThat(modules.getDistributedLease()).isSameAs(lease);
             assertThat(modules.getMaintenanceScheduler()).isNull();
             assertThat(modules.controlledMaintenance(catalogs, config.coordinatorId())).isSameAs(owner);
         }
@@ -31,12 +33,14 @@ class CoordinatorMaintenanceCompositionTest {
         var config = config(CoordinatorDeploymentRole.COMBINED, true);
         for (boolean queryFirst : new boolean[] {true, false}) {
             try (var modules = new ModuleIntegrationBootstrap()) {
-                modules.setDistributedLease(new InMemoryDistributedLease());
+                var lease = new InMemoryDistributedLease();
+                modules.setDistributedLease(lease);
                 modules.setCatalogRegistry(catalogs);
-                if (!queryFirst) modules.startStreaming(config, null, catalogs);
+                if (!queryFirst) modules.startStreaming(config, null);
                 var owner = modules.controlledMaintenance(catalogs, config.coordinatorId());
-                if (queryFirst) modules.startStreaming(config, null, catalogs);
+                if (queryFirst) modules.startStreaming(config, null);
 
+                assertThat(modules.getDistributedLease()).isSameAs(lease);
                 assertThat(modules.getMaintenanceScheduler()).isNotNull();
                 assertThat(modules.controlledMaintenance(catalogs, config.coordinatorId())).isSameAs(owner);
             }

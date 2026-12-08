@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordination.api.leadership.MaintenanceLeadershipListener;
 import org.pangrova.coordinator.resilience.resilience4j.ResilienceRegistry;
@@ -106,7 +107,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     // AI infrastructure maintenance
     private org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask branchTtlCleanupTask;
 
-    private org.pangrova.metadata.catalog.registry.CatalogRegistry catalogRegistry;
+    @GuardedBy("this")
+    private CatalogRegistry catalogRegistry;
     private final CatalogMaintenance catalogMaintenance;
 
     ModuleIntegrationBootstrap() {
@@ -118,6 +120,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     // Distributed lease (shared across indexing and DT refresh)
+    @GuardedBy("this")
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
 
     @Override
@@ -177,6 +180,10 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         this.catalogRegistry = catalogs;
     }
 
+    private synchronized CatalogRegistry getCatalogRegistry() {
+        return catalogRegistry;
+    }
+
     synchronized void setStreamingBootstrap(StreamingBootstrap streamingBootstrap) {
         this.streamingBootstrap = streamingBootstrap;
     }
@@ -187,7 +194,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource) {
-        startStreaming(config, dataSource, catalogRegistry);
+        startStreaming(config, dataSource, getCatalogRegistry());
     }
 
     void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource,
@@ -244,7 +251,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             throw new IllegalStateException("Enabled governance requires the durable metadata datasource");
         }
         QualityRuleStore ruleStore = new org.pangrova.metadata.governance.TableControlQualityRuleStore(
-                java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry").tableGovernance(),
+                java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry").tableGovernance(),
                 org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(dataSource));
         lineageEmitter = LineageBackendConfiguration.createEmitter(
                 new org.pangrova.persistence.query.postgresql.lineage.JdbcQueryLineageOutbox(dataSource));
@@ -346,7 +353,9 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     org.pangrova.operations.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
     IndexQueryBootstrap getIndexQueryBootstrap() { return indexQueryBootstrap; }
-    org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() { return distributedLease; }
+    synchronized org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() {
+        return distributedLease;
+    }
 
     synchronized void setDistributedLease(org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
         if (controlledMaintenance != null && distributedLease != lease) {
@@ -359,15 +368,15 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                          org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
                          GenerationJobStore artifactBuildStore) {
         try {
-            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(
-                    java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry"));
+            var catalogs = java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry");
+            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(catalogs);
             var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation();
             var snapshotValidator = new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(
-                    artifactBuildStore, catalogRegistry,
+                    artifactBuildStore, catalogs,
                     session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation);
             indexQueryBootstrap = new IndexQueryBootstrap(
                     metadataStore, metricsProvider, INDEX_EVAL_TIMEOUT_MS, 0,
-                    catalogRegistry, snapshotValidator::validate, compilation::close);
+                    catalogs, snapshotValidator::validate, compilation::close);
             LOG.info("Phase: index-query — initialized (query-only split filter)");
         } catch (Exception e) {
             LOG.warn("event=index_query_start_failed error={} action=skip_index_filtering",
