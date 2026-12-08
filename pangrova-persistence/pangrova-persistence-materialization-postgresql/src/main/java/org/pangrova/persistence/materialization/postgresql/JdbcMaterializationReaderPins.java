@@ -160,11 +160,23 @@ final class JdbcMaterializationReaderPins {
         }
     }
 
-    public int purgeExpiredReaderPins(Instant now) {
+    public int purgeExpiredReaderPins(Instant now, int limit) {
+        if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
         try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(
-                     "DELETE FROM materialization.reader_pins WHERE reader_kind='QUERY' AND expires_at<=?")) {
+             PreparedStatement statement = connection.prepareStatement("""
+                     WITH expired AS MATERIALIZED (
+                         SELECT generation_id,reader_id FROM materialization.reader_pins
+                         WHERE reader_kind='QUERY' AND expires_at<=?
+                         ORDER BY expires_at,generation_id,reader_id
+                         LIMIT ? FOR UPDATE SKIP LOCKED
+                     )
+                     DELETE FROM materialization.reader_pins p USING expired e
+                     WHERE p.generation_id=e.generation_id AND p.reader_id=e.reader_id
+                       AND p.reader_kind='QUERY' AND p.expires_at<=?
+                     """)) {
             setInstant(statement, 1, now);
+            statement.setInt(2, limit);
+            setInstant(statement, 3, now);
             return statement.executeUpdate();
         } catch (SQLException failure) {
             throw MaterializationException.repositoryFailure("purgeExpiredReaderPins failed", failure);

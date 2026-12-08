@@ -407,7 +407,10 @@ Native incremental dispatch or real multi-Worker/cloud execution is qualified
 by these local SDK/PostgreSQL fixtures.
 
 The elected Coordinator's existing materialization maintenance loop also
-processes original V204-positive retained-read releases. It shares the
+processes original V204-positive retained-read releases. Each generation GC
+pass removes at most 1,024 expired query-lease rows, separately from physical
+generation collection; refresh-attempt reader pins are never removed by this
+expiry sweep. It shares the
 existing per-tick capacity with ordinary source-pin reclamation (alternating
 the extra slot for an odd capacity). The retained member cursor is bounded
 and advances past a failed member, wrapping on a later tick. Pending pages

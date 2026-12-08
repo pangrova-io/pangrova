@@ -45,6 +45,18 @@ class DatasetPhysicalSplitPlanTest {
             StorageType.S3, TABLE_ROOT, "", "us-east-1", Map.of(), Map.of());
 
     @Test
+    void durableEnrollmentBudgetKeepsTheIndependentInMemoryAndPageLimits() {
+        var budget = DatasetPhysicalSplitPlan.durableEnrollmentBudget();
+        assertThat(budget.remainingSplits()).isEqualTo(500_000);
+        assertThat(budget.encodedMetadata().remainingBytes()).isEqualTo(1024L * 1024 * 1024);
+        assertThat(budget.expired()).isFalse();
+        assertThat(DatasetPhysicalSplitPlan.MAX_SPLITS).isEqualTo(100_000);
+        assertThat(DatasetPhysicalSplitPlan.MAX_PLAN_BYTES).isEqualTo(64L * 1024 * 1024);
+        assertThat(DatasetPhysicalManifest.MAX_PAGE_MEMBERS).isEqualTo(256);
+        assertThat(DatasetPhysicalManifest.MAX_PAGE_BYTES).isEqualTo(1024L * 1024);
+    }
+
+    @Test
     void retainedConnectorReceiptSurvivesCanonicalPagingAndConsumption() {
         var a = exactFile("a.parquet", "v1");
         var b = exactFile("b.parquet", "v2");

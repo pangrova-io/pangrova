@@ -204,6 +204,7 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
             JdbcPaimonCompletedStages.requireCompleted(c, original);
             requireAllOutputs(c);
             JdbcPaimonStagedObjects.requireProvenance(c, proposal);
+            var metrics = JdbcPaimonCompletedStages.publicationMetrics(c, original);
             long count;
             try (var select = c.prepareStatement(
                     "SELECT member_count FROM paimon_catalog_membership_seals WHERE fingerprint=?")) {
@@ -219,12 +220,15 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
                     proposal.requestDigest(), proposal.membershipDigest(), count);
             try (var update = c.prepareStatement("""
                     UPDATE table_control_maintenance_run
-                    SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp()
+                    SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp(),
+                        details=details||CAST(? AS jsonb)
                     WHERE run_id=? AND state='RUNNING' AND version_before=?
                     """)) {
                 update.setString(1, PaimonCompactionAuthority.version(accepted).token());
-                update.setObject(2, original.admission().run().runId());
-                update.setString(3, original.admission().run().versionBefore());
+                update.setString(2, org.pangrova.common.json.CanonicalJsonMapper
+                        .writeValueAsStringUnchecked(metrics.details()));
+                update.setObject(3, original.admission().run().runId());
+                update.setString(4, original.admission().run().versionBefore());
                 if (update.executeUpdate() != 1) throw mismatch();
             }
             // V254 deferred constraint confirms pointer and exact terminal decision together at commit.

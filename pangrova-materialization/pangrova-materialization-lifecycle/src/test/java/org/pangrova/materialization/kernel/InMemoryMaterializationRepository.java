@@ -1064,20 +1064,16 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
-    public int purgeExpiredReaderPins(Instant now) {
-        int[] removed = {0};
-        readerPins.replaceAll((generation, pins) -> {
-            List<ReaderPin> retained = new ArrayList<>(pins.size());
-            for (ReaderPin pin : pins) {
-                if (pin.reader().kind() == ReaderKind.REFRESH_ATTEMPT || pin.isActiveAt(now)) {
-                    retained.add(pin);
-                } else {
-                    removed[0]++;
-                }
-            }
-            return retained;
-        });
-        return removed[0];
+    public int purgeExpiredReaderPins(Instant now, int limit) {
+        if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
+        var expired = readerPins.values().stream().flatMap(List::stream)
+                .filter(pin -> pin.reader().kind() == ReaderKind.QUERY && !pin.isActiveAt(now))
+                .sorted(java.util.Comparator.comparing(ReaderPin::expiresAt)
+                        .thenComparing(pin -> pin.generation().value())
+                        .thenComparing(pin -> pin.reader().id()))
+                .limit(limit).toList();
+        for (var pin : expired) releaseReaderPin(pin.generation(), pin.reader());
+        return expired.size();
     }
 
     private static Instant later(Instant left, Instant right) {

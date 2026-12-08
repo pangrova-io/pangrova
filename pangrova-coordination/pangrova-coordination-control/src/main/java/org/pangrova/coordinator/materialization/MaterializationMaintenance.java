@@ -194,9 +194,10 @@ public final class MaterializationMaintenance implements AutoCloseable {
         sweepSourceReads();
         try {
             var report = collector.runOnce(settings.gcPolicy());
-            if (report.collected() > 0 || report.failed() > 0) {
-                LOG.info("event=materialization_gc_examined={} collected={} failed={}",
-                        report.examined(), report.collected(), report.failed());
+            if (report.examined() > 0 || report.expiredQueryPins() > 0) {
+                LOG.info("event=materialization_gc examined={} collected={} skipped={} failed={} expiredQueryPins={}",
+                        report.examined(), report.collected(), report.skipped(), report.failed(),
+                        report.expiredQueryPins());
             }
         } catch (RuntimeException failure) {
             LOG.warn("event=materialization_gc_failed error={}", failure.getMessage(), failure);

@@ -20,7 +20,6 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
-import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
@@ -427,7 +426,6 @@ public final class DatasetRetainedSourceAuthority {
         verifyPlanningSchemas(receipt, relation);
         var fence = pinnedFence(receipt.version(), receipt.logical(), receipt.members(), relation, validateOwner);
         var selectors = new HashMap<String, Long>();
-        var members = new HashMap<String, DatasetSourceHold>();
         var coverage = new HashMap<String, java.util.SortedMap<String, String>>();
         for (var member : receipt.members()) {
             var hold = member.hold();
@@ -435,41 +433,60 @@ public final class DatasetRetainedSourceAuthority {
             var name = TrainingDatasetSourceRetention.name(hold.source());
             selectors.put(PlanningSnapshotSelectors.tableKey(name.catalog(), name.schema(), name.table()),
                     Long.parseLong(hold.source().snapshot()));
-            members.put(id, hold);
             coverage.put(id, new java.util.TreeMap<>(org.pangrova.common.text.Utf8Order::compareUnsigned));
         }
         var guarded = caller.withSourceSnapshots(selectors).withSnapshotReadFence(fence);
-        var budget = new CoverageBudget(new SplitPlanningBudget(System.nanoTime()
-                + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(SplitPlanningBudget.DEFAULT_TIMEOUT_MS),
-                SplitPlanningBudget.DEFAULT_MAX_SPLITS));
+        visitRetainedSplits(receipt.version(), receipt.members(), guarded, relation, catalogs, retention,
+                validateOwner, SplitPlanningBudget.standard(), split -> recordSplit(split, coverage));
+        var summary = new HashMap<String, SplitCoverage>();
+        coverage.forEach((id, descriptors) -> summary.put(id, coverage(id, descriptors)));
+        return new CandidatePlan(receipt.manifestSha256(), summary,
+                receipt.version().definition().privateSingletonQualification());
+    }
+
+    /**
+     * Own one complete retained-source descriptor stream. Ordinary connectors keep their bound split
+     * owner; the authoritative Paimon publication is restored and visited directly using its original
+     * retained owner. All sources share the caller's total count and deadline. No execution is granted.
+     */
+    static void visitRetainedSplits(Version version, List<SourceHoldStatus> retained, QuerySession guarded,
+            AuthorizedRelation relation, CatalogRegistry catalogs, TrainingDatasetSourceRetention retention,
+            Consumer<DatasetSourceHold> validateOwner, SplitPlanningBudget planningBudget,
+            Consumer<DataSplit> visitor) {
+        var members = new HashMap<String, DatasetSourceHold>();
+        retained.forEach(member -> members.put(member.hold().source().id(), member.hold()));
+        var budget = new CoverageBudget(planningBudget);
         Runnable checkpoint = () -> {
             budget.requireCurrent();
-            if (caller.queryAuthority().orElseThrow().isClosed()) {
-                throw new IllegalStateException("Dataset candidate metadata query closed during planning");
+            if (guarded.queryAuthority().orElseThrow().isClosed()) {
+                throw new IllegalStateException("Dataset retained metadata query closed during planning");
             }
         };
         Consumer<DataSplit> visit = split -> {
             checkpoint.run();
             budget.record();
-            recordSplit(split, members, coverage);
+            var hold = members.get(split.getSourceId());
+            if (hold == null) throw new IllegalStateException("Dataset split contains an unretained source");
+            DatasetSelectedSourceEvidence.requireSplit(hold, split);
+            visitor.accept(split);
         };
+        checkpoint.run();
+        retained.forEach(member -> validateOwner.accept(member.hold()));
         var ordinary = relation.sources().stream().filter(scan ->
-                !"PAIMON".equals(members.get(scan.qualifiedName()).source().format())).toList();
+                !retention.usesAuthoritativePublication(members.get(scan.qualifiedName()))).toList();
         for (var scan : ordinary) {
-            retention.requireQualifiedReadUse(receipt.version(), members.get(scan.qualifiedName()),
+            retention.requireQualifiedReadUse(version, members.get(scan.qualifiedName()),
                     scan.readBinding().orElseThrow());
         }
-        SplitFetcher.visitRawConnectorSplits(ordinary, catalogs, selectors, relation.outputNames(), guarded,
-                FileGranularity.WHOLE_OBJECT,
+        SplitFetcher.visitBoundConnectorSplits(ordinary, catalogs, guarded.sourceSnapshots(),
+                relation.outputNames(), guarded, planningBudget,
                 split -> visit.accept(CanonicalConnectorSplit.from(split)));
         checkpoint.run();
-        for (var member : receipt.members()) {
+        for (var member : retained) {
             var hold = member.hold();
-            if (!"PAIMON".equals(hold.source().format())) {
-                continue;
-            }
+            if (!retention.usesAuthoritativePublication(hold)) continue;
             checkpoint.run();
-            var actual = retention.inspectPaimon(receipt.version(), member, checkpoint, visit);
+            var actual = retention.inspectPaimon(version, member, checkpoint, visit);
             checkpoint.run();
             for (var scan : relation.sources()) {
                 if (hold.source().id().equals(scan.qualifiedName())) {
@@ -486,12 +503,8 @@ public final class DatasetRetainedSourceAuthority {
             }
         }
         // A SQL PINNED receipt is never a live physical owner proof after connector I/O either.
-        receipt.members().forEach(member -> validateOwner.accept(member.hold()));
+        retained.forEach(member -> validateOwner.accept(member.hold()));
         checkpoint.run();
-        var summary = new HashMap<String, SplitCoverage>();
-        coverage.forEach((id, descriptors) -> summary.put(id, coverage(id, descriptors)));
-        return new CandidatePlan(receipt.manifestSha256(), summary,
-                receipt.version().definition().privateSingletonQualification());
     }
 
     private static void verifyPlanningSchemas(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
@@ -538,11 +551,8 @@ public final class DatasetRetainedSourceAuthority {
         }
     }
 
-    private static void recordSplit(DataSplit split, Map<String, DatasetSourceHold> members,
+    private static void recordSplit(DataSplit split,
             Map<String, java.util.SortedMap<String, String>> coverage) {
-        var hold = members.get(split.getSourceId());
-        if (hold == null) throw new IllegalStateException("Dataset split contains an unretained source");
-        DatasetSelectedSourceEvidence.requireSplit(hold, split);
         if (coverage.get(split.getSourceId()).putIfAbsent(split.getSplitId(),
                 Sha256Digests.sha256Hex(split.toByteArray())) != null) {
             throw new IllegalStateException("Dataset candidate repeats an exact source split");

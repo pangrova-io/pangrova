@@ -3,6 +3,7 @@
 #include "lance/LanceBlobInputSpool.h"
 #include "lance/LanceBlobInputSchema.h"
 #include "lance/LanceBlobInputRetention.h"
+#include "lance/LanceBlobStageSlot.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "TestTempDirectory.h"
 
@@ -210,6 +211,69 @@ void runPhysicalProjection() {
   require(rowId == 97, "consumed both independently retained cohorts with a sliced physical source");
 }
 
+// Real process-local file owner: this exercises the same lifetime slot used
+// by LanceBlobStageOwner, independently from a Velox/official SDK build.
+class LocalSealedStage final {
+ public:
+  explicit LocalSealedStage(std::filesystem::path path) : path_(std::move(path)) {
+    std::ofstream output(path_, std::ios::binary);
+    output << "sealed-original-members";
+    output.close();
+    require(output.good(), "create real local sealed resource");
+  }
+  std::string describeSealedInventory() const {
+    return std::to_string(std::filesystem::file_size(path_));
+  }
+  std::string read() const {
+    std::ifstream input(path_, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{});
+  }
+  void retire() {
+    require(std::filesystem::remove(path_), "explicit owner retires original spill");
+  }
+ private:
+  std::filesystem::path path_;
+};
+
+void runStageLifetime() {
+  using namespace pangrova::lance;
+  pangrova::test::TestTempDirectory directory;
+  const auto path = directory.path() / "original-member";
+  const LanceBlobStageInvocation original{"write-1", "invocation-1", "original-sha", "tenant", "catalog"};
+  LanceBlobStageSlot<LocalSealedStage> slot;
+  slot.activate();
+  int starts = 0;
+  const auto inventory = slot.prepare(original, [&] {
+    ++starts;
+    return std::make_unique<LocalSealedStage>(path);
+  });
+  require(starts == 1 && std::filesystem::exists(path), "stage survives synchronous prepare return");
+  require(slot.observe(original) == inventory && slot.observe(original) == inventory && starts == 1,
+      "reopen exact live original inventory without creating new SDK names");
+  slot.withStage(original, [&](LocalSealedStage& stage) {
+    require(stage.read() == "sealed-original-members", "member operation retains original stage resource");
+  });
+  require(slot.retire(original) && !std::filesystem::exists(path) && !slot.observe(original),
+      "explicit local retirement joins owner before releasing its slot");
+  require(!slot.retire(original), "absence is not an additional successful retire receipt");
+  const LanceBlobStageInvocation second{"write-2", "invocation-2", "next-sha", "tenant", "catalog"};
+  slot.prepare(second, [&] {
+    ++starts;
+    return std::make_unique<LocalSealedStage>(path);
+  });
+  slot.drain();
+  require(starts == 2 && !std::filesystem::exists(path) && !slot.observe(second),
+      "runtime drain retires its remaining stage before shutdown");
+  slot.activate();
+  const LanceBlobStageInvocation next{"write-3", "invocation-3", "third-sha", "tenant", "catalog"};
+  slot.prepare(next, [&] {
+    ++starts;
+    return std::make_unique<LocalSealedStage>(path);
+  });
+  require(starts == 3 && slot.observe(next).has_value(), "fresh runtime has its own stage owner");
+  slot.drain();
+}
+
 void run() {
   auto schema = logicalSchema();
   pangrova::test::TestTempDirectory directory;
@@ -299,7 +363,8 @@ int main() {
   try {
     run();
     runPhysicalProjection();
-    std::cout << "Managed Blob frozen IPC schema, physical input, retained original versions and ordered Arrow replay passed\n";
+    runStageLifetime();
+    std::cout << "Managed Blob frozen IPC schema, physical input, retained original versions, ordered Arrow replay and local stage lifetime passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

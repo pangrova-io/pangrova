@@ -1,0 +1,89 @@
+package org.pangrova.persistence.materialization.postgresql;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.execution.api.identity.QueryId;
+import org.pangrova.materialization.api.domain.AttemptId;
+import org.pangrova.materialization.api.domain.GenerationId;
+import org.pangrova.materialization.api.domain.ReaderId;
+import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class JdbcMaterializationReaderPinPurgeTest extends ContainerTestBase {
+    @Test
+    void boundedExpiryKeepsRenewedQueriesAndRefreshAttemptPins() throws Exception {
+        verifyPurge(MigratedPostgres.create());
+    }
+
+    static void verifyPurge(DataSource source) throws Exception {
+        JdbcMaterializationRepositoryTest.verifySuccessiveScheduledPublications(source);
+        var generation = publishedGeneration(source);
+        var repository = new JdbcMaterializationRepository(source);
+        var peer = new JdbcMaterializationRepository(source);
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var locked = pin(repository, generation, "locked", now.minusSeconds(4));
+        var old = pin(repository, generation, "old", now.minusSeconds(3));
+        var another = pin(repository, generation, "another", now.minusSeconds(2));
+        var boundary = pin(repository, generation, "boundary", now);
+        var live = pin(repository, generation, "renewed", now.minusSeconds(1));
+        repository.renewReaderPins(live, now.plusSeconds(60), now);
+        var refresh = ReaderId.refreshAttempt(AttemptId.random());
+        repository.pinReader(new ReaderPin(generation, refresh, "refresh",
+                now.minusSeconds(5), now.minusSeconds(6)));
+        assertThatThrownBy(() -> peer.purgeExpiredReaderPins(now, 0))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        try (var connection = source.getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT generation_id FROM materialization.reader_pins
+                        WHERE generation_id=? AND reader_kind='QUERY' AND reader_id=? FOR UPDATE
+                        """)) {
+            connection.setAutoCommit(false);
+            statement.setObject(1, generation.value());
+            statement.setString(2, locked.id());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+            }
+            assertThat(peer.purgeExpiredReaderPins(now, 2)).isEqualTo(2);
+            assertThat(repository.findReaderPins(generation)).extracting(ReaderPin::reader)
+                    .containsExactlyInAnyOrder(locked, boundary, live, refresh)
+                    .doesNotContain(old, another);
+            connection.commit();
+        }
+
+        // A fresh owner resumes cleanup without relying on process-local state.
+        var reopened = new JdbcMaterializationRepository(source);
+        assertThat(reopened.purgeExpiredReaderPins(now, 2)).isEqualTo(2);
+        assertThat(reopened.purgeExpiredReaderPins(now, 2)).isZero();
+        assertThat(reopened.findReaderPins(generation)).extracting(ReaderPin::reader)
+                .containsExactlyInAnyOrder(live, refresh);
+    }
+
+    private static ReaderId pin(MaterializationRepository repository, GenerationId generation,
+            String id, Instant expiry) {
+        var reader = ReaderId.query(new QueryId(id));
+        repository.pinReader(new ReaderPin(generation, reader, "query", expiry, expiry.minusSeconds(1)));
+        return reader;
+    }
+
+    private static GenerationId publishedGeneration(DataSource source) throws Exception {
+        try (var connection = source.getConnection();
+                var statement = connection.prepareStatement(
+                        "SELECT generation_id FROM materialization.generations WHERE state='PUBLISHED'");
+                var rows = statement.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+            var id = new GenerationId(rows.getObject(1, UUID.class));
+            assertThat(rows.next()).isFalse();
+            return id;
+        }
+    }
+}

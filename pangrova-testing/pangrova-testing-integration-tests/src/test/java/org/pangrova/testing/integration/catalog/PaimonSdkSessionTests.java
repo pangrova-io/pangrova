@@ -13,6 +13,7 @@ import org.apache.paimon.types.DataTypes;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -528,8 +529,11 @@ final class PaimonSdkSessionTests {
                     .isEqualTo(latest);
             assertThat(new JdbcPaimonCompactionAuthority(db, root.deployment()).published(originalStage))
                     .contains(publishedCompact);
-            assertThat(new JdbcTableControlMaintenanceStore(db).listRuns(table.tableId(), 1).get(0).state())
-                    .isEqualTo(MaintenanceRunState.SUCCEEDED);
+            var terminal = new JdbcTableControlMaintenanceStore(db).listRuns(table.tableId(), 1).get(0);
+            assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+            var publishedCounts = CompactionPublicationMetrics.fromDetails(terminal.details()).orElseThrow();
+            assertThat(publishedCounts.outputFilesPublished()).isOne();
+            assertThat(publishedCounts.inputFilesReplaced()).isGreaterThanOrEqualTo(2);
             // A later ordinary APPEND must inherit the exact compact owner, not
             // assume every accepted parent had an ordinary write receipt.
             var compactHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),

@@ -77,6 +77,32 @@ class GenerationGarbageCollectorTest {
     }
 
     @Test
+    void eachPassObservesOneExpiredQueryPinBatchWithoutCollectingPublishedGeneration() {
+        repository.putObject(object.publish(HEAD_ID, 0, NOW));
+        repository.putGeneration(published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW));
+        for (int i = 0; i < 1025; i++) {
+            repository.pinReader(new ReaderPin(HEAD_ID, ReaderId.query(new QueryId("expired-" + i)),
+                    "reader", NOW.minusSeconds(1), NOW.minusSeconds(2)));
+        }
+        var refresh = ReaderId.refreshAttempt(AttemptId.random());
+        repository.pinReader(new ReaderPin(HEAD_ID, refresh, "refresh",
+                NOW.minusSeconds(1), NOW.minusSeconds(2)));
+        var live = ReaderId.query(new QueryId("live"));
+        repository.pinReader(new ReaderPin(HEAD_ID, live, "reader", NOW.plusSeconds(30), NOW));
+
+        var first = collector.runOnce(new GcPolicy(RETENTION, 10));
+        assertThat(first.expiredQueryPins()).isEqualTo(1024);
+        assertThat(first.collected()).isZero();
+        assertThat(repository.findReaderPins(HEAD_ID)).hasSize(3);
+        var next = collector.runOnce(new GcPolicy(RETENTION, 10));
+        assertThat(next.expiredQueryPins()).isOne();
+        assertThat(next.collected()).isZero();
+        assertThat(repository.findReaderPins(HEAD_ID)).extracting(ReaderPin::reader)
+                .containsExactlyInAnyOrder(refresh, live);
+        assertThat(store.dropped).isEmpty();
+    }
+
+    @Test
     void collectsRetiredGenerationAfterRetention() {
         Generation head = published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW);
         Generation retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),

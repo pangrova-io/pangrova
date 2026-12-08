@@ -16,6 +16,7 @@ import java.util.regex.Pattern;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
@@ -51,6 +52,8 @@ public final class DatasetPhysicalSplitPlan {
     static final int MAX_SPLITS = DatasetPhysicalManifest.MAX_MEMBERS;
     private static final int MAX_METADATA_PAGE = DatasetPhysicalManifest.MAX_PAGE_MEMBERS;
     static final long MAX_PLAN_BYTES = DatasetPhysicalManifest.MAX_PLAN_BYTES;
+    /** A durable root enrollment is not a query stage or an in-memory physical plan. */
+    private static final long ROOT_ENROLLMENT_TIMEOUT_MS = 240_000;
 
     /** The admitted provider revision travels inside the canonical Native descriptor, not as a sidecar-only hint. */
     public record QualifiedFile(GenerationSplit encoded, ExactObjectRevision revision) {
@@ -179,9 +182,12 @@ public final class DatasetPhysicalSplitPlan {
     }
 
     /** Internal durable preparation, not a read lease or an exposed stable-cursor capability. */
-    static DatasetPhysicalSplitManifest.StoredPlan prepareStored(TrainingDatasetLifecycleStore.Version version,
-            QuerySession guarded, AuthorizedRelation relation, CatalogRegistry registry,
+    static DatasetPhysicalSplitManifest.StoredPlan prepareStored(TrainingDatasetStatementService.SnapshotRead read,
+            CatalogRegistry registry, TrainingDatasetSourceRetention retention,
             TrainingDatasetLifecycleStore lifecycle, java.time.Clock clock) {
+        var version = read.version();
+        var guarded = read.session();
+        var relation = read.relation();
         Instant now = clock.instant();
         var fence = guarded.snapshotReadFence().orElseThrow(
                 () -> new IllegalStateException("Dataset split plan requires its admitted query fence"));
@@ -208,14 +214,22 @@ public final class DatasetPhysicalSplitPlan {
                 version.intent().orElseThrow(), clock,
                 visitor -> {
                     var publication = requireRoute(context, route);
-                    SplitFetcher.visitRawConnectorSplits(relation.sources(), registry, guarded.sourceSnapshots(),
-                            relation.outputNames(), guarded, FileGranularity.WHOLE_OBJECT, split -> {
-                                var file = new QualifiedFile(CanonicalConnectorSplit.from(split));
+                    DatasetRetainedSourceAuthority.visitRetainedSplits(version, read.members(), guarded, relation,
+                            registry, retention, read.validateOwner(), durableEnrollmentBudget(), split -> {
+                                var file = new QualifiedFile(split);
                                 requireQualified(context, route, publication, file);
                                 visitor.accept(new DatasetPhysicalManifest.Member(memberId(context, file),
                                         file.encoded()));
                             });
                 });
+    }
+
+    /** The store independently enforces descriptor bytes, member count, and each intake/page bound. */
+    static SplitPlanningBudget durableEnrollmentBudget() {
+        return new SplitPlanningBudget(System.nanoTime()
+                + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(ROOT_ENROLLMENT_TIMEOUT_MS),
+                DatasetPhysicalManifest.MAX_ROOT_MEMBERS, FileGranularity.WHOLE_OBJECT,
+                new SplitPlanningBudget.EncodedMetadataBudget(DatasetPhysicalManifest.MAX_ROOT_BYTES));
     }
 
     private static Context context(TrainingDatasetLifecycleStore.Version version,

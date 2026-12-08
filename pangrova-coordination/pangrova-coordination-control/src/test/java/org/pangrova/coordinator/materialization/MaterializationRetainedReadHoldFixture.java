@@ -22,7 +22,6 @@ import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.enums.ReaderKind;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.usecase.SourcePinSweeper;
-import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -170,7 +169,7 @@ final class MaterializationRetainedReadHoldFixture {
         var unrelated = new ReaderId(ReaderKind.QUERY, "ordinary-reader");
         repository.pinReader(new ReaderPin(published.id(), unrelated, "ordinary-test", now.minusSeconds(60),
                 now.minusSeconds(120)));
-        repository.purgeExpiredReaderPins(now);
+        repository.purgeExpiredReaderPins(now, 1024);
         assertThat(repository.findReaderPins(published.id())).singleElement().satisfies(pin -> {
             assertThat(pin.reader()).isEqualTo(reader);
             assertThat(pin.expiresAt()).isAfter(now);

@@ -1,0 +1,60 @@
+// Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
+#include "lance/LanceBlobStageOwner.h"
+#include "pangrova/protocol/v2/runtime.pb.h"
+
+#include <algorithm>
+#include <string_view>
+
+namespace pangrova::lance {
+namespace {
+bool invocationNonce(std::string_view value) {
+  return value.size() == 32 && std::all_of(value.begin(), value.end(), [](char byte) {
+    return (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+  });
+}
+}  // namespace
+
+LanceBlobStageOwner& LanceBlobStageOwner::instance() {
+  static LanceBlobStageOwner owner;
+  return owner;
+}
+
+void LanceBlobStageOwner::activate() { slot_.activate(); }
+void LanceBlobStageOwner::drain() { slot_.drain(); }
+
+std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& original,
+    const protocol::v2::LanceBlobStageInputRequest& request,
+    const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
+    const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
+    const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
+    std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped) {
+  resource::FileContentDigest hash;
+  hash.append(request.SerializeAsString());
+  if (original.executionId.empty() || !invocationNonce(original.invocationId) ||
+      original.requestSha256 != hash.finish().sha256 || original.tenant.empty() || original.tenant != tenant ||
+      original.catalogIdentity != catalog.SerializeAsString()) {
+    throw std::invalid_argument("Managed Blob stage differs from its original V269 invocation");
+  }
+  // This local lease is retained after the synchronous SDK prepare returns;
+  // member transfer must still use the durable V269 member reservation.
+  return slot_.prepare(original, [&] {
+    return LanceBlobStageTransfer::fromElectedArrowInput(request, catalog, tenant, workerStorage, localGrant,
+        std::move(pool), std::move(readBudget), std::move(stopped));
+  });
+}
+
+std::optional<std::string> LanceBlobStageOwner::observe(const LanceBlobStageInvocation& original) const {
+  return slot_.observe(original);
+}
+
+void LanceBlobStageOwner::withStage(const LanceBlobStageInvocation& original,
+    const std::function<void(LanceBlobStageTransfer&)>& operation) {
+  if (!operation) throw std::invalid_argument("Managed Blob stage operation is absent");
+  slot_.withStage(original, operation);
+}
+
+bool LanceBlobStageOwner::retire(const LanceBlobStageInvocation& original) {
+  return slot_.retire(original);
+}
+
+}  // namespace pangrova::lance

@@ -536,12 +536,14 @@ public interface MaterializationRepository {
     void renewReaderPins(ReaderId reader, Instant expiresAt, Instant heartbeatAt);
 
     /**
-     * Deletes expired query reader pins. Refresh-attempt pins require explicit release.
+     * Deletes one bounded page of expired query reader pins.
+     * Refresh-attempt pins require explicit release.
      *
      * @param now current instant
+     * @param limit maximum pins removed in this invocation
      * @return number of deleted pins
      */
-    int purgeExpiredReaderPins(Instant now);
+    int purgeExpiredReaderPins(Instant now, int limit);
 
     /**
      * Lists reader pins of a generation.

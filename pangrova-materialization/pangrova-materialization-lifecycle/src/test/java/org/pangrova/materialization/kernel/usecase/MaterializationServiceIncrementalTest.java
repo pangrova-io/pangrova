@@ -157,7 +157,7 @@ class MaterializationServiceIncrementalTest {
         assertThat(before).singleElement().satisfies(pin -> assertThat(pin.reader()).isEqualTo(
                 org.pangrova.materialization.api.domain.ReaderId.refreshAttempt(attempt)));
         var later = MaterializationTestFixtures.NOW.plus(Duration.ofDays(2));
-        assertThat(repository.purgeExpiredReaderPins(later)).isZero();
+        assertThat(repository.purgeExpiredReaderPins(later, 1024)).isZero();
         assertThat(repository.findReaderPins(base.id())).containsExactlyElementsOf(before);
         assertThat(repository.findReclaimableSourcePins(later, later, 10)).isEmpty();
         assertThat(repository.sourcePins(attempt)).hasSize(1).allSatisfy(pin -> assertThat(pin.state()).isEqualTo(

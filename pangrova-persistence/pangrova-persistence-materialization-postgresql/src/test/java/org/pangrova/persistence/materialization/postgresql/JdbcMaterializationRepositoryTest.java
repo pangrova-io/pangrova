@@ -463,7 +463,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         var expiredQuery = new ReaderPin(retired.id(), queryReader, "query", now.minusSeconds(1), now.minusSeconds(2));
         repository.pinReader(expiredRefresh);
         peer.pinReader(expiredQuery);
-        assertThat(peer.purgeExpiredReaderPins(future)).isOne();
+        assertThat(peer.purgeExpiredReaderPins(future, 1024)).isOne();
         assertThat(repository.findReaderPins(retired.id())).containsExactly(expiredRefresh);
         assertThat(peer.findCollectableGenerations(future, future, 100)).extracting(Generation::id)
                 .doesNotContain(retired.id());
@@ -896,7 +896,7 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
         assertThat(repository.findReaderPins(generation)).containsExactly(attemptPin);
         repository.pinReader(queryPin);
         repository.renewReaderPins(attemptReader, now.plusSeconds(200), now.plusSeconds(10));
-        assertThat(repository.purgeExpiredReaderPins(now.plusSeconds(50))).isOne();
+        assertThat(repository.purgeExpiredReaderPins(now.plusSeconds(50), 1024)).isOne();
         assertThat(repository.findReaderPins(generation)).extracting(ReaderPin::reader)
                 .containsExactly(attemptReader);
         repository.releaseReaderPins(queryReader);

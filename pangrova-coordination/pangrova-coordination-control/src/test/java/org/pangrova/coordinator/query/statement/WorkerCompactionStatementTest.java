@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.statement;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
@@ -13,6 +14,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerCompactionStatementTest {
     @Test
@@ -49,6 +51,34 @@ class WorkerCompactionStatementTest {
     }
 
     @Test
+    void lostAcknowledgementReopensExactDurablePublicationCounts() {
+        var evidence = new CompactionPublicationMetrics(28, 18);
+        var terminal = terminal(MaintenanceRunState.SUCCEEDED, evidence.details());
+        var outcome = new WorkerCompactionRunHost.Outcome(terminal, Optional.empty(),
+                Optional.of(new CompactionWorkStatistics(4, 8, 30, 9000, 2048, 19, 1000)));
+        var row = WorkerCompactionStatement.rows(outcome).get(0);
+        assertThat(row.getLong("input_files")).isEqualTo(30);
+        assertThat(row.getLong("output_files")).isEqualTo(19);
+        assertThat(row.getLong("files_compacted")).isEqualTo(28);
+        assertThat(row.getLong("files_produced")).isEqualTo(18);
+        assertThat(row.getString("already_published")).isNull();
+    }
+
+    @Test
+    void actualAcknowledgementAndDurableCountsMustAgree() {
+        var evidence = new CompactionPublicationMetrics(28, 18);
+        var outcome = new WorkerCompactionRunHost.Outcome(
+                terminal(MaintenanceRunState.SUCCEEDED, evidence.details()),
+                Optional.of(new CompactionMaintenance.Publication(28, 18, true)), Optional.empty());
+        assertThat(WorkerCompactionStatement.rows(outcome).get(0).getString("already_published"))
+                .isEqualTo("true");
+        var inconsistent = new WorkerCompactionRunHost.Outcome(outcome.run(),
+                Optional.of(new CompactionMaintenance.Publication(28, 19, false)), Optional.empty());
+        assertThatThrownBy(() -> WorkerCompactionStatement.rows(inconsistent))
+                .hasMessageContaining("differs from its exact terminal counts");
+    }
+
+    @Test
     void noRewriteRetainsEmptyResultAndUnknownStatisticsDoNotBecomeZero() {
         var skipped = new WorkerCompactionRunHost.Outcome(
                 terminal(MaintenanceRunState.SKIPPED), Optional.empty(), Optional.empty());
@@ -60,8 +90,12 @@ class WorkerCompactionStatementTest {
     }
 
     private static TableMaintenanceRun terminal(MaintenanceRunState state) {
+        return terminal(state, Map.of());
+    }
+
+    private static TableMaintenanceRun terminal(MaintenanceRunState state, Map<String, String> details) {
         var started = Instant.parse("2026-01-01T00:00:00Z");
         return new TableMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), MaintenanceOperation.COMPACT,
-                "MANUAL", state, "source", "published", Map.of(), "actor", started, started.plusSeconds(1));
+                "MANUAL", state, "source", "published", details, "actor", started, started.plusSeconds(1));
     }
 }

@@ -3,6 +3,7 @@ package org.pangrova.testing.integration.catalog;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
@@ -16,6 +17,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -181,6 +183,10 @@ final class PaimonRetainedCompactionStageProbe {
             assertThat(publication.inputFilesReplaced()).isEqualTo(page.groups().get(0).inputFiles());
             assertThat(publication.outputFilesPublished()).isEqualTo(receipt.outputFiles());
             assertThat(publication.alreadyPublished()).isFalse();
+            var reopenedTerminal = new JdbcTableControlMaintenanceStore(db)
+                    .findRun(admitted.run().runId()).orElseThrow();
+            assertThat(CompactionPublicationMetrics.fromDetails(reopenedTerminal.details()))
+                    .contains(CompactionPublicationMetrics.acknowledged(publication));
             int beforeReplay = coordinatorOpens.get();
             assertThat(planner.publish(plan, settlements, () -> {})).isEqualTo(
                     new CompactionMaintenance.Publication(publication.inputFilesReplaced(),

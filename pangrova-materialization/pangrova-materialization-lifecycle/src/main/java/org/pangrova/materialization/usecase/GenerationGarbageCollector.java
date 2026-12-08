@@ -63,7 +63,7 @@ public final class GenerationGarbageCollector {
             throw new IllegalArgumentException("policy must not be null");
         }
         Instant now = clock.now();
-        repository.purgeExpiredReaderPins(now);
+        int expiredQueryPins = repository.purgeExpiredReaderPins(now, GcPolicy.EXPIRED_QUERY_PIN_BATCH_SIZE);
         List<Generation> candidates = repository.findCollectableGenerations(
                 now, now.minus(policy.retention()), policy.batchSize());
         int collected = 0;
@@ -94,7 +94,7 @@ public final class GenerationGarbageCollector {
                 failed++;
             }
         }
-        return new GcReport(candidates.size(), collected, skipped, failed);
+        return new GcReport(candidates.size(), collected, skipped, failed, expiredQueryPins);
     }
 
     private void markFailed(GcLedgerEntry entry, RuntimeException failure) {

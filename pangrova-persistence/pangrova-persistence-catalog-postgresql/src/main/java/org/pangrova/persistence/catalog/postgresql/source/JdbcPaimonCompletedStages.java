@@ -4,6 +4,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
@@ -53,6 +54,47 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
                     throw new IllegalStateException(
                             "Paimon compaction requires its full original sealed and drained page chain");
                 }
+            }
+        }
+    }
+
+    /**
+     * Read the sealed physical group counts only after the exact SDK candidate has been prepared.
+     * Paimon verifies the original SDK plan, every removed/produced descriptor and the complete
+     * candidate manifest delta before retaining that preparation. Consequently these counts
+     * describe the publication only in that original terminal transaction, not a general estimate.
+     */
+    static CompactionPublicationMetrics publicationMetrics(Connection c, PaimonCompactionAuthority.Recorded recorded)
+            throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT count(*) AS measured_groups,
+                       sum((member->>'inputFiles')::bigint) AS replaced,
+                       sum(s.output_file_count) AS published,
+                       (SELECT sum(group_count) FROM compaction_pages WHERE run_id=?) AS admitted_groups
+                FROM compaction_pages p
+                CROSS JOIN LATERAL jsonb_array_elements(p.page_content->'groups') AS members(member)
+                JOIN compaction_group_attempts g ON g.run_id=p.run_id AND g.page_ordinal=p.page_ordinal
+                    AND g.group_ordinal=(member->>'ordinal')::bigint
+                JOIN compaction_group_worker_issuances i ON i.run_id=g.run_id AND i.page_ordinal=g.page_ordinal
+                    AND i.group_ordinal=g.group_ordinal AND i.issuance_event_id=g.attempt_id
+                JOIN paimon_compaction_stage_executions s ON s.issuance_event=i.issuance_event_id
+                WHERE p.run_id=? AND s.fingerprint=? AND p.settled_at IS NOT NULL
+                    AND g.settled_at IS NOT NULL AND i.drained_at IS NOT NULL AND s.sealed_at IS NOT NULL
+                    AND (s.receipt_reference,s.output_inventory_sha256,s.output_file_count,s.output_bytes)
+                        =(g.receipt_reference,g.output_inventory_sha256::text,g.output_file_count,g.output_bytes)
+                """)) {
+            UUID id = recorded.admission().run().runId();
+            query.setObject(1, id);
+            query.setObject(2, id);
+            query.setString(3, recorded.admission().fingerprint());
+            try (var result = query.executeQuery()) {
+                if (!result.next()) throw mismatch();
+                long groups = result.getLong("measured_groups");
+                long replaced = result.getLong("replaced");
+                long published = result.getLong("published");
+                if (groups <= 0 || groups != result.getLong("admitted_groups")
+                        || replaced <= 0 || published <= 0) throw mismatch();
+                return new CompactionPublicationMetrics(replaced, published);
             }
         }
     }

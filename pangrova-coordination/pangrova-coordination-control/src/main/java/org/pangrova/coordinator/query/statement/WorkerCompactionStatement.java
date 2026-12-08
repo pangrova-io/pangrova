@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -65,6 +66,12 @@ final class WorkerCompactionStatement {
         if (run.state() == MaintenanceRunState.SKIPPED) return List.of();
         var statistics = outcome.statistics();
         var publication = outcome.publication();
+        var acknowledged = publication.map(CompactionPublicationMetrics::acknowledged);
+        var durable = CompactionPublicationMetrics.fromDetails(run.details());
+        if (acknowledged.isPresent() && durable.isPresent() && !acknowledged.equals(durable)) {
+            throw new IllegalStateException("Compaction acknowledgement differs from its exact terminal counts");
+        }
+        var published = durable.or(() -> acknowledged);
         return List.of(TypedRow.builder().putString("result", "COMPACT")
                 .putString("task_id", run.runId().toString()).putString("snapshot_id", run.versionAfter())
                 // Estimated inputs and staged candidate outputs never become publication metrics.
@@ -74,11 +81,11 @@ final class WorkerCompactionStatement {
                 .putRaw("input_bytes", statistics.map(CompactionWorkStatistics::estimatedInputBytes).orElse(null))
                 .putRaw("output_files", statistics.map(CompactionWorkStatistics::stagedOutputFiles).orElse(null))
                 .putRaw("output_bytes", statistics.map(CompactionWorkStatistics::stagedOutputBytes).orElse(null))
-                // Keep the scheduler's existing exact-count fields; a lost format
-                // acknowledgement produces NULL, not a fabricated zero or input estimate.
-                .putRaw("files_compacted", publication.map(CompactionMaintenance.Publication::inputFilesReplaced)
+                // A lost acknowledgement can recover only the counts committed atomically with
+                // the original terminal receipt. The actual acknowledgement replay flag stays unknown.
+                .putRaw("files_compacted", published.map(CompactionPublicationMetrics::inputFilesReplaced)
                         .orElse(null))
-                .putRaw("files_produced", publication.map(CompactionMaintenance.Publication::outputFilesPublished)
+                .putRaw("files_produced", published.map(CompactionPublicationMetrics::outputFilesPublished)
                         .orElse(null))
                 .putRaw("already_published", publication.map(CompactionMaintenance.Publication::alreadyPublished)
                         .map(String::valueOf).orElse(null))

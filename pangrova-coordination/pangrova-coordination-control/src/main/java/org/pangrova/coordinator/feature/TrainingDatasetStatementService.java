@@ -132,7 +132,7 @@ public final class TrainingDatasetStatementService {
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
         physicalManifestPlanner = (read, lifecycleClock) -> DatasetPhysicalSplitPlan.prepareStored(
-                read.version(), read.session(), read.relation(), catalogs, lifecycle, lifecycleClock);
+                read, catalogs, retention, lifecycle, lifecycleClock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
                 this::manifest, new TrainingDatasetArtifactReclaimer(catalogs, secrets)::reclaim, clock);

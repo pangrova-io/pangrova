@@ -900,8 +900,8 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     }
 
     @Override
-    public int purgeExpiredReaderPins(Instant now) {
-        return readerPins.purgeExpiredReaderPins(now);
+    public int purgeExpiredReaderPins(Instant now, int limit) {
+        return readerPins.purgeExpiredReaderPins(now, limit);
     }
 
     @Override

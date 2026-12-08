@@ -2,6 +2,7 @@
 // Official SDK Arrow CREATE, original-name transfer and exact-version recovery.
 // The local provider and owner are recording SPIs, not cloud or catalog evidence.
 #include "lance/LanceBlobStageTransfer.h"
+#include "lance/LanceBlobStageSlot.h"
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputWriter.h"
@@ -279,30 +280,21 @@ void sdkInventoryAndTransfer() {
   options.input_bytes = 16ULL << 20;
   options.stage_bytes = 32ULL << 20;
   options.metadata_bytes = 8ULL << 20;
-  LanceBlobStageTransfer stage(input, options);
+  LanceBlobStageSlot<LanceBlobStageTransfer> stageSlot;
+  stageSlot.activate();
+  const LanceBlobStageInvocation invocation{"fixture-create", "fixture-invocation", "fixture-request-sha",
+      "fixture-tenant", catalog.SerializeAsString()};
+  const auto originalInventory = stageSlot.prepare(invocation, [&] {
+    return std::make_unique<LanceBlobStageTransfer>(input, options);
+  });
+  require(stageSlot.observe(invocation) == originalInventory, "reopen exact original live SDK inventory");
   LanceBlobStageInventory report;
-  require(report.ParseFromString(stage.describeSealedInventory()), "valid canonical SDK inventory");
+  require(report.ParseFromString(originalInventory), "valid canonical SDK inventory");
   require(report.rows() == elected.rows() && report.version() == 1 && report.has_blob_field_id() && report.blob_field_id() >= 0
       && report.physical_schema_sha256().size() == 32 && report.semantic_schema_sha256().size() == 32
       && report.publication_intent_sha256() == std::string(32, 0x41)
       && report.transaction_uuid() == std::string(16, 0x52) && report.timestamp_nanos() == options.timestamp_nanos,
       "frozen CREATE identity, schema and rows");
-  require(report.inventory_sha256().size() == 32 &&
-      static_cast<uint32_t>(report.members_size()) == stage.inventory().member_count, "every original member");
-  // Use real SDK member shapes and make only the *last* member too large.
-  // A transport cannot issue the earlier members of that closure.
-  std::vector<SealedBlobMember> oversized;
-  for (uint32_t i = 0; i < stage.inventory().member_count; ++i) oversized.push_back(stage.member(i));
-  auto& last = oversized.back().content.size;
-  const auto prefix = report.total_bytes() - last;
-  last = 64ULL * 1024 * 1024 + 1;
-  bool rejected = false;
-  try {
-    pangrova::lance::detail::requireTransferableInventory(oversized, prefix + last);
-  } catch (const std::runtime_error&) {
-    rejected = true;
-  }
-  require(rejected, "untransferable final member must reject the entire inventory");
   struct Original {
     Original(ArtifactObjectProvider provider, BlobMemberIntent target)
         : storage(provider), owner(std::move(target)) {}
@@ -315,32 +307,51 @@ void sdkInventoryAndTransfer() {
   auto budget = std::make_shared<TaskObjectReadBudget>(4 * report.total_bytes());
   std::array<bool, 5> seen{};
   uint64_t total = 0;
-  for (int i = 0; i < report.members_size(); ++i) {
-    const auto original = stage.member(i);
-    const auto& reported = report.members(i);
-    require(original.role <= 4 && reported.relative_path() == original.relativePath
-        && reported.size_bytes() == original.content.size && reported.sha256() == original.content.sha256
-        && static_cast<uint32_t>(reported.role()) == original.role, "exact SDK member identity");
-    seen.at(original.role) = true;
-    total += original.content.size;
-    for (const auto p : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
-      const auto root = std::string(artifactObjectProviderScheme(p)) + "local-bucket/warehouse/sdk";
-      BlobMemberIntent target{{}, {}, static_cast<uint32_t>(i), static_cast<uint32_t>(reported.role()),
-          reported.relative_path(), root, root + "/" + reported.relative_path(),
-          {reported.sha256(), reported.size_bytes()}};
-      std::copy_n(report.publication_intent_sha256().begin(), target.intent.size(), target.intent.begin());
-      std::copy_n(report.inventory_sha256().begin(), target.inventory.size(), target.inventory.begin());
-      // LocalVersion is a non-copyable provider; create and retain the
-      // original instance so readback after retirement cannot see stage bytes.
-      auto entry = std::make_unique<Original>(p, std::move(target));
-      stage.transfer(entry->owner, entry->storage, *pool, *budget, scratch);
-      require(entry->owner.starts == 1 && entry->owner.confirms == 1 && entry->storage.writes == 1 &&
-          entry->storage.nextOffset == reported.size_bytes(), "one exact SDK member transfer and ACK");
-      originals.push_back(std::move(entry));
+  stageSlot.withStage(invocation, [&](LanceBlobStageTransfer& stage) {
+    require(report.inventory_sha256().size() == 32 &&
+        static_cast<uint32_t>(report.members_size()) == stage.inventory().member_count, "every original member");
+    // Use real SDK member shapes and make only the *last* member too large.
+    // A transport cannot issue the earlier members of that closure.
+    std::vector<SealedBlobMember> oversized;
+    for (uint32_t i = 0; i < stage.inventory().member_count; ++i) oversized.push_back(stage.member(i));
+    auto& last = oversized.back().content.size;
+    const auto prefix = report.total_bytes() - last;
+    last = 64ULL * 1024 * 1024 + 1;
+    bool rejected = false;
+    try {
+      pangrova::lance::detail::requireTransferableInventory(oversized, prefix + last);
+    } catch (const std::runtime_error&) {
+      rejected = true;
     }
-  }
-  require(seen[1] && seen[2] && seen[3] && seen[4] && total == report.total_bytes(), "complete original closure");
-  stage.retire();
+    require(rejected, "untransferable final member must reject the entire inventory");
+    for (int i = 0; i < report.members_size(); ++i) {
+      const auto original = stage.member(i);
+      const auto& reported = report.members(i);
+      require(original.role <= 4 && reported.relative_path() == original.relativePath
+          && reported.size_bytes() == original.content.size && reported.sha256() == original.content.sha256
+          && static_cast<uint32_t>(reported.role()) == original.role, "exact SDK member identity");
+      seen.at(original.role) = true;
+      total += original.content.size;
+      for (const auto p : {ArtifactObjectProvider::S3, ArtifactObjectProvider::OSS}) {
+        const auto root = std::string(artifactObjectProviderScheme(p)) + "local-bucket/warehouse/sdk";
+        BlobMemberIntent target{{}, {}, static_cast<uint32_t>(i), static_cast<uint32_t>(reported.role()),
+            reported.relative_path(), root, root + "/" + reported.relative_path(),
+            {reported.sha256(), reported.size_bytes()}};
+        std::copy_n(report.publication_intent_sha256().begin(), target.intent.size(), target.intent.begin());
+        std::copy_n(report.inventory_sha256().begin(), target.inventory.size(), target.inventory.begin());
+        // LocalVersion is a non-copyable provider; create and retain the
+        // original instance so readback after retirement cannot see stage bytes.
+        auto entry = std::make_unique<Original>(p, std::move(target));
+        stage.transfer(entry->owner, entry->storage, *pool, *budget, scratch);
+        require(entry->owner.starts == 1 && entry->owner.confirms == 1 && entry->storage.writes == 1 &&
+            entry->storage.nextOffset == reported.size_bytes(), "one exact SDK member transfer and ACK");
+        originals.push_back(std::move(entry));
+      }
+    }
+    require(seen[1] && seen[2] && seen[3] && seen[4] && total == report.total_bytes(), "complete original closure");
+  });
+  require(stageSlot.retire(invocation) && !stageSlot.observe(invocation), "retire original SDK stage exactly once");
+  stageSlot.drain();
   for (const auto& entry : originals) {
     entry->storage.nextOffset = 0;
     LanceBlobStageTransfer::verifyRecorded(entry->owner, entry->storage, *budget, scratch);

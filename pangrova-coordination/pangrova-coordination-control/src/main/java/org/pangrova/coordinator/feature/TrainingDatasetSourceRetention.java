@@ -248,9 +248,14 @@ final class TrainingDatasetSourceRetention {
         return hold -> validate(version, Objects.requireNonNull(statuses.get(hold), "enrolled Dataset owner"));
     }
 
+    /** Select the existing retained-publication authority for this enrolled owner. */
+    boolean usesAuthoritativePublication(DatasetSourceHold hold) {
+        return "PAIMON".equals(Objects.requireNonNull(hold, "enrolled Dataset source").source().format());
+    }
+
     void validate(Version version, SourceHoldStatus member) {
         var hold = member.hold();
-        if ("PAIMON".equals(hold.source().format())) {
+        if (usesAuthoritativePublication(hold)) {
             PaimonDatasetRetainedSource.restore(version, member, catalogs, requirePaimonAuthority()::restore);
         } else {
             validate(hold.source(), hold.owner(), retainedSession(version, hold.source()), hold.catalogSha256());

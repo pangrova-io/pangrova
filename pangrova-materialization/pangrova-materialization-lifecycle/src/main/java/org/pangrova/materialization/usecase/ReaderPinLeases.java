@@ -117,12 +117,12 @@ public final class ReaderPinLeases {
     }
 
     /**
-     * Deletes query pins whose lease already expired; refresh attempts require explicit release.
+     * Deletes one bounded batch of expired query pins; refresh attempts require explicit release.
      *
      * @return number of deleted pins
      */
     public int purgeExpired() {
-        return repository.purgeExpiredReaderPins(clock.now());
+        return repository.purgeExpiredReaderPins(clock.now(), GcPolicy.EXPIRED_QUERY_PIN_BATCH_SIZE);
     }
 
     /** Renewal period that keeps an active query well inside its lease. */
