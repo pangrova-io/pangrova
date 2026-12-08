@@ -2,7 +2,7 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -42,21 +42,15 @@ final class IcebergOriginalObjectTransfer {
 
     ExactObjectRevision.Target requireWritableTarget(String uri, long size) {
         String relative = objects.relative(uri);
-        var target = location.exactTarget(relative, size);
-        if (!target.equals(storage.requireReservedPutTarget(location, relative, size))) {
-            throw new IllegalArgumentException("Iceberg reserved target differs from the validated provider route");
-        }
-        return target;
+        return ReservedObjectTransfer.requireWritableTarget(storage, location, relative, size);
     }
 
     ExactObjectRevision putOriginal(String uri, InputStream input, long size) throws IOException {
         String relative = objects.relative(uri);
         var target = requireWritableTarget(uri, size);
-        var original = storage.putReservedRevision(location, relative, input, size, "application/octet-stream");
+        var original = ReservedObjectTransfer.putOriginal(storage, location, relative, target, input,
+                "application/octet-stream");
         objects.require(uri, original);
-        if (original.sizeBytes() != target.sizeBytes() || !original.objectKey().equals(target.objectKey())) {
-            throw new IOException("Iceberg original PUT receipt differs from reserved object");
-        }
         return original;
     }
 
@@ -66,12 +60,10 @@ final class IcebergOriginalObjectTransfer {
         if (original == null) throw new IOException("Iceberg original acknowledged object is unavailable");
         String relative = objects.require(uri, original);
         if (size != original.sizeBytes()) throw new IOException("Iceberg acknowledged object size differs");
-        var observed = ExactObjectRangeTransfer.digestReservedRevision(storage, location, original, relative, size);
-        if (!Sha256Digests.equalSha256(sha256, observed)) {
-            throw new IOException("Iceberg retained object bytes differ from the authored draft");
-        }
-        return new CatalogObjectMembership.Receipt(scope.namespaceId(), uri, original.versionId(),
-                original.sizeBytes(), observed);
+        var observed = ReservedObjectTransfer.verifyOriginal(storage, location, relative,
+                new ReservedObjectTransfer.Intent(location.exactTarget(relative, size), sha256), original, () -> {});
+        return new CatalogObjectMembership.Receipt(scope.namespaceId(), uri, observed.revision().versionId(),
+                observed.revision().sizeBytes(), observed.sha256());
     }
 
 }

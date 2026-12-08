@@ -337,6 +337,15 @@ and confirmation after exact historical readback. Recovery consumes the saved
 ACK without repeating the PUT. This is a filesystem component contract; it
 does not admit Native OSS artifact publication or authorize physical cleanup.
 
+Iceberg and Paimon catalog-owned reserved object writers share the same physical
+target preflight, single exact PUT, and original-version readback operations in
+`ReservedObjectTransfer`. The physical operations do not acquire an owner or
+combine format-specific state transitions: Iceberg retains its original ACK
+before verifying, and Paimon may submit and later verify its durable ACK under a
+separate original owner call. Both keep their own catalog membership and
+snapshot publication logic. The single shared physical transfer bounds borrowed
+input and historical digest reads independently of the table format.
+
 The OSS implementation sends the declared borrowed byte window once through the
 bounded, non-replayable filesystem stream. It accepts only the documented
 PutObject success status and an unambiguous immutable version and encryption

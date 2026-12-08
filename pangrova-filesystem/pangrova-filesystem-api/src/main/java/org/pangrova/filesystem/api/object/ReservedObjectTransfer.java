@@ -63,12 +63,58 @@ public final class ReservedObjectTransfer {
     public static Intent preflight(ObjectStoreAccessor accessor, ObjectLocation location,
             String relativePath, long sizeBytes, String expectedSha256) {
         var intent = new Intent(location.exactTarget(relativePath, sizeBytes), expectedSha256);
-        requireLocalTarget(accessor, location, relativePath, intent);
+        requireLocalTarget(accessor, location, relativePath, intent.target());
         if (!accessor.supportsReservedPut(location)
-                || !intent.target().equals(accessor.requireReservedPutTarget(location, relativePath, sizeBytes))) {
+                || !intent.target().equals(requireWritableTarget(accessor, location, relativePath, sizeBytes))) {
             throw new IllegalArgumentException("Original reservation differs from its admitted write route");
         }
         return intent;
+    }
+
+    /** Pure provider validation used before a format-owned original object slot is allocated. */
+    public static ExactObjectRevision.Target requireWritableTarget(ObjectStoreAccessor accessor,
+            ObjectLocation location, String relativePath, long sizeBytes) {
+        var target = location.exactTarget(relativePath, sizeBytes);
+        requireLocalTarget(accessor, location, relativePath, target);
+        if (!target.equals(accessor.requireReservedPutTarget(location, relativePath, sizeBytes))) {
+            throw new IllegalArgumentException("Original reservation differs from its admitted write route");
+        }
+        return target;
+    }
+
+    /**
+     * Physical original PUT for existing format-owned, durably initiated slots. Its caller retains
+     * the original ACK before any subsequent provider or catalog operation. No durable START,
+     * confirmation, publication or retry is performed here. The input remains borrowed.
+     */
+    public static ExactObjectRevision putOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, ExactObjectRevision.Target target, InputStream input, String contentType)
+            throws IOException {
+        Objects.requireNonNull(target, "target");
+        if (!target.equals(requireWritableTarget(accessor, location, relativePath, target.sizeBytes()))) {
+            throw new IllegalArgumentException("Durable reservation differs from its intended object");
+        }
+        var window = new ExactUploadStream(input, target.sizeBytes());
+        var original = accessor.putReservedRevision(location, relativePath, window, target.sizeBytes(), contentType);
+        window.requireConsumed();
+        requireOriginal(target, original);
+        return original;
+    }
+
+    /**
+     * Positive, bounded historical content observation of an already acknowledged object.
+     * Format-specific durable confirmation remains with the caller; no new PUT is possible.
+     */
+    public static Verified verifyOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, Intent intent, ExactObjectRevision original, Runnable checkpoint) throws IOException {
+        requireLocalTarget(accessor, location, relativePath, intent.target());
+        requireOriginal(intent.target(), original);
+        String observed = ExactObjectRangeTransfer.digestReservedRevision(accessor, location, original, relativePath,
+                intent.target().sizeBytes(), checkpoint);
+        if (!Sha256Digests.equalSha256(intent.sha256(), observed)) {
+            throw new IOException("Reserved object bytes differ from the original expected content");
+        }
+        return new Verified(original, observed);
     }
 
     /**
@@ -94,8 +140,7 @@ public final class ReservedObjectTransfer {
             throw new IOException("Host changed the original reservation before submission");
         }
         reservation.start();
-        var original = accessor.putReservedRevision(location, relativePath, input, target.sizeBytes(), contentType);
-        requireOriginal(intent, original);
+        var original = putOriginal(accessor, location, relativePath, target, input, contentType);
         // Never substitute a later HEAD, or perform more provider I/O before preserving this ACK.
         reservation.acknowledge(original);
         var recorded = reservation.acknowledged();
@@ -178,41 +223,38 @@ public final class ReservedObjectTransfer {
     public static Verified recoverAcknowledged(ObjectStoreAccessor accessor, ObjectLocation location,
             String relativePath, OriginalReservation reservation) throws IOException {
         var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
-        requireLocalTarget(accessor, location, relativePath, intent);
+        requireLocalTarget(accessor, location, relativePath, intent.target());
         reservation.requireCurrent();
         return verify(accessor, location, relativePath, reservation, intent, reservation.acknowledged());
     }
 
     private static Verified verify(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
             OriginalReservation reservation, Intent intent, ExactObjectRevision recorded) throws IOException {
-        requireLocalTarget(accessor, location, relativePath, intent);
-        requireOriginal(intent, recorded);
+        requireLocalTarget(accessor, location, relativePath, intent.target());
+        requireOriginal(intent.target(), recorded);
         if (!intent.equals(reservation.intent())) {
             throw new IOException("Host changed the original reservation during transfer");
         }
-        String observed = ExactObjectRangeTransfer.digestReservedRevision(accessor, location, recorded, relativePath,
-                intent.target().sizeBytes(), reservation::requireCurrent);
-        if (!Sha256Digests.equalSha256(intent.sha256(), observed)) {
-            throw new IOException("Reserved object bytes differ from the original expected content");
-        }
-        var expected = new Verified(recorded, observed);
+        var expected = verifyOriginal(accessor, location, relativePath, intent, recorded,
+                reservation::requireCurrent);
         reservation.requireCurrent();
-        if (!expected.equals(reservation.confirm(recorded, observed))) {
+        if (!expected.equals(reservation.confirm(recorded, expected.sha256()))) {
             throw new IOException("Host changed the verified original revision");
         }
         return expected;
     }
 
     private static void requireLocalTarget(ObjectStoreAccessor accessor, ObjectLocation location,
-            String relativePath, Intent intent) {
+            String relativePath, ExactObjectRevision.Target target) {
         if (!accessor.supportsExactVersionReads() || accessor.storageType() != location.profile().type()
-                || !intent.target().equals(location.exactTarget(relativePath, intent.target().sizeBytes()))) {
+                || !target.equals(location.exactTarget(relativePath, target.sizeBytes()))) {
             throw new IllegalArgumentException("Durable reservation differs from the original storage route");
         }
     }
 
-    private static void requireOriginal(Intent intent, ExactObjectRevision original) throws IOException {
-        if (original == null || !intent.target().acknowledged(original.versionId()).equals(original)) {
+    private static void requireOriginal(ExactObjectRevision.Target target, ExactObjectRevision original)
+            throws IOException {
+        if (original == null || !target.acknowledged(original.versionId()).equals(original)) {
             throw new IOException("Original provider acknowledgment differs from the reserved target");
         }
     }

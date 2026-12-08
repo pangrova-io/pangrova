@@ -1,7 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -54,7 +54,8 @@ final class PaimonReservedObjectWriter {
         Objects.requireNonNull(bytes);
         String relative = requireWritableTarget(slot);
         ledger.start(slot);
-        var version = storage.putReservedRevision(location, relative, bytes, slot.bytes(), "application/octet-stream");
+        var version = ReservedObjectTransfer.putOriginal(storage, location, relative,
+                location.exactTarget(relative, slot.bytes()), bytes, "application/octet-stream");
         slot.requireRevision(version);
         ledger.acknowledge(slot, version);
     }
@@ -64,20 +65,18 @@ final class PaimonReservedObjectWriter {
         String relative = relative(slot);
         var version = ledger.observed(slot);
         slot.requireRevision(version);
-        String digest = ExactObjectRangeTransfer.digestReservedRevision(storage, location, version, relative,
-                slot.bytes());
-        var expected = slot.verified(version, digest);
-        var confirmed = ledger.confirm(slot, version, digest);
+        var observed = ReservedObjectTransfer.verifyOriginal(storage, location, relative,
+                new ReservedObjectTransfer.Intent(location.exactTarget(relative, slot.bytes()), slot.sha256()),
+                version, () -> {});
+        var expected = slot.verified(version, observed.sha256());
+        var confirmed = ledger.confirm(slot, version, observed.sha256());
         if (!expected.equals(confirmed)) throw new IllegalStateException("Paimon ledger changed verified receipt");
         return confirmed;
     }
 
     private String requireWritableTarget(PaimonStagedObject slot) {
         String relative = relative(slot);
-        var target = storage.requireReservedPutTarget(location, relative, slot.bytes());
-        if (!location.exactTarget(relative, slot.bytes()).equals(target)) {
-            throw new IllegalArgumentException("Paimon reserved target differs from the validated provider route");
-        }
+        ReservedObjectTransfer.requireWritableTarget(storage, location, relative, slot.bytes());
         return relative;
     }
 
