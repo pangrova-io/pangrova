@@ -100,6 +100,25 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
         assertThat(store.reconcileSnapshotRead(first, NOW)).isTrue();
         assertThat(store.findReads(List.of(identity))).containsEntry(identity,
                 new ReadLease(first, null, TrainingDatasetReadState.DRAINED));
+        // Actual durable expiry after a store reopen. No local reader map is involved.
+        var restarted = store(db);
+        var due = expected.values().stream().filter(read ->
+                read.state() == TrainingDatasetReadState.PREPARING || read.state() == TrainingDatasetReadState.ACTIVE)
+                .map(read -> ReadIdentity.of(read.request())).filter(key -> !key.equals(identity))
+                .sorted(java.util.Comparator.comparing(ReadIdentity::readId)).toList();
+        assertThat(restarted.requestExpiredDataReads(32, NOW.plusSeconds(29))).isEmpty();
+        var closed = new ArrayList<ReadIdentity>();
+        for (int offset = 0; offset < due.size(); offset += 32) {
+            var page = restarted.requestExpiredDataReads(32, NOW.plusSeconds(30));
+            assertThat(page).containsExactlyElementsOf(due.subList(offset, Math.min(due.size(), offset + 32)));
+            closed.addAll(page);
+        }
+        assertThat(closed).containsExactlyElementsOf(due);
+        assertThat(restarted.requestExpiredDataReads(32, NOW.plusSeconds(60))).isEmpty();
+        assertThat(restarted.findReads(closed).values()).allSatisfy(read ->
+                assertThat(read.state()).isEqualTo(TrainingDatasetReadState.CLOSING));
+        assertThat(restarted.findReadByExecution(first.readId()).orElseThrow().state())
+                .isEqualTo(TrainingDatasetReadState.DRAINED);
     }
 
     private record Cohort(Definition definition, Intent intent, String manifest) { }

@@ -69,6 +69,15 @@ ordinary public route remains unavailable for the private vector. This is an
 acceptance scenario, not a claim of a successful run on every provider or a
 public materialized-vector capability.
 
+V292 adds an independent, bounded data-reader expiry sweep. A new
+Coordinator does not require the original process's in-memory reader map:
+it discovers due PREPARING/ACTIVE data leases by immutable deadline and
+read identity, repeats the exact version-and-read lock order, and persists
+CLOSING before requesting ordinary cancellation where no local registration
+is available. Public and private materialized data readers share this normal
+lifecycle; metadata-only qualification remains separate. Expiry is not a
+physical drain receipt and cannot release a retained source or generation.
+
 ## What a retained source receipt proves
 
 The logical catalog records the version selectors. A separate physical receipt binds each

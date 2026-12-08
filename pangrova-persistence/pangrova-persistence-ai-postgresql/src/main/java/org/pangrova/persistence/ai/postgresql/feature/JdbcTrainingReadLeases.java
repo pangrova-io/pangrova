@@ -412,6 +412,63 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         });
     }
 
+    /** Bounded discovery; each actual close uses the normal version -> read lock order. */
+    List<ReadIdentity> requestExpired(int limit, Instant now) {
+        if (limit < 1 || limit > TrainingDatasetLifecycleStore.MAX_READ_LOOKUPS) {
+            throw new IllegalArgumentException("Invalid Dataset expired read batch");
+        }
+        Objects.requireNonNull(now, "Dataset read expiry instant");
+        var candidates = transaction(dataSource, connection -> {
+            var pending = new ArrayList<ReadRequest>();
+            try (var query = connection.prepareStatement("""
+                    SELECT * FROM training_dataset_read_leases
+                    WHERE read_purpose IN ('PUBLIC','MATERIALIZED_QUALIFICATION')
+                        AND state IN ('PREPARING','ACTIVE') AND expires_at<=?
+                    ORDER BY expires_at,read_id LIMIT ?
+                    """)) {
+                setInstant(query, 1, now);
+                query.setInt(2, limit);
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) pending.add(map(rows).request());
+                }
+            }
+            return List.copyOf(pending);
+        });
+        var closing = new ArrayList<ReadIdentity>();
+        RuntimeException firstFailure = null;
+        for (var candidate : candidates) {
+            try {
+                if (closeExpired(candidate, now)) closing.add(ReadIdentity.of(candidate));
+            } catch (RuntimeException failure) {
+                if (firstFailure == null) {
+                    firstFailure = failure;
+                } else if (firstFailure != failure) {
+                    firstFailure.addSuppressed(failure);
+                }
+            }
+        }
+        if (firstFailure != null) throw firstFailure;
+        return List.copyOf(closing);
+    }
+
+    private boolean closeExpired(ReadRequest request, Instant now) {
+        return transaction(dataSource, connection -> {
+            require(connection, request.key(), true);
+            String tenant = request.key().id().tenantId();
+            var existing = find(connection, tenant, request.readId(), true);
+            if (existing.isEmpty()) return false;
+            var lease = existing.orElseThrow();
+            requireExact(lease, request);
+            if (lease.request().expiresAt().isAfter(now)
+                    || (lease.state() != TrainingDatasetReadState.PREPARING
+                        && lease.state() != TrainingDatasetReadState.ACTIVE)) {
+                return false;
+            }
+            updateState(connection, tenant, request.readId(), TrainingDatasetReadState.CLOSING, now);
+            return true;
+        });
+    }
+
     /** Same durable ordinary query-retirement predicate as JdbcExecutionAnchorStore. */
     private static final String QUERY_RETIRED = """
             AND NOT EXISTS (SELECT 1 FROM execution_anchor a WHERE a.execution_id=r.read_id)

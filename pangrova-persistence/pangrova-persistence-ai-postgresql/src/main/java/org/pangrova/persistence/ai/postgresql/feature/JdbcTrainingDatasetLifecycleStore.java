@@ -824,6 +824,11 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public List<ReadIdentity> requestExpiredDataReads(int limit, Instant now) {
+        return reads.requestExpired(limit, now);
+    }
+
+    @Override
     public Optional<ReadLease> findRead(String tenantId, String readId) {
         return reads.find(tenantId, readId);
     }

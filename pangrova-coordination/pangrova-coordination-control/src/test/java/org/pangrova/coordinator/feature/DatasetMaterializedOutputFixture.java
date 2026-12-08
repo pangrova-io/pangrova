@@ -215,10 +215,45 @@ final class DatasetMaterializedOutputFixture {
         assertThat(lifecycle.findReadByExecution(readId).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.ACTIVE);
         assertThat(lifecycle.requestClose(session.tenantId(), readId, session.userIdentity().principal(), now)
                 .orElseThrow().state()).isEqualTo(TrainingDatasetReadState.CLOSING);
+        // A restarted owner only has the exact durable records. Apply bounded expiry
+        // to one already ACTIVE and one PREPARING read, keeping the live read open.
+        var first = prepareFixtureRead(anchors, lifecycle, key, session, manifest, intent, now, "expired-active", 10);
+        var second = prepareFixtureRead(anchors, lifecycle, key, session, manifest, intent, now, "expired-preparing", 20);
+        var live = prepareFixtureRead(anchors, lifecycle, key, session, manifest, intent, now, "live-read", 45);
+        assertThat(lifecycle.activateRead(first, now)).isTrue();
+        assertThat(lifecycle.activateRead(live, now)).isTrue();
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var restarted = new org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore(
+                db, artifacts.builds(db), artifacts.authority(),
+                new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        assertThat(restarted.requestExpiredDataReads(1, now.plusSeconds(25)))
+                .containsExactly(TrainingDatasetLifecycleStore.ReadIdentity.of(first));
+        assertThat(restarted.requestExpiredDataReads(1, now.plusSeconds(25)))
+                .containsExactly(TrainingDatasetLifecycleStore.ReadIdentity.of(second));
+        assertThat(restarted.requestExpiredDataReads(1, now.plusSeconds(25))).isEmpty();
+        assertThat(restarted.findReadByExecution(first.readId()).orElseThrow().state())
+                .isEqualTo(TrainingDatasetReadState.CLOSING);
+        assertThat(restarted.findReadByExecution(second.readId()).orElseThrow().state())
+                .isEqualTo(TrainingDatasetReadState.CLOSING);
+        assertThat(restarted.findReadByExecution(live.readId()).orElseThrow().state())
+                .isEqualTo(TrainingDatasetReadState.ACTIVE);
         // No real Worker drain is produced by this control-plane fixture. Do not claim DRAINED or release a source pin.
         assertThat(lifecycle.retire(key, now).state()).isEqualTo(TrainingDatasetState.RETIRING);
         assertThat(lifecycle.claimSourceReleases(key, now)).isEmpty();
         assertThat(lifecycle.sourceHolds(key)).hasSize(2).allSatisfy(member ->
                 assertThat(member.state()).isEqualTo(org.pangrova.ai.control.enums.TrainingDatasetPinState.PINNED));
+    }
+
+    private static ReadRequest prepareFixtureRead(JdbcExecutionAnchorStore anchors,
+            TrainingDatasetLifecycleStore lifecycle, Key key, QuerySession session, String manifest,
+            TrainingDatasetLifecycleStore.Intent intent, Instant now, String readId, int seconds) {
+        var anchor = anchors.tryAcquireLimitedQuery(readId, "coordinator", "qualification", Duration.ofMinutes(1),
+                session.tenantId(), 4).orElseThrow().anchor();
+        var request = new ReadRequest(key, manifest, session.userIdentity().principal(), readId, 1, 3,
+                List.of("id"), "fixture-worker", "fixture-incarnation", anchor.ownerId(),
+                anchor.ownerIncarnation(), anchor.fencingToken(), now.plusSeconds(seconds));
+        assertThat(lifecycle.prepareMaterializedQualificationRead(request, intent, now).state())
+                .isEqualTo(TrainingDatasetReadState.PREPARING);
+        return request;
     }
 }

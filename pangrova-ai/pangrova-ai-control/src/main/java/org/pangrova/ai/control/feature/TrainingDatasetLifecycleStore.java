@@ -582,7 +582,7 @@ public interface TrainingDatasetLifecycleStore {
         }
     }
 
-    /** Returns only the existing public rows for this exact bounded set of tenant/read keys. */
+    /** Returns only existing data-read rows for this exact bounded set of tenant/read keys. */
     Map<ReadIdentity, ReadLease> findReads(List<ReadIdentity> identities);
 
     /** Reconciles exact ordinary query retirement; absence only counts after a fenced durable read admission. */
@@ -594,6 +594,12 @@ public interface TrainingDatasetLifecycleStore {
      * Never reconciles materialized or private qualification reads and never releases a source pin.
      */
     int reconcileRetiredSnapshotReads(int limit, Instant now);
+
+    /**
+     * Bounded durable expiry sweep for admitted data readers. Returns newly persisted
+     * CLOSING intents; neither expiry nor cancellation can establish physical drain.
+     */
+    List<ReadIdentity> requestExpiredDataReads(int limit, Instant now);
 
     /** Internal recovered-drain lookup of the server-generated globally unique execution ID. */
     Optional<ReadLease> findReadByExecution(String readId);

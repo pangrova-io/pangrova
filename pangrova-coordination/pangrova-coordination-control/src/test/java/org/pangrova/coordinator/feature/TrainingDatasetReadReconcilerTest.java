@@ -235,6 +235,28 @@ class TrainingDatasetReadReconcilerTest {
         assertEquals(4, store.recoveryCalls);
     }
 
+    @Test
+    void durableExpiryProgressesAfterLossOfAllLocalRegistrations() {
+        var first = add("first-expired", TrainingDatasetReadStrategy.MATERIALIZED, NOW,
+                TrainingDatasetReadState.ACTIVE);
+        var second = add("second-expired", TrainingDatasetReadStrategy.SNAPSHOT, NOW,
+                TrainingDatasetReadState.PREPARING);
+        pending.clear(); // a fresh coordinator knows neither local owner
+        store.expired = List.of(TrainingDatasetLifecycleStore.ReadIdentity.of(first.request),
+                TrainingDatasetLifecycleStore.ReadIdentity.of(second.request));
+
+        poll();
+
+        assertEquals(List.of("first-expired", "second-expired"), cancelled);
+        assertTrue(pending.isEmpty());
+        assertEquals(1, store.expiryCalls);
+        assertEquals(1, store.recoveryCalls);
+        assertEquals(TrainingDatasetReadState.CLOSING, store.leases.get("first-expired").state());
+        assertEquals(TrainingDatasetReadState.CLOSING, store.leases.get("second-expired").state());
+        poll();
+        assertEquals(2, cancelled.size());
+    }
+
     /**
      * Deterministic in-memory adapter of the real lifecycle SPI. Unexpected
      * operations (including recordDrained) fail: polling owns no drain authority.
@@ -252,6 +274,8 @@ class TrainingDatasetReadReconcilerTest {
         private Consumer<String> beforeLookup = ignored -> { };
         private RuntimeException recoveryFailure;
         private int recoveryCalls;
+        private int expiryCalls;
+        private List<TrainingDatasetLifecycleStore.ReadIdentity> expired = List.of();
 
         TrainingDatasetLifecycleStore api() {
             return (TrainingDatasetLifecycleStore) Proxy.newProxyInstance(
@@ -296,6 +320,18 @@ class TrainingDatasetReadReconcilerTest {
                             var failure = reconcileFailures.get(request.readId());
                             if (failure != null) throw failure;
                             yield provenRetired.contains(request.readId());
+                        }
+                        case "requestExpiredDataReads" -> {
+                            assertEquals(32, args[0]);
+                            assertEquals(NOW, args[1]);
+                            expiryCalls++;
+                            var closed = expired;
+                            for (var identity : closed) {
+                                var read = leases.get(identity.readId());
+                                leases.put(identity.readId(), lease(read.request(), TrainingDatasetReadState.CLOSING));
+                            }
+                            expired = List.of();
+                            yield closed;
                         }
                         case "reconcileRetiredSnapshotReads" -> {
                             assertEquals(32, args[0]);

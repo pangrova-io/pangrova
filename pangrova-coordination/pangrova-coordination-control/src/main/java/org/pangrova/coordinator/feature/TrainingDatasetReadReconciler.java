@@ -65,17 +65,45 @@ final class TrainingDatasetReadReconciler {
             } catch (RuntimeException failure) {
                 localFailure = failure;
             }
+            RuntimeException expiryFailure = requestExpired(localReads, lifecycle, cancelRead, clock);
+            localFailure = combine(localFailure, expiryFailure);
             try {
                 // Durable recovery is independent of local progress and local errors.
                 lifecycle.reconcileRetiredSnapshotReads(MAX_RECOVERED_READS_PER_POLL, clock.instant());
             } catch (RuntimeException failure) {
-                if (localFailure == null) throw failure;
-                localFailure.addSuppressed(failure);
+                localFailure = combine(localFailure, failure);
             }
             if (localFailure != null) throw localFailure;
         } finally {
             polling.set(false);
         }
+    }
+
+    private static RuntimeException requestExpired(ConcurrentNavigableMap<String, ?> localReads,
+            TrainingDatasetLifecycleStore lifecycle, Consumer<String> cancelRead, Clock clock) {
+        RuntimeException failure = null;
+        try {
+            for (var identity : lifecycle.requestExpiredDataReads(MAX_RECOVERED_READS_PER_POLL, clock.instant())) {
+                // Locally tracked readers already requested cancellation in their normal sweep.
+                // An owner with no local registration can still receive a cancellation attempt,
+                // but durable CLOSING remains the sole outcome until recovered drain evidence.
+                if (localReads.containsKey(identity.readId())) continue;
+                try {
+                    cancelRead.accept(identity.readId());
+                } catch (RuntimeException cancellation) {
+                    failure = combine(failure, cancellation);
+                }
+            }
+        } catch (RuntimeException storage) {
+            failure = combine(failure, storage);
+        }
+        return failure;
+    }
+
+    private static RuntimeException combine(RuntimeException first, RuntimeException next) {
+        if (first == null) return next;
+        if (next != null && first != next) first.addSuppressed(next);
+        return first;
     }
 
     private <T> RuntimeException reconcilePage(ConcurrentNavigableMap<String, T> localReads,
