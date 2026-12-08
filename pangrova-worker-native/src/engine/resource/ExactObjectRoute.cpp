@@ -96,11 +96,11 @@ std::pair<std::string_view, std::string_view> requireExactObjectLocation(
   if (!uri.starts_with(scheme)) throw std::invalid_argument("Invalid exact source provider URI");
   const auto path = uri.substr(scheme.size());
   const auto separator = path.find('/');
-  if (separator == std::string_view::npos || separator == 0) {
+  if (separator == 0 || (separator == std::string_view::npos && !root)) {
     throw std::invalid_argument("Missing exact source bucket or key");
   }
-  const auto bucket = path.substr(0, separator);
-  auto key = path.substr(separator + 1);
+  const auto bucket = separator == std::string_view::npos ? path : path.substr(0, separator);
+  auto key = separator == std::string_view::npos ? std::string_view{} : path.substr(separator + 1);
   if (root && key.size() > 1 && key.ends_with('/')) key.remove_suffix(1);
   if (!std::all_of(bucket.begin(), bucket.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
