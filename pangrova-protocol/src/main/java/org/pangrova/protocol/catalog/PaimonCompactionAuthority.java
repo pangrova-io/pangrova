@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.ByteBuffer;
@@ -145,6 +146,26 @@ public interface PaimonCompactionAuthority {
     /** Exact terminal replay of the original no-rewrite decision, with no physical publication. */
     default boolean noRewriteCompleted(Recorded recorded, CompactionPlanPage empty) {
         return false;
+    }
+
+    /** Backend-issued successor execution and maintenance grants; neither is a physical write grant. */
+    record PublicationRecoveryGrant(ExecutionAnchor execution, String maintenanceHolder, long maintenanceEpoch) {
+        public PublicationRecoveryGrant {
+            Objects.requireNonNull(execution);
+            if (maintenanceHolder == null || maintenanceHolder.isBlank() || maintenanceEpoch <= 0) {
+                throw new IllegalArgumentException("Paimon publication recovery requires an exact successor lease");
+            }
+        }
+    }
+
+    /**
+     * Finish only an already sealed original SDK proposal under the exact newer recovery grants.
+     * An incomplete preparation is not eligible; this path may never plan, dispatch, reserve,
+     * write new objects, or rebase the original source. The backend must prove every original drain.
+     */
+    default Optional<PaimonRetainedPublication> recoverPreparedPublication(SourceTableKey key, String principal,
+            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, PaimonCatalogFormat format) {
+        throw new UnsupportedOperationException("Paimon prepared publication recovery is unavailable");
     }
 
     /** Exact terminal result recovery, never another SDK output attempt. */

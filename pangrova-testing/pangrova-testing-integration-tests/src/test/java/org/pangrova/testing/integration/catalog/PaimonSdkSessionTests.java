@@ -458,9 +458,21 @@ final class PaimonSdkSessionTests {
         var stageLease = leaseStore.tryAcquire(leaseKey, "stage-owner", Duration.ofMinutes(5)).orElseThrow();
         try {
             var latestVersion = PaimonCompactionAuthority.version(latest.publication()).token();
-            var run = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", latestVersion,
-                    "alice", Instant.now(), ConnectorMaintenanceRun.admission(root.tenant(),
-                    stageLease.holderId(), stageLease.epoch()));
+            var runId = UUID.randomUUID();
+            var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(runId.toString(),
+                    "leader", "coordinator-incarnation", Duration.ofMinutes(5)).orElseThrow();
+            var binding = CatalogExecutionBinding.newBuilder().setCatalogName(root.deployment().catalog())
+                    .setConnectorProvider("paimon").setCatalogIncarnationId(root.deployment().incarnation())
+                    .setCatalogRevision(root.deployment().revision())
+                    .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
+                            .checksum(declaration)).build();
+            var admitted = org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission.capture(
+                    budget, Instant.now().plus(Duration.ofMinutes(5)), binding,
+                    new org.pangrova.connector.api.metadata.table.TableIdentity("PAIMON", root.tableUuid().toString(),
+                            root.scope().tableRoot(), root.schemaFingerprint()), root.schema(), root.table(), anchor,
+                    SecurityContext.newBuilder().setTenantId(root.tenant()).setPrincipal("alice").build());
+            var run = TableMaintenanceRun.running(runId, table, MaintenanceOperation.COMPACT, "MANUAL", latestVersion,
+                    "alice", Instant.now(), admitted.details(root.tenant(), stageLease));
             new JdbcTableControlMaintenanceStore(db).createRun(run);
             var context = new ConnectorMaintenanceRun(table.tableId(), run.runId(), stageLease.holderId(),
                     stageLease.epoch(), latestVersion);
@@ -473,17 +485,10 @@ final class PaimonSdkSessionTests {
                     : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
                             objects.storageType(), workingSet)) {
                 publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
-                    location, objects::provider, drafts, worker, budget, (page, endpoint) -> {
+                    location, objects::provider, drafts, worker, budget, anchor, stageLease, (page, endpoint) -> {
                         var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
-                        var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
-                                .setCatalogName(root.deployment().catalog()).setConnectorProvider("paimon")
-                                .setCatalogIncarnationId(root.deployment().incarnation())
-                                .setCatalogRevision(root.deployment().revision())
-                                .setConfigurationFingerprint(org.pangrova.protocol.catalog.CatalogDeploymentFingerprint
-                                        .checksum(declaration)).build(),
+                        var work = new CompactionStageCodec.Work(binding,
                                 root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
-                        var anchor = new JdbcExecutionAnchorStore(db).tryAcquire(run.runId().toString(),
-                                "leader", "coordinator-incarnation", Duration.ofMinutes(5)).orElseThrow();
                         registerCompactionWorker(db, endpoint);
                         var request = compactionRequest(work, endpoint.identity(), anchor.fencingToken(),
                                 root.tenant());

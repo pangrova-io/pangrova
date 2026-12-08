@@ -6,6 +6,10 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.coordination.api.lease.LeaseEntry;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.plugin.Connector;
@@ -34,6 +38,7 @@ import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
@@ -70,14 +75,15 @@ final class PaimonRetainedCompactionStageProbe {
     static PaimonRetainedPublication execute(DataSource db, PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, Path drafts, PaimonIndependentCompactionWorker worker,
-            CompactionPlan.Budget budget, Issuer issuer) throws Exception {
+            CompactionPlan.Budget budget, ExecutionAnchor execution, LeaseEntry maintenanceLease,
+            Issuer issuer) throws Exception {
         var admitted = recorded.admission();
         var root = admitted.publication().root();
         assertThat(location.revisionScopeSha256()).isEqualTo(root.scope().namespaceId());
         var config = new HashMap<>(admitted.declaration().properties());
         config.put("temp-dir", drafts.toString());
         var coordinatorOpens = new java.util.concurrent.atomic.AtomicInteger();
-        var acknowledgement = new PaimonCommitAcknowledgementFixture(db);
+        var acknowledgement = new PaimonCommitAcknowledgementFixture(db, worker != null);
         var connector = coordinator(acknowledgement.source(), admitted, config, () -> {
             coordinatorOpens.incrementAndGet();
             return stores.get();
@@ -180,11 +186,24 @@ final class PaimonRetainedCompactionStageProbe {
             assertThatThrownBy(() -> planner.publish(plan, ignored -> {}, () -> {}))
                     .hasMessageContaining("incomplete or has no physical rewrite");
             assertThat(authority.published(recorded)).isEmpty();
-            var publication = planner.publish(plan, settlements, () -> {});
-            acknowledgement.requireAllRepliesLost();
+            CompactionMaintenance.Publication publication;
+            if (worker == null) {
+                publication = planner.publish(plan, settlements, () -> {});
+                acknowledgement.requireAllRepliesLost();
+                assertThat(publication.alreadyPublished()).isFalse();
+            } else {
+                assertThatThrownBy(() -> planner.publish(plan, settlements, () -> {}))
+                        .isInstanceOf(RuntimeException.class);
+                acknowledgement.requireInterruptedAfterRetention();
+                assertThat(authority.published(recorded)).isEmpty();
+                int beforeRecovery = coordinatorOpens.get();
+                recoverPrepared(db, recorded, execution, maintenanceLease);
+                assertThat(coordinatorOpens).hasValue(beforeRecovery);
+                publication = planner.publish(plan, settlements, () -> {});
+                assertThat(publication.alreadyPublished()).isTrue();
+            }
             assertThat(publication.inputFilesReplaced()).isEqualTo(page.groups().get(0).inputFiles());
             assertThat(publication.outputFilesPublished()).isEqualTo(receipt.outputFiles());
-            assertThat(publication.alreadyPublished()).isFalse();
             var reopenedTerminal = new JdbcTableControlMaintenanceStore(db)
                     .findRun(admitted.run().runId()).orElseThrow();
             assertThat(CompactionPublicationMetrics.fromDetails(reopenedTerminal.details()))
@@ -197,6 +216,36 @@ final class PaimonRetainedCompactionStageProbe {
             return authority.published(recorded).orElseThrow();
         } finally {
             connector.shutdown();
+        }
+    }
+
+    /** Actual independently issued Worker proof is retained before a different real Coordinator claims recovery. */
+    private static void recoverPrepared(DataSource db, PaimonCompactionAuthority.Recorded recorded,
+            ExecutionAnchor originalExecution, LeaseEntry originalMaintenance) {
+        var admitted = recorded.admission();
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var leases = new JdbcDistributedLease(db);
+        var duration = Duration.ofMinutes(5);
+        assertThat(anchors.yield(originalExecution)).isTrue();
+        var claim = new JdbcExecutionAnchorStore(db).claimExpired("successor", UUID.randomUUID().toString(),
+                duration, 256).stream().filter(a -> a.executionId().equals(originalExecution.executionId()))
+                .findFirst().orElseThrow();
+        assertThat(leases.release(originalMaintenance.leaseKey(), originalMaintenance.holderId(),
+                originalMaintenance.epoch())).isTrue();
+        var successor = leases.tryAcquire(originalMaintenance.leaseKey(),
+                "recovery:" + admitted.run().runId(), duration).orElseThrow();
+        try {
+            var authority = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority(
+                    db, admitted.publication().root().deployment());
+            var grant = new PaimonCompactionAuthority.PublicationRecoveryGrant(claim, successor.holderId(),
+                    successor.epoch());
+            var accepted = authority.recoverPreparedPublication(admitted.key(), admitted.principal(),
+                    admitted.run(), grant, new PaimonSdkCatalogFormat()).orElseThrow();
+            assertThat(authority.published(recorded)).contains(accepted);
+            assertThat(authority.recoverPreparedPublication(admitted.key(), admitted.principal(),
+                    admitted.run(), grant, new PaimonSdkCatalogFormat())).contains(accepted);
+        } finally {
+            leases.release(successor.leaseKey(), successor.holderId(), successor.epoch());
         }
     }
 

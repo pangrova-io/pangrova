@@ -10,6 +10,7 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -138,6 +139,63 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
     }
 
     @Override
+    public Optional<PaimonRetainedPublication> recoverPreparedPublication(SourceTableKey key, String principal,
+            ConnectorMaintenanceRun original, PublicationRecoveryGrant grant, PaimonCatalogFormat format) {
+        Objects.requireNonNull(grant);
+        Objects.requireNonNull(format);
+        if (!grant.execution().executionId().equals(original.runId().toString())
+                || grant.maintenanceEpoch() <= original.epoch()
+                || grant.maintenanceHolder().equals(original.holder())) {
+            throw new IllegalArgumentException("Paimon recovery requires the original run and a newer lease");
+        }
+        // Reading the immutable candidate does not grant any stage, reservation, or publication right.
+        var observed = selection.read(key.tenant(), (c, declaration) ->
+                recoverCandidate(c, declaration, key, principal, original, format));
+        if (observed.isEmpty()) return Optional.empty();
+        var candidate = observed.orElseThrow();
+        var preparation = candidate.preparation();
+        var recorded = preparation.completed().recorded();
+        var proposal = candidate.proposal();
+        var accepted = preparation.confirmedPublication(recorded, proposal);
+        if (accepted.isPresent()) return accepted;
+        return Optional.of(JdbcPaimonCommitAcknowledgement.confirm(() -> selection.read(key.tenant(), (c, declaration) -> {
+            var reopened = JdbcPaimonCompactionAdmissions.reopen(c,
+                    observeRetainedOriginal(c, declaration, key, principal, original));
+            if (!recorded.equals(reopened)) {
+                throw new IllegalStateException("Paimon recovery differs from its exact original admission");
+            }
+            // This transaction verifies the real successor grants, the original complete SDK preparation,
+            // all original Worker drains and the unchanged parent before a single pointer+terminal decision.
+            return preparation.publishRecovered(c, proposal, grant);
+        }), () -> preparation.confirmedPublication(recorded, proposal)));
+    }
+
+    private Optional<RecoveryCandidate> recoverCandidate(Connection c, SourceCatalogDeclaration declaration,
+            SourceTableKey key, String principal, ConnectorMaintenanceRun original, PaimonCatalogFormat format)
+            throws SQLException {
+        try (var check = c.prepareStatement("""
+                SELECT 1 FROM paimon_compaction_admissions a
+                JOIN paimon_catalog_preparations p ON p.fingerprint=a.fingerprint
+                JOIN paimon_catalog_membership_seals seal ON seal.fingerprint=a.fingerprint
+                WHERE a.run_id=?
+                """)) {
+            check.setObject(1, original.runId());
+            try (var rows = check.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+            }
+        }
+        var recorded = JdbcPaimonCompactionAdmissions.reopen(c,
+                observeRetainedOriginal(c, declaration, key, principal, original));
+        var preparation = new JdbcPaimonCompactionPreparation(this,
+                new JdbcPaimonCompletedStages(this, recorded), format);
+        var proposal = preparation.restore(c).orElseThrow(() ->
+                new IllegalStateException("Original sealed Paimon preparation is unavailable"));
+        return Optional.of(new RecoveryCandidate(preparation, proposal));
+    }
+
+    private record RecoveryCandidate(JdbcPaimonCompactionPreparation preparation, PaimonCatalogProposal proposal) {}
+
+    @Override
     public Optional<PaimonRetainedPublication> published(Recorded recorded) {
         var owner = recorded.admission();
         return selection.read(owner.key().tenant(), (c, declaration) -> {
@@ -236,10 +294,28 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
             String principal, ConnectorMaintenanceRun run) throws SQLException {
         Objects.requireNonNull(principal);
         Objects.requireNonNull(run);
+        var head = lockOriginalHead(c, key);
+        JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+        return retainedOriginal(c, declaration, key, principal, run, head);
+    }
+
+    /** Reconstructs the exact immutable historical source; callers still need their own live decision authority. */
+    private Admission observeRetainedOriginal(Connection c, SourceCatalogDeclaration declaration, SourceTableKey key,
+            String principal, ConnectorMaintenanceRun run) throws SQLException {
+        Objects.requireNonNull(principal);
+        Objects.requireNonNull(run);
+        return retainedOriginal(c, declaration, key, principal, run, lockOriginalHead(c, key));
+    }
+
+    private JdbcPaimonInitialSchemas.Head lockOriginalHead(Connection c, SourceTableKey key) throws SQLException {
         var id = selection.activeTable(c, key).orElseThrow(() ->
                 new IllegalStateException("No active retained Paimon table for maintenance"));
-        var head = JdbcPaimonInitialSchemas.head(c, deployment, key.tenant(), id, false);
-        JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
+        return JdbcPaimonInitialSchemas.head(c, deployment, key.tenant(), id, false);
+    }
+
+    private static Admission retainedOriginal(Connection c, SourceCatalogDeclaration declaration,
+            SourceTableKey key, String principal, ConnectorMaintenanceRun run, JdbcPaimonInitialSchemas.Head head)
+            throws SQLException {
         var source = JdbcPaimonAcceptedRequests.requireRevision(c, head.root(),
                 PaimonCompactionAuthority.retainedRevision(run.versionBefore()));
         JdbcPaimonInitialSchemas.requireAcceptedSeed(c, source, head.seed());

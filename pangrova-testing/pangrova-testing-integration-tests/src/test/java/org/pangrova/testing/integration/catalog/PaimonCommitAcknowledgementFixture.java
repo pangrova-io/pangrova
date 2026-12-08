@@ -15,9 +15,12 @@ final class PaimonCommitAcknowledgementFixture {
     private final AtomicBoolean startReplyLost = new AtomicBoolean();
     private final AtomicBoolean retainReplyLost = new AtomicBoolean();
     private final AtomicBoolean publishReplyLost = new AtomicBoolean();
+    private final AtomicBoolean interruptedBeforePublication = new AtomicBoolean();
+    private final boolean interruptPublication;
     private final DataSource source;
 
-    PaimonCommitAcknowledgementFixture(DataSource delegate) {
+    PaimonCommitAcknowledgementFixture(DataSource delegate, boolean interruptPublication) {
+        this.interruptPublication = interruptPublication;
         source = (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
                 new Class<?>[]{DataSource.class}, (proxy, method, arguments) -> {
                     Object result = invoke(delegate, method, arguments);
@@ -31,6 +34,13 @@ final class PaimonCommitAcknowledgementFixture {
         assertThat(startReplyLost).isTrue();
         assertThat(retainReplyLost).isTrue();
         assertThat(publishReplyLost).isTrue();
+    }
+
+    void requireInterruptedAfterRetention() {
+        assertThat(startReplyLost).isTrue();
+        assertThat(retainReplyLost).isTrue();
+        assertThat(interruptedBeforePublication).isTrue();
+        assertThat(publishReplyLost).isFalse();
     }
 
     private Connection wrap(Connection connection) {
@@ -47,14 +57,22 @@ final class PaimonCommitAcknowledgementFixture {
                             phase.set(publishReplyLost);
                         }
                     }
-                    Object result = invoke(connection, method, arguments);
                     if (method.getName().equals("commit")) {
                         var marker = phase.getAndSet(null);
+                        if (marker == publishReplyLost && interruptPublication
+                                && interruptedBeforePublication.compareAndSet(false, true)) {
+                            // Leave the actual already retained proposal intact, but roll back this pointer
+                            // transaction before its commit. The next real owner may finish only that proposal.
+                            connection.rollback();
+                            throw new SQLException("Controlled interruption before original publication commit");
+                        }
+                        Object committed = invoke(connection, method, arguments);
                         if (marker != null && marker.compareAndSet(false, true)) {
                             throw new SQLException("Controlled acknowledgement loss after actual Paimon commit");
                         }
+                        return committed;
                     }
-                    return result;
+                    return invoke(connection, method, arguments);
                 });
     }
 

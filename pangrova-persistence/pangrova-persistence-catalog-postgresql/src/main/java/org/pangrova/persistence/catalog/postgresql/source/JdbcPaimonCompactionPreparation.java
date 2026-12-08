@@ -12,6 +12,8 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -49,7 +51,8 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
         });
     }
 
-    private Optional<PaimonCatalogProposal> restore(Connection c) throws SQLException {
+    // Exact metadata observation only; caller owns the original or successor decision transaction.
+    Optional<PaimonCatalogProposal> restore(Connection c) throws SQLException {
         try (var query = c.prepareStatement("""
                 SELECT p.*,s.member_count FROM paimon_catalog_preparations p
                 JOIN paimon_catalog_membership_seals s USING(fingerprint)
@@ -237,36 +240,56 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
         var original = completed.recorded();
         var already = confirmedPublication(original, proposal);
         if (already.isPresent()) return already.orElseThrow();
-        return JdbcPaimonCommitAcknowledgement.confirm(() -> transaction(c -> {
-            if (!restore(c).filter(proposal::equals).isPresent()) throw mismatch();
-            JdbcPaimonCompletedStages.requireCompleted(c, original);
-            requireAllOutputs(c);
-            JdbcPaimonStagedObjects.requireProvenance(c, proposal);
-            var metrics = JdbcPaimonCompletedStages.publicationMetrics(c, original);
-            long count = JdbcPaimonCatalogMembers.sealedCount(c, proposal);
-            long snapshot = Math.addExact(plan.parentSnapshot(), 1);
-            var next = JdbcPaimonCatalogPublications.insertSuccessorReturningRevision(c, proposal, snapshot);
-            var accepted = new PaimonRetainedPublication(plan.root(), next, snapshot, proposal.fingerprint(),
-                    proposal.requestDigest(), proposal.membershipDigest(), count);
-            try (var update = c.prepareStatement("""
-                    UPDATE table_control_maintenance_run
-                    SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp(),
-                        details=details||CAST(? AS jsonb)
-                    WHERE run_id=? AND state='RUNNING' AND version_before=?
-                    """)) {
-                update.setString(1, PaimonCompactionAuthority.version(accepted).token());
-                update.setString(2, org.pangrova.common.json.CanonicalJsonMapper
-                        .writeValueAsStringUnchecked(metrics.details()));
-                update.setObject(3, original.admission().run().runId());
-                update.setString(4, original.admission().run().versionBefore());
-                if (update.executeUpdate() != 1) throw mismatch();
-            }
-            // V254 deferred constraint confirms pointer and exact terminal decision together at commit.
-            return accepted;
-        }), () -> confirmedPublication(original, proposal));
+        return JdbcPaimonCommitAcknowledgement.confirm(
+                () -> transaction(c -> publishRetained(c, proposal, Map.of())),
+                () -> confirmedPublication(original, proposal));
     }
 
-    private Optional<PaimonRetainedPublication> confirmedPublication(PaimonCompactionAuthority.Recorded original,
+    /** Recovered publication never calls begin, reserve or any SDK physical staging operation. */
+    PaimonRetainedPublication publishRecovered(Connection c, PaimonCatalogProposal proposal,
+            PaimonCompactionAuthority.PublicationRecoveryGrant grant) throws SQLException {
+        var original = completed.recorded();
+        var source = original.admission().publication();
+        JdbcPaimonCompactionRecoveryFence.require(c, original, grant, source.revision(), source.snapshot());
+        requireProposal(proposal);
+        if (restore(c).filter(proposal::equals).isEmpty()) throw mismatch();
+        verifyDurableRetention(c, proposal, JdbcPaimonCatalogMembers.sealedCount(c, proposal));
+        return publishRetained(c, proposal, JdbcPaimonCompactionRecoveryFence.details(original, grant));
+    }
+
+    private PaimonRetainedPublication publishRetained(Connection c, PaimonCatalogProposal proposal,
+            Map<String, String> recovery) throws SQLException {
+        var original = completed.recorded();
+        if (restore(c).filter(proposal::equals).isEmpty()) throw mismatch();
+        JdbcPaimonCompletedStages.requireCompleted(c, original);
+        requireAllOutputs(c);
+        JdbcPaimonStagedObjects.requireProvenance(c, proposal);
+        var metrics = JdbcPaimonCompletedStages.publicationMetrics(c, original);
+        long count = JdbcPaimonCatalogMembers.sealedCount(c, proposal);
+        long snapshot = Math.addExact(plan.parentSnapshot(), 1);
+        var next = JdbcPaimonCatalogPublications.insertSuccessorReturningRevision(c, proposal, snapshot);
+        var accepted = new PaimonRetainedPublication(plan.root(), next, snapshot, proposal.fingerprint(),
+                proposal.requestDigest(), proposal.membershipDigest(), count);
+        try (var update = c.prepareStatement("""
+                UPDATE table_control_maintenance_run
+                SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp(),
+                    details=details||CAST(? AS jsonb)
+                WHERE run_id=? AND state='RUNNING' AND version_before=?
+                """)) {
+            update.setString(1, PaimonCompactionAuthority.version(accepted).token());
+            var details = new LinkedHashMap<>(metrics.details());
+            details.putAll(recovery);
+            update.setString(2, org.pangrova.common.json.CanonicalJsonMapper
+                    .writeValueAsStringUnchecked(details));
+            update.setObject(3, original.admission().run().runId());
+            update.setString(4, original.admission().run().versionBefore());
+            if (update.executeUpdate() != 1) throw mismatch();
+        }
+        // V254 deferred constraint confirms pointer and exact terminal decision together at commit.
+        return accepted;
+    }
+
+    Optional<PaimonRetainedPublication> confirmedPublication(PaimonCompactionAuthority.Recorded original,
             PaimonCatalogProposal proposal) {
         return authority.published(original).map(accepted -> {
             if (!accepted.root().equals(plan.root())
