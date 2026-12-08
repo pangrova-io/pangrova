@@ -20,7 +20,9 @@ import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthori
 import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
 
 import javax.sql.DataSource;
+import java.sql.Array;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -299,34 +301,49 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                 || new java.util.HashSet<>(requested).size() != requested.size()) {
             throw new IllegalArgumentException("Invalid bounded Dataset read lookup");
         }
-        String keys = String.join(",", java.util.Collections.nCopies(requested.size(), "(?,?)"));
+        String[] tenants = new String[requested.size()];
+        String[] readIds = new String[requested.size()];
+        for (int index = 0; index < requested.size(); index++) {
+            tenants[index] = requested.get(index).tenantId();
+            readIds[index] = requested.get(index).readId();
+        }
         return transaction(dataSource, connection -> {
             var found = new java.util.HashMap<ReadIdentity, ReadLease>();
             try (var query = connection.prepareStatement("""
                     SELECT r.* FROM training_dataset_read_leases r
-                    JOIN (VALUES
-                    """ + keys + """
-                    ) AS requested(tenant_id,read_id)
+                    JOIN unnest(CAST(? AS varchar[]), CAST(? AS varchar[])) AS requested(tenant_id,read_id)
                     ON r.tenant_id=requested.tenant_id AND r.read_id=requested.read_id
                     WHERE r.read_purpose IN ('PUBLIC','MATERIALIZED_QUALIFICATION')
                     """)) {
-                int parameter = 1;
-                for (var identity : requested) {
-                    query.setString(parameter++, identity.tenantId());
-                    query.setString(parameter++, identity.readId());
-                }
-                try (var rows = query.executeQuery()) {
-                    while (rows.next()) {
-                        var lease = map(rows);
-                        var key = ReadIdentity.of(lease.request());
-                        if (found.putIfAbsent(key, lease) != null) {
-                            throw new IllegalStateException("Duplicate durable Dataset read lookup");
-                        }
+                Array tenantArray = connection.createArrayOf("varchar", tenants);
+                try {
+                    Array readArray = connection.createArrayOf("varchar", readIds);
+                    try {
+                        query.setArray(1, tenantArray);
+                        query.setArray(2, readArray);
+                        collectReads(query, found);
+                    } finally {
+                        readArray.free();
                     }
+                } finally {
+                    tenantArray.free();
                 }
             }
             return java.util.Map.copyOf(found);
         });
+    }
+
+    private static void collectReads(PreparedStatement query, java.util.Map<ReadIdentity, ReadLease> found)
+            throws SQLException {
+        try (var rows = query.executeQuery()) {
+            while (rows.next()) {
+                var lease = map(rows);
+                var key = ReadIdentity.of(lease.request());
+                if (found.putIfAbsent(key, lease) != null) {
+                    throw new IllegalStateException("Duplicate durable Dataset read lookup");
+                }
+            }
+        }
     }
 
     Optional<ReadLease> findByExecution(String readId) {
@@ -585,8 +602,11 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
 
     private static void updateState(Connection connection, String tenant, String readId,
             TrainingDatasetReadState state, Instant now, TrainingReadLeasePurpose purpose) throws SQLException {
-        try (var statement = connection.prepareStatement("UPDATE training_dataset_read_leases SET state=?,"
-                + "updated_at=?,drained_at=?" + (purpose == null ? WHERE_DATA_READ : WHERE_READ))) {
+        try (var statement = purpose == null
+                ? connection.prepareStatement("UPDATE training_dataset_read_leases SET state=?,"
+                        + "updated_at=?,drained_at=?" + WHERE_DATA_READ)
+                : connection.prepareStatement("UPDATE training_dataset_read_leases SET state=?,"
+                        + "updated_at=?,drained_at=?" + WHERE_READ)) {
             statement.setString(1, state.name());
             setInstant(statement, 2, now);
             setNullableInstant(statement, 3, state == TrainingDatasetReadState.DRAINED ? now : null);
@@ -604,8 +624,7 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
 
     private static Optional<ReadLease> find(Connection connection, String tenant, String readId, boolean lock,
             TrainingReadLeasePurpose purpose) throws SQLException {
-        try (var statement = connection.prepareStatement("SELECT * FROM training_dataset_read_leases"
-                + (purpose == null ? WHERE_DATA_READ : WHERE_READ) + (lock ? " FOR UPDATE" : ""))) {
+        try (var statement = prepareFind(connection, lock, purpose)) {
             statement.setString(1, tenant);
             statement.setString(2, readId);
             if (purpose != null) statement.setString(3, purpose.name());
@@ -613,6 +632,19 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
                 return rows.next() ? Optional.of(map(rows)) : Optional.empty();
             }
         }
+    }
+
+    private static PreparedStatement prepareFind(Connection connection, boolean lock, TrainingReadLeasePurpose purpose)
+            throws SQLException {
+        if (purpose == null) {
+            return lock
+                    ? connection.prepareStatement("SELECT * FROM training_dataset_read_leases"
+                            + WHERE_DATA_READ + " FOR UPDATE")
+                    : connection.prepareStatement("SELECT * FROM training_dataset_read_leases" + WHERE_DATA_READ);
+        }
+        return lock
+                ? connection.prepareStatement("SELECT * FROM training_dataset_read_leases" + WHERE_READ + " FOR UPDATE")
+                : connection.prepareStatement("SELECT * FROM training_dataset_read_leases" + WHERE_READ);
     }
 
     private static ReadLease map(ResultSet row) throws SQLException {
