@@ -89,7 +89,13 @@ Durability requires working file/directory force, atomic publication and advisor
 locks. LOCAL, S3 and OSS object-range transfers share the bounded response stream:
 each provider-side read consumes at most 64 KiB into the supplied buffer, and early
 close releases the owned response or local channel without consuming the rest of
-the range. These tests do not qualify network filesystems or non-cooperating writers.
+the range. LOCAL keyset listing keeps at most one page plus one lookahead key,
+prunes directory subtrees whose lexical key interval cannot contribute to that page,
+and computes content versions only for returned objects. The continuation key does
+not require the previous object to remain present. This avoids rescanning descendants
+of completed partitions, but flat directories still require an enumeration per page;
+LOCAL is not a distributed object index. These tests do not qualify network filesystems
+or non-cooperating writers.
 
 <!-- behaviour: storage.canonical-object-key -->
 

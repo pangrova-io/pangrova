@@ -379,8 +379,15 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
                 @Override
                 public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
                     Path name = directory.getFileName();
-                    return name != null && reserved(name.toString())
-                            ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                    if (name != null && reserved(name.toString())) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    String relative = relativePath(location, directory);
+                    // Descendants occupy one contiguous lexical interval. Prune whole historical
+                    // partitions and, once the page is full, partitions beyond the lookahead.
+                    String upper = candidates.size() > pageSize ? candidates.peek() : null;
+                    return mayContainCandidate(relative, pageToken, upper)
+                            ? FileVisitResult.CONTINUE : FileVisitResult.SKIP_SUBTREE;
                 }
 
                 @Override
@@ -396,6 +403,19 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
         } catch (IOException failure) {
             throw storageFailure("Cannot list '" + directory + "'", failure);
         }
+    }
+
+    private static boolean mayContainCandidate(String directory, String pageToken, String pageUpperBound) {
+        if (directory.isEmpty()) {
+            return true;
+        }
+        String lower = directory + "/";
+        // '/' and '0' are adjacent UTF-16 code units; every descendant starts
+        // with lower and sorts strictly before directory + "0".
+        if (pageToken != null && (directory + "0").compareTo(pageToken) <= 0) {
+            return false;
+        }
+        return pageUpperBound == null || lower.compareTo(pageUpperBound) < 0;
     }
 
     private static void selectCandidate(String path, String pageToken, int pageSize,
