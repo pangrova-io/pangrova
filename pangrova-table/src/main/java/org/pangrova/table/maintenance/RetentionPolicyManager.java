@@ -77,17 +77,17 @@ public class RetentionPolicyManager {
             completed = CompletableFuture.failedFuture(failure);
         }
         return completed.whenComplete((result, error) -> {
-                if (error != null) {
-                    LOG.warn("event=retention_enforce_failed table={} error={}",
-                        tableName, error.getMessage(), error);
-                } else if (result.outcome() == MaintenanceOutcome.SKIPPED) {
-                    LOG.info("event=retention_enforce_skipped table={}", tableName);
-                } else {
-                    LOG.info("event=retention_enforce_done table={} snapshots_expired={}",
-                        tableName, result.snapshotsExpired().isPresent()
-                                ? result.snapshotsExpired().getAsLong() : "unknown");
-                }
-            });
+            if (error != null) {
+                LOG.warn("event=retention_enforce_failed table={} error={}",
+                    tableName, error.getMessage(), error);
+            } else if (result.outcome() == MaintenanceOutcome.SKIPPED) {
+                LOG.info("event=retention_enforce_skipped table={}", tableName);
+            } else {
+                LOG.info("event=retention_enforce_done table={} snapshots_expired={}",
+                    tableName, result.snapshotsExpired().isPresent()
+                            ? result.snapshotsExpired().getAsLong() : "unknown");
+            }
+        });
     }
 
     /**
