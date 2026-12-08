@@ -15,9 +15,9 @@ use crate::{
     modern_snapshot_change::{build_ordinary_change, PreparedSnapshotChange},
 };
 
-const MAX_SELECTED_ROWS: usize = 4096;
-const MAX_AFFECTED_FRAGMENTS: usize = 256;
-const MAX_INLINE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_SELECTED_ROWS: usize = 4096;
+pub(super) const MAX_AFFECTED_FRAGMENTS: usize = 256;
+pub(super) const MAX_INLINE_BYTES: usize = 64 * 1024;
 
 impl SnapshotReadSession {
     /// The stable IDs are query results from the accepted snapshot, not a

@@ -10,7 +10,7 @@ use crate::canonical::pangrova::protocol::v2::{
     checksum::Algorithm, prepare_schema_evolution_request::Change as RequestedChange,
     observe_schema_mutation_result::Change as ObservedChange,
     Checksum, LanceObservedMutationManifest, LanceObservedMutationMember, LanceObservedSchemaField,
-    LanceReadObjectReceipt, PrepareSchemaEvolutionRequest,
+    LanceReadObjectReceipt, LanceMutationIntent, PrepareSchemaEvolutionRequest,
 };
 
 const FIELD_CODEC: &[u8] = b"pangrova.lance.observed-semantic-field.v1\0";
@@ -93,7 +93,7 @@ impl SnapshotReadSession {
     /// manifest and exact receipt cohort. Format stores unknown sizes for
     /// some historical files, so represent those as unknown after rechecking
     /// the same exact revision rather than inventing a format declaration.
-    async fn observed_mutation_manifest(
+    pub(super) async fn observed_mutation_manifest(
         &self, receipt: LanceReadObjectReceipt,
     ) -> Result<LanceObservedMutationManifest> {
         self.require_complete_mutation_scope()?;
@@ -139,29 +139,25 @@ impl SnapshotReadSession {
         })
     }
 
-    /// Re-open candidate manifest and matching external+embedded transaction
-    /// using their original versioned objects. Independently derive the actual
-    /// metadata-only operation and retained dependency closure.
-    pub(crate) async fn observe_schema_mutation(
+    /// Independently reopen the actual immutable SDK candidate and original sidecar.
+    /// The operation-specific observer compares the permitted schema/visibility changes.
+    pub(super) async fn reopen_mutation_candidate(
         &self,
-        request: &PrepareSchemaEvolutionRequest,
-        base_receipt: LanceReadObjectReceipt,
-        candidate_object: ExactObject,
-        candidate_receipt: LanceReadObjectReceipt,
-        transaction_object: ExactObject,
-        transaction_receipt: LanceReadObjectReceipt,
+        intent: &LanceMutationIntent,
+        candidate_object: &ExactObject,
+        candidate_receipt: &LanceReadObjectReceipt,
+        transaction_object: &ExactObject,
+        transaction_receipt: &LanceReadObjectReceipt,
         candidate_version: u64,
-    ) -> Result<(LanceObservedMutationManifest, LanceObservedMutationManifest, ObservedChange)> {
+    ) -> Result<(Manifest, Transaction, [u8; 32])> {
         use crate::modern_mutation_source::digest32;
-        let intent = request.source.as_ref().and_then(|source| source.intent.as_ref())
-            .ok_or_else(|| invalid("Schema observation requires the original typed operation intent"))?;
         let digest = |value: Option<&Checksum>| digest32(value).map_err(invalid);
         let total = candidate_object.size().checked_add(transaction_object.size())
             .filter(|size| *size <= self.metadata_budget)
             .ok_or_else(|| invalid("Observed candidate artifacts exceed their original byte grant"))?;
         let candidate_hash = digest(candidate_receipt.content_sha256.as_ref())?;
         let transaction_hash = digest(transaction_receipt.content_sha256.as_ref())?;
-        let transaction_bytes = read_exact_bytes(&transaction_object,
+        let transaction_bytes = read_exact_bytes(transaction_object,
             total, transaction_hash).await?;
         let sidecar = pb::Transaction::decode(transaction_bytes.as_slice())
             .map_err(|error| invalid(error.to_string()))?;
@@ -205,13 +201,10 @@ impl SnapshotReadSession {
             || actual.timestamp_nanos != u128::from(intent.timestamp_epoch_nanos)
             || actual.tag.as_deref() != Some(intent.publication_intent_id.as_str())
             || actual.transaction_file.as_deref() != expected_relative.strip_prefix("_transactions/")
-            || actual.fragments != self.manifest.fragments
             || actual.schema.metadata != self.manifest.schema.metadata
             || actual.max_allocated_field_id != self.manifest.max_allocated_field_id
             || actual.next_row_id != self.manifest.next_row_id
             || actual.max_fragment_id != self.manifest.max_fragment_id
-            || actual.reader_feature_flags != self.manifest.reader_feature_flags
-            || actual.writer_feature_flags != self.manifest.writer_feature_flags
             || actual.base_paths != self.manifest.base_paths
             || actual.branch != self.manifest.branch
             || actual.config != self.manifest.config
@@ -221,7 +214,35 @@ impl SnapshotReadSession {
             || actual.max_clustering_id != self.manifest.max_clustering_id
             || actual.index_section.is_some()
         {
-            return Err(invalid("Observed schema candidate changed unrelated retained snapshot facts"));
+            return Err(invalid("Observed mutation candidate changed unrelated retained snapshot facts"));
+        }
+        Ok((actual, transaction, candidate_hash))
+    }
+
+    /// Re-open candidate manifest and matching external+embedded transaction
+    /// using their original versioned objects. Independently derive the actual
+    /// metadata-only operation and retained dependency closure.
+    pub(crate) async fn observe_schema_mutation(
+        &self,
+        request: &PrepareSchemaEvolutionRequest,
+        base_receipt: LanceReadObjectReceipt,
+        candidate_object: ExactObject,
+        candidate_receipt: LanceReadObjectReceipt,
+        transaction_object: ExactObject,
+        transaction_receipt: LanceReadObjectReceipt,
+        candidate_version: u64,
+    ) -> Result<(LanceObservedMutationManifest, LanceObservedMutationManifest, ObservedChange)> {
+        let intent = request.source.as_ref().and_then(|source| source.intent.as_ref())
+            .ok_or_else(|| invalid("Schema observation requires the original typed operation intent"))?;
+        let (actual, transaction, candidate_hash) = self.reopen_mutation_candidate(
+            intent, &candidate_object, &candidate_receipt, &transaction_object, &transaction_receipt,
+            candidate_version,
+        ).await?;
+        if actual.fragments != self.manifest.fragments
+            || actual.reader_feature_flags != self.manifest.reader_feature_flags
+            || actual.writer_feature_flags != self.manifest.writer_feature_flags
+        {
+            return Err(invalid("Observed schema candidate changed unrelated retained fragment state"));
         }
         match &transaction.operation {
             Operation::Project { schema, preserves_nullability }

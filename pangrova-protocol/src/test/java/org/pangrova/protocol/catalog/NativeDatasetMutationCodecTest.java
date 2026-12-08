@@ -18,6 +18,12 @@ import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.Manifest
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.LanceObservedMutationManifest;
+import org.pangrova.protocol.v2.LanceObservedMutationMember;
+import org.pangrova.protocol.v2.LanceObservedSchemaField;
+import org.pangrova.protocol.v2.ObserveRowDeletionRequest;
+import org.pangrova.protocol.v2.ObserveRowDeletionResult;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.LanceMutationCandidate;
 import org.pangrova.protocol.v2.LanceMutationIntent;
@@ -149,6 +155,38 @@ class NativeDatasetMutationCodecTest {
         assertThat(proof.acceptedBase()).isEqualTo(accepted);
         assertThat(proof.manifest()).isEqualTo(manifest);
         assertThat(proof.transaction()).isEqualTo(txn);
+
+        var observation = NativeRowDeletionObservationCodec.bind(reservation, request, result, manifest, txn,
+                OWNER, 4, 3000);
+        var response = ObserveRowDeletionResult.newBuilder()
+                .setJoinedResponseSha256(observation.getJoinedResponseSha256()).setBase(wireManifest(base))
+                .setCandidate(wireManifest(changed)).setTransaction(observation.getCandidateTransaction())
+                .addAllRemovedStableIds(List.of(15L, 42L)).setSdkJoined(true).build();
+        try {
+            NativeRowDeletionObservationCodec.requireResult(
+                    ObserveRowDeletionRequest.parseFrom(observation.toByteArray()),
+                    ObserveRowDeletionResult.parseFrom(response.toByteArray()));
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static LanceObservedMutationManifest wireManifest(LanceInlineRowDeletionProof.Observation value) {
+        var fact = value.manifest();
+        return LanceObservedMutationManifest.newBuilder().setVersion(fact.version()).setRows(fact.rows())
+                .setSchemaSha256(checksum(fact.schemaSha256())).setFieldCodecSha256(checksum(fact.fieldCodecSha256()))
+                .setManifest(NativeDatasetReadReceiptCodec.encodeObject(ROOT, fact.manifest()))
+                .addAllFields(fact.fields().stream().map(field -> LanceObservedSchemaField.newBuilder()
+                        .setFieldId(field.id()).setParentFieldId(field.parentId()).setName(field.name())
+                        .setSemanticSha256(checksum(field.semanticSha256())).build()).toList())
+                .addAllMembers(value.selected().stream().map(member -> LanceObservedMutationMember.newBuilder()
+                        .setRelativePath(member.uri().substring(ROOT.length() + 1)).setBytes(member.expectedBytes())
+                        .build()).toList()).build();
+    }
+
+    private static Checksum checksum(String hex) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(hex))).build();
     }
 
     /** Ordinary wire fixture; these bytes are deliberately not represented as an SDK or storage qualification. */

@@ -225,6 +225,18 @@ proto::RuntimeCommandResponse NativeDatasetControl::observeSchemaMutation(const 
     catch (const std::exception& error) { return failure(error, false); }
 }
 
+proto::RuntimeCommandResponse NativeDatasetControl::observeRowDeletion(const proto::RuntimeCommand& command) {
+  try {
+    const auto request = unpack<proto::ObserveRowDeletionRequest>(command);
+    if (!request.has_preparation()) throw std::invalid_argument("Mutation observation requires its original preparation");
+    const auto& original = request.preparation();
+    const auto storage = pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(), original.catalog(),
+        original.security().tenant_id(), original.dataset_uri());
+    return success(lance::LanceDatasetPublication::observeRowDeletion(request, storage));
+  } catch (const std::invalid_argument& error) { return failure(error, true); }
+    catch (const std::exception& error) { return failure(error, false); }
+}
+
 proto::RuntimeCommandResponse NativeDatasetControl::planBlob(const proto::RuntimeCommand& command) {
   try {
     const auto request = unpack<proto::LanceBlobPlanRequest>(command);

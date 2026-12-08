@@ -8,11 +8,9 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.BaseObservation;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.CandidateObservation;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.Closure;
-import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.FieldEvidence;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof.ManifestEvidence;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
-import org.pangrova.protocol.v2.LanceObservedMutationManifest;
 import org.pangrova.protocol.v2.ObserveSchemaMutationRequest;
 import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 
@@ -22,7 +20,6 @@ import java.util.Optional;
 
 /** Bounded read-only mutation observations. Native supplies format-selected members; the catalog supplies receipts. */
 public final class NativeSchemaMutationObservationCodec {
-    private static final int MAX_FIELDS = 4096;
 
     private NativeSchemaMutationObservationCodec() {}
 
@@ -51,38 +48,15 @@ public final class NativeSchemaMutationObservationCodec {
     public static AcceptedSourceSnapshot requireRequest(ObserveSchemaMutationRequest request) {
         var preparation = request.getPreparation();
         var source = NativeDatasetMutationCodec.requireRequest(preparation);
-        var owner = request.getExecutionOwner();
-        var previous = preparation.getExecutionOwner();
-        if (!request.getUnknownFields().asMap().isEmpty() || !request.hasPreparation() || !request.hasExecutionOwner()
-                || !preparation.hasExecutionOwner() || previous.getFencingToken() <= 0
-                || previous.getOwnerId().isBlank() || previous.getOwnerIncarnation().isBlank()
-                || owner.getFencingToken() <= 0 || owner.getOwnerId().isBlank() || owner.getOwnerIncarnation().isBlank()
-                || owner.getFencingToken() < previous.getFencingToken()
-                || (owner.getFencingToken() == previous.getFencingToken() && !owner.equals(previous))
-                || request.getControlEpoch() <= 0 || request.getDeadlineEpochMs() <= 0
-                || request.getCandidateVersion() != Math.addExact(source.version(), 1)) {
-            throw new IllegalArgumentException("Invalid current observation ownership or version");
+        if (!request.getUnknownFields().asMap().isEmpty() || !request.hasPreparation()
+                || !request.hasExecutionOwner() || !preparation.hasExecutionOwner()) {
+            throw new IllegalArgumentException("Mutation observation requires its original and current owner");
         }
-        NativeDatasetReadReceiptCodec.digest(request.getJoinedResponseSha256());
-        String root = source.datasetUri();
-        var scope = new CatalogObjectMembership.Scope(source.exactRevisionScopeSha256(), root);
-        var manifest = NativeDatasetReadReceiptCodec.decodeObject(root, request.getCandidateManifest());
-        var transaction = NativeDatasetReadReceiptCodec.decodeObject(root, request.getCandidateTransaction());
-        var intent = preparation.getSource().getIntent();
-        var manifestPath = "_pangrova/prepared/" + intent.getPublicationIntentId() + ".manifest";
-        var txnPath = "_transactions/" + source.version() + "-" + intent.getTransactionUuid() + ".txn";
-        if (!manifest.uri().equals(root + "/" + manifestPath)
-                || !transaction.uri().equals(root + "/" + txnPath)
-                || manifest.revision().sizeBytes() <= 0 || transaction.revision().sizeBytes() <= 0
-                || manifest.revision().sizeBytes() > NativeDatasetMutationCodec.MAX_CANDIDATE_BYTES
-                || transaction.revision().sizeBytes() > NativeDatasetMutationCodec.MAX_CANDIDATE_BYTES
-                || manifest.revision().sizeBytes() + transaction.revision().sizeBytes()
-                    > NativeDatasetMutationCodec.MAX_CANDIDATE_BYTES
-                || manifest.sha256().equals(HexFormat.of().formatHex(source.manifestSha256()))) {
-            throw new IllegalArgumentException("Observation does not identify the bounded frozen candidate");
-        }
-        manifest.toMembershipReceipt(scope);
-        transaction.toMembershipReceipt(scope);
+        NativeMutationObservationFacts.requireRequest(source, new NativeMutationObservationFacts.Request(
+                preparation.getExecutionOwner(), request.getExecutionOwner(), request.getControlEpoch(),
+                request.getDeadlineEpochMs(), request.getCandidateVersion(), request.getJoinedResponseSha256(),
+                request.getCandidateManifest(), request.getCandidateTransaction(),
+                preparation.getSource().getIntent()));
         return source;
     }
 
@@ -104,8 +78,8 @@ public final class NativeSchemaMutationObservationCodec {
                 || !result.getTransaction().equals(request.getCandidateTransaction())) {
             throw new IllegalArgumentException("Observation differs from original joined exact evidence");
         }
-        var base = manifest(source, result.getBase());
-        var candidate = manifest(source, result.getCandidate());
+        var base = NativeMutationObservationFacts.manifest(source, result.getBase());
+        var candidate = NativeMutationObservationFacts.manifest(source, result.getCandidate());
         if (base.version() != source.version() || candidate.version() != request.getCandidateVersion()
                 || base.rows() != candidate.rows()
                 || !base.schemaSha256().equals(HexFormat.of().formatHex(source.schemaSha256()))
@@ -113,8 +87,8 @@ public final class NativeSchemaMutationObservationCodec {
             throw new IllegalArgumentException("Observed manifest version, rows or schema differs");
         }
         var change = observedChange(preparation, result, base, candidate);
-        var baseMembers = required(source, result.getBase());
-        var candidateMembers = required(source, result.getCandidate());
+        var baseMembers = NativeMutationObservationFacts.required(source, result.getBase());
+        var candidateMembers = NativeMutationObservationFacts.required(source, result.getCandidate());
         var selected = original(source, request);
         var scope = new CatalogObjectMembership.Scope(source.exactRevisionScopeSha256(), source.datasetUri());
         for (var members : List.of(baseMembers, candidateMembers)) {
@@ -148,37 +122,6 @@ public final class NativeSchemaMutationObservationCodec {
             return change;
         }
         throw new IllegalArgumentException("Native transaction differs from original typed mutation");
-    }
-
-    private static ManifestEvidence manifest(AcceptedSourceSnapshot source, LanceObservedMutationManifest wire) {
-        if (!wire.getUnknownFields().asMap().isEmpty() || wire.getFieldsCount() == 0
-                || wire.getFieldsCount() > MAX_FIELDS || wire.getRows() < 0) {
-            throw new IllegalArgumentException("Invalid observed manifest field or row bounds");
-        }
-        var fields = wire.getFieldsList().stream().map(field -> {
-            if (!field.getUnknownFields().asMap().isEmpty()) {
-                throw new IllegalArgumentException("Unknown observed field identity");
-            }
-            return new FieldEvidence(field.getFieldId(), field.getParentFieldId(), field.getName(),
-                    NativeDatasetReadReceiptCodec.digest(field.getSemanticSha256()));
-        }).toList();
-        return new ManifestEvidence(wire.getVersion(), wire.getRows(),
-                NativeDatasetReadReceiptCodec.digest(wire.getSchemaSha256()),
-                NativeDatasetReadReceiptCodec.decodeObject(source.datasetUri(), wire.getManifest()),
-                NativeDatasetReadReceiptCodec.digest(wire.getFieldCodecSha256()), fields);
-    }
-
-    private static List<Required> required(AcceptedSourceSnapshot source, LanceObservedMutationManifest wire) {
-        if (wire.getMembersCount() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
-            throw new IllegalArgumentException("Observed closure exceeds original bounded mutation cohort");
-        }
-        return wire.getMembersList().stream().map(member -> {
-            if (!member.getUnknownFields().asMap().isEmpty()) {
-                throw new IllegalArgumentException("Unknown observed manifest member");
-            }
-            AcceptedSourceSnapshot.requireRelativePath(member.getRelativePath());
-            return new Required(source.datasetUri() + "/" + member.getRelativePath(), member.getBytes());
-        }).toList();
     }
 
     private static NativeDatasetReadReceiptCodec.SelectedReadReceipts original(AcceptedSourceSnapshot source,

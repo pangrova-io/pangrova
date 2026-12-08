@@ -213,6 +213,9 @@ mod schema_mutation;
 #[cfg(feature = "official-candidate")]
 #[path = "modern/schema_mutation_observe.rs"]
 mod schema_mutation_observe;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/row_deletion_observe.rs"]
+mod row_deletion_observe;
 
 #[cfg(feature = "managed-dataset-abi")]
 #[path = "modern/index_query.rs"]

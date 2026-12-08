@@ -14,7 +14,7 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 19 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 20 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -22,11 +22,11 @@ The [Lance connector guide](lance.md) describes the supported SQL operations.
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 19, adding the private managed Blob target-schema observation to
-the existing ABI surface. `build-lance-ffi.sh` seals the archive and re-verifies
+declares C ABI 20, adding an independent read-only observation of the original
+inline-row-deletion candidate to the existing managed Blob and schema surface. `build-lance-ffi.sh` seals the archive and re-verifies
 the archive, header and canonical protocol inputs; the provenance gate rejects
-an archive whose exported symbols differ from the header. The private additional
-schema entry requires the same-revision Native qualification before public use.
+an archive whose exported symbols differ from the header. The private mutation and schema entries require same-revision Native qualification
+and the durable catalog publication lifecycle before public use.
 
 The former owned 0.20 SDK path is retired: its vendored SDK tree, owned
 `object_store` patch, writer-drain patch and the private `lance_modern_*` read ABI
@@ -803,7 +803,7 @@ release qualification.
 
 ### Private Native read contract qualification
 
-The Native connector requires the exact C ABI version declared by its build (19). Its exact S3 readers validate Iceberg and Paimon
+The Native connector requires the exact C ABI version declared by its build (20). Its exact S3 readers validate Iceberg and Paimon
 files against their respective publication profiles and retained table roots. Existing
 reader and writer function signatures are preserved. The Arrow C Data batch output and forward-only
 progress state are shared across both SDK cohorts. A source or export failure

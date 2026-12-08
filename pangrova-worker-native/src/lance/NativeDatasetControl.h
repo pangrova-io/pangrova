@@ -24,6 +24,7 @@ class NativeDatasetControl final {
   static protocol::v2::RuntimeCommandResponse prepareRowDelete(const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse prepareSchemaEvolution(const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse observeSchemaMutation(const protocol::v2::RuntimeCommand& command);
+  static protocol::v2::RuntimeCommandResponse observeRowDeletion(const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse planBlob(const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse readBlob(const protocol::v2::RuntimeCommand& command);
   static protocol::v2::RuntimeCommandResponse controlBlobStage(

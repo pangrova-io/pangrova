@@ -4800,6 +4800,26 @@ file {
     field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
   }
   message_type {
+    name: "ObserveRowDeletionRequest"
+    field { name: "preparation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PrepareRowDeleteRequest" json_name: "preparation" }
+    field { name: "joined_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "joinedResponseSha256" }
+    field { name: "candidate_manifest" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "candidateManifest" }
+    field { name: "candidate_transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "candidateTransaction" }
+    field { name: "candidate_version" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "candidateVersion" }
+    field { name: "execution_owner" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+  }
+  message_type {
+    name: "ObserveRowDeletionResult"
+    field { name: "joined_response_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "joinedResponseSha256" }
+    field { name: "base" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceObservedMutationManifest" json_name: "base" }
+    field { name: "candidate" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceObservedMutationManifest" json_name: "candidate" }
+    field { name: "transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "transaction" }
+    field { name: "removed_stable_ids" number: 5 label: LABEL_REPEATED type: TYPE_UINT64 json_name: "removedStableIds" }
+    field { name: "sdk_joined" number: 6 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
     name: "LanceObservedSchemaField"
     field { name: "field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "fieldId" }
     field { name: "parent_field_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "parentFieldId" }
@@ -5063,6 +5083,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE" number: 36 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY" number: 37 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE" number: 38 }
+    value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION" number: 39 }
   }
   enum_type {
     name: "ExecutorCreationState"

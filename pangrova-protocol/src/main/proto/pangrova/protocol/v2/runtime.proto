@@ -117,6 +117,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE = 36;
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY = 37;
   RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE = 38;
+  RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION = 39;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -716,6 +717,27 @@ message ObserveSchemaMutationRequest {
   ExecutionOwnerIdentity execution_owner = 6;
   uint64 control_epoch = 7;
   uint64 deadline_epoch_ms = 8;
+}
+
+// Read-only independent observation of the original joined bounded inline row deletion.
+message ObserveRowDeletionRequest {
+  PrepareRowDeleteRequest preparation = 1;
+  Checksum joined_response_sha256 = 2;
+  LanceReadObjectReceipt candidate_manifest = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  uint64 candidate_version = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+}
+
+message ObserveRowDeletionResult {
+  Checksum joined_response_sha256 = 1;
+  LanceObservedMutationManifest base = 2;
+  LanceObservedMutationManifest candidate = 3;
+  LanceReadObjectReceipt transaction = 4;
+  repeated uint64 removed_stable_ids = 5;
+  bool sdk_joined = 6;
 }
 
 message LanceObservedSchemaField {

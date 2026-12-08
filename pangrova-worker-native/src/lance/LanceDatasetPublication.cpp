@@ -765,8 +765,9 @@ proto::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolut
   return result;
 }
 
-proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutation(
-    const proto::ObserveSchemaMutationRequest& request, const std::string& storageBinding) {
+namespace {
+template <typename Request, typename Result, typename Observe>
+Result observeMutation(const Request& request, const std::string& storageBinding, Observe observe) {
   validateKnownFields(request);
   validateDeadline(request.deadline_epoch_ms());
   require(request.has_preparation() && request.has_candidate_manifest() &&
@@ -789,7 +790,7 @@ proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutatio
   LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
   LanceCBuffer response{};
-  const int32_t rc = lance_ffi_observe_schema_mutation(storage.get(),
+  const int32_t rc = observe(storage.get(),
       reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
   if (rc != 0) {
     lance_ffi_buffer_free(response);
@@ -797,7 +798,7 @@ proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutatio
     throw std::runtime_error(std::string("Mutation observation failed: ") +
         (error ? error : "no FFI diagnostic"));
   }
-  proto::ObserveSchemaMutationResult result;
+  Result result;
   const bool parsed = response.len <= 8 * 1024 * 1024 &&
       result.ParseFromArray(response.data, response.len);
   lance_ffi_buffer_free(response);
@@ -807,22 +808,51 @@ proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutatio
   const auto& candidate = result.candidate();
   require(result.has_base() && result.has_candidate() && result.sdk_joined() &&
       base.version() == original.version() && candidate.version() == request.candidate_version() &&
-      base.rows() == candidate.rows() &&
       base.fields_size() > 0 && base.fields_size() <= 4096 &&
       candidate.fields_size() > 0 && candidate.fields_size() <= 4096 &&
-      base.members_size() <= 256 && candidate.members_size() == base.members_size() &&
+      base.members_size() <= 256 && candidate.members_size() <= base.members_size() &&
       checksum(base.schema_sha256()) && checksum(candidate.schema_sha256()) &&
       checksum(base.field_codec_sha256()) && checksum(candidate.field_codec_sha256()) &&
       canonical(base.field_codec_sha256()) == canonical(candidate.field_codec_sha256()) &&
       canonical(result.joined_response_sha256()) == canonical(request.joined_response_sha256()) &&
       canonical(base.manifest()) == canonical(original.source().exact_receipts().manifest()) &&
       canonical(candidate.manifest()) == canonical(request.candidate_manifest()) &&
-      canonical(result.transaction()) == canonical(request.candidate_transaction()) &&
+      canonical(result.transaction()) == canonical(request.candidate_transaction()),
+      "Mutation observation differs from original exact candidate evidence");
+  return result;
+}
+}  // namespace
+
+proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutation(
+    const proto::ObserveSchemaMutationRequest& request, const std::string& storageBinding) {
+  auto result = observeMutation<proto::ObserveSchemaMutationRequest, proto::ObserveSchemaMutationResult>(
+      request, storageBinding, lance_ffi_observe_schema_mutation);
+  const auto& original = request.preparation();
+  require(result.base().rows() == result.candidate().rows() &&
+      result.base().members_size() == result.candidate().members_size() &&
       ((original.has_rename_field() && result.has_rename_field() &&
           canonical(result.rename_field()) == canonical(original.rename_field())) ||
        (original.has_drop_field() && result.has_drop_field() &&
           canonical(result.drop_field()) == canonical(original.drop_field()))),
-      "Mutation observation differs from original exact candidate evidence");
+      "Schema observation differs from its original metadata-only operation");
+  return result;
+}
+
+proto::ObserveRowDeletionResult LanceDatasetPublication::observeRowDeletion(
+    const proto::ObserveRowDeletionRequest& request, const std::string& storageBinding) {
+  auto result = observeMutation<proto::ObserveRowDeletionRequest, proto::ObserveRowDeletionResult>(
+      request, storageBinding, lance_ffi_observe_row_deletion);
+  const auto& original = request.preparation();
+  std::vector<uint64_t> requested(original.stable_row_ids().begin(), original.stable_row_ids().end());
+  std::sort(requested.begin(), requested.end());
+  require(!requested.empty() && requested.size() <= 4096 &&
+      std::adjacent_find(requested.begin(), requested.end()) == requested.end() &&
+      result.removed_stable_ids_size() == static_cast<int>(requested.size()) &&
+      std::equal(requested.begin(), requested.end(), result.removed_stable_ids().begin()) &&
+      result.base().rows() >= requested.size() &&
+      result.candidate().rows() == result.base().rows() - requested.size() &&
+      canonical(result.base().schema_sha256()) == canonical(result.candidate().schema_sha256()),
+      "Row deletion observation differs from its original selected stable visibility");
   return result;
 }
 

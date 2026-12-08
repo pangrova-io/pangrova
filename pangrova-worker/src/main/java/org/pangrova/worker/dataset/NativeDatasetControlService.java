@@ -27,7 +27,10 @@ import org.pangrova.protocol.v2.LanceBlobReadResult;
 import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
+import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec;
 import org.pangrova.protocol.v2.ObserveSchemaMutationRequest;
+import org.pangrova.protocol.v2.ObserveRowDeletionRequest;
+import org.pangrova.protocol.v2.ObserveRowDeletionResult;
 import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.protocol.source.SourceCleanupCodec;
 
@@ -350,6 +353,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
                     org.pangrova.protocol.v2.PrepareSchemaEvolutionResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION ->
                     ObserveSchemaMutationResult.getDescriptor().getFullName();
+                case RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION ->
+                    ObserveRowDeletionResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> LanceBlobPlanResult.getDescriptor().getFullName();
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> LanceBlobReadResult.getDescriptor().getFullName();
                 default ->
@@ -378,6 +383,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> NativeSchemaMutationObservationCodec.requireResult(
                         command.getPayload().unpack(ObserveSchemaMutationRequest.class),
                         result.getPayload().unpack(ObserveSchemaMutationResult.class));
+                case RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION -> NativeRowDeletionObservationCodec.requireResult(
+                        command.getPayload().unpack(ObserveRowDeletionRequest.class),
+                        result.getPayload().unpack(ObserveRowDeletionResult.class));
                 case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> NativeLanceBlobCodec.requirePlan(
                         command.getPayload().unpack(LanceBlobPlanRequest.class).getSelection(),
                         result.getPayload().unpack(LanceBlobPlanResult.class));
@@ -418,6 +426,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
             case RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE -> validatePrepareRowDelete(command);
             case RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION -> validatePrepareSchemaEvolution(command);
             case RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION -> validateObserveSchemaMutation(command);
+            case RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION -> validateObserveRowDeletion(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN -> validateBlobPlan(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ -> validateBlobRead(command);
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE, RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
@@ -621,6 +630,20 @@ public final class NativeDatasetControlService implements AutoCloseable {
         requireDeadline(request.getDeadlineEpochMs());
         requireCatalog(preparation.getCatalog());
         NativeSchemaMutationObservationCodec.requireRequest(request);
+        return new Intent(preparation.getCatalog(), preparation.getSecurity(), Optional.empty(),
+                request.getDeadlineEpochMs());
+    }
+
+    private Intent validateObserveRowDeletion(RuntimeCommand command)
+            throws InvalidProtocolBufferException {
+        requirePayload(command, ObserveRowDeletionRequest.getDescriptor().getFullName());
+        var request = command.getPayload().unpack(ObserveRowDeletionRequest.class);
+        var preparation = request.getPreparation();
+        tasks.verifyControlEpochForAdmission(request.getControlEpoch());
+        tasks.verifyExecutionOwnerForControl(preparation.getExecutionId(), request.getExecutionOwner());
+        requireDeadline(request.getDeadlineEpochMs());
+        requireCatalog(preparation.getCatalog());
+        NativeRowDeletionObservationCodec.requireRequest(request);
         return new Intent(preparation.getCatalog(), preparation.getSecurity(), Optional.empty(),
                 request.getDeadlineEpochMs());
     }

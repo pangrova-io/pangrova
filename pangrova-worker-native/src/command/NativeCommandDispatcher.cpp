@@ -1087,6 +1087,9 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
     case proto::RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION:
       resp = NativeDatasetControl::observeSchemaMutation(cmd);
       break;
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION:
+      resp = NativeDatasetControl::observeRowDeletion(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN:
       resp = NativeDatasetControl::planBlob(cmd);
       break;

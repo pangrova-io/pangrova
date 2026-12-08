@@ -383,6 +383,80 @@ fn actual_joined_drop_candidate_reopens_its_original_sdk_manifest_and_sidecar() 
     });
 }
 
+#[cfg(feature = "official-candidate")]
+#[test]
+fn actual_joined_row_deletion_observes_inline_and_whole_fragment_visibility() {
+    runtime().block_on(async {
+        use object_store::ObjectStoreExt;
+        use crate::canonical::pangrova::protocol::v2::{
+            checksum::Algorithm, Checksum, LanceMutationIntent, LanceMutationSource,
+            LanceReadObjectReceipt, PrepareRowDeleteRequest,
+        };
+        let root = root("PANGROVA_LANCE_LINEAGE_FIXTURE_ROOT");
+        let document: Value = serde_json::from_slice(
+            &std::fs::read(root.join("lineage-fixtures.json")).unwrap(),
+        ).unwrap();
+        let fixture = document.as_array().unwrap().iter()
+            .find(|entry| entry["label"] == "2.0-inline").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+        let session = SnapshotReadSession::open(input(&root, fixture, &store).await,
+            4096, 8 * 1024 * 1024, MAX_DECODED_BYTES).await.unwrap();
+        let removed = vec![1, 4, 5, 6, 7];
+        let old_rows = session.stable_scope().await.unwrap().visible_rows();
+        let intent_id = "c".repeat(64);
+        let transaction_id = uuid::Uuid::new_v4();
+        let timestamp = session.manifest.timestamp_nanos + 1;
+        let frozen = session.prepare_row_delete(&removed, &intent_id,
+            transaction_id, timestamp).await.unwrap()
+            .freeze_in_memory(8 * 1024 * 1024).await.unwrap();
+
+        // Isolated fixture storage retains the actual completed candidate
+        // bytes. The observer gets only selected receipts and objects, not
+        // another PreparedSnapshotChange.
+        let base = session.objects.root(None).unwrap();
+        let candidate_relative = format!("_pangrova/prepared/{intent_id}.manifest");
+        let transaction_relative = format!("_transactions/{}", frozen.transaction_file);
+        let candidate_path = base.clone().join("_pangrova").join("prepared").join(format!("{intent_id}.manifest"));
+        let transaction_path = base.clone().join("_transactions").join(frozen.transaction_file.clone());
+        let output_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        output_store.put(&candidate_path, frozen.manifest_bytes.into()).await.unwrap();
+        output_store.put(&transaction_path, frozen.transaction_bytes.into()).await.unwrap();
+        let output_object = |receipt| ExactObject::new(output_store.clone(), receipt, 8 * 1024 * 1024).unwrap();
+        let candidate_object = output_object(observe(output_store.as_ref(), &candidate_path, None).await.unwrap());
+        let transaction_object = output_object(observe(output_store.as_ref(), &transaction_path, None).await.unwrap());
+        let receipt = |relative_path, digest: [u8; 32]| LanceReadObjectReceipt {
+            relative_path, revision: None,
+            content_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: digest.to_vec() }),
+        };
+        let base_receipt = receipt(fixture["manifest"]["path"].as_str().unwrap().to_owned(), session.manifest_sha256);
+        let candidate_receipt = receipt(candidate_relative, frozen.candidate_manifest_sha256);
+        let transaction_receipt = receipt(transaction_relative, frozen.transaction_sha256);
+        let request = PrepareRowDeleteRequest {
+            source: Some(LanceMutationSource {
+                intent: Some(LanceMutationIntent {
+                    publication_intent_id: intent_id,
+                    transaction_uuid: transaction_id.hyphenated().to_string(),
+                    timestamp_epoch_nanos: u64::try_from(timestamp).unwrap(),
+                }), ..Default::default()
+            }),
+            stable_row_ids: removed.clone(),
+            ..Default::default()
+        };
+        let (before, after, observed_removed) = session.observe_row_deletion(&request, base_receipt,
+            candidate_object, candidate_receipt, transaction_object,
+            transaction_receipt, frozen.version).await.unwrap();
+        assert_eq!(observed_removed, removed);
+        assert_eq!(before.rows, old_rows);
+        assert_eq!(after.rows, old_rows - removed.len() as u64);
+        assert!(before.members.len() > after.members.len());
+        assert_eq!(before.fields, after.fields);
+        assert_eq!(before.schema_sha256, after.schema_sha256);
+        assert_eq!(before.field_codec_sha256, after.field_codec_sha256);
+        assert!(session.stable_scope().await.unwrap().resolve(1).is_ok());
+    });
+}
+
+
 #[test]
 fn ordinary_append_stage_encodes_a_real_accepted_v20_snapshot_schema() {
     verify_ordinary_append("2.0-inline", lance_file::version::ConcreteFileVersion::V2_0);

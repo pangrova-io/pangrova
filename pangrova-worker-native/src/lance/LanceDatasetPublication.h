@@ -22,6 +22,8 @@ class PrepareSchemaEvolutionRequest;
 class PrepareSchemaEvolutionResult;
 class ObserveSchemaMutationRequest;
 class ObserveSchemaMutationResult;
+class ObserveRowDeletionRequest;
+class ObserveRowDeletionResult;
 class LanceBlobPlanRequest;
 class LanceBlobPlanResult;
 class LanceBlobReadRequest;
@@ -55,6 +57,8 @@ class LanceDatasetPublication final {
       const protocol::v2::PrepareSchemaEvolutionRequest& request, const std::string& storageBinding);
   static protocol::v2::ObserveSchemaMutationResult observeSchemaMutation(
       const protocol::v2::ObserveSchemaMutationRequest& request, const std::string& storageBinding);
+  static protocol::v2::ObserveRowDeletionResult observeRowDeletion(
+      const protocol::v2::ObserveRowDeletionRequest& request, const std::string& storageBinding);
   static protocol::v2::LanceBlobPlanResult planBlob(
       const protocol::v2::LanceBlobPlanRequest& request, const std::string& storageBinding);
   static protocol::v2::LanceBlobReadResult readBlob(
