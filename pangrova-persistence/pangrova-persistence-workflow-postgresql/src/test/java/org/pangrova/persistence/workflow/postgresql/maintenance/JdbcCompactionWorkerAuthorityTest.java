@@ -91,6 +91,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
         var pages = new JdbcCompactionPageAuthority(dataSource);
         var issued = pages.issue(page).issued();
+        assertTrue(unstartedEvidence(run.runId()));
         var work = new CompactionStageCodec.Work(CatalogExecutionBinding.newBuilder()
                 .setCatalogName("catalog").setConnectorProvider("fixture")
                 .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)
@@ -128,6 +129,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             assertThrows(TableControlException.class, () -> authority.enroll(unmatchedEndpoint, request.toByteArray()));
             assertTrue(authority.original(run.runId(), 0, 0, work.attempt().attemptId()).isEmpty());
             assertTrue(authority.enroll(event, request.toByteArray()));
+            assertFalse(unstartedEvidence(run.runId()));
             var original = authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow();
             assertTrue(original.rowId() > 0);
             assertEquals(event, original.issuance().orElseThrow());
@@ -184,6 +186,17 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             journal.appendTaskEventSync(terminal);
             assertEquals(retained, authority.stageEvidence(run.runId(), 0, 0, work.attempt().attemptId())
                     .orElseThrow());
+        }
+    }
+
+    private boolean unstartedEvidence(UUID runId) throws Exception {
+        try (var connection = dataSource.getConnection();
+                var query = connection.prepareStatement("SELECT unstarted_worker_compaction_evidence(?)")) {
+            query.setObject(1, runId);
+            try (var rows = query.executeQuery()) {
+                assertTrue(rows.next());
+                return rows.getBoolean(1);
+            }
         }
     }
 

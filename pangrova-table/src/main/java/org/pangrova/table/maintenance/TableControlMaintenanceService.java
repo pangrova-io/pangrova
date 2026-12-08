@@ -233,7 +233,7 @@ public final class TableControlMaintenanceService {
         return store.findPendingWorkerCompaction(tableId);
     }
 
-    /** A retired execution that did not issue a physical page may end without publishing. */
+    /** A retired execution proven never to have issued physical work may end without publishing. */
     public Optional<TableMaintenanceRun> recoverUnissuedWorkerCompaction(TableMaintenanceRun original) {
         if (!original.isWorkerCompaction() || original.state() != MaintenanceRunState.RUNNING) {
             throw new IllegalArgumentException("Expected an original running Worker compaction");

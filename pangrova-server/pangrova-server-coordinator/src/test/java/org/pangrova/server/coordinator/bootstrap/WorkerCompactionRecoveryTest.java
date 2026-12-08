@@ -29,7 +29,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Real backend lifecycle for the pre-physical-page phase, not format or Worker qualification. */
+/** Real backend lifecycle for metadata-only plans with no physical dispatch, not SDK qualification. */
 @Tag("integration")
 class WorkerCompactionRecoveryTest extends ContainerTestBase {
     private static final Duration LEASE = Duration.ofMinutes(5);
@@ -41,8 +41,18 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
     }
 
     @Test
-    void preservesIssuedPageUntilItsOwnRecoveryAuthoritySettlesIt() throws Exception {
-        verifyIssuedRunRemainsPending(MigratedPostgres.create());
+    void retiresPlannedPageWithoutWorkerDispatchAfterOriginalExecutionAndLeaseEnd() throws Exception {
+        verifyPlannedRecovery(MigratedPostgres.create());
+    }
+
+    @Test
+    void successorClosesExactMetadataOnlyPlanAndUsesExistingExecutionRetirement() throws Exception {
+        verifySuccessorClosure(MigratedPostgres.create());
+    }
+
+    @Test
+    void preservesSettledNoRewriteCandidateForItsFormatDecision() throws Exception {
+        verifySettledNoRewriteStillPending(MigratedPostgres.create());
     }
 
     static void verifyUnissuedRecovery(DataSource db) {
@@ -84,8 +94,76 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         assertThat(restarted.recoverUnissuedWorkerCompaction(replacement.run())).isPresent();
     }
 
-    static void verifyIssuedRunRemainsPending(DataSource db) {
+    static void verifyPlannedRecovery(DataSource db) {
         var previous = begin(db, UUID.randomUUID());
+        var page = issuePage(db, previous, false).page();
+        retireExecution(db, previous);
+        var restarted = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
+        assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
+        releaseLease(db, previous);
+        var recovered = restarted.recoverUnissuedWorkerCompaction(previous.run()).orElseThrow();
+        assertThat(recovered.state()).isEqualTo(MaintenanceRunState.FAILED);
+        assertThat(recovered.versionAfter()).isEmpty();
+        assertThat(recovered.details()).containsAllEntriesOf(previous.run().details())
+                .containsEntry("compaction_recovery", "RETIRED_BEFORE_FIRST_WORKER");
+        assertThat(new JdbcCompactionPageAuthority(db).load(page.cursor()).orElseThrow().settled()).isEmpty();
+        var observed = status(restarted, previous);
+        assertThat(observed.run()).isEqualTo(recovered);
+        assertThat(observed.recoveryDisposition()).contains("RETIRED_BEFORE_FIRST_WORKER");
+        assertThat(observed.observation().orElseThrow().executionState())
+                .isEqualTo(WorkerCompactionStatus.ExecutionState.RETIRED);
+        assertThat(observed.observation().orElseThrow().latestPage())
+                .contains(new WorkerCompactionStatus.Page(0, 1, 0, 0, 0, false));
+        assertThat(restarted.findPendingWorkerCompaction(previous.run().tableId())).isEmpty();
+        assertThat(restarted.findWorkerCompactionStatus(previous.run().tableId(), TENANT, Optional.empty()))
+                .contains(observed);
+    }
+
+    static void verifySuccessorClosure(DataSource db) {
+        var previous = begin(db, UUID.randomUUID());
+        var page = issuePage(db, previous, false).page();
+        var anchors = new JdbcExecutionAnchorStore(db);
+        assertThat(anchors.yield(previous.anchor())).isTrue();
+        var successor = new JdbcExecutionAnchorStore(db).claimExpired("successor", UUID.randomUUID().toString(),
+                LEASE, 256).stream().filter(claim -> claim.executionId().equals(previous.anchor().executionId()))
+                .findFirst().orElseThrow();
+        var retirement = new org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement(db);
+        // The actual HA successor exists, but the original physical ownership lease must first end.
+        assertThat(retirement.confirmUnstarted(successor)).isFalse();
+        releaseLease(db, previous);
+        assertThat(retirement.confirmUnstarted(successor)).isTrue();
+        var history = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
+        var terminal = history.requireRun(previous.run().runId());
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.FAILED);
+        assertThat(terminal.details()).containsEntry("compaction_recovery", "RETIRED_BEFORE_FIRST_WORKER");
+        assertThat(retirement.confirmUnstarted(successor)).isTrue();
+        assertThat(history.requireRun(previous.run().runId())).isEqualTo(terminal);
+        assertThat(anchors.isQueryRetired(successor.executionId())).isFalse();
+        assertThat(anchors.releaseDrainedQuery(successor, false)).isTrue();
+        assertThat(anchors.isQueryRetired(successor.executionId())).isTrue();
+        assertThat(new JdbcCompactionPageAuthority(db).load(page.cursor()).orElseThrow().settled()).isEmpty();
+        var replacement = begin(db, previous.run().tableId());
+        assertThat(replacement.source().epoch()).isGreaterThan(previous.source().epoch());
+        retireExecution(db, replacement);
+        releaseLease(db, replacement);
+        assertThat(history.recoverUnissuedWorkerCompaction(replacement.run())).isPresent();
+    }
+
+    static void verifySettledNoRewriteStillPending(DataSource db) {
+        var previous = begin(db, UUID.randomUUID());
+        var issued = issuePage(db, previous, true);
+        var pages = new JdbcCompactionPageAuthority(db);
+        assertThat(pages.settleAfterDrains(issued, List.of()).settled()).contains(List.of());
+        retireExecution(db, previous);
+        releaseLease(db, previous);
+        var history = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
+        assertThat(history.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
+        assertThat(history.requireRun(previous.run().runId())).isEqualTo(previous.run());
+        assertThat(pages.load(issued.page().cursor()).orElseThrow().settled()).contains(List.of());
+    }
+
+    private static org.pangrova.table.api.maintenance.CompactionPageAuthority.Issued issuePage(
+            DataSource db, Admission previous, boolean empty) {
         var plan = new CompactionPlan(previous.source(),
                 new TableIdentity("fixture", "physical-id", "/tmp/fixture", "schema"),
                 new TableVersionToken("fixture", "1"), "a".repeat(64),
@@ -93,23 +171,9 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         var group = new CompactionPlan.Group(0,
                 new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), java.util.OptionalInt.of(0)),
                 "d".repeat(64), "input-inventory", 1, 10, 4096);
-        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
-        new JdbcCompactionPageAuthority(db).issue(page);
-        retireExecution(db, previous);
-        releaseLease(db, previous);
-        var restarted = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
-        assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
-        assertThat(restarted.requireRun(previous.run().runId())).isEqualTo(previous.run());
-        assertThat(new JdbcCompactionPageAuthority(db).load(page.cursor())).isPresent();
-        var observed = status(restarted, previous);
-        assertThat(observed.run()).isEqualTo(previous.run());
-        assertThat(observed.recoveryDisposition()).isEmpty();
-        assertThat(observed.observation().orElseThrow().executionState())
-                .isEqualTo(WorkerCompactionStatus.ExecutionState.RETIRED);
-        assertThat(observed.observation().orElseThrow().latestPage())
-                .contains(new WorkerCompactionStatus.Page(0, 1, 0, 0, 0, false));
-        assertThat(restarted.findWorkerCompactionStatus(previous.run().tableId(), TENANT, Optional.empty()))
-                .contains(observed);
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan),
+                empty ? List.of() : List.of(group), Optional.empty());
+        return new JdbcCompactionPageAuthority(db).issue(page).issued();
     }
 
     private static WorkerCompactionStatus status(TableControlMaintenanceService history, Admission admitted) {

@@ -51,6 +51,15 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
     }
 
     public boolean confirm(ExecutionAnchor claim) {
+        return confirm(claim, "SELECT confirm_paimon_compaction_recovery_drained(?,?,?,?)");
+    }
+
+    /** No-dispatch recovery is a separate positive terminal decision, not a publication or drain inference. */
+    public boolean confirmUnstarted(ExecutionAnchor claim) {
+        return confirm(claim, "SELECT confirm_unstarted_worker_compaction_drained(?,?,?,?)");
+    }
+
+    private boolean confirm(ExecutionAnchor claim, String decision) {
         UUID runId;
         try {
             runId = UUID.fromString(claim.executionId());
@@ -64,7 +73,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
             try {
                 JdbcExecutionIdentityLock.lock(c, claim.executionId());
                 boolean confirmed;
-                try (var statement = c.prepareStatement("SELECT confirm_paimon_compaction_recovery_drained(?,?,?,?)")) {
+                try (var statement = c.prepareStatement(decision)) {
                     statement.setObject(1, runId);
                     statement.setString(2, claim.ownerId());
                     statement.setString(3, claim.ownerIncarnation());

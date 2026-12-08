@@ -56,7 +56,8 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private Optional<TableMaintenanceRun> original(ExecutionAnchor claim) {
         return history.findWorkerCompactionExecution(claim.executionId()).filter(run -> {
             if (!retirement.ownsOriginal(run.runId())) return false;
-            if (run.state() == MaintenanceRunState.SUCCEEDED || run.state() == MaintenanceRunState.SKIPPED) return true;
+            if (run.state() == MaintenanceRunState.SUCCEEDED || run.state() == MaintenanceRunState.SKIPPED
+                    || unstartedTerminal(run)) return true;
             if (run.state() != MaintenanceRunState.RUNNING) return false;
             String tenant = run.details().get("maintenance_tenant");
             if (tenant == null || tenant.isBlank()) return false;
@@ -76,6 +77,8 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
             if (run.state() == MaintenanceRunState.SUCCEEDED || run.state() == MaintenanceRunState.SKIPPED) {
                 return retire(claim);
             }
+            if (retirement.confirmUnstarted(claim)) return retireConfirmed(claim);
+            if (unstartedTerminal(run)) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
             if (!retirement.hasRetainedPreparation(run.runId())) {
                 // Collect only original Worker drain evidence; no new physical work is issued.
                 return RecoveredTaskDrainPoll.CompactionVisit.COLLECT_DRAINS;
@@ -117,6 +120,17 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private RecoveredTaskDrainPoll.CompactionVisit retire(ExecutionAnchor claim) {
         if (coordination.isQueryRetired(claim.executionId())) return RecoveredTaskDrainPoll.CompactionVisit.RETIRED;
         if (!retirement.confirm(claim)) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
+        return retireConfirmed(claim);
+    }
+
+    private static boolean unstartedTerminal(TableMaintenanceRun run) {
+        if (run.state() != MaintenanceRunState.FAILED) return false;
+        String disposition = run.details().get("compaction_recovery");
+        return "RETIRED_BEFORE_FIRST_PAGE".equals(disposition)
+                || "RETIRED_BEFORE_FIRST_WORKER".equals(disposition);
+    }
+
+    private RecoveredTaskDrainPoll.CompactionVisit retireConfirmed(ExecutionAnchor claim) {
         try {
             if (coordination.releaseDrainedRecoveryClaim(claim, false)
                     || coordination.isQueryRetired(claim.executionId())) {

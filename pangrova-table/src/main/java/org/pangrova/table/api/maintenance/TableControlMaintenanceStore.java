@@ -47,8 +47,10 @@ public interface TableControlMaintenanceStore {
 
     /**
      * Settles an abandoned original run only when durable execution retirement,
-     * expiration of the original lease, and absence of any issued compaction page
-     * are established together. Returns empty if evidence is unavailable or work commenced.
+     * expiration of the original lease, and absence of any actual Worker dispatch,
+     * output or physical reservation are established together. Immutable metadata
+     * planning pages alone are not physical work. Returns empty if evidence is
+     * unavailable or actual work commenced.
      * A local store cannot establish this cross-process evidence.
      */
     default Optional<TableMaintenanceRun> recoverUnissuedWorkerCompaction(TableMaintenanceRun original) {

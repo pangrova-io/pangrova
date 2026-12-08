@@ -122,11 +122,11 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
     // same lock before issuance. The original lease row is also locked before sampling
     // database time. Retired execution is the same predicate as the execution backend.
     private static final String UNISSUED_RECOVERY_TIME = """
-            SELECT clock_timestamp() AS recovered_at
+            SELECT clock_timestamp() AS recovered_at,
+                EXISTS(SELECT 1 FROM compaction_pages WHERE run_id=?) AS planned
             WHERE NOT EXISTS (SELECT 1 FROM distributed_lease
                 WHERE lease_key=? AND holder_id=? AND epoch=? AND expires_at>clock_timestamp())
-              AND NOT EXISTS (SELECT 1 FROM compaction_pages WHERE run_id=?)
-              AND NOT EXISTS (SELECT 1 FROM task_state_journal WHERE query_id=?)
+              AND unstarted_worker_compaction_evidence(?)
             """;
 
     private static final String LATEST_WORKER_COMPACTION = """
@@ -378,8 +378,8 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
                     return Optional.empty();
                 }
                 var terminal = original.finished(MaintenanceRunState.FAILED, "",
-                        Map.of("compaction_recovery", "RETIRED_BEFORE_FIRST_PAGE"),
-                        recoveredAt.orElseThrow());
+                        Map.of("compaction_recovery", recoveredAt.orElseThrow().disposition()),
+                        recoveredAt.orElseThrow().instant());
                 var result = applyTerminal(conn, new MaintenanceRunTransition(original, terminal));
                 if (result.filter(terminal::equals).isEmpty()) {
                     throw TableControlException.staleWrite("Original compaction changed during retirement");
@@ -412,18 +412,25 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
         }
     }
 
-    private static Optional<java.time.Instant> recoveryTime(Connection conn, TableMaintenanceRun original,
+    private record UnstartedRecovery(java.time.Instant instant, boolean planned) {
+        private String disposition() {
+            return planned ? "RETIRED_BEFORE_FIRST_WORKER" : "RETIRED_BEFORE_FIRST_PAGE";
+        }
+    }
+
+    private static Optional<UnstartedRecovery> recoveryTime(Connection conn, TableMaintenanceRun original,
             String key, String holder, long epoch) throws SQLException {
         try (var test = conn.prepareStatement(UNISSUED_RECOVERY_TIME)) {
-            test.setString(1, key);
-            test.setString(2, holder);
-            test.setLong(3, epoch);
-            test.setObject(4, original.runId());
-            test.setString(5, original.runId().toString());
+            test.setObject(1, original.runId());
+            test.setString(2, key);
+            test.setString(3, holder);
+            test.setLong(4, epoch);
+            test.setObject(5, original.runId());
             try (var rows = test.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 var recovered = JdbcOperations.getInstant(rows, "recovered_at");
-                return recovered.isBefore(original.startedAt()) ? Optional.empty() : Optional.of(recovered);
+                return recovered.isBefore(original.startedAt()) ? Optional.empty()
+                        : Optional.of(new UnstartedRecovery(recovered, rows.getBoolean("planned")));
             }
         }
     }
