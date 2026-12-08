@@ -54,16 +54,16 @@ public final class LanceBlobStageControlCodec {
         requireRequest(type, request);
         boolean validState = switch (type) {
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE ->
-                    result.getState() == LanceBlobStageControlResult.State.PRESENT;
+                result.getState() == LanceBlobStageControlResult.State.PRESENT;
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE ->
-                    result.getState() == LanceBlobStageControlResult.State.PRESENT
-                            || result.getState() == LanceBlobStageControlResult.State.ABSENT;
+                result.getState() == LanceBlobStageControlResult.State.PRESENT
+                        || result.getState() == LanceBlobStageControlResult.State.ABSENT;
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE ->
-                    result.getState() == LanceBlobStageControlResult.State.RETIRED
-                            || result.getState() == LanceBlobStageControlResult.State.ABSENT;
+                result.getState() == LanceBlobStageControlResult.State.RETIRED
+                        || result.getState() == LanceBlobStageControlResult.State.ABSENT;
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT ->
-                    result.getState() == LanceBlobStageControlResult.State.ACKNOWLEDGED
-                            || result.getState() == LanceBlobStageControlResult.State.ABSENT;
+                result.getState() == LanceBlobStageControlResult.State.ACKNOWLEDGED
+                        || result.getState() == LanceBlobStageControlResult.State.ABSENT;
             default -> false;
         };
         if (!validState || !result.getInvocationId().equals(request.getInvocationId())

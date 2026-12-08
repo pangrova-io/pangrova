@@ -74,12 +74,12 @@ public final class LanceBlobStageMemberCodec {
         var state = result.getState();
         boolean valid = switch (type) {
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT ->
-                    state == LanceBlobStageMemberResult.State.ACKNOWLEDGED;
+                state == LanceBlobStageMemberResult.State.ACKNOWLEDGED;
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE ->
-                    state == LanceBlobStageMemberResult.State.ABSENT
-                            || state == LanceBlobStageMemberResult.State.ACKNOWLEDGED;
+                state == LanceBlobStageMemberResult.State.ABSENT
+                        || state == LanceBlobStageMemberResult.State.ACKNOWLEDGED;
             case RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY ->
-                    state == LanceBlobStageMemberResult.State.VERIFIED;
+                state == LanceBlobStageMemberResult.State.VERIFIED;
             default -> false;
         };
         if (!valid || !result.getInvocationId().equals(request.getStage().getInvocationId())
