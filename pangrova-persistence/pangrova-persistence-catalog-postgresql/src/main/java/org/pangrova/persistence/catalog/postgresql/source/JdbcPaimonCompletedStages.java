@@ -1,6 +1,5 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
-import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -10,8 +9,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
-import org.pangrova.protocol.maintenance.CompactionStageCodec;
-import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -235,12 +233,8 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
                         rows.getString("next_token"));
     }
 
-    private static CompactionStageCodec.Work work(ResultSet rows) throws SQLException {
-        try {
-            return CompactionStageCodec.decodeTask(TaskRequest.parseFrom(rows.getBytes("canonical_request")));
-        } catch (InvalidProtocolBufferException malformed) {
-            throw new IllegalStateException("Invalid retained original Paimon Worker request", malformed);
-        }
+    private static PaimonCompactionStageRequest.RetainedAttempt work(ResultSet rows) throws SQLException {
+        return PaimonCompactionStageRequest.retainedAttempt(rows.getBytes("canonical_request"));
     }
 
     private static CompactionStage.Receipt receipt(ResultSet rows, CompactionStage.Attempt attempt)

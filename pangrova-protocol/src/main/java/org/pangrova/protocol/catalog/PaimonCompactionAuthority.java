@@ -63,12 +63,9 @@ public interface PaimonCompactionAuthority {
 
     /** Host-only selection of the trusted deployment precedes this exact durable task lookup. */
     default StageReservations openIssuedStage(TaskRequest request) {
-        org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(request);
-        var work = org.pangrova.protocol.maintenance.CompactionStageCodec.decodeTask(request);
-        var key = new SourceTableKey(request.getSecurity().getTenantId(),
-                new org.pangrova.connector.api.metadata.table.SchemaTableName(work.schemaName(), work.tableName()));
-        var recorded = reopenRecorded(key, request.getSecurity().getPrincipal(), work.attempt().plan().run());
-        return openStage(recorded, request);
+        var original = PaimonCompactionStageRequest.admitted(request);
+        var recorded = reopenRecorded(original.key(), original.principal(), original.attempt().plan().run());
+        return openStage(recorded, original);
     }
 
     /** Read only the already selected source, not a caller-selected version or arbitrary table. */
@@ -79,7 +76,7 @@ public interface PaimonCompactionAuthority {
     }
 
     /** Open only for the authenticated, canonically issued Worker task, not a generic maintenance observation. */
-    default StageReservations openStage(Recorded recorded, TaskRequest request) {
+    default StageReservations openStage(Recorded recorded, PaimonCompactionStageRequest request) {
         throw new UnsupportedOperationException("Paimon physical stage authority is unavailable");
     }
 

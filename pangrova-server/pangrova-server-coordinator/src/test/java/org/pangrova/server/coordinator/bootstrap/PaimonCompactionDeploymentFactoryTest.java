@@ -23,6 +23,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
@@ -116,6 +117,23 @@ class PaimonCompactionDeploymentFactoryTest {
                 }
             }
         }
+    }
+
+    @Test
+    void catalogProjectionRetainsExactLiveAdmissionAndIndependentHistoricalWorkIdentity() {
+        var original = originalWire(worker(directory.resolve("provisioned")));
+        var projected = PaimonCompactionStageRequest.admitted(original.request());
+        projected.requireOriginal(original.recorded(), original.declaration().deployment());
+        assertThat(projected.key()).isEqualTo(original.recorded().admission().key());
+        assertThat(projected.principal()).isEqualTo(original.recorded().admission().principal());
+        assertThat(projected.deadlineEpochMs()).isEqualTo(original.request().getDeadlineEpochMs());
+        assertThat(projected.matchesCanonicalBytes(original.request().toByteArray())).isTrue();
+        var exact = CompactionStageCodec.decodeTask(original.request());
+        assertThat(projected.attempt()).isEqualTo(exact.attempt());
+        assertThat(projected.pageOrdinal()).isEqualTo(exact.pageOrdinal());
+        var retained = PaimonCompactionStageRequest.retainedAttempt(original.request().toByteArray());
+        assertThat(retained.attempt()).isEqualTo(projected.attempt());
+        assertThat(retained.pageOrdinal()).isEqualTo(projected.pageOrdinal());
     }
 
     @Test

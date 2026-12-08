@@ -7,8 +7,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonStageOutputCommitment;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
-import org.pangrova.protocol.maintenance.CompactionStageCodec;
-import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -23,16 +22,14 @@ import java.util.UUID;
 final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAuthority.StageReservations {
     private final JdbcPaimonCompactionAuthority authority;
     private final PaimonCompactionAuthority.Recorded recorded;
-    private final TaskRequest request;
-    private final CompactionStageCodec.Work work;
+    private final PaimonCompactionStageRequest request;
     private final PaimonStagedObject.Plan plan;
 
     JdbcPaimonCompactionStageReservations(JdbcPaimonCompactionAuthority authority,
-            PaimonCompactionAuthority.Recorded recorded, TaskRequest request, CompactionStageCodec.Work work) {
+            PaimonCompactionAuthority.Recorded recorded, PaimonCompactionStageRequest request) {
         this.authority = authority;
         this.recorded = recorded;
         this.request = request;
-        this.work = work;
         var source = recorded.admission().publication();
         plan = new PaimonStagedObject.Plan(source.root(), source.revision(), source.snapshot(),
                 recorded.admission().fingerprint());
@@ -40,12 +37,12 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
 
     @Override public PaimonCompactionAuthority.Recorded recorded() { return recorded; }
 
-    @Override public CompactionStage.Attempt attempt() { return work.attempt(); }
+    @Override public CompactionStage.Attempt attempt() { return request.attempt(); }
 
     private UUID event() { return attempt().attemptId(); }
 
     private <T> T transaction(JdbcPaimonCompactionAuthority.StageOperation<T> operation) {
-        return authority.stageTransaction(recorded, request, work, operation);
+        return authority.stageTransaction(recorded, request, operation);
     }
 
     @Override public void requireActive() {

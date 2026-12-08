@@ -24,6 +24,7 @@ import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
@@ -147,7 +148,8 @@ final class PaimonRetainedCompactionStageProbe {
                 assertThatThrownBy(() -> authority.prepare(recorded, new PaimonSdkCatalogFormat()))
                         .hasMessageContaining("sealed and drained page chain");
                 assertThat(authority.published(recorded)).isEmpty();
-                assertThatThrownBy(() -> authority.openStage(recorded, request).beginStage())
+                assertThatThrownBy(() -> authority.openStage(recorded,
+                        PaimonCompactionStageRequest.admitted(request)).beginStage())
                         .hasMessageContaining("already started");
                 compactDrain = worker == null ? backend.release(handle).orElseThrow() : worker.drain(request);
                 var drain = CanonicalExecutionDrainReports.decode(compactDrain, request.getAttempt());

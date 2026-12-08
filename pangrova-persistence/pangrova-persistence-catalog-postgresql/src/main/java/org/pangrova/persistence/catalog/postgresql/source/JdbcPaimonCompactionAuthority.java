@@ -6,20 +6,16 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
-import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
-import org.pangrova.protocol.maintenance.CompactionStageCodec;
-import org.pangrova.protocol.task.CanonicalTaskRequests;
-import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.OptionalLong;
@@ -89,32 +85,9 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
      * assembly. This authority does not supply a Worker identity, dispatch or drain receipt.
      */
     @Override
-    public StageReservations openStage(Recorded recorded, TaskRequest request) {
-        Objects.requireNonNull(recorded);
-        CanonicalTaskRequests.validateForAdmission(request);
-        var work = CompactionStageCodec.decodeTask(request);
-        var owner = recorded.admission();
-        var root = owner.publication().root();
-        var catalog = work.catalog();
-        var plan = work.attempt().plan();
-        if (!plan.run().equals(owner.run())
-                || !plan.source().equals(PaimonCompactionAuthority.version(owner.publication()))
-                || !plan.table().format().equals("PAIMON")
-                || !plan.table().formatTableUuid().equals(root.tableUuid().toString())
-                || !plan.table().location().equals(root.scope().tableRoot())
-                || !plan.table().schemaFingerprint().equals(root.schemaFingerprint())
-                || !catalog.getConnectorProvider().equals("paimon")
-                || !catalog.getCatalogName().equals(deployment.catalog())
-                || !catalog.getCatalogIncarnationId().equals(deployment.incarnation())
-                || catalog.getCatalogRevision() != deployment.revision()
-                || !catalog.getConfigurationFingerprint().equals(
-                        CatalogDeploymentFingerprint.checksum(owner.declaration()))
-                || !request.getSecurity().getTenantId().equals(root.tenant())
-                || !request.getSecurity().getPrincipal().equals(owner.principal())
-                || !work.schemaName().equals(root.schema()) || !work.tableName().equals(root.table())) {
-            throw new IllegalArgumentException("Paimon stage request differs from the original retained admission");
-        }
-        var stage = new JdbcPaimonCompactionStageReservations(this, recorded, request, work);
+    public StageReservations openStage(Recorded recorded, PaimonCompactionStageRequest request) {
+        request.requireOriginal(recorded, deployment);
+        var stage = new JdbcPaimonCompactionStageReservations(this, recorded, request);
         stage.requireActive();
         return stage;
     }
@@ -259,11 +232,11 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
         });
     }
 
-    <T> T stageTransaction(Recorded recorded, TaskRequest request, CompactionStageCodec.Work work,
+    <T> T stageTransaction(Recorded recorded, PaimonCompactionStageRequest request,
             StageOperation<T> operation) {
         var owner = recorded.admission();
         return currentTransaction(recorded, c -> {
-            var event = work.attempt().attemptId();
+            var event = request.attempt().attemptId();
             try (var check = c.prepareStatement("SELECT require_live_paimon_compaction_stage(?,?)")) {
                 check.setObject(1, event);
                 check.setString(2, owner.fingerprint());
@@ -276,11 +249,11 @@ public final class JdbcPaimonCompactionAuthority implements PaimonCompactionAuth
                     """)) {
                 check.setObject(1, event);
                 check.setObject(2, owner.run().runId());
-                check.setLong(3, work.pageOrdinal());
-                check.setLong(4, work.attempt().group().ordinal());
-                check.setLong(5, request.getDeadlineEpochMs());
+                check.setLong(3, request.pageOrdinal());
+                check.setLong(4, request.attempt().group().ordinal());
+                check.setLong(5, request.deadlineEpochMs());
                 try (var rows = check.executeQuery()) {
-                    if (!rows.next() || !Arrays.equals(rows.getBytes(1), request.toByteArray())) {
+                    if (!rows.next() || !request.matchesCanonicalBytes(rows.getBytes(1))) {
                         throw new IllegalStateException(
                                 "Paimon physical stage differs from its original issued request");
                     }
