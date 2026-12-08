@@ -827,7 +827,9 @@ final class QueryBootstrap {
 
     JournaledCdcRuntime.WorkerDispatch cdcWorkerDispatch(HighAvailabilityCoordinationService service) {
         return new JournaledCdcRuntime.WorkerDispatch(service, queryDispatcher.taskDispatcher(),
-                queryDispatcher.workerSelector(), taskTracker, taskStatusReceiver, stateJournal);
+                queryDispatcher.workerSelector(), taskTracker, taskStatusReceiver, stateJournal,
+                new org.pangrova.persistence.query.postgresql.transaction.JdbcCdcPreparedExecutionStore(
+                        metadataDataSource)::record);
     }
 
     private boolean releaseDrainedRecovery(org.pangrova.execution.api.ownership.ExecutionAnchor claim) {

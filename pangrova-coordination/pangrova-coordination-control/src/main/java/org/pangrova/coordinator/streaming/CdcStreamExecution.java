@@ -1,6 +1,9 @@
 package org.pangrova.coordinator.streaming;
 
 import org.pangrova.common.cdc.CdcSourceInventory;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence.RangeEvidence;
@@ -25,6 +28,7 @@ import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -46,6 +50,7 @@ public final class CdcStreamExecution {
     private final Duration taskTimeout;
     private final Optional<CdcWatermarkPolicy> enrollment;
     private final LongSupplier currentMillis;
+    private final Optional<Consumer<CdcPreparedExecution>> preparedRecorder;
 
     /** Creates one bounded execution with explicit publish and offset-ack ports. */
     public CdcStreamExecution(
@@ -59,10 +64,29 @@ public final class CdcStreamExecution {
                 System::currentTimeMillis);
     }
 
+    /** Production distributed execution retains its exact original durable Worker cohort. */
+    public CdcStreamExecution(CdcTaskDispatchPort dispatcher, CdcTaskCompletionRegistry completions,
+            WriteCommitJournal journal, CdcWriteCommitCoordinator.Publisher publisher,
+            CdcWriteCommitCoordinator.OffsetAcker offsetAcker, Duration taskTimeout,
+            Optional<CdcWatermarkPolicy> enrollment, Consumer<CdcPreparedExecution> preparedRecorder) {
+        this(dispatcher, completions, journal, publisher, offsetAcker, taskTimeout, enrollment,
+                System::currentTimeMillis, Optional.of(preparedRecorder));
+    }
+
     CdcStreamExecution(CdcTaskDispatchPort dispatcher, CdcTaskCompletionRegistry completions,
             WriteCommitJournal journal, CdcWriteCommitCoordinator.Publisher publisher,
             CdcWriteCommitCoordinator.OffsetAcker offsetAcker, Duration taskTimeout,
             Optional<CdcWatermarkPolicy> enrollment, LongSupplier currentMillis) {
+        this(dispatcher, completions, journal, publisher, offsetAcker, taskTimeout, enrollment,
+                currentMillis, Optional.empty());
+    }
+
+    private CdcStreamExecution(CdcTaskDispatchPort dispatcher, CdcTaskCompletionRegistry completions,
+            WriteCommitJournal journal, CdcWriteCommitCoordinator.Publisher publisher,
+            CdcWriteCommitCoordinator.OffsetAcker offsetAcker, Duration taskTimeout,
+            Optional<CdcWatermarkPolicy> enrollment, LongSupplier currentMillis,
+            Optional<Consumer<CdcPreparedExecution>> preparedRecorder) {
+        this.preparedRecorder = Objects.requireNonNull(preparedRecorder, "preparedRecorder");
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
         this.completions = Objects.requireNonNull(completions, "completions");
         this.journal = Objects.requireNonNull(journal, "journal");
@@ -97,7 +121,8 @@ public final class CdcStreamExecution {
         int window = "INSERT".equals(writePlan.allocationIntent().sqlWriteMode())
                 && "INSERT".equals(writePlan.outputHandle().writeMode())
                 && !writePlan.outputHandle().requiresSingleCdcRange() ? MAX_IN_FLIGHT_APPEND_TASKS : 1;
-        stageTasks(plan.tasks(), window, fragments, eventTimes);
+        List<CdcPreparedExecution.JoinedTask> joinedTasks = new ArrayList<>();
+        stageTasks(plan.tasks(), window, fragments, eventTimes, joinedTasks);
         String executionId = plan.tasks().get(0).getAttempt().getQueryOrJobId();
         completions.retireBatch(executionId);
         CdcSourceCommitIdentity source = plan.sourceWithEventTime(stream, eventTimes, enrollment,
@@ -106,7 +131,11 @@ public final class CdcStreamExecution {
                 executionId, stream, session,
                 writePlan, source, fragments, baseSnapshotId, timestampMs,
                 ownerId, ownerIncarnation, executionFencingToken);
-        new CdcWriteCommitCoordinator(journal, publisher,
+        new CdcWriteCommitCoordinator(journal, admitted -> {
+                    preparedRecorder.ifPresent(recorder ->
+                            recorder.accept(new CdcPreparedExecution(admitted, joinedTasks)));
+                    publisher.publish(admitted);
+                },
                 (actualSource, fingerprint) -> {
                     plan.requireCommittedSource(actualSource);
                     offsetAcker.acknowledge(actualSource, fingerprint);
@@ -121,7 +150,7 @@ public final class CdcStreamExecution {
      * Ordered/mutation sinks retain serial execution. No waiter owns the physical Worker.
      */
     private void stageTasks(List<TaskRequest> tasks, int window, List<byte[]> fragments,
-            List<RangeEvidence> eventTimes) {
+            List<RangeEvidence> eventTimes, List<CdcPreparedExecution.JoinedTask> joinedTasks) {
         var pending = new ArrayDeque<PendingTask>(window);
         try {
             for (var task : tasks) {
@@ -130,7 +159,7 @@ public final class CdcStreamExecution {
                         .collect(Collectors.toUnmodifiableSet());
                 while (pending.size() >= window || pending.stream()
                         .anyMatch(item -> !Collections.disjoint(item.partitions(), partitions))) {
-                    collect(pending.removeFirst(), fragments, eventTimes);
+                    collect(pending.removeFirst(), fragments, eventTimes, joinedTasks);
                 }
                 String taskId = task.getAttempt().getTaskId();
                 if (remainingWait(task).isZero()) {
@@ -142,7 +171,7 @@ public final class CdcStreamExecution {
                 dispatcher.dispatch(task);
             }
             while (!pending.isEmpty()) {
-                collect(pending.removeFirst(), fragments, eventTimes);
+                collect(pending.removeFirst(), fragments, eventTimes, joinedTasks);
             }
         } finally {
             // A sibling may still execute. Detach local mailboxes only; late exact
@@ -154,7 +183,8 @@ public final class CdcStreamExecution {
     private record PendingTask(TaskRequest request, Set<TopicPartitionOffset> partitions,
             CdcTaskCompletionRegistry.Waiter waiter) { }
 
-    private void collect(PendingTask pending, List<byte[]> fragments, List<RangeEvidence> eventTimes) {
+    private void collect(PendingTask pending, List<byte[]> fragments, List<RangeEvidence> eventTimes,
+            List<CdcPreparedExecution.JoinedTask> joinedTasks) {
         var task = pending.request();
         CdcTaskCompletionRegistry.CompletedTask completed;
         try (var waiter = pending.waiter()) {
@@ -175,6 +205,11 @@ public final class CdcStreamExecution {
         }
         eventTimes.addAll(CdcEventTimeReceipts.decode(
                 completed.issued().taskRequest(), report.canonicalStatus()).ranges());
+        if (preparedRecorder.isPresent()) {
+            var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report.canonicalStatus());
+            joinedTasks.add(new CdcPreparedExecution.JoinedTask(taskId,
+                    Sha256Digests.sha256Hex(compact.getAttempt().toByteArray()), compact.toByteArray()));
+        }
         fragments.addAll(staged);
     }
 

@@ -41,7 +41,8 @@ public final class CdcTaskPlanner {
      * conservative maximum for one commit; it is not an asserted throughput optimum.
      */
     public record BatchWindow(int maxTasks, Optional<TopicPartitionOffset> startAfter) {
-        private static final int MAX_TASKS_PER_PUBLICATION = 8;
+        private static final int MAX_TASKS_PER_PUBLICATION =
+                org.pangrova.persistence.query.api.commit.CdcPreparedExecution.MAX_TASKS;
 
         public BatchWindow {
             if (maxTasks <= 0 || maxTasks > MAX_TASKS_PER_PUBLICATION) {

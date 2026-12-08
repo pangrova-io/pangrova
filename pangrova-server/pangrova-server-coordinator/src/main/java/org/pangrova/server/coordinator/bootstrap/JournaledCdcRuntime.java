@@ -16,6 +16,7 @@ import org.pangrova.coordinator.streaming.WorkerCdcTaskDispatcher;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
+import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
@@ -52,6 +53,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
+import java.util.function.Consumer;
 
 /**
  * Supervised Coordinator loop for durable CDC publication.
@@ -120,14 +122,16 @@ final class JournaledCdcRuntime implements AutoCloseable {
 
     record WorkerDispatch(HighAvailabilityCoordinationService coordination,
                           WorkerCdcTaskDispatcher dispatcher, CdcTaskCompletionRegistry completions,
-                          Predicate<ExecutionAnchor> durableRetirement) {
+                          Predicate<ExecutionAnchor> durableRetirement,
+                          Consumer<CdcPreparedExecution> preparedRecorder) {
         WorkerDispatch(HighAvailabilityCoordinationService coordination, TaskDispatcher dispatcher,
                 WorkerSelector selector, CoordinatorTaskTracker tracker, TaskStatusReceiver receiver,
-                QueryStateJournal taskJournal) {
+                QueryStateJournal taskJournal, Consumer<CdcPreparedExecution> preparedRecorder) {
             this(coordination, new WorkerCdcTaskDispatcher(
                     dispatcher, selector, tracker, taskJournal::appendTaskIssuancesSync),
                     new CdcTaskCompletionRegistry(tracker), taskJournal.durableRetirement().orElseThrow(() ->
-                            new IllegalStateException("Distributed CDC requires durable execution retirement")));
+                            new IllegalStateException("Distributed CDC requires durable execution retirement")),
+                    java.util.Objects.requireNonNull(preparedRecorder, "preparedRecorder"));
             receiver.setCdcCompletions(completions);
         }
     }
@@ -447,7 +451,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                     }
                     workers.dispatcher().dispatch(request);
                 }, workers.completions(), journal, publisher, acknowledger,
-                TASK_TIMEOUT, offsetStore.watermarkEnrollment(state));
+                TASK_TIMEOUT, offsetStore.watermarkEnrollment(state), workers.preparedRecorder());
         execution.execute(plan, writePlan, state, session, baseSnapshotId,
                 System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
                 () -> {
