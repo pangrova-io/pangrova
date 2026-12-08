@@ -270,7 +270,7 @@ TEST(DeleteFileReaderTest, ScanKeepsPhysicalPositionsBeforePredicateFiltering) {
 // TableControlLifecycleE2ETest: optional BIGINT id=41, field ID 1. Its encoded
 // child used to be dereferenced as a FlatVector and crashed the worker JVM.
 TEST(DeleteFileReaderTest, EncodedSdkEqualityDeleteDoesNotRequireFlatVectors) {
-  pangrova::jni::initializeVeloxRuntime(pangrova::jni::NativeRuntimeConfig{});
+  pangrova::test::testMemoryManager();
   const auto file = std::filesystem::path(__FILE__).parent_path()
       / "fixtures/iceberg-equality-id-41.parquet";
   EXPECT_EQ(DeleteFileReader::readEqualityKeys(file.string(), {"id"}),
