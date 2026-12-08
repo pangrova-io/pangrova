@@ -181,7 +181,7 @@ final class PaimonRetainedCompactionStageProbe {
                     .hasMessageContaining("incomplete or has no physical rewrite");
             assertThat(authority.published(recorded)).isEmpty();
             var publication = planner.publish(plan, settlements, () -> {});
-            acknowledgement.requireBothCommitsAcknowledgementLost();
+            acknowledgement.requireAllRepliesLost();
             assertThat(publication.inputFilesReplaced()).isEqualTo(page.groups().get(0).inputFiles());
             assertThat(publication.outputFilesPublished()).isEqualTo(receipt.outputFiles());
             assertThat(publication.alreadyPublished()).isFalse();

@@ -39,7 +39,14 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     }
 
     @Override public Optional<PaimonCatalogProposal> restore() {
-        return transaction(this::restore);
+        return transaction(c -> {
+            var observed = restore(c);
+            if (observed.isPresent()) {
+                var proposal = observed.orElseThrow();
+                verifyDurableRetention(c, proposal, JdbcPaimonCatalogMembers.sealedCount(c, proposal));
+            }
+            return observed;
+        });
     }
 
     private Optional<PaimonCatalogProposal> restore(Connection c) throws SQLException {
@@ -159,7 +166,7 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
 
     @Override public void retain(PaimonCatalogProposal proposal, List<CatalogObjectMembership.Receipt> members) {
         requireProposal(proposal);
-        transaction(c -> {
+        JdbcPaimonCommitAcknowledgement.confirm(() -> transaction(c -> {
             try (var lock = c.prepareStatement("""
                     SELECT 1 FROM paimon_compaction_preparation_starts WHERE fingerprint=? FOR UPDATE
                     """)) {
@@ -168,12 +175,8 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
                     if (!rows.next()) throw new IllegalStateException("Original Paimon preparation was not started");
                 }
             }
-            var restored = restore(c);
-            if (restored.isPresent()) {
-                if (!restored.orElseThrow().equals(proposal)) throw mismatch();
-                JdbcPaimonCatalogMembers.verify(proposal, members.iterator());
-                return null;
-            }
+            var confirmed = confirmRetention(c, proposal, members);
+            if (confirmed.isPresent()) return confirmed.orElseThrow();
             try (var insert = c.prepareStatement("""
                     INSERT INTO paimon_catalog_preparations(fingerprint,table_uuid,branch,parent_revision,
                         parent_snapshot,request_digest,request_wire,membership_digest) VALUES(?,?,?,?,?,?,?,?)
@@ -192,8 +195,26 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
             JdbcPaimonStagedObjects.requireProvenance(c, proposal);
             JdbcPaimonInitialSchemas.verifyIfEnrolled(c, proposal);
             requireAllOutputs(c);
-            return null;
-        });
+            return Boolean.TRUE;
+        }), () -> transaction(c -> confirmRetention(c, proposal, members)));
+    }
+
+    private Optional<Boolean> confirmRetention(Connection c, PaimonCatalogProposal proposal,
+            List<CatalogObjectMembership.Receipt> members) throws SQLException {
+        var observed = restore(c);
+        if (observed.isEmpty()) return Optional.empty();
+        if (!observed.orElseThrow().equals(proposal)) throw mismatch();
+        JdbcPaimonCatalogMembers.verify(proposal, members.iterator());
+        verifyDurableRetention(c, proposal, members.size());
+        return Optional.of(Boolean.TRUE);
+    }
+
+    private void verifyDurableRetention(Connection c, PaimonCatalogProposal proposal, long count) throws SQLException {
+        JdbcPaimonCatalogMembers.verifyStored(c, proposal, count);
+        JdbcPaimonCompletedStages.requireCompleted(c, completed.recorded());
+        JdbcPaimonStagedObjects.requireProvenance(c, proposal);
+        JdbcPaimonInitialSchemas.verifyIfEnrolled(c, proposal);
+        requireAllOutputs(c);
     }
 
     private void requireAllOutputs(Connection c) throws SQLException {
@@ -222,15 +243,7 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
             requireAllOutputs(c);
             JdbcPaimonStagedObjects.requireProvenance(c, proposal);
             var metrics = JdbcPaimonCompletedStages.publicationMetrics(c, original);
-            long count;
-            try (var select = c.prepareStatement(
-                    "SELECT member_count FROM paimon_catalog_membership_seals WHERE fingerprint=?")) {
-                select.setString(1, proposal.fingerprint());
-                try (var rows = select.executeQuery()) {
-                    if (!rows.next()) throw mismatch();
-                    count = rows.getLong(1);
-                }
-            }
+            long count = JdbcPaimonCatalogMembers.sealedCount(c, proposal);
             long snapshot = Math.addExact(plan.parentSnapshot(), 1);
             var next = JdbcPaimonCatalogPublications.insertSuccessorReturningRevision(c, proposal, snapshot);
             var accepted = new PaimonRetainedPublication(plan.root(), next, snapshot, proposal.fingerprint(),

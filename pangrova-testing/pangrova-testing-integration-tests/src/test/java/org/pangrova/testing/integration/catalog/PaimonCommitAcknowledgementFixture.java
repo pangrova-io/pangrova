@@ -13,6 +13,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /** Real commits execute before their local acknowledgement is lost; no catalog or SDK result is synthesized. */
 final class PaimonCommitAcknowledgementFixture {
     private final AtomicBoolean startReplyLost = new AtomicBoolean();
+    private final AtomicBoolean retainReplyLost = new AtomicBoolean();
     private final AtomicBoolean publishReplyLost = new AtomicBoolean();
     private final DataSource source;
 
@@ -26,8 +27,9 @@ final class PaimonCommitAcknowledgementFixture {
 
     DataSource source() { return source; }
 
-    void requireBothCommitsAcknowledgementLost() {
+    void requireAllRepliesLost() {
         assertThat(startReplyLost).isTrue();
+        assertThat(retainReplyLost).isTrue();
         assertThat(publishReplyLost).isTrue();
     }
 
@@ -38,6 +40,8 @@ final class PaimonCommitAcknowledgementFixture {
                     if (method.getName().equals("prepareStatement") && arguments[0] instanceof String sql) {
                         if (sql.contains("INSERT INTO paimon_compaction_preparation_starts(")) {
                             phase.set(startReplyLost);
+                        } else if (sql.contains("INSERT INTO paimon_catalog_preparations(")) {
+                            phase.set(retainReplyLost);
                         } else if (sql.contains("UPDATE table_control_maintenance_run")
                                 && sql.contains("SET state='SUCCEEDED',version_after=?")) {
                             phase.set(publishReplyLost);
