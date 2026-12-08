@@ -37,7 +37,7 @@ final class NativeLanceStageControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private Active active;
-    private Retired retired;
+    private final LanceBlobRetirementCache retirements = new LanceBlobRetirementCache();
 
     NativeLanceStageControl(TaskManager tasks, WorkerCatalogRuntime catalogs, AllocationListener allocation) {
         this.tasks = tasks;
@@ -56,9 +56,9 @@ final class NativeLanceStageControl implements AutoCloseable {
         if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT) {
             return acknowledgeRetirement(request);
         }
-        if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE && retired != null) {
-            requireOriginal(retired.original(), request);
-            return retired.response().clone();
+        if (type == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE) {
+            var replay = retirements.replay(request);
+            if (replay.isPresent()) return replay.orElseThrow();
         }
         if (active == null) return state(request, LanceBlobStageControlResult.State.ABSENT);
         requireOriginal(active.original(), request);
@@ -69,7 +69,7 @@ final class NativeLanceStageControl implements AutoCloseable {
             // Keep the exact response before releasing the actual local
             // resource. Lost HTTP responses can replay this retirement until
             // the original Coordinator has durably acknowledged its digest.
-            retired = new Retired(active.original(), response.clone(),
+            retirements.retain(active.original(), response,
                     ProtocolChecksums.sha256(result.toByteArray()).getDigest());
             release();
         }
@@ -78,7 +78,9 @@ final class NativeLanceStageControl implements AutoCloseable {
 
     private byte[] prepare(RuntimeCommand command, LanceBlobStageControlRequest request)
             throws InvalidProtocolBufferException {
-        if (active != null || retired != null || allocation == null) throw new ControlAdmissionRejectedException();
+        if (active != null || !retirements.canPrepare(request.getInvocationId()) || allocation == null) {
+            throw new ControlAdmissionRejectedException();
+        }
         long requested = resourceGrant(request);
         CatalogControlLease lease = catalogs.leaseControl(
                 request.getCatalog(), request.getSecurity(), Optional.empty());
@@ -240,14 +242,9 @@ final class NativeLanceStageControl implements AutoCloseable {
     }
 
     private byte[] acknowledgeRetirement(LanceBlobStageControlRequest request) {
-        if (retired == null) return state(request, LanceBlobStageControlResult.State.ABSENT);
-        requireOriginal(retired.original(), request);
-        if (!retired.digest().equals(request.getRetirementResponseSha256())) {
-            throw new IllegalArgumentException("Blob retirement acknowledgement differs from original local receipt");
-        }
-        byte[] result = state(request, LanceBlobStageControlResult.State.ACKNOWLEDGED);
-        retired = null;
-        return result;
+        var acknowledged = retirements.acknowledge(request);
+        return state(request, acknowledged ? LanceBlobStageControlResult.State.ACKNOWLEDGED
+                : LanceBlobStageControlResult.State.ABSENT);
     }
 
     private static byte[] state(LanceBlobStageControlRequest request, LanceBlobStageControlResult.State state) {
@@ -308,10 +305,7 @@ final class NativeLanceStageControl implements AutoCloseable {
 
     private record Active(LanceBlobStageControlRequest original, CatalogControlLease catalog, long bytes) {}
 
-    private record Retired(LanceBlobStageControlRequest original, byte[] response,
-            com.google.protobuf.ByteString digest) {}
-
-    private static void requireOriginal(LanceBlobStageControlRequest original, LanceBlobStageControlRequest request) {
+    static void requireOriginal(LanceBlobStageControlRequest original, LanceBlobStageControlRequest request) {
         if (!original.getExecutionId().equals(request.getExecutionId())
                 || !original.getInvocationId().equals(request.getInvocationId())
                 || !original.getRequestSha256().equals(request.getRequestSha256())

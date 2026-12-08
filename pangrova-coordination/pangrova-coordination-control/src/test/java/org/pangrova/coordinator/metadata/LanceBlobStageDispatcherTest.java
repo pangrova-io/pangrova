@@ -65,6 +65,7 @@ class LanceBlobStageDispatcherTest {
         var requests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobStageControlRequest>());
         var sourceAcks = new java.util.HashMap<Integer, ExactObjectRevision>();
         var retireAcks = new java.util.concurrent.atomic.AtomicInteger();
+        var ackUnavailable = new java.util.concurrent.atomic.AtomicBoolean();
         var candidateRequests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobCandidateObserveRequest>());
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/native-dataset/control", exchange -> {
@@ -150,7 +151,7 @@ class LanceBlobStageDispatcherTest {
                     response.setSuccess(true).setPayload(Any.pack(LanceBlobStageControlResult.newBuilder()
                             .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
                             .setState(LanceBlobStageControlResult.State.RETIRED).build()));
-                } else if (retireAcks.incrementAndGet() == 1) {
+                } else if (retireAcks.incrementAndGet() <= 2 || ackUnavailable.get()) {
                     status = 500;
                     response.setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_INTERNAL)
                             .setMessage("retirement cache acknowledgement outcome unavailable"));
@@ -225,6 +226,7 @@ class LanceBlobStageDispatcherTest {
             assertThat(calls.subList(beforeRetire, calls.size())).containsExactly(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT);
             assertThat(requests.get(4).getRetirementResponseSha256())
                     .isEqualTo(ProtocolChecksums.sha256(retired.receipt()).getDigest());
@@ -243,9 +245,16 @@ class LanceBlobStageDispatcherTest {
                     () -> { throw new AssertionError("Completed durable candidate must be reopened"); }, () -> {}))
                     .contains(observed);
             assertThat(candidateRequests).hasSize(1);
+            ackUnavailable.set(true);
+            int attemptsBeforeReplay = retireAcks.get();
             assertThat(dispatcher.complete(reservation, GRANT, execution,
                     () -> { throw new AssertionError("Candidate recovery must not schedule another Worker"); },
                     () -> {})).contains(observed);
+            assertThat(retireAcks.get() - attemptsBeforeReplay).isEqualTo(2);
+            // Permanent unreachability is not a successful ACK, but it does not invalidate
+            // the already joined durable candidate or require rerunning the SDK.
+            assertThat(candidateRequests).hasSize(1);
+            ackUnavailable.set(false);
             assertThat(dispatcher.completePublication(reservation, GRANT, execution,
                     () -> { throw new AssertionError("Retired candidate must not schedule another Worker"); },
                     () -> {})).hasValueSatisfying(prepared -> {

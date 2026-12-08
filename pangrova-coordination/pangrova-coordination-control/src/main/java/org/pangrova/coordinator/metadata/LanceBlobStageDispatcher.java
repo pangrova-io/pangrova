@@ -54,7 +54,12 @@ final class LanceBlobStageDispatcher {
             Runnable requireCurrent) {
         requireCurrent.run();
         var existing = authority.reopenBlobCandidate(reservation);
-        if (existing.isPresent()) return existing.map(LanceBlobStageAuthority.ObservedCandidate::observation);
+        if (existing.isPresent()) {
+            // Candidate visibility does not depend on the original live Worker. A normal
+            // replay nevertheless offers its exact retirement ACK again to recover a missed response.
+            reconcileRetirement(reservation, execution, requireCurrent);
+            return existing.map(LanceBlobStageAuthority.ObservedCandidate::observation);
+        }
         if (prepare(reservation, expected, execution, worker, requireCurrent).isEmpty()
                 || transferMembers(reservation, execution, worker, requireCurrent).isEmpty()
                 || retire(reservation, execution, requireCurrent).isEmpty()) {
@@ -219,18 +224,50 @@ final class LanceBlobStageDispatcher {
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob retirement response is unconfirmed", malformed);
         }
-        // Local resource ownership has retired and the actual response is now
-        // durable. Failure acknowledging the replay-cache only leaves its slot.
+        // Local resource ownership has retired and the actual response is now durable.
+        return Optional.of(new Retirement(proof, acknowledgeRetirement(reservation, issued, proof, execution,
+                requireCurrent), candidate));
+    }
+
+    /** An independently recovered retirement never treats an unreachable Worker as acknowledged. */
+    private boolean reconcileRetirement(SourcePublicationReservation reservation, Execution execution,
+            Runnable requireCurrent) {
+        var issued = authority.reopenBlobStage(reservation).orElseThrow();
+        var proof = authority.reopenBlobRetirement(reservation).orElseThrow();
+        LanceBlobStageRetirement.verify(issued.invocation(), proof);
+        return acknowledgeRetirement(reservation, issued, proof, execution, requireCurrent);
+    }
+
+    private static final int MAX_RETIREMENT_ACK_ATTEMPTS = 2;
+    // Cleanup is not the durable candidate publication proof; reserve most of the
+    // admitted operation deadline for the independent observation/publication.
+    private static final long MAX_RETIREMENT_ACK_WINDOW_MS = 1_000;
+
+    private boolean acknowledgeRetirement(SourcePublicationReservation reservation,
+            LanceBlobStageAuthority.StageGrant issued, byte[] proof, Execution execution, Runnable requireCurrent) {
         var request = request(reservation, issued, execution)
                 .setRetirementResponseSha256(ProtocolChecksums.sha256(proof).getDigest()).build();
-        try {
+        long started = System.currentTimeMillis();
+        long window = Math.min(MAX_RETIREMENT_ACK_WINDOW_MS, (execution.deadline() - started) / 4);
+        if (window <= 0) return false;
+        long cleanupDeadline = started + window;
+        for (int attempt = 0; attempt < MAX_RETIREMENT_ACK_ATTEMPTS; attempt++) {
+            if (Thread.currentThread().isInterrupted()) return false;
             requireCurrent.run();
-            call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
-                    request, execution.deadline());
-            return Optional.of(new Retirement(proof, true, candidate));
-        } catch (NativeDatasetControlRpcException | InvalidProtocolBufferException uncertain) {
-            return Optional.of(new Retirement(proof, false, candidate));
+            long now = System.currentTimeMillis();
+            long remaining = cleanupDeadline - now;
+            if (remaining < 10) return false;
+            long deadline = now + Math.max(1, remaining / (MAX_RETIREMENT_ACK_ATTEMPTS - attempt));
+            try {
+                // Explicit ACKNOWLEDGED or ABSENT only, validated by the control codec.
+                call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
+                        request, deadline);
+                return true;
+            } catch (NativeDatasetControlRpcException | InvalidProtocolBufferException uncertain) {
+                // Reconcile the same original response, never rerun a retired stage.
+            }
         }
+        return false;
     }
 
     /** Read the actual durable candidate independently of the original retired SDK Worker. */
