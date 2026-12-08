@@ -299,6 +299,22 @@ before returning a candidate checkpoint (memory is at most one bounded page
 plus a bounded incoming Flight batch); the application still owns committing
 that checkpoint. A crash before consumer commit safely replays the page.
 
+The private Python qualification helpers also support bounded external data
+supply: a dispatcher lazily enumerates `iter_physical_member_pages`, commits
+assigned member starts and its separate metadata continuation, and releases
+the client before each page is exposed. Consumers use
+`consume_physical_member` with an explicit page budget and their independently
+saved checkpoint. A fresh client is obtained per page; only a fully verified
+Flight page enters the application callback. The callback must durably commit
+its application result and next position together, including an empty terminal
+page. A consumer can reopen from that durable state without retaining an
+earlier batch or live client. An exhausted member has no further network work.
+These helpers neither define a training topology nor own any framework,
+checkpoint store or automatic retries. Real local HTTP/Arrow Flight and
+SQLite consumer transactions exercise bounded dispatch, interrupted/resumed
+member consumption and empty EOF; this is transport/client evidence, not
+independent Pangrova Native qualification or a new public serving contract.
+
 The internal page planner consumes the original retained file descriptor. Its
 in-process position is the split plan digest, a member index in the committed
 order, and the last confirmed physical row position within that member. For

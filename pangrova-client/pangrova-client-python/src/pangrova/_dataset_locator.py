@@ -6,7 +6,7 @@ checkpoint token nor this module authorizes a read or advertises a qualified for
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from re import fullmatch
 from typing import TYPE_CHECKING
@@ -314,3 +314,66 @@ def read_and_confirm_physical_page(
         "manifestSha256": manifest.manifest_sha256, "checkpointToken": checkpoint.to_token(), "maxRows": max_rows,
     })
     return consume_locator_page(client, receipt, manifest, checkpoint, expected_schema, max_rows, max_bytes, commit)
+
+
+def iter_physical_member_pages(
+    client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
+    after: LocatorMetadataCursor | None = None, *, limit: int = MAX_METADATA_MEMBERS,
+) -> Iterator[LocatorMemberPage]:
+    """Enumerate immutable member assignments one metadata page at a time.
+
+    Intended for an external dispatcher, not independent workers each scanning
+    the complete inventory. The caller owns assignment and its durable metadata
+    cursor. A member start is not evidence of consumption. Acquire a fresh
+    authenticated Client per page and release it before yielding.
+    """
+    while True:
+        with client_factory() as client:
+            page = discover_physical_members(client, manifest, after, limit=limit)
+        yield page
+        if page.next is None:
+            return
+        after = page.next
+
+
+def consume_physical_member(
+    client_factory: Callable[[], Client], manifest: SnapshotDatasetManifest,
+    checkpoint: LocatorCheckpoint, expected_schema: Schema, *,
+    max_rows: int, max_bytes: int, max_pages: int,
+    commit: Callable[[LocatorCheckpoint, tuple[RecordBatch, ...], LocatorCheckpoint], None],
+) -> LocatorCheckpoint:
+    """Consume a bounded number of pages within one externally assigned member.
+
+    Each page is fully verified through Flight EOF, terminal query success and
+    acknowledged close intent before calling commit(previous, batches, next).
+    The application owns the atomic publication of its work and checkpoint,
+    including an empty final page's exhaustion marker. It may stop between any
+    two pages and reopen its durable checkpoint with a fresh Client. No retry,
+    implicit checkpoint, reassignment, training or scheduler is provided. If
+    a callback or later cleanup fails, recover from the application's durable
+    state, not this call's return value. Retain only one bounded page at a time.
+    This is a private qualification helper, not a public serving capability.
+    """
+    if not isinstance(checkpoint, LocatorCheckpoint):
+        raise ValueError("Expected an application-confirmed locator checkpoint")
+    if type(max_pages) is not int or max_pages <= 0:
+        raise ValueError("Member consumption requires a positive page budget")
+    if type(max_rows) is not int or not 0 < max_rows <= MAX_PAGE_ROWS:
+        raise ValueError("Locator page row bound exceeds the qualified maximum")
+    if type(max_bytes) is not int or not 0 < max_bytes <= MAX_PAGE_BYTES:
+        raise ValueError("Locator page byte bound exceeds the qualified maximum")
+
+    # A completed member consumes no new authorization or query. For incomplete
+    # members the supplied start/checkpoint is reauthorized by each server read.
+    for _ in range(max_pages):
+        if checkpoint.exhausted:
+            break
+        with client_factory() as client:
+            candidate = read_and_confirm_physical_page(
+                client, manifest, checkpoint, expected_schema, max_rows, max_bytes,
+                lambda batches, end: commit(checkpoint, batches, end),
+            )
+        # Update in-memory progress only after the application callback returns.
+        # Persisted progress is authoritative across process or connection loss.
+        checkpoint = candidate
+    return checkpoint

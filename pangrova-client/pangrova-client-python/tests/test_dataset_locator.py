@@ -1,5 +1,6 @@
 """Actual Arrow Flight transport + production terminal-confirming reader; endpoint authority is a fixture."""
 
+from contextlib import contextmanager
 from hashlib import sha256
 from threading import Thread
 from time import monotonic
@@ -11,11 +12,14 @@ import pyarrow.flight as flight
 from pangrova._dataset_locator import (
     LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page,
     discover_physical_member, discover_physical_members, read_and_confirm_physical_page,
+    iter_physical_member_pages, consume_physical_member, LocatorMetadataCursor,
 )
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from test_dataset_client import FixtureRest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from weakref import ref
+import sqlite3
 from pangrova._flight import FlightBatchStream
 from pangrova.client import QueryBatchStream
 from pangrova.dataset import DatasetReadError
@@ -116,6 +120,153 @@ class LocatorPageTest(unittest.TestCase):
                                    and event[1].endswith("/qualification/physical-members")]
                 self.assertEqual({"planSha256": INITIAL.plan_sha256, "lastMemberId": second.member_id},
                                  metadata_events[1]["after"])
+        finally:
+            rest.close()
+            server.shutdown()
+            thread.join()
+
+    def test_external_dispatcher_and_consumer_resume_with_bounded_real_flight_pages(self):
+        class AssignedFlight(flight.FlightServerBase):
+            def __init__(self):
+                super().__init__(location="grpc://127.0.0.1:0")
+                self.pages = {
+                    b"first-1": [2, 8], b"first-2": [13],
+                    b"second-1": [4, 19], b"second-2": [],
+                }
+                self.calls = []
+
+            def do_get(self, context, ticket):
+                self.calls.append(ticket.ticket)
+                return flight.RecordBatchStream(pa.Table.from_batches(
+                    [_batch(self.pages[ticket.ticket])] if self.pages[ticket.ticket] else [], schema=WIRE))
+
+        server = AssignedFlight()
+        thread = Thread(target=server.serve)
+        thread.start()
+        rest = FixtureRest(server)
+        try:
+            manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
+                                               "c" * 64, ("body",), rest.retention,
+                                               (DatasetSourceVersion("lake.raw.samples", "LANCE", "1"),))
+            # External assignment: two independent member owners, not an SDK
+            # training scheduler. Their positions need not be dense or equal.
+            second = LocatorCheckpoint(INITIAL.plan_sha256, "c" * 64)
+            rest.qualification_member_pages = [
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [INITIAL.to_token()], "nextMemberId": INITIAL.member_id},
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [second.to_token()], "nextMemberId": None},
+            ]
+            factories = []
+
+            def connect():
+                token = f"assigned-page-{len(factories) + 1}"
+                factories.append(token)
+                return rest.client(token=token)
+
+            # Dispatcher persists metadata progress independently of consumer
+            # positions. Restart enumeration from the actual page continuation.
+            with TemporaryDirectory() as directory:
+                database = Path(directory) / "consumer.db"
+                @contextmanager
+                def transaction():
+                    connection = sqlite3.connect(database)
+                    try:
+                        with connection:
+                            yield connection
+                    finally:
+                        connection.close()
+
+                with transaction() as connection:
+                    connection.executescript("""
+                        CREATE TABLE assignments (member TEXT PRIMARY KEY, token TEXT NOT NULL);
+                        CREATE TABLE metadata (plan TEXT NOT NULL, last_member TEXT, done INTEGER NOT NULL);
+                        CREATE TABLE outputs (member TEXT NOT NULL, body TEXT NOT NULL,
+                                              PRIMARY KEY (member, body));
+                    """)
+                pages = iter_physical_member_pages(connect, manifest, limit=1)
+                first_page = next(pages)
+                self.assertEqual(first_page.starts, (INITIAL,))
+                self.assertEqual(server.calls, [])
+                self.assertEqual(len(factories), 1)
+                with transaction() as connection:
+                    connection.execute("INSERT INTO assignments VALUES (?, ?)",
+                                       (INITIAL.member_id, INITIAL.to_token()))
+                    connection.execute("INSERT INTO metadata VALUES (?, ?, 0)",
+                                       (first_page.next.plan_sha256, first_page.next.last_member_id))
+                pages.close()
+                with transaction() as connection:
+                    cursor = LocatorMetadataCursor(*connection.execute("SELECT plan, last_member FROM metadata WHERE done = 0").fetchone())
+                next_pages = list(iter_physical_member_pages(connect, manifest, cursor, limit=1))
+                self.assertEqual([page.starts for page in next_pages], [(second,)])
+                with transaction() as connection:
+                    connection.execute("INSERT INTO assignments VALUES (?, ?)",
+                                       (second.member_id, second.to_token()))
+                    connection.execute("UPDATE metadata SET last_member = ?, done = 1", (second.member_id,))
+
+                after_first = LocatorCheckpoint(INITIAL.plan_sha256, INITIAL.member_id, 8)
+                after_second = LocatorCheckpoint(second.plan_sha256, second.member_id, 19)
+                requests = [(INITIAL, "first-1"), (after_first, "first-2"),
+                            (second, "second-1"), (after_second, "second-2")]
+                for index, (before, ticket) in enumerate(requests):
+                    read_id = f"fixture-read-{index + 1}"
+                    endpoint = {"host": "127.0.0.1", "port": server.port, "ticket": ticket, "protocol": "grpc"}
+                    rest.range_endpoints[read_id] = endpoint
+                    rest.qualification_pages.append({"read": {
+                        "manifestSha256": manifest.manifest_sha256, "readId": read_id,
+                        "admissionDeadlineEpochMs": rest.read_expiry, "resultEndpoint": endpoint},
+                        "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
+                                  "version": manifest.version, "schemaSha256": manifest.schema_sha256,
+                                  "columns": list(manifest.columns), "checkpointToken": before.to_token(),
+                                  "maxRows": 2}})
+
+                previous_page = []
+                commits = []
+
+                def persist(before, batches, end):
+                    self.assertTrue(all(batch() is None for batch in previous_page))
+                    previous_page[:] = [ref(batch) for batch in batches]
+                    read_id = f"fixture-read-{len(commits) + 1}"
+                    self.assertIn((read_id, "FINISHED"), rest.range_observations)
+                    self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/" + read_id))
+                    with transaction() as connection:
+                        # Caller commits its result and exact position in the
+                        # same transaction, including the empty final page.
+                        for batch in batches:
+                            connection.executemany("INSERT INTO outputs VALUES (?, ?)",
+                                                   [(before.member_id, row) for row in batch.column(0).to_pylist()])
+                        changed = connection.execute(
+                            "UPDATE assignments SET token = ? WHERE member = ? AND token = ?",
+                            (end.to_token(), before.member_id, before.to_token())).rowcount
+                        self.assertEqual(changed, 1)
+                    commits.append(end)
+
+                def load(member):
+                    with transaction() as connection:
+                        return LocatorCheckpoint.from_token(connection.execute(
+                            "SELECT token FROM assignments WHERE member = ?", (member,)).fetchone()[0])
+
+                def consume(member, budget):
+                    return consume_physical_member(connect, manifest, load(member), SCHEMA,
+                                                   max_rows=2, max_bytes=4096, max_pages=budget, commit=persist)
+
+                self.assertEqual(consume(INITIAL.member_id, 1), after_first)
+                # Independent consumer resumes from durable SQLite state,
+                # not an open stream or in-memory traversal index.
+                self.assertTrue(consume(INITIAL.member_id, 4).exhausted)
+                self.assertTrue(consume(second.member_id, 4).exhausted)
+                self.assertTrue(all(batch() is None for batch in previous_page))
+                with transaction() as connection:
+                    rows = connection.execute("SELECT member, body FROM outputs ORDER BY member, body").fetchall()
+                    self.assertEqual(connection.execute("SELECT done FROM metadata").fetchone()[0], 1)
+                self.assertEqual(rows, [(INITIAL.member_id, "row-13"), (INITIAL.member_id, "row-2"),
+                                        (INITIAL.member_id, "row-8"), (second.member_id, "row-19"),
+                                        (second.member_id, "row-4")])
+                self.assertEqual(server.calls, [b"first-1", b"first-2", b"second-1", b"second-2"])
+                self.assertEqual(len(factories), 6)  # two metadata calls, four fresh read Clients
+                self.assertEqual([event[1] for event in rest.range_observations], ["FINISHED"] * 4)
+                self.assertEqual(consume(second.member_id, 4), load(second.member_id))
+                self.assertEqual(len(factories), 6)  # exhausted means no additional network work
         finally:
             rest.close()
             server.shutdown()
