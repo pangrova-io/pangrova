@@ -652,6 +652,15 @@ Heap-backed buffers receive the bytes directly; other buffers use at most 64
 KiB scratch. The reader does not commit buffer progress before the response
 joins and the current authority is confirmed.
 
+COPY and Stage source preparation use the same provider-neutral historical
+stream as reserved-object readback. For a sealed source, the caller selects
+and checks the exact version before streaming, admits each transport window
+and each private draft write, and receives a complete SHA-256 only after every
+response joins. One reusable buffer of at most 64 KiB spans the entire
+source, including files larger than the transport window; the caller still
+owns the private spool, flush/force, deadline and cleanup. The transfer never
+reselects latest, opens a second provider, or changes publication admission.
+
 The isolated PostgreSQL and official OSS SDK/TLS fixture verifies historical
 bytes when the current object changes, canonical empty content, owner yield,
 and a real multi-source Stage selection without loading other source receipts.

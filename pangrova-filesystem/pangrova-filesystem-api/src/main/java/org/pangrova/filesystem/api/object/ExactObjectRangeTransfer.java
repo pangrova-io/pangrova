@@ -147,6 +147,35 @@ public final class ExactObjectRangeTransfer {
         if (!matchesObservation(stat, expectedPath, revision)) {
             throw new IOException("Provider did not verify exact submission identity");
         }
+        return streamRevisionTo(accessor, location, revision, windowBytes, OutputStream.nullOutputStream(),
+                reserveRead, ignored -> {}, checkpoint::run);
+    }
+
+    /** Caller may keep an existing checked deadline/ownership failure without converting it to a runtime error. */
+    @FunctionalInterface
+    public interface StreamCheckpoint {
+        void run() throws IOException;
+    }
+
+    /**
+     * Streams an already admitted immutable source to its borrowed, synchronous private sink and
+     * returns the complete SHA-256. The caller still owns original metadata selection, authority,
+     * budgets, provider ownership and sink lifecycle; this method neither selects latest nor
+     * flushes/closes the sink. Each response joins before another range is opened. A single
+     * 64 KiB scratch buffer spans all transport windows; byte admissions occur before provider
+     * entry and before each output write. Partial output must be discarded on failure.
+     */
+    public static String streamRevisionTo(ObjectStoreAccessor accessor, ObjectLocation location,
+            ExactObjectRevision revision, long windowBytes, OutputStream sink,
+            LongConsumer reserveRead, LongConsumer reserveOutput, StreamCheckpoint checkpoint) throws IOException {
+        Objects.requireNonNull(sink);
+        Objects.requireNonNull(reserveRead);
+        Objects.requireNonNull(reserveOutput);
+        Objects.requireNonNull(checkpoint);
+        if (windowBytes <= 0 || windowBytes > MAX_STREAMED_RANGE_BYTES) {
+            throw new IllegalArgumentException("Invalid exact object streaming range");
+        }
+        location.requireRevisionPath(accessor.storageType(), revision);
         var digest = Sha256Digests.sha256();
         long expectedSize = revision.sizeBytes();
         int bufferSize = (int) Math.min(BUFFER_BYTES, Math.min(expectedSize, windowBytes));
@@ -163,12 +192,16 @@ public final class ExactObjectRangeTransfer {
                     int limit = (int) Math.min(remaining, buffer.length);
                     int count = input.read(buffer, 0, limit);
                     checkpoint.run();
-                    if (count <= 0 || count > limit) throw new IOException("Incomplete exact reserved object range");
+                    if (count == 0) throw new IOException("Exact object range stream made no progress");
+                    if (count < 0 || count > limit) throw new IOException("Incomplete exact object range");
                     digest.update(buffer, 0, count);
+                    reserveOutput.accept(count);
+                    sink.write(buffer, 0, count);
+                    checkpoint.run();
                     remaining -= count;
                 }
                 checkpoint.run();
-                if (input.read() != -1) throw new IOException("Exact reserved object range exceeded its admitted size");
+                if (input.read() != -1) throw new IOException("Exact object range exceeded its admitted size");
                 checkpoint.run();
             }
             checkpoint.run();

@@ -384,13 +384,14 @@ jobs:
                        WorkerMembershipAdmissionE2ETest \
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
                        IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest IndependentMaterializedDatasetE2ETest \
+                       IndependentManagedBlobPublicationE2ETest \
                        IndependentStageStoragePilotE2ETest \
                        LocalGovernedFileSqlE2ETest; do
             file_backend=s3
             if [[ "$suite" == LocalGovernedFileSqlE2ETest ]]; then file_backend=local; fi
             mvn -B -Pnative-runtime,full-regression \
               -pl pangrova-testing/pangrova-testing-integration-tests \
-              -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" test \
+              -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" -DfailIfNoTests=true test \
               -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
               -Dpangrova.e2e.file.backend="$file_backend" \
               -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
