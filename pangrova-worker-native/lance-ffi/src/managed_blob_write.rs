@@ -41,12 +41,17 @@ const CHUNK: usize = 64 * 1024;
 
 fn invalid(message: impl Into<String>) -> Error { Error::invalid_input(message.into()) }
 
-fn managed_schema(schema: &Schema) -> Result<usize> {
-    if schema.metadata().get(MANAGED_BLOBS_META_KEY).map(String::as_str) != Some("true")
-        || schema.metadata().keys().any(|key| key.starts_with("lance.blob.") && key != MANAGED_BLOBS_META_KEY)
+fn require_managed_blob_table_policy(metadata: &HashMap<String, String>) -> Result<()> {
+    if metadata.get(MANAGED_BLOBS_META_KEY).map(String::as_str) != Some("true")
+        || metadata.keys().any(|key| key.starts_with("lance.blob.") && key != MANAGED_BLOBS_META_KEY)
     {
-        return Err(invalid("Managed Blob write requires its explicit table storage policy"));
+        return Err(invalid("Managed Blob requires its explicit table storage policy"));
     }
+    Ok(())
+}
+
+fn managed_schema(schema: &Schema) -> Result<usize> {
+    require_managed_blob_table_policy(schema.metadata())?;
     let mut blob = None;
     let mut ordinary = Vec::new();
     for (index, field) in schema.fields().iter().enumerate() {
@@ -490,6 +495,17 @@ pub(crate) async fn observe_managed_blob_candidate(
     }
     let sidecar = pb::Transaction::decode(transaction_bytes.as_slice())
         .map_err(|error| invalid(error.to_string()))?;
+    // Lance 15's canonical Overwrite transaction retains exact field
+    // metadata, but its table-level schema_metadata is not serialized.
+    // Require that actual wire contract rather than expecting the decoded
+    // transaction to contain the manifest's full table schema. The original
+    // V3 semantic identity below covers the manifest's complete metadata.
+    let Some(pb::transaction::Operation::Overwrite(encoded_create)) = sidecar.operation.as_ref() else {
+        return Err(invalid("Managed Blob original CREATE is not its official overwrite transaction"));
+    };
+    if !encoded_create.schema_metadata.is_empty() {
+        return Err(invalid("Managed Blob CREATE differs from the pinned SDK transaction schema contract"));
+    }
     let transaction = Transaction::try_from(sidecar.clone())?;
     let sdk = scoped_lance_store(Arc::new(ExactReadOnlyStore::new(manifest_object.clone(), metadata_budget)));
     let actual = read_manifest(&sdk, manifest_object.location(), Some(manifest_object.size())).await?;
@@ -510,7 +526,7 @@ pub(crate) async fn observe_managed_blob_candidate(
         || !actual.uses_non_reusable_field_ids() || actual.next_row_id != original.rows
         || !actual.base_paths.is_empty() || actual.index_section.is_some()
         || actual.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
-        || actual.schema.fields != schema.fields || actual.schema.metadata != schema.metadata
+        || actual.schema.fields != schema.fields || !schema.metadata.is_empty()
         || actual.fragments.len() != fragments.len()
         || !actual.fragments.iter().zip(fragments).enumerate().all(|(index, (part, staged))| {
             part.id == index as u64 && part.files == staged.files && part.physical_rows == staged.physical_rows
@@ -520,6 +536,10 @@ pub(crate) async fn observe_managed_blob_candidate(
         return Err(invalid("Managed Blob observed manifest and transaction differ from original CREATE"));
     }
     let actual_schema = Schema::from(&actual.schema);
+    // Full manifest table metadata, including the managed-Blob policy, is
+    // required from the original authoritative V3 schema, not from the
+    // SDK's narrower transaction representation. Keep both exact checks.
+    require_managed_blob_table_policy(actual_schema.metadata())?;
     if crate::physical_file::physical_shape_digest(&actual_schema)? != original.physical_schema_sha256
         || !SemanticSchemaIdentityV3::from_digest(original.semantic_schema_sha256).matches(&actual_schema)
         || !actual.schema.fields.iter().any(|field| field.id == original.blob_field_id && field.is_blob_v2()) {
@@ -681,8 +701,24 @@ pub(crate) mod tests {
             assert_eq!(prepared.manifest.next_row_id, 4);
             assert_eq!(prepared.manifest.version, 1);
             let actual_schema = Schema::from(&prepared.manifest.schema);
+            assert_eq!(actual_schema.metadata().get(MANAGED_BLOBS_META_KEY).map(String::as_str), Some("true"));
+            let transaction = pb::Transaction::decode(prepared.transaction_bytes.as_slice()).unwrap();
+            let Some(pb::transaction::Operation::Overwrite(encoded_create)) = transaction.operation.as_ref() else {
+                panic!("Official managed Blob CREATE must serialize an Overwrite transaction");
+            };
+            assert!(encoded_create.schema_metadata.is_empty());
+            let decoded = Transaction::try_from(transaction).unwrap();
+            let Operation::Overwrite { schema, .. } = decoded.operation else {
+                panic!("Official managed Blob CREATE must retain its transaction fields");
+            };
+            assert!(schema.metadata.is_empty());
+            assert_eq!(schema.fields, prepared.manifest.schema.fields);
             assert_eq!(prepared.physical_schema_sha256, crate::physical_file::physical_shape_digest(&actual_schema).unwrap());
             assert_eq!(prepared.semantic_schema_sha256, SemanticSchemaIdentityV3::from_arrow(&actual_schema).digest());
+            // The full schema identity retains the original manifest-level
+            // policy even though the transaction representation does not.
+            let fields_only = Schema::new(actual_schema.fields().clone());
+            assert_ne!(prepared.semantic_schema_sha256, SemanticSchemaIdentityV3::from_arrow(&fields_only).digest());
             assert_ne!(prepared.physical_schema_sha256, prepared.semantic_schema_sha256);
             assert!(prepared.manifest.schema.fields.iter().any(|field|
                 field.id == prepared.blob_field_id && field.name == "payload" && field.is_blob_v2()));
