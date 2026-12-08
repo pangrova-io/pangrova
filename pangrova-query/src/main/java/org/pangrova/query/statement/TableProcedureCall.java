@@ -42,6 +42,7 @@ public record TableProcedureCall(String procedureName, QualifiedTableName target
         return COMPACTION_STATUS_PROCEDURE_NAME.equalsIgnoreCase(procedureName);
     }
 
+    /** Returns the explicitly selected compaction run, or empty for the table's latest durable run. */
     public Optional<UUID> compactionRunId() {
         if (!isCompactionStatus() || arguments.size() < 1 || arguments.size() > 2) {
             throw invalid("compaction_status requires 'schema.table' and optionally an exact run UUID");
