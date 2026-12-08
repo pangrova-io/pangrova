@@ -218,13 +218,13 @@ public final class DatasetPhysicalSplitPlan {
                 version.intent().orElseThrow(), clock,
                 visitor -> {
                     var publication = requireRoute(context, route);
+                    var verifier = new DatasetPhysicalManifest.MemberVerifier(version, context.storageScopeSha256());
                     DatasetRetainedSourceAuthority.visitRetainedSplits(version, read.members(), guarded, relation,
                             registry, retention, read.validateOwner(), durableEnrollmentBudget(),
                             DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR, split -> {
                                 var file = new QualifiedFile(split);
                                 requireQualified(context, route, publication, file);
-                                visitor.accept(new DatasetPhysicalManifest.Member(memberId(context, file),
-                                        file.encoded()));
+                                visitor.accept(verifier.enroll(split));
                             });
                 });
     }

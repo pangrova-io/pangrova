@@ -221,6 +221,18 @@ content digest; reopening checks the entire sequence, exact member descriptors,
 total count and original plan commitment under a previously admitted source.
 The in-memory total planning budget remains 64 MiB.
 
+V282 separates whole-object and accepted-manifest partition identities during
+private descriptor staging and durable replay. Whole-object commitments and
+bytes retain their original domain. A partition belongs instead to the selected
+Lance publication, physical partition ID and recorded row extent; the complete
+canonical descriptor binds the manifest, catalog deployment and physical
+schema. Several partitions can share an underlying carrier without aliasing
+their locator identities. The persisted descriptor is unhydrated: projection
+specific SDK requirements and original retained receipt selection remain
+runtime operations. Durable preparation alone grants neither an execution
+lease nor public partition cursor admission. The current public/private
+whole-object serving cohort is unchanged.
+
 V253 binds descriptor pages and their immutable manifest header to the original
 published scalar Dataset row, logical manifest and durable source owner. Page
 insertions and the complete header seal commit in one lifecycle transaction:

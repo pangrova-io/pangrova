@@ -4,7 +4,6 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.page.GenerationSplit;
-import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.DataSplit;
 
 import java.util.HexFormat;
@@ -169,40 +168,51 @@ public final class DatasetPhysicalManifest {
     /** Immutable descriptor verification shared by both bounded page replay and streamed first seal. */
     public static final class MemberVerifier {
         private final TrainingDatasetLifecycleStore.Version version;
-        private final ExactSourceReadContract.PhysicalLocatorPublication publication;
+        private final DatasetPhysicalLocator.Publication publication;
 
         /** Binds verification to the Dataset version and selected storage scope. */
         public MemberVerifier(TrainingDatasetLifecycleStore.Version version, String storageScopeSha256) {
             this.version = Objects.requireNonNull(version);
-            var source = version.definition().source();
-            this.publication = ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
-                    source.format(), source.location(), storageScopeSha256);
+            this.publication = DatasetPhysicalLocator.forVersion(version, storageScopeSha256);
         }
 
-        /** Verifies the member descriptor and commitment, returning its exact object revision. */
-        public ExactObjectRevision require(Member member) {
-            var source = version.definition().source();
+        /** Enrolls one descriptor from the already retained source iterator, before any projection hydration. */
+        public Member enroll(DataSplit split) {
+            var locator = publication.require(split);
+            requireSelectedSource(split);
+            var encoded = GenerationSplit.of(split.getDataObjectId(), canonical(split));
+            return new Member(locator.memberId(version.snapshot().orElseThrow().manifestSha256(), encoded), encoded);
+        }
+
+        /** Verifies the member descriptor and commitment, returning its typed physical identity. */
+        public DatasetPhysicalLocator require(Member member) {
             byte[] descriptor = member.split().canonicalSplitBytes();
             try {
                 var split = DataSplit.parseFrom(descriptor);
-                var revision = publication.requireReceipt(split);
+                var locator = publication.require(split);
+                requireSelectedSource(split);
                 if (!java.util.Arrays.equals(canonical(split), descriptor)
-                        || !member.split().dataObjectId().equals(split.getDataObjectId())
-                        || !source.id().equals(split.getSourceId())
-                        || !source.snapshot().equals(split.getSourceSnapshot())
-                        || !source.format().equalsIgnoreCase(split.getConnectorId())
-                        || ExactSourceReadContract.publicationRoot(split).filter(source.location()::equals).isEmpty()
-                        || !Sha256Digests.matchesSha256(split.getCatalog().toByteArray(),
-                                version.definition().sourceCatalogSha256())) {
+                        || !member.split().dataObjectId().equals(split.getDataObjectId())) {
                     throw new IllegalStateException("Physical manifest member differs from its enrolled source");
                 }
-                if (!member.memberId().equals(memberId(version.snapshot().orElseThrow().manifestSha256(),
-                        revision, member.split()))) {
+                if (!member.memberId().equals(locator.memberId(version.snapshot().orElseThrow().manifestSha256(),
+                        member.split()))) {
                     throw new IllegalStateException("Physical manifest member commitment differs");
                 }
-                return revision;
+                return locator;
             } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
                 throw new IllegalArgumentException("Invalid retained physical descriptor", failure);
+            }
+        }
+
+        private void requireSelectedSource(DataSplit split) {
+            var source = version.definition().source();
+            if (!source.id().equals(split.getSourceId())
+                    || !source.snapshot().equals(split.getSourceSnapshot())
+                    || !source.format().equalsIgnoreCase(split.getConnectorId())
+                    || !Sha256Digests.matchesSha256(split.getCatalog().toByteArray(),
+                            version.definition().sourceCatalogSha256())) {
+                throw new IllegalStateException("Physical manifest member differs from its enrolled source");
             }
         }
     }
@@ -212,7 +222,7 @@ public final class DatasetPhysicalManifest {
         private final Header header;
         private final java.security.MessageDigest hash;
         private final MemberVerifier members;
-        private final java.util.HashSet<String> objects = new java.util.HashSet<>();
+        private final java.util.HashSet<DatasetPhysicalLocator.Identity> locators = new java.util.HashSet<>();
         private int count;
         private int pages;
         private long bytes;
@@ -258,11 +268,11 @@ public final class DatasetPhysicalManifest {
         }
 
         private void acceptMember(Member member) {
-            var revision = members.require(member);
-            if (!objects.add(revision.objectKey() + "\0" + revision.versionId())) {
-                throw new IllegalStateException("Physical manifest repeats a retained object");
+            var locator = members.require(member);
+            if (!locators.add(locator.identity())) {
+                throw new IllegalStateException("Physical manifest repeats a retained physical member");
             }
-            bytes += retainedBytes(revision, member.split());
+            bytes += locator.retainedBytes(member.split());
             if (bytes > MAX_PLAN_BYTES) throw new IllegalStateException("Physical manifest exceeds plan budget");
             Sha256Digests.updateUtf8Frame(hash, member.memberId());
             count++;

@@ -74,8 +74,8 @@ final class DatasetPhysicalMemberSpool implements AutoCloseable {
     }
 
     private void append(DatasetPhysicalManifest.MemberVerifier verifier, DatasetPhysicalManifest.Member member) {
-        var revision = verifier.require(member);
-        long cost = DatasetPhysicalManifest.retainedBytes(revision, member.split());
+        var locator = verifier.require(member);
+        long cost = locator.retainedBytes(member.split());
         byte[] id = member.memberId().getBytes(StandardCharsets.US_ASCII);
         byte[] objectId = member.split().dataObjectId().getBytes(StandardCharsets.UTF_8);
         byte[] descriptor = member.split().canonicalSplitBytes();

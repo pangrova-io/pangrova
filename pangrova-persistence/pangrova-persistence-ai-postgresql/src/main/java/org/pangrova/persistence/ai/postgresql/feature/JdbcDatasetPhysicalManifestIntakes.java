@@ -3,7 +3,7 @@ package org.pangrova.persistence.ai.postgresql.feature;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
-import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -30,7 +30,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
         static Progress empty() { return new Progress(0, 0, 0); }
     }
 
-    record StagedMember(DatasetPhysicalManifest.Member member, ExactObjectRevision revision, long retainedBytes) {}
+    record StagedMember(DatasetPhysicalManifest.Member member, DatasetPhysicalLocator.Identity locator,
+            long retainedBytes) {}
 
     record Segment(Progress before, List<StagedMember> members, long retainedBytes) {
         Segment {
@@ -81,19 +82,20 @@ final class JdbcDatasetPhysicalManifestIntakes {
             throw new IllegalStateException("Physical Dataset intake exceeds its configured budget");
         }
         try (var insert = connection.prepareStatement("""
-                INSERT INTO dataset_physical_manifest_intake_members(build_id,member_id,object_key,object_version,
-                    data_object_id,split_base64,split_sha256,retained_bytes) VALUES(?,?,?,?,?,?,?,?)
+                INSERT INTO dataset_physical_manifest_intake_members(build_id,member_id,locator_domain,locator_key,
+                    locator_revision,data_object_id,split_base64,split_sha256,retained_bytes) VALUES(?,?,?,?,?,?,?,?,?)
                 """)) {
             for (var entry : segment.members()) {
                 var member = entry.member();
                 insert.setString(1, claim.buildId());
                 insert.setString(2, member.memberId());
-                insert.setString(3, entry.revision().objectKey());
-                insert.setString(4, entry.revision().versionId());
-                insert.setString(5, member.split().dataObjectId());
-                insert.setString(6, member.split().canonicalSplitBase64());
-                insert.setString(7, member.split().splitSha256());
-                insert.setLong(8, entry.retainedBytes());
+                insert.setString(3, entry.locator().domain().name());
+                insert.setString(4, entry.locator().key());
+                insert.setString(5, entry.locator().revision());
+                insert.setString(6, member.split().dataObjectId());
+                insert.setString(7, member.split().canonicalSplitBase64());
+                insert.setString(8, member.split().splitSha256());
+                insert.setLong(9, entry.retainedBytes());
                 insert.addBatch();
             }
             if (insert.executeBatch().length != segment.members().size()) {
@@ -201,8 +203,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
         void accept(DatasetPhysicalManifest.Member member) {
             if (failed) throw new IllegalStateException("Physical Dataset intake is aborted");
             try {
-                var revision = verifier.require(member);
-                long cost = DatasetPhysicalManifest.retainedBytes(revision, member.split());
+                var locator = verifier.require(member);
+                long cost = locator.retainedBytes(member.split());
                 if (progress.members() + members.size() >= DatasetPhysicalManifest.MAX_ROOT_MEMBERS
                         || cost > DatasetPhysicalManifest.MAX_ROOT_BYTES - progress.retainedBytes() - bytes
                         || cost <= 0 || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES) {
@@ -210,7 +212,7 @@ final class JdbcDatasetPhysicalManifestIntakes {
                 }
                 if (members.size() == DatasetPhysicalManifest.MAX_PAGE_MEMBERS
                         || cost > DatasetPhysicalManifest.MAX_PAGE_BYTES - bytes) flush();
-                members.add(new StagedMember(member, revision, cost));
+                members.add(new StagedMember(member, locator.identity(), cost));
                 bytes += cost;
             } catch (RuntimeException | Error failure) {
                 failed = true;
