@@ -85,7 +85,9 @@ final class JournaledCdcRuntime implements AutoCloseable {
     private final MaintenanceLeadershipBootstrap maintenanceLeadership;
     private final ScheduledExecutorService reconciler;
     private final ExecutorService streams;
-    private final CdcStreamAdmission admission = new CdcStreamAdmission(STREAM_PARALLELISM);
+    private final CdcStreamAdmission admission = new CdcStreamAdmission(
+            STREAM_PARALLELISM, Duration.ofSeconds(RECONCILE_INTERVAL_SECONDS));
+    private final CdcReconcileSignals signals;
     private final ConcurrentMap<String, IdleCheckpoint> idleCheckpoints = new ConcurrentHashMap<>();
     private final AtomicBoolean leaderActive = new AtomicBoolean();
     private final java.util.concurrent.atomic.AtomicBoolean closed = new AtomicBoolean();
@@ -117,6 +119,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 runnable -> new Thread(runnable, "cdc-worker-reconciler"));
         this.streams = Executors.newFixedThreadPool(STREAM_PARALLELISM,
                 runnable -> new Thread(runnable, "cdc-worker-stream"));
+        this.signals = new CdcReconcileSignals(reconciler,
+                () -> !closed.get() && leaderActive.get(), () -> reconcileSafely(false));
     }
 
     record WorkerDispatch(HighAvailabilityCoordinationService coordination,
@@ -136,8 +140,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
     }
 
     void start() {
-        runningStreams.start();
-        reconciler.scheduleWithFixedDelay(this::reconcileSafely,
+        runningStreams.start(signals::request);
+        reconciler.scheduleWithFixedDelay(() -> reconcileSafely(true),
                 RECONCILE_INTERVAL_SECONDS, RECONCILE_INTERVAL_SECONDS, TimeUnit.SECONDS);
     }
 
@@ -145,6 +149,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         if (leader && !closed.get()) {
             runningStreams.setActive(true);
             leaderActive.set(true);
+            signals.request();
         } else {
             leaderActive.set(false);
             runningStreams.setActive(false);
@@ -163,7 +168,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 () -> ExecutorDrain.shutdownAndAwait(streams, SHUTDOWN_TIMEOUT_MS));
     }
 
-    private void reconcileSafely() {
+    private void reconcileSafely(boolean periodic) {
         if (closed.get() || !leaderActive.get()) return;
         try {
             long term = maintenanceLeadership.activeEpoch();
@@ -172,11 +177,12 @@ final class JournaledCdcRuntime implements AutoCloseable {
             idleCheckpoints.keySet().retainAll(running.keySet());
             admission.offer(running, JournaledCdcRuntime::eligible, streams, state -> {
                 try {
-                    executeStream(state, term);
+                    return executeStream(state, term);
                 } catch (RuntimeException | Error failure) {
                     LOG.error("event=cdc_worker_stream_failed stream={}", state.streamName(), failure);
+                    return false;
                 }
-            });
+            }, signals::request, periodic);
         } catch (RuntimeException failure) {
             LOG.error("event=cdc_worker_reconcile_failed", failure);
         }
@@ -192,15 +198,15 @@ final class JournaledCdcRuntime implements AutoCloseable {
         }
     }
 
-    private void executeStream(StreamState state, long maintenanceTerm) {
+    private boolean executeStream(StreamState state, long maintenanceTerm) {
         if (!leaderActive.get() || maintenanceLeadership.activeEpoch() != maintenanceTerm
-                || runningStreams.snapshot().get(state.streamName()) != state) return;
+                || runningStreams.snapshot().get(state.streamName()) != state) return false;
         var idle = idleCheckpoints.get(state.streamName());
         if (idle != null && !idle.matches(state, maintenanceTerm)) {
             idleCheckpoints.remove(state.streamName(), idle);
             idle = null;
         }
-        if (idle == null && !holdsMaintenanceTerm(maintenanceTerm)) return;
+        if (idle == null && !holdsMaintenanceTerm(maintenanceTerm)) return false;
 
         try {
             // A cold or invalidated stream reconciles its journal even when the broker is unavailable.
@@ -211,12 +217,12 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 var observed = CdcTaskPlanner.SourceOffsets.observe(reader);
                 if (idle != null) {
                     // The hint can rule out work. A changed source view always reloads durable authority.
-                    if (idle.source().equals(observed)) return;
+                    if (idle.source().equals(observed)) return false;
                     idleCheckpoints.remove(state.streamName(), idle);
-                    if (!holdsMaintenanceTerm(maintenanceTerm)) return;
+                    if (!holdsMaintenanceTerm(maintenanceTerm)) return false;
                     starts = loadStartOffsets(state, maintenanceTerm);
                 }
-                executeObservedStream(state, reader, observed, starts, maintenanceTerm);
+                return executeObservedStream(state, reader, observed, starts, maintenanceTerm);
             }
         } catch (RuntimeException | Error failure) {
             idleCheckpoints.remove(state.streamName());
@@ -234,7 +240,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         return starts;
     }
 
-    private void executeObservedStream(StreamState state, CdcSourceReader reader,
+    private boolean executeObservedStream(StreamState state, CdcSourceReader reader,
             CdcTaskPlanner.SourceOffsets observed, Map<TopicPartitionOffset, Long> starts, long maintenanceTerm) {
         var frozen = freezeSourceCheckpoint(state, reader, observed, starts, offsetStore,
                 () -> requireCurrentStream(state, maintenanceTerm));
@@ -243,7 +249,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         if (observed.isIdle(starts)) {
             idleCheckpoints.put(state.streamName(), new IdleCheckpoint(
                     state.tenantId(), state.checkpointId(), state.epoch(), maintenanceTerm, observed));
-            return;
+            return false;
         }
         var reference = QualifiedTableName.resolve(List.of(state.targetTable().split("\\.")));
         CatalogHandle catalog = catalogRegistry.getCatalog(reference.catalog());
@@ -252,7 +258,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         }
         ConnectorSession session = StreamingBootstrap.sessionFor(state);
         ConnectorMetadata metadata = catalog.getMetadata(session);
-        executeOwnedBatch(state, catalog, session, metadata, reader, starts, observed, maintenanceTerm);
+        return executeOwnedBatch(state, catalog, session, metadata, reader, starts, observed, maintenanceTerm);
     }
 
     /** One actual provider observation with the complete frozen durable next-offset vector. */
@@ -298,7 +304,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         }
     }
 
-    private void executeOwnedBatch(
+    private boolean executeOwnedBatch(
             StreamState state, CatalogHandle catalog, ConnectorSession session, ConnectorMetadata metadata,
             CdcSourceReader reader, Map<TopicPartitionOffset, Long> starts,
             CdcTaskPlanner.SourceOffsets observed, long maintenanceTerm) {
@@ -308,11 +314,12 @@ final class JournaledCdcRuntime implements AutoCloseable {
             long controlEpoch = workers == null ? maintenanceTerm : workers.coordination().getCurrentEpoch();
             var owner = new BatchOwner(anchor, controlEpoch, maintenanceTerm);
             requireCurrentOwner(state, owner);
-            executeBatch(state, catalog, session, metadata, reader, starts, observed, owner);
+            boolean progressed = executeBatch(state, catalog, session, metadata, reader, starts, observed, owner);
             // A successful batch has committed and acknowledged its offsets, and all issued tasks or
             // local stage work have exited. Retire that exact grant before discarding its task history.
             if (workers == null) retireLocalCompletion(anchor, executionAuthority);
             else retireWorkerCompletion(anchor, workers.coordination(), workers.durableRetirement());
+            return progressed;
         } catch (RuntimeException | Error failure) {
             try {
                 if (workers != null || journal.getEntry(executionId).isPresent()) {
@@ -377,7 +384,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         else workers.coordination().yieldExecution(anchor);
     }
 
-    private void executeBatch(
+    private boolean executeBatch(
             StreamState state, CatalogHandle catalog, ConnectorSession session, ConnectorMetadata metadata,
             CdcSourceReader reader, Map<TopicPartitionOffset, Long> starts,
             CdcTaskPlanner.SourceOffsets observed, BatchOwner owner) {
@@ -419,7 +426,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                 CdcTaskPlanner.BatchWindow.startingAfter(startAfter), baseAttempt, security, grant,
                 System.currentTimeMillis() + TASK_TIMEOUT.toMillis(),
                 targetTableUuid, baseSnapshotId);
-        if (plan.tasks().isEmpty()) return;
+        if (plan.tasks().isEmpty()) return false;
         var publisher = (CdcWriteCommitCoordinator.Publisher) intent -> {
             requireCurrentOwner(state, owner);
             var context = metadata.requiresPublicationClaim()
@@ -437,7 +444,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                     () -> !leaderActive.get() || maintenanceLeadership.activeEpoch() != owner.maintenanceEpoch(),
                     () -> requireCurrentOwner(state, owner), publisher, acknowledger,
                     offsetStore.watermarkEnrollment(state));
-            return;
+            return true;
         }
         CdcStreamExecution execution = new CdcStreamExecution(
                 request -> {
@@ -456,6 +463,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
                             new IllegalStateException("CDC post-staging physical source is unavailable"));
                 });
         LOG.info("event=cdc_worker_stream_committed stream={} tasks={}", state.streamName(), plan.tasks().size());
+        return true;
     }
 
     private void recoverCommittedCheckpoint(

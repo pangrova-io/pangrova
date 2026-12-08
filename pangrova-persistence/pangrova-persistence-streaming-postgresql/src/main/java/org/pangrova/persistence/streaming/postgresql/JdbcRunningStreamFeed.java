@@ -43,8 +43,10 @@ public final class JdbcRunningStreamFeed implements AutoCloseable {
         this.password = password;
     }
 
-    public void start() {
-        listener.execute(this::followLeadership);
+    /** Delivers an advisory hint after installing each complete committed definition snapshot. */
+    public void start(Runnable onChange) {
+        java.util.Objects.requireNonNull(onChange, "onChange");
+        listener.execute(() -> followLeadership(onChange));
     }
 
     public void setActive(boolean leader) {
@@ -65,7 +67,7 @@ public final class JdbcRunningStreamFeed implements AutoCloseable {
         ExecutorDrain.shutdownAndAwait(listener, STOP_TIMEOUT_MILLIS);
     }
 
-    private void followLeadership() {
+    private void followLeadership(Runnable onChange) {
         try {
             while (!Thread.currentThread().isInterrupted()) {
                 var current = active.get();
@@ -75,7 +77,7 @@ public final class JdbcRunningStreamFeed implements AutoCloseable {
                 }
                 leadershipChanged.drainPermits();
                 try {
-                    follow(current);
+                    follow(current, onChange);
                 } catch (SQLException failure) {
                     if (active.get() == current && !Thread.currentThread().isInterrupted()
                             && !leadershipChanged.tryAcquire(WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
@@ -88,24 +90,31 @@ public final class JdbcRunningStreamFeed implements AutoCloseable {
         }
     }
 
-    private void follow(Subscription subscription) throws SQLException {
+    private void follow(Subscription subscription, Runnable onChange) throws SQLException {
         try (var feed = PostgresChangeSubscription.open(
                 jdbcUrl, user, password, "ingestion_stream_state", "pangrova_running_stream_")) {
             var connection = feed.connection();
             // LISTEN commits in autocommit mode. Any newer writes are queued even during the snapshot read.
             var definitions = load(connection);
-            subscription.snapshot = Map.copyOf(definitions);
+            publish(subscription, definitions, onChange);
             while (active.get() == subscription && !Thread.currentThread().isInterrupted()) {
                 var names = feed.awaitChanges(WAIT_MILLIS);
                 if (names.contains("")) names.remove("");
                 if (!names.isEmpty()) {
                     refresh(connection, definitions, names);
-                    subscription.snapshot = Map.copyOf(definitions);
+                    publish(subscription, definitions, onChange);
                 }
             }
         } finally {
             subscription.snapshot = Map.of();
         }
+    }
+
+    private void publish(Subscription subscription, Map<String, StreamState> definitions, Runnable onChange) {
+        if (active.get() != subscription) return;
+        subscription.snapshot = Map.copyOf(definitions);
+        // The runtime callback only asks its existing reconciler to wake; it performs no source or JDBC work here.
+        onChange.run();
     }
 
     private static Map<String, StreamState> load(Connection connection) throws SQLException {

@@ -139,6 +139,38 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void committedRunningDefinitionsWakeTheExistingSchedulerFeed() throws Exception {
+        verifyCommittedFeedWakeup(SharedPostgresContainer.migratedDataSource("stream_feed_wakeup"));
+    }
+
+    static void verifyCommittedFeedWakeup(DataSource source) throws Exception {
+        var jdbc = source.unwrap(PGSimpleDataSource.class);
+        var streaming = new StreamingBootstrap(source);
+        var ddl = streaming.getDdlExecutor();
+        var observed = new java.util.concurrent.LinkedBlockingQueue<Map<String,
+                org.pangrova.streaming.api.checkpoint.StreamState>>();
+        try (var feed = new JdbcRunningStreamFeed(jdbc.getURL(), jdbc.getUser(), jdbc.getPassword())) {
+            feed.start(() -> observed.add(feed.snapshot()));
+            feed.setActive(true);
+            assertThat(observed.poll(10, java.util.concurrent.TimeUnit.SECONDS)).isEmpty();
+            ddl.create(createStatement(), TENANT, "creator");
+            var created = observed.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(created).containsOnlyKeys(STREAM);
+            assertThat(created.get(STREAM)).isEqualTo(streaming.stateStore().loadState(STREAM).orElseThrow());
+            ddl.alter(new AlterStreamStatement(Identifier.of(STREAM), new AlterStreamAction.Suspend()), TENANT);
+            assertThat(observed.poll(10, java.util.concurrent.TimeUnit.SECONDS)).isEmpty();
+            ddl.alter(new AlterStreamStatement(Identifier.of(STREAM), new AlterStreamAction.Resume()), TENANT);
+            var resumed = observed.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(resumed).containsOnlyKeys(STREAM);
+            assertThat(resumed.get(STREAM).checkpointId()).isEqualTo(created.get(STREAM).checkpointId());
+            assertThat(resumed.get(STREAM).epoch()).isEqualTo(created.get(STREAM).epoch() + 2);
+            assertThat(resumed.get(STREAM)).isEqualTo(streaming.stateStore().loadState(STREAM).orElseThrow());
+            feed.setActive(false);
+            assertThat(feed.snapshot()).isEmpty();
+        }
+    }
+
     private static void terminateListener(DataSource source, int predecessor) throws SQLException {
         try (var admin = source.getConnection();
              var terminate = admin.prepareStatement("SELECT pg_terminate_backend(?)")) {
@@ -156,14 +188,15 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
         String separator = url.contains("?") ? "&" : "?";
         var feed = new JdbcRunningStreamFeed(url + separator + "ApplicationName=" + application,
                 jdbc.getUser(), jdbc.getPassword());
-        feed.start();
+        feed.start(() -> {});
         feed.setActive(true);
         return feed;
     }
 
     private static OptionalInt listenerPid(DataSource source, String application) throws SQLException {
         try (var connection = source.getConnection();
-             var statement = connection.prepareStatement("SELECT pid FROM pg_stat_activity WHERE application_name = ?")) {
+             var statement = connection.prepareStatement(
+                     "SELECT pid FROM pg_stat_activity WHERE application_name = ?")) {
             statement.setString(1, application);
             try (var rows = statement.executeQuery()) {
                 return rows.next() ? OptionalInt.of(rows.getInt(1)) : OptionalInt.empty();
