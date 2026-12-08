@@ -58,6 +58,15 @@ Worker listing pages without opening file bytes. A different metadata provider
 must preserve the same attempt fencing and publication semantics. Relational
 directory scans still use their separate execution component.
 
+The OSS directory integration exercises the official Java SDK, actual Worker
+HTTP, Coordinator grant issuance and PostgreSQL index publication. An empty
+observed page caused by a provider directory marker still advances its opaque
+continuation; a scoped refresh replaces only the existing requested directory
+observations, and an already-open Worker snapshot reader finishes the prior
+generation while a new reader sees the new publication. Listing metadata does
+not invent immutable provider versions. The isolated TLS fixture is not live OSS
+or cross-host Native qualification.
+
 Worker file endpoints consume Filesystem API and signed File access descriptors, not
 File Persistence API or PostgreSQL. The control-plane service resolves the current profile
 revision and validates the namespace root before signing; Worker verifies the signature
