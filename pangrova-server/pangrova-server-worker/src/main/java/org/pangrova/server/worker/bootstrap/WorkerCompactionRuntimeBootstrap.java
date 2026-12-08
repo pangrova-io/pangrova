@@ -97,8 +97,12 @@ public final class WorkerCompactionRuntimeBootstrap {
             if (fileLimit <= 0 || spoolLimit < fileLimit || concurrent <= 0 || queue <= 0) {
                 throw new IllegalArgumentException("Qualified compaction requires bounded resources");
             }
-            Math.addExact(concurrent, queue);
-            Math.multiplyExact(spoolLimit, concurrent);
+            if (concurrent > Integer.MAX_VALUE - queue) {
+                throw new ArithmeticException("integer overflow");
+            }
+            if (spoolLimit > Long.MAX_VALUE / concurrent) {
+                throw new ArithmeticException("long overflow");
+            }
         }
 
         private static void requireOrigin(URI origin) {

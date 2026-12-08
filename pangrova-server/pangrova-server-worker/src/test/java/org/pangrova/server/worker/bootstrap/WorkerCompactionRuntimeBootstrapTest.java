@@ -39,6 +39,20 @@ class WorkerCompactionRuntimeBootstrapTest {
     }
 
     @Test
+    void settingsAcceptExactRepresentableResourceTotals(@TempDir Path root) throws Exception {
+        var key = Files.writeString(root.resolve("worker-credential"), "fixture-specific-peer-credential");
+        var directory = Files.createDirectory(root.resolve("drafts"));
+        try (var ca = new TestTlsAuthority(root)) {
+            var settings = new WorkerCompactionRuntimeBootstrap.Settings(
+                    java.net.URI.create("https://coordinator.example"), ca.root(), key, directory,
+                    4096, Long.MAX_VALUE / 3, 3, Integer.MAX_VALUE - 3);
+            assertThat(Math.addExact(settings.concurrent(), settings.queue())).isEqualTo(Integer.MAX_VALUE);
+            assertThat(Math.multiplyExact(settings.spoolLimit(), settings.concurrent()))
+                    .isEqualTo(Long.MAX_VALUE - Long.MAX_VALUE % 3);
+        }
+    }
+
+    @Test
     void explicitStageRoleComposesBoundedResources(@TempDir Path root) throws Exception {
         var key = Files.writeString(root.resolve("worker-credential"), "fixture-specific-peer-credential");
         var directory = Files.createDirectory(root.resolve("drafts"));
