@@ -112,7 +112,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
         this.scheduler = new MaterializationScheduler(repository, this::refresh, settings.scheduler());
         this.ticker = dependencies.ticker();
         this.controlExecutor = dependencies.controlExecutor();
-        this.scheduledRefreshes = new MaterializationRefreshAdmission(dependencies.refreshExecutor(),
+        this.scheduledRefreshes = new MaterializationRefreshAdmission(dependencies.refreshExecutor(), ticker,
                 settings.schedulesPerTick());
     }
 
@@ -204,16 +204,16 @@ public final class MaterializationMaintenance implements AutoCloseable {
         }
     }
 
-    private void runSchedule(long leaderEpoch) {
+    private boolean runSchedule(long leaderEpoch) {
         MaterializationScheduler.Run run;
         try {
             var claimed = scheduler.runOnce(() -> ownsLeadership(leaderEpoch));
-            if (claimed.isEmpty()) return;
+            if (claimed.isEmpty()) return false;
             run = claimed.orElseThrow();
         } catch (RuntimeException failure) {
             LOG.warn("event=materialization_scheduler_tick_failed error={}",
                     failure.getMessage(), failure);
-            return;
+            return false;
         }
         if (run.settlementStatus() == ScheduleSettlementStatus.OWNER_INACTIVE) {
             LOG.debug("event=materialization_schedule_admission_ended object={}",
@@ -231,6 +231,9 @@ public final class MaterializationMaintenance implements AutoCloseable {
                     run.claimed().object().canonicalName(),
                     run.failure() == null ? "unknown" : run.failure().getMessage());
         }
+        // Settlement releases the original durable claim. Success, deferred and failed (backoff)
+        // settlements all permit unrelated due schedules to progress; lost claims do not.
+        return run.settlementStatus() == ScheduleSettlementStatus.SETTLED;
     }
 
     record SourceReadBudget(int ordinaryAttempts, int retainedMembers) {
@@ -409,7 +412,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
      * Maintenance policy.
      *
      * @param tickInterval delay between maintenance ticks
-     * @param schedulesPerTick maximum concurrent scheduled callbacks and new admissions per tick
+     * @param schedulesPerTick maximum concurrent scheduled callbacks and new admissions per bounded pass
      * @param sourcePinsPerTick maximum settled attempts whose source pins are reclaimed per tick
      * @param recoveryGrace minimum attempt age before reconciliation
      * @param recoveryLease publication fence lease for recovered attempts
