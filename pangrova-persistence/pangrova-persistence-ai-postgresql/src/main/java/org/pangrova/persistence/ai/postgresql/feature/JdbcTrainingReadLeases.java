@@ -5,6 +5,8 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadIdentity;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
@@ -264,6 +266,44 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
 
     Optional<ReadLease> find(String tenant, String readId) {
         return transaction(dataSource, connection -> find(connection, tenant, readId, false));
+    }
+
+    /** One bounded indexed query for public leases; observing state never counts as drain proof. */
+    java.util.Map<ReadIdentity, ReadLease> findAll(List<ReadIdentity> identities) {
+        var requested = List.copyOf(identities);
+        if (requested.isEmpty()) return java.util.Map.of();
+        if (requested.size() > TrainingDatasetLifecycleStore.MAX_READ_LOOKUPS
+                || new java.util.HashSet<>(requested).size() != requested.size()) {
+            throw new IllegalArgumentException("Invalid bounded Dataset read lookup");
+        }
+        String keys = String.join(",", java.util.Collections.nCopies(requested.size(), "(?,?)"));
+        return transaction(dataSource, connection -> {
+            var found = new java.util.HashMap<ReadIdentity, ReadLease>();
+            try (var query = connection.prepareStatement("""
+                    SELECT r.* FROM training_dataset_read_leases r
+                    JOIN (VALUES
+                    """ + keys + """
+                    ) AS requested(tenant_id,read_id)
+                    ON r.tenant_id=requested.tenant_id AND r.read_id=requested.read_id
+                    WHERE r.read_purpose='PUBLIC'
+                    """)) {
+                int parameter = 1;
+                for (var identity : requested) {
+                    query.setString(parameter++, identity.tenantId());
+                    query.setString(parameter++, identity.readId());
+                }
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) {
+                        var lease = map(rows);
+                        var key = ReadIdentity.of(lease.request());
+                        if (found.putIfAbsent(key, lease) != null) {
+                            throw new IllegalStateException("Duplicate durable Dataset read lookup");
+                        }
+                    }
+                }
+            }
+            return java.util.Map.copyOf(found);
+        });
     }
 
     Optional<ReadLease> findByExecution(String readId) {

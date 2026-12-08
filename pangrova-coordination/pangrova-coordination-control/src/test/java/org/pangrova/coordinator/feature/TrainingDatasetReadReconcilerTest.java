@@ -20,7 +20,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentNavigableMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.function.Consumer;
 
@@ -36,7 +37,9 @@ class TrainingDatasetReadReconcilerTest {
     private static final String MANIFEST = "a".repeat(64);
     private static final Key KEY = new Key(new TrainingDatasetId("tenant", "cat", "db", "dataset"), 1L);
 
-    private final ConcurrentMap<String, Pending> pending = new ConcurrentSkipListMap<>();
+    private final ConcurrentNavigableMap<String, Pending> pending = new ConcurrentSkipListMap<>();
+    private TrainingDatasetReadReconciler reconciler =
+            new TrainingDatasetReadReconciler(TrainingDatasetLifecycleStore.MAX_READ_LOOKUPS, Long.MAX_VALUE, () -> 0);
     private final Store store = new Store();
     private final Set<String> retired = new HashSet<>();
     private final List<String> cancelled = new ArrayList<>();
@@ -68,7 +71,7 @@ class TrainingDatasetReadReconcilerTest {
     }
 
     private void poll() {
-        TrainingDatasetReadReconciler.poll(pending, entry -> entry.request, store.api(),
+        reconciler.poll(pending, entry -> entry.request, store.api(),
                 retired::contains, readId -> {
                     var failure = cancelFailures.get(readId);
                     if (failure != null) throw failure;
@@ -170,6 +173,68 @@ class TrainingDatasetReadReconcilerTest {
         assertEquals(1, store.recoveryCalls);
     }
 
+    @Test
+    void boundedPagesRotateAcrossLiveReadersWithoutRestartingAtTheFirstKey() {
+        reconciler = new TrainingDatasetReadReconciler(3, Long.MAX_VALUE, () -> 0);
+        for (int i = 0; i < 8; i++) {
+            add("read-" + i, TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60),
+                    TrainingDatasetReadState.ACTIVE);
+        }
+        for (int i = 0; i < 3; i++) poll();
+        assertEquals(List.of("read-0", "read-1", "read-2", "read-3", "read-4", "read-5", "read-6", "read-7"),
+                store.lookups);
+        assertEquals(List.of(3, 3, 2), store.batches);
+        assertEquals(3, store.recoveryCalls);
+        poll();
+        assertEquals(List.of("read-0", "read-1", "read-2"), store.lookups.subList(8, 11));
+    }
+
+    @Test
+    void liveSweepHighKeyIsFrozenDespiteLaterAdmissions() {
+        reconciler = new TrainingDatasetReadReconciler(2, Long.MAX_VALUE, () -> 0);
+        for (String readId : List.of("a", "b", "c")) {
+            add(readId, TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        }
+        poll();
+        add("d", TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        poll();
+        assertEquals(List.of("a", "b", "c"), store.lookups);
+        poll();
+        assertEquals(List.of("a", "b", "c", "a", "b"), store.lookups);
+        poll();
+        assertEquals(List.of("a", "b", "c", "a", "b", "c", "d"), store.lookups);
+    }
+
+    @Test
+    void softTimeBudgetAdvancesOnlyActuallyReconciledReads() {
+        var nanos = new AtomicLong();
+        reconciler = new TrainingDatasetReadReconciler(5, 10, nanos::get);
+        for (int i = 0; i < 4; i++) {
+            add("read-" + i, TrainingDatasetReadStrategy.SNAPSHOT, NOW.minusSeconds(1),
+                    TrainingDatasetReadState.CLOSING);
+        }
+        // A full batch observation can take longer than the maintenance interval.
+        // At least one read progresses; each skipped key is revisited next time.
+        store.onBatch = () -> nanos.addAndGet(11);
+        for (int i = 0; i < 4; i++) poll();
+        assertEquals(List.of("read-0", "read-1", "read-2", "read-3"), cancelled);
+        assertEquals(List.of(4, 3, 2, 1), store.batches);
+        assertEquals(4, store.recoveryCalls);
+    }
+
+    @Test
+    void largeReaderCohortUsesBoundedBatchQueriesInsteadOfPerReadLookups() {
+        for (int i = 0; i < 1000; i++) {
+            add(String.format(java.util.Locale.ROOT, "read-%04d", i), TrainingDatasetReadStrategy.SNAPSHOT,
+                    NOW.plusSeconds(60), TrainingDatasetReadState.ACTIVE);
+        }
+        for (int i = 0; i < 4; i++) poll();
+        assertEquals(List.of(256, 256, 256, 232), store.batches);
+        assertEquals(1000, new HashSet<>(store.lookups).size());
+        assertEquals(0, store.singleLookups);
+        assertEquals(4, store.recoveryCalls);
+    }
+
     /**
      * Deterministic in-memory adapter of the real lifecycle SPI. Unexpected
      * operations (including recordDrained) fail: polling owns no drain authority.
@@ -180,6 +245,9 @@ class TrainingDatasetReadReconcilerTest {
         private final Map<String, RuntimeException> reconcileFailures = new HashMap<>();
         private final Set<String> provenRetired = new HashSet<>();
         private final List<String> lookups = new ArrayList<>();
+        private final List<Integer> batches = new ArrayList<>();
+        private int singleLookups;
+        private Runnable onBatch = () -> { };
         private final List<String> reconciled = new ArrayList<>();
         private Consumer<String> beforeLookup = ignored -> { };
         private RuntimeException recoveryFailure;
@@ -190,7 +258,28 @@ class TrainingDatasetReadReconcilerTest {
                     TrainingDatasetLifecycleStore.class.getClassLoader(),
                     new Class<?>[]{TrainingDatasetLifecycleStore.class}, (proxy, method, args) ->
                     switch (method.getName()) {
+                        case "findReads" -> {
+                            @SuppressWarnings("unchecked")
+                            var identities = (List<TrainingDatasetLifecycleStore.ReadIdentity>) args[0];
+                            batches.add(identities.size());
+                            onBatch.run();
+                            for (var identity : identities) {
+                                var failure = lookupFailures.get(identity.readId());
+                                if (failure != null) throw failure;
+                            }
+                            var result = new HashMap<TrainingDatasetLifecycleStore.ReadIdentity, ReadLease>();
+                            for (var identity : identities) {
+                                assertEquals("tenant", identity.tenantId());
+                                String readId = identity.readId();
+                                lookups.add(readId);
+                                beforeLookup.accept(readId);
+                                var lease = leases.get(readId);
+                                if (lease != null) result.put(identity, lease);
+                            }
+                            yield Map.copyOf(result);
+                        }
                         case "findRead" -> {
+                            singleLookups++;
                             assertEquals("tenant", args[0]);
                             String readId = (String) args[1];
                             lookups.add(readId);

@@ -824,6 +824,11 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public java.util.Map<ReadIdentity, ReadLease> findReads(java.util.List<ReadIdentity> identities) {
+        return reads.findAll(identities);
+    }
+
+    @Override
     public Optional<ReadLease> findReadByExecution(String readId) {
         return reads.findByExecution(readId);
     }

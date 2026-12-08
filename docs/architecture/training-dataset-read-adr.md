@@ -447,6 +447,15 @@ intent, a terminal result or the loss of only one of those durable records is
 not sufficient evidence of drain. Concurrent Coordinators may discover the
 same receipt; identical reconciliation is idempotent.
 
+The local read-maintenance owner scans a fair ordered page of at most 256
+admitted read identities per poll, with a soft 250 ms reconciliation budget and
+a frozen upper key for each sweep. It obtains current public lease observations
+for exact tenant/read keys in one bounded PostgreSQL query. Failed batch
+lookups fall back to individually bounded observations; a failed or slow reader
+does not restart every later reader at the beginning of the list. Independent
+durable retirement recovery still runs every poll. Observed state does not
+replace the exact query or physical task drain proof.
+
 Marking that receipt DRAINED does not retire a published Dataset, release a
 source pin, delete data or authorize a new read. Materialized reads still need
 their exact physical task-drain proof, and private qualification receipts retain

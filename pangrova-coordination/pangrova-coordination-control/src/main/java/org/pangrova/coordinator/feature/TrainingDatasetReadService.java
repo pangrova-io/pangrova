@@ -56,7 +56,7 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.function.Consumer;
 import java.util.function.BiFunction;
 import java.util.concurrent.atomic.AtomicReference;
@@ -80,7 +80,8 @@ public final class TrainingDatasetReadService {
     private final Consumer<List<TaskStateEvent>> journal;
     private final Duration timeout;
     private final Clock clock;
-    private final ConcurrentHashMap<String, PendingRead> localReads = new ConcurrentHashMap<>();
+    private final ConcurrentSkipListMap<String, PendingRead> localReads = new ConcurrentSkipListMap<>();
+    private final TrainingDatasetReadReconciler readReconciler = new TrainingDatasetReadReconciler();
 
     /** Narrow admission operation; the normal query owner retains all lifecycle state. */
     @FunctionalInterface
@@ -691,7 +692,7 @@ public final class TrainingDatasetReadService {
 
     /** Observes local close intents and recovers durable retired reads after coordinator loss. */
     public void pollCloseRequests() {
-        TrainingDatasetReadReconciler.poll(localReads, pending -> pending.request,
+        readReconciler.poll(localReads, pending -> pending.request,
                 lifecycle, queryRetired, cancelRead, clock);
     }
 

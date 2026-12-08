@@ -1,0 +1,154 @@
+package org.pangrova.persistence.ai.postgresql.feature;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.enums.TrainingDatasetReadState;
+import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
+import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadIdentity;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SnapshotPublication;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Actual PostgreSQL read observations and execution owner retirement, not SDK/Native dispatch evidence. */
+class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
+    private static final Instant NOW = Instant.parse("2026-09-19T00:00:00Z");
+
+    @Test
+    void boundedLookupObservesExactTenantReadKeysAndTheirCurrentLifecycleState() throws Exception {
+        verify(MigratedPostgres.create());
+    }
+
+    static void verify(DataSource db) {
+        var store = store(db);
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var expected = new HashMap<ReadIdentity, ReadLease>();
+        ReadRequest retired = null;
+        for (String tenant : List.of("tenant-a", "tenant-b")) {
+            var cohort = publish(store, tenant);
+            for (int i = 0; i < TrainingDatasetLifecycleStore.MAX_READ_LOOKUPS / 2; i++) {
+                String id = tenant + "-read-" + i;
+                var anchor = anchors.tryAcquire(id, "coordinator", "instance", Duration.ofMinutes(5))
+                        .orElseThrow();
+                var request = ReadRequest.snapshot(cohort.definition().key(), cohort.manifest(), "owner", id,
+                        cohort.definition().columns(), anchor.ownerId(), anchor.ownerIncarnation(),
+                        anchor.fencingToken(), NOW.plusSeconds(30));
+                var lease = store.prepareRead(request, cohort.intent(), NOW);
+                switch (i % 3) {
+                    case 1 -> {
+                        assertThat(store.activateRead(request, NOW)).isTrue();
+                        lease = new ReadLease(request, null, TrainingDatasetReadState.ACTIVE);
+                    }
+                    case 2 -> {
+                        lease = store.requestClose(tenant, id, "owner", NOW).orElseThrow();
+                    }
+                    default -> { }
+                }
+                expected.put(ReadIdentity.of(request), lease);
+                if (i == 1 && retired == null) {
+                    assertThat(anchors.releaseLocallyDrainedQuery(anchor)).isTrue();
+                    retired = request;
+                }
+            }
+        }
+        var keys = new ArrayList<>(expected.keySet());
+        assertThat(keys).hasSize(256);
+        assertThat(store.findReads(keys)).containsExactlyInAnyOrderEntriesOf(expected);
+        assertThat(store.findReads(List.of())).isEmpty();
+        var first = java.util.Objects.requireNonNull(retired);
+        var identity = ReadIdentity.of(first);
+        var missing = new ReadIdentity("tenant-a", "no-read");
+        var anotherTenant = new ReadIdentity("tenant-b", first.readId());
+        assertThat(store.findReads(List.of(identity, missing, anotherTenant)))
+                .containsExactlyInAnyOrderEntriesOf(Map.of(identity, expected.get(identity)));
+        assertThatThrownBy(() -> store.findReads(List.of(identity, identity)))
+                .hasMessageContaining("Invalid bounded Dataset read lookup");
+        keys.add(missing);
+        assertThatThrownBy(() -> store.findReads(keys)).hasMessageContaining("Invalid bounded Dataset read lookup");
+        // Only the actual ordinary query retirement predicate changes the durable lease.
+        assertThat(store.reconcileSnapshotRead(first, NOW)).isTrue();
+        assertThat(store.findReads(List.of(identity))).containsEntry(identity,
+                new ReadLease(first, null, TrainingDatasetReadState.DRAINED));
+    }
+
+    private record Cohort(Definition definition, Intent intent, String manifest) { }
+
+    private static Cohort publish(JdbcTrainingDatasetLifecycleStore store, String tenant) {
+        var key = new Key(new TrainingDatasetId(tenant, "lake", "ml", "batch"), 1);
+        var source = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
+        var definition = new Definition(key, source.source(), source.columns(), source.outputSchemaBase64(),
+                source.outputSchemaSha256(), source.retentionUntil(),
+                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(tenant + "-batch")).id(),
+                TrainingDatasetReadStrategy.SNAPSHOT, source.sourceCatalogSha256());
+        var hold = new DatasetSourceHold(definition.source(), definition.sourceCatalogSha256(),
+                "batch-selection", definition.pinOwner());
+        var logical = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
+        var scope = new DeferredAuthorizationScope(List.of(new TablePermission(
+                new QualifiedTableName("lake", "raw", "source"), Set.of("label"), Privilege.SELECT,
+                AuthorizedReadMode.SECURITY_TRANSFORMED, new PolicySnapshot(Optional.empty(),
+                Map.of("label", Optional.empty()))), new TablePermission(
+                    new QualifiedTableName("lake", "ml", "batch"), Set.of(), Privilege.ALTER,
+                    AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty());
+        var intent = new Intent("owner", scope);
+        store.createWithSources(logical, definition, List.of(hold), false, NOW);
+        store.reservePublication(key, intent, NOW);
+        store.confirmSourceHold(key, intent, hold, ignored -> {}, NOW);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
+        store.markSnapshotPublished(key, new SnapshotPublication(manifest, hold.readIdentity(), NOW), intent, NOW);
+        return new Cohort(definition, intent, manifest);
+    }
+
+    private static JdbcTrainingDatasetLifecycleStore store(DataSource db) {
+        var authority = new GenerationTransactionAuthority() {
+            @Override public AuthorizedDispatch authorize(java.sql.Connection c, String tenant, String job) {
+                throw new AssertionError("No export job");
+            }
+
+            @Override public void requireCurrent(java.sql.Connection c,
+                    org.pangrova.generation.api.job.GenerationDispatchSpec spec) {
+                throw new AssertionError("No export dispatch");
+            }
+
+            @Override public void requireCurrent(java.sql.Connection c, String tenant, String principal,
+                    DeferredAuthorizationScope scope) {
+                assertThat(tenant).isIn("tenant-a", "tenant-b");
+                assertThat(principal).isEqualTo("owner");
+            }
+        };
+        return new JdbcTrainingDatasetLifecycleStore(db, (c, job, dispatch, pages) -> {
+            throw new AssertionError("No export");
+        }, authority, new JdbcExecutionTransactionFence());
+    }
+}

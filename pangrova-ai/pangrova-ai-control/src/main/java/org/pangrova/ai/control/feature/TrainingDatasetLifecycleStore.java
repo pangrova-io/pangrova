@@ -21,6 +21,7 @@ import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -555,6 +556,23 @@ public interface TrainingDatasetLifecycleStore {
     ReadLease prepareRead(ReadRequest request, Intent intent, Instant now);
 
     Optional<ReadLease> findRead(String tenantId, String readId);
+
+    /** Internal bounded lookup of admitted public read leases; no new read or drain authority. */
+    int MAX_READ_LOOKUPS = 256;
+
+    record ReadIdentity(String tenantId, String readId) {
+        public ReadIdentity {
+            requireText(tenantId, "read tenant");
+            requireText(readId, "read identity");
+        }
+
+        public static ReadIdentity of(ReadRequest request) {
+            return new ReadIdentity(request.key().id().tenantId(), request.readId());
+        }
+    }
+
+    /** Returns only the existing public rows for this exact bounded set of tenant/read keys. */
+    Map<ReadIdentity, ReadLease> findReads(List<ReadIdentity> identities);
 
     /** Reconciles exact ordinary query retirement; absence only counts after a fenced durable read admission. */
     boolean reconcileSnapshotRead(ReadRequest request, Instant now);
