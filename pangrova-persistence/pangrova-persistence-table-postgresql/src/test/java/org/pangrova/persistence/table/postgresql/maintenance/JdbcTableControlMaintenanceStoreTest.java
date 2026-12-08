@@ -142,10 +142,11 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
         UUID tableId = UUID.randomUUID();
         var table = record(tableId, "orders");
         var original = TableMaintenanceRun.running(table, MaintenanceOperation.COMPACT, "MANUAL", "v1",
-                "alice", NOW, Map.of("compaction_execution", "WORKER"));
+                "alice", NOW, Map.of("compaction_execution", "WORKER", "maintenance_tenant", "tenant-a"));
         store.createRun(original);
         var other = TableMaintenanceRun.running(table, MaintenanceOperation.OPTIMIZE, "MANUAL", "v1",
-                "alice", NOW.plusSeconds(1), Map.of("compaction_execution", "WORKER"));
+                "alice", NOW.plusSeconds(1),
+                Map.of("compaction_execution", "WORKER", "maintenance_tenant", "tenant-a"));
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> store.createRun(other))
                 .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
         var skipped = TableMaintenanceRun.running(table, MaintenanceOperation.OPTIMIZE,
@@ -157,11 +158,13 @@ class JdbcTableControlMaintenanceStoreTest extends ContainerTestBase {
         var reopened = new JdbcTableControlMaintenanceStore(dataSource);
         assertThat(reopened.findPendingWorkerCompaction(tableId)).contains(original);
         assertThat(reopened.findRun(original.runId())).contains(original);
+        assertThat(reopened.findLatestWorkerCompaction(tableId, "tenant-a")).contains(original);
         reopened.applyTerminalTransition(new MaintenanceRunTransition(original,
                 original.finished(MaintenanceRunState.SKIPPED, "v1", Map.of(), NOW.plusSeconds(4))));
         assertThat(reopened.findPendingWorkerCompaction(tableId)).isEmpty();
         reopened.createRun(other);
         assertThat(reopened.findPendingWorkerCompaction(tableId)).contains(other);
+        assertThat(reopened.findLatestWorkerCompaction(tableId, "tenant-a")).contains(other);
     }
 
     @Test

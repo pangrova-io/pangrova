@@ -44,6 +44,9 @@ public interface TableControlMaintenanceStore {
     /** Finds unresolved Worker compaction independently of newer skipped history. */
     Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId);
 
+    /** Latest Worker compaction in the requested table and tenant, not an unscoped history scan. */
+    Optional<TableMaintenanceRun> findLatestWorkerCompaction(UUID tableId, String tenant);
+
     Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation);
 
     List<TableMaintenanceRun> listRuns(UUID tableId, int limit);

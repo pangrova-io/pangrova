@@ -230,6 +230,15 @@ public final class TableControlMaintenanceService {
         return store.findPendingWorkerCompaction(tableId);
     }
 
+    /** Read-only original Worker receipt; neither latest lookup nor point read grants execution ownership. */
+    public Optional<TableMaintenanceRun> findWorkerCompaction(UUID tableId, String tenant, Optional<UUID> runId) {
+        if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Compaction tenant is required");
+        var observed = runId.isPresent() ? store.findRun(runId.orElseThrow())
+                : store.findLatestWorkerCompaction(tableId, tenant);
+        return observed.filter(run -> run.tableId().equals(tableId) && run.isWorkerCompaction()
+                && tenant.equals(run.details().get("maintenance_tenant")));
+    }
+
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return store.findLatestRun(tableId, operation);
     }

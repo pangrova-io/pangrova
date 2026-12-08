@@ -28,6 +28,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -346,6 +347,44 @@ public final class ControlledTableMaintenance {
                 Map.of("published", Boolean.toString(snapshot.isPresent())));
         auditTerminal(context, target.name(), completed, null);
         return completed;
+    }
+
+    /** Read an exact durable Worker compaction receipt through the governed CALL boundary. */
+    public List<TypedRow> readCompactionStatus(QualifiedTableName ref, Optional<UUID> runId, QuerySession context) {
+        if (context.userIdentity() == null || context.tenantId() == null || context.tenantId().isBlank()) {
+            throw new AccessDeniedException("Authenticated compaction history requires a tenant");
+        }
+        var descriptor = catalogs.getCatalog(ref.catalog()).getDescriptor();
+        if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(context.tenantId())) {
+            throw new AccessDeniedException("Compaction history is not available for this catalog tenant");
+        }
+        var control = catalogs.tableControl();
+        var record = requireControlled(control, ref, MaintenanceOperation.COMPACT);
+        var session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
+        var metadata = ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
+        var handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        var identity = metadata.getTableIdentity(session, handle).orElseThrow(() ->
+                new AccessDeniedException("Compaction status requires the registered table identity"));
+        control.requireRetainedReadIdentity(record, identity, "COMPACTION STATUS");
+        var rows = policyService.findWorkerCompaction(record.tableId(), context.tenantId(), runId).stream().map(run -> {
+            var published = run.state() == MaintenanceRunState.SUCCEEDED
+                    ? CompactionPublicationMetrics.fromDetails(run.details())
+                    : Optional.<CompactionPublicationMetrics>empty();
+            return TypedRow.builder().putString("table", ref.toString())
+                    .putString("task_id", run.runId().toString()).putString("state", run.state().name())
+                    .putString("operation", run.operation().name()).putString("mode", run.mode())
+                    .putString("source_version", run.versionBefore())
+                    .putString("published_version", run.versionAfter().isEmpty() ? null : run.versionAfter())
+                    .putRaw("files_compacted", published.map(CompactionPublicationMetrics::inputFilesReplaced)
+                            .orElse(null))
+                    .putRaw("files_produced", published.map(CompactionPublicationMetrics::outputFilesPublished)
+                            .orElse(null))
+                    .putString("started_at", run.startedAt().toString())
+                    .putString("finished_at", run.finishedAt() == null ? null : run.finishedAt().toString())
+                    .build();
+        }).toList();
+        control.requireReadOwner(record, "COMPACTION STATUS");
+        return rows;
     }
 
     /** CALL uses the same ownership, policy, lease and identity boundary as maintenance SQL. */

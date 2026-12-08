@@ -98,6 +98,13 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     }
 
     @Override
+    public Optional<TableMaintenanceRun> findLatestWorkerCompaction(UUID tableId, String tenant) {
+        return runs.values().stream().filter(run -> run.tableId().equals(tableId) && run.isWorkerCompaction()
+                        && tenant.equals(run.details().get("maintenance_tenant")))
+                .max(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));
+    }
+
+    @Override
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return runs.values().stream().filter(run -> run.tableId().equals(tableId) && run.operation() == operation)
                 .max(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));

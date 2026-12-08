@@ -101,6 +101,15 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
               AND details->>'compaction_execution'='WORKER'
             """;
 
+    private static final String LATEST_WORKER_COMPACTION = """
+            SELECT run_id, table_id, operation, mode, state, version_before, version_after,
+                   details, actor, started_at, finished_at
+            FROM table_control_maintenance_run
+            WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE')
+              AND details->>'compaction_execution'='WORKER' AND details->>'maintenance_tenant'=?
+            ORDER BY started_at DESC, run_id DESC LIMIT 1
+            """;
+
     private final DataSource dataSource;
 
     public JdbcTableControlMaintenanceStore(DataSource dataSource) {
@@ -304,6 +313,20 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             }
         } catch (SQLException failure) {
             throw new TableControlException("Failed to reopen pending compaction for tableId=" + tableId, failure);
+        }
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> findLatestWorkerCompaction(UUID tableId, String tenant) {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(LATEST_WORKER_COMPACTION)) {
+            ps.setObject(1, tableId);
+            ps.setString(2, tenant);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapRun(rs)) : Optional.empty();
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to read Worker compaction history for tableId=" + tableId, failure);
         }
     }
 

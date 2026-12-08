@@ -102,6 +102,11 @@ public final class PermissionChecker {
         if (viewMutation && (accessControl == null || user == null)) {
             throw new AccessDeniedException("Authenticated view principal and access-control provider are required");
         }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.CallStatement call
+                && org.pangrova.query.statement.TableProcedureCall.bind(call).isCompactionStatus()
+                && (accessControl == null || user == null)) {
+            throw new AccessDeniedException("Authenticated compaction history authority is required");
+        }
         QualifiedTableName parts = context == null ? null
                 : StatementTableTargets.resolve(stmt, context);
         checkReservedDynamicTableGeneration(stmt, parts);

@@ -202,6 +202,47 @@ class ControlledTableMaintenanceTest {
     }
 
     @Test
+    void compactionStatusReopensPersistedRunWithoutAnExecutionOwnerOrConnectorProcedure() {
+        var table = registerManagedOrders();
+        var run = policies.admitRun(UUID.randomUUID(), table, MaintenanceOperation.COMPACT,
+                "MANUAL", "original-version", "statement-user",
+                Map.of("compaction_execution", "WORKER", "maintenance_tenant", "tenant-a"));
+        // This tests the dispatch/history projection only, not physical SDK qualification.
+        var task = new org.pangrova.coordinator.query.execution.dispatch.task.CallProcedureTask(registry, maintenance);
+        var parser = new org.pangrova.parser.syntax.AntlrSqlParser();
+        var statement = (org.pangrova.parser.api.ast.statement.maintenance.CallStatement) parser.parse(
+                "CALL test_cat.compaction_status('default.orders','" + run.runId() + "')");
+        var executing = task.execute(statement, StatementTestSessions.executionContext());
+        assertThat(executing.category()).isEqualTo(org.pangrova.query.api.enums.StatementCategory.SHOW);
+        assertThat(executing.rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("state")).isEqualTo("RUNNING");
+            assertThat(row.getLong("files_compacted")).isNull();
+        });
+        var counts = new org.pangrova.connector.api.compaction.CompactionPublicationMetrics(6, 2);
+        policies.finishRun(run, MaintenanceRunState.SUCCEEDED, "published-version", counts.details());
+        // Allocate a fresh Coordinator executor which has no installed compaction host.
+        var restarted = new ControlledTableMaintenance(registry, policies, lease, "coordinator-2",
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+        var read = new org.pangrova.coordinator.query.execution.dispatch.task.CallProcedureTask(registry, restarted);
+        var observed = read.execute(statement, StatementTestSessions.executionContext());
+        assertThat(observed.rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("task_id")).isEqualTo(run.runId().toString());
+            assertThat(row.getString("state")).isEqualTo("SUCCEEDED");
+            assertThat(row.getString("published_version")).isEqualTo("published-version");
+            assertThat(row.getLong("files_compacted")).isEqualTo(6);
+            assertThat(row.getLong("files_produced")).isEqualTo(2);
+        });
+        var latest = (org.pangrova.parser.api.ast.statement.maintenance.CallStatement) parser.parse(
+                "CALL test_cat.compaction_status('default.orders')");
+        assertThat(read.execute(latest, StatementTestSessions.executionContext()).rows())
+                .isEqualTo(observed.rows());
+        assertThat(lease.epoch).isEqualTo(1);
+        assertThat(metadata.procedureCalls).isEmpty();
+        assertThat(metadata.compactionCalls).isZero();
+        assertThat(policies.listRuns(table.tableId(), 10)).hasSize(1);
+    }
+
+    @Test
     void workerOnlyCompactionCannotCreateLocalMaintenanceRunWithoutQualifiedHost() {
         var record = adopt("external");
         policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");

@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution.dispatch.task;
 
 import org.pangrova.query.statement.TableProcedureCall;
 import java.util.List;
+import java.util.Map;
 
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.query.api.enums.StatementCategory;
@@ -26,6 +27,13 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
 
     private static final Logger LOG = LoggerFactory.getLogger(CallProcedureTask.class);
 
+    private static final List<String> COMPACTION_STATUS_COLUMNS = List.of(
+            "table", "task_id", "state", "operation", "mode", "source_version", "published_version",
+            "files_compacted", "files_produced", "started_at", "finished_at");
+    private static final Map<String, org.pangrova.types.enums.PangrovaType> COMPACTION_STATUS_TYPES = Map.of(
+            "files_compacted", org.pangrova.types.enums.PangrovaType.BIGINT,
+            "files_produced", org.pangrova.types.enums.PangrovaType.BIGINT);
+
     private final CatalogRegistry catalogRegistry;
     private final ControlledTableMaintenance maintenance;
 
@@ -43,6 +51,11 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
             TableWarmupExecutor warmup = new TableWarmupExecutor(catalogRegistry);
             List<TypedRow> rows = warmup.execute(call.target(), context.session());
             return StatementResult.fromRows(rows, null, StatementCategory.MAINTENANCE);
+        }
+        if (call.isCompactionStatus()) {
+            var rows = maintenance.readCompactionStatus(call.target(), call.compactionRunId(), context.session());
+            return new StatementResult(rows, COMPACTION_STATUS_COLUMNS, null, StatementCategory.SHOW,
+                    COMPACTION_STATUS_TYPES);
         }
         List<TypedRow> rows = maintenance.executeProcedure(
                 call.procedureName(), call.target(), call.arguments(), context.session());

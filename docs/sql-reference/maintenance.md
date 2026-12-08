@@ -14,7 +14,7 @@ Maintenance syntax and catalog procedures have different execution paths.
 | `COMPACT` / `OPTIMIZE` / `VACUUM` | Routed through `ControlledTableMaintenance`: ACTIVE LINKED/MANAGED records only, policy-checked, under a distributed lease. Connector-specific physical cleanup is not production-qualified. |
 | Automatic scan | Maintenance leader only; scans ACTIVE LINKED/MANAGED records, runs due policy operations, records `AUTOMATIC` history |
 | `ANALYZE` | Collects connector statistics for ACTIVE LINKED/MANAGED tables and persists them against the stable table ID and observed version |
-| Catalog-qualified `CALL` | Enforces ownership, maintenance policy, identity and a distributed lease before connector execution |
+| Catalog-qualified `CALL` | Enforces ownership and table authorization. Mutation procedures also require maintenance policy, identity and a distributed lease. |
 | Clustering / `RECLUSTER` | Bounded Iceberg v2 rewrite through the controlled maintenance path |
 
 **A successful standalone maintenance response does not prove complete physical cleanup.**
@@ -90,6 +90,26 @@ writer that commits in between aborts the run.
 ```sql
 COMPACT prod.analytics.events;
 ```
+
+#### Read a durable distributed compaction result
+
+For a qualified Worker compaction, retrieve the latest receipt for the
+table or the exact task ID returned by the original operation:
+
+```sql
+CALL prod.system.compaction_status('analytics.events');
+CALL prod.system.compaction_status('analytics.events', '4c9453d1-d9e8-45aa-8cef-1e2cd03cced0');
+```
+
+The second form is an exact read of one original run. The first returns the
+most recently admitted Worker compaction in the current tenant and table.
+The result includes its task ID, state, mode, source version, published
+version and exact published file counts when the format durably retained
+them. Pending or unavailable counts are `NULL`; a missing run returns no
+rows. This operation requires the table's existing `ALTER` privilege and
+an authenticated tenant, and reopens only its current controlled table
+identity. It does not acquire a maintenance lease, restart physical work,
+or claim that an unresolved run's resources have drained.
 
 For ordinary Iceberg tables, COMPACT streams surviving rows from unsorted,
 same-partition, whole Parquet files into rolling output files. Position deletes
