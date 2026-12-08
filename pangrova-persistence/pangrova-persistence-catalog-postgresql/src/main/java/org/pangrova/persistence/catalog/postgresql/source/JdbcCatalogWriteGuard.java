@@ -103,6 +103,38 @@ final class JdbcCatalogWriteGuard {
         }
     }
 
+    /** Initial ordinary deletion cohort requires the canonical protected SELECT+DELETE write definition. */
+    void requireRowDeletionAuthority(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        var scope = DeferredAuthorizationScopeCodec.decode(encoded);
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                deployment.catalog(), key.table().schema(), key.table().table());
+        var definition = scope.definitionSnapshot().orElseThrow(() ->
+                new IllegalArgumentException("Selected row deletion requires the original write definition"));
+        var permissions = scope.permissions();
+        if (!java.util.Arrays.equals(encoded, DeferredAuthorizationScopeCodec.encode(scope))
+                || !definition.declaration().table().equals(table)
+                || definition.declaration().hasGeneratedColumns()
+                || permissions.stream().noneMatch(permission ->
+                        permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT)
+                || permissions.stream().noneMatch(permission ->
+                        permission.privilege() == org.pangrova.security.api.enums.Privilege.DELETE)
+                || permissions.stream().anyMatch(permission -> !sameOrdinaryDeletionPermission(permission, table))) {
+            throw new IllegalArgumentException("Row deletion requires exact untransformed same-table write authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, principal, key.tenant(), scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
+    }
+
+    private static boolean sameOrdinaryDeletionPermission(DeferredAuthorizationScope.TablePermission permission,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table) {
+        return permission.table().equals(table)
+                && java.util.Set.of(org.pangrova.security.api.enums.Privilege.SELECT,
+                        org.pangrova.security.api.enums.Privilege.DELETE).contains(permission.privilege())
+                && permission.observedPolicy().rowFilter().isEmpty()
+                && permission.observedPolicy().columnMasks().values().stream().noneMatch(java.util.Optional::isPresent);
+    }
+
     /** Reuse current deferred authority for private metadata-only schema preparation and adoption. */
     void requireSchemaMutationAuthority(Connection connection, String principal,
             org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {

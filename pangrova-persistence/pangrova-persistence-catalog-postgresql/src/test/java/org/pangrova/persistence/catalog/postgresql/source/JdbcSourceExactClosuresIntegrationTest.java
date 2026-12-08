@@ -470,7 +470,7 @@ class JdbcSourceExactClosuresIntegrationTest {
                 .isEqualTo(fingerprint);
         assertThat(guardChecks.get()).isGreaterThan(3);
         try (var connection = source.getConnection()) {
-            assertThat(count(connection, "managed_source_schema_mutation_preparations")).isOne();
+            assertThat(count(connection, "managed_source_mutation_preparations")).isOne();
             assertThat(count(connection, "managed_source_mutation_outputs")).isEqualTo(2);
         }
     }

@@ -1,0 +1,308 @@
+package org.pangrova.persistence.catalog.postgresql.source;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.PreparedSourcePublication;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.SourceExactClosureAck;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.LanceMutationCandidate;
+import org.pangrova.protocol.v2.LanceMutationIntent;
+import org.pangrova.protocol.v2.LanceMutationSource;
+import org.pangrova.protocol.v2.LanceRenameField;
+import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
+import org.pangrova.protocol.v2.PrepareRowDeleteResult;
+import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
+import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
+import org.pangrova.protocol.v2.SchemaEvolutionOperation;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
+import org.pangrova.security.api.enums.AuthorizedReadMode;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import javax.sql.DataSource;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Real PostgreSQL migration, ownership and issuance; receipt/SDK bytes are ordinary wire fixtures. */
+class JdbcSourceMutationIssuanceIntegrationTest {
+    private static final String ROOT = "s3://bucket/warehouse/table.lance";
+    private static final SourceCatalogDeployment DEPLOYMENT = new SourceCatalogDeployment("lake", "instance", 1);
+    private static final SourceTableKey KEY = new SourceTableKey("tenant", new SchemaTableName("db", "records"));
+    private static final QualifiedTableName TABLE = new QualifiedTableName("lake", "db", "records");
+    private static final byte[] SCHEMA = HexFormat.of().parseHex("ab".repeat(32));
+    private static final SecurityContext SECURITY = SecurityContext.newBuilder().setTenantId("tenant")
+            .setPrincipal("writer").build();
+    private static final CatalogExecutionBinding CATALOG = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+            .setConnectorProvider("lance").setCatalogIncarnationId("instance").setCatalogRevision(1)
+            .setConfigurationFingerprint(ProtocolChecksums.sha256(bytes("catalog"))).build();
+    private static final Duration LEASE = Duration.ofMinutes(5);
+    private static final ByteString MANIFEST = ByteString.copyFromUtf8("fixture-mutation-manifest");
+    private static final ByteString TRANSACTION = ByteString.copyFromUtf8("fixture-mutation-transaction");
+
+    @Test
+    void rowDeletionReopensExactOriginalSelectionAndJoinedBytesAfterOwnerChange() throws Exception {
+        var fixture = fixture("row-deletion");
+        var base = fixture.catalog().snapshot(fixture.catalog().load(KEY).orElseThrow());
+        var target = new SourceTableState(KEY, "table-id", ROOT, 1, 3, 2, 1, SCHEMA, new byte[]{2});
+        var intent = new SourceRowDeletionIntent(fixture.owner().get().executionId(), base, target, List.of(15L));
+        var selected = source(fixture, base.reference());
+        var request = PrepareRowDeleteRequest.newBuilder().setCatalog(CATALOG).setSecurity(SECURITY)
+                .setDatasetUri(ROOT).setVersion(1).setManifestSha256(selected.getAcceptedSnapshot().getManifestSha256())
+                .setSource(selected).setExecutionId(intent.executionId()).setExecutionOwner(owner(fixture))
+                .setControlEpoch(1).setDeadlineEpochMs(fixture.owner().get().expiresAt().toEpochMilli())
+                .addAllStableRowIds(intent.stableRowIds()).build();
+        var declaration = new WriteDeclarationSnapshot(TABLE, "ab".repeat(32), "ab".repeat(32), false);
+        var authorization = DeferredAuthorizationScopeCodec.encode(new DeferredAuthorizationScope(List.of(
+                new DeferredAuthorizationScope.TablePermission(TABLE, Set.of("label"), Privilege.SELECT,
+                        AuthorizedReadMode.RAW_READ, DeferredAuthorizationScope.PolicySnapshot.empty()),
+                new DeferredAuthorizationScope.TablePermission(TABLE, Set.of(), Privilege.DELETE,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var issued = fixture.catalog().issueRowDeletion(intent, request, "https://worker.fixture", authorization);
+        assertThat(issued.firstDispatch()).isTrue();
+        var reopened = fixture.catalog().reopenRowDeletion(intent).orElseThrow();
+        assertThat(reopened.firstDispatch()).isFalse();
+        assertThat(reopened.invocation().invocationId()).isEqualTo(issued.invocation().invocationId());
+        assertThat(reopened.request()).isEqualTo(request);
+        var candidate = candidate(selected);
+        var result = PrepareRowDeleteResult.newBuilder().setTransactionBytes(TRANSACTION)
+                .setManifestSha256(request.getManifestSha256()).setNewVersion(2).setCandidate(candidate)
+                .setSdkJoined(true).build();
+        assertThat(fixture.catalog().joinRowDeletion(intent, issued, result).joined()).contains(result);
+        fixture.moveOwner();
+        var recovered = fixture.catalog().reopenRowDeletion(intent).orElseThrow();
+        assertThat(recovered.request()).isEqualTo(request);
+        assertThat(recovered.joined()).contains(result);
+        assertThat(recovered.firstDispatch()).isFalse();
+        assertThat(fixture.catalog().load(KEY).orElseThrow().version()).isOne();
+        requireStored(fixture.source(), intent.executionId(), "DELETE_ROWS", 1L);
+    }
+
+    @Test
+    void schemaMutationRetainsSameOriginalAuthorityAfterSharedMigration() throws Exception {
+        var fixture = fixture("schema-mutation");
+        var base = fixture.catalog().snapshot(fixture.catalog().load(KEY).orElseThrow());
+        var target = new SourceTableState(KEY, "table-id", ROOT, 1, 3, 2, 2,
+                Sha256Digests.sha256().digest(bytes("renamed schema")), new byte[]{2});
+        var intent = new SourceSchemaEvolutionIntent(fixture.owner().get().executionId(), base, target,
+                new SourceSchemaEvolutionIntent.RenameColumn(7, "label", "category"));
+        var selected = source(fixture, base.reference());
+        var request = PrepareSchemaEvolutionRequest.newBuilder().setCatalog(CATALOG).setSecurity(SECURITY)
+                .setDatasetUri(ROOT).setVersion(1).setManifestSha256(selected.getAcceptedSnapshot().getManifestSha256())
+                .setSource(selected).setExecutionId(intent.executionId()).setExecutionOwner(owner(fixture))
+                .setControlEpoch(1).setDeadlineEpochMs(fixture.owner().get().expiresAt().toEpochMilli())
+                .setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
+                .addAllColumnNames(List.of("label", "category")).setRenameField(LanceRenameField.newBuilder()
+                        .setFieldId(7).setSourceName("label").setTargetName("category")).build();
+        byte[] scope = DeferredAuthorizationScopeCodec.encode(DeferredAuthorizationScope.raw(
+                TABLE, Set.of("label"), TABLE));
+        var issued = fixture.catalog().issueSchemaMutation(intent, request, "https://worker.fixture", scope);
+        assertThat(issued.firstDispatch()).isTrue();
+        var candidate = candidate(selected);
+        var result = PrepareSchemaEvolutionResult.newBuilder().setTransactionBytes(TRANSACTION)
+                .setManifestSha256(request.getManifestSha256()).setNewVersion(2).setCandidate(candidate)
+                .setSdkJoined(true).build();
+        assertThat(fixture.catalog().joinSchemaMutation(intent, issued, result).joined()).contains(result);
+        fixture.moveOwner();
+        var recovered = fixture.catalog().reopenSchemaMutation(intent).orElseThrow();
+        assertThat(recovered.request()).isEqualTo(request);
+        assertThat(recovered.joined()).contains(result);
+        assertThat(recovered.firstDispatch()).isFalse();
+        assertThat(fixture.catalog().load(KEY).orElseThrow().version()).isOne();
+        requireStored(fixture.source(), intent.executionId(), "RENAME_COLUMN", null);
+    }
+
+    private record Fixture(DataSource source, JdbcManagedSourceCatalog catalog, JdbcExecutionAnchorStore anchors,
+            AtomicReference<ExecutionAnchor> owner) {
+        void moveOwner() {
+            var prior = owner.get();
+            assertThat(anchors.yield(prior)).isTrue();
+            owner.set(anchors.tryAcquire(prior.executionId(), prior.ownerId(), "recovered", LEASE).orElseThrow());
+        }
+    }
+
+    private static Fixture fixture(String execution) throws Exception {
+        var source = MigratedPostgres.create();
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            provision(connection);
+            acceptBase(connection);
+            connection.commit();
+        }
+        var anchors = new JdbcExecutionAnchorStore(source);
+        var owner = new AtomicReference<>(anchors.tryAcquire(execution, "coordinator", "process", LEASE).orElseThrow());
+        var catalog = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner.get(),
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection c, String principal, Set<String> names) {
+                        return List.of();
+                    }
+                    @Override public void requireCurrent(Connection c, String principal, List<ModelSnapshot> values) {
+                        assertThat(values).isEmpty();
+                    }
+                }, (connection, principal, scope) -> {
+                    // Permission fixture: the actual PG tenant, definition scope and execution fence remain active.
+                    assertThat(principal).isEqualTo("writer");
+                    assertThat(scope.permissions()).hasSize(2);
+                    return Set.of("fixture");
+                });
+        return new Fixture(source, catalog, anchors, owner);
+    }
+
+    private static void provision(Connection connection) throws Exception {
+        try (var s = connection.createStatement()) {
+            s.execute("""
+                    INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
+                    VALUES('lake','CONNECTOR','lance','ACTIVE',
+                        '{"warehouse":"s3://bucket/warehouse","native.storage.s3.endpoint":"https://s3.fixture",
+                          "native.storage.s3.region":"us-east-1","native.storage.s3.path-style-access":"true",
+                          "native.storage.s3.tls-enabled":"true"}','instance',1)
+                    """);
+            s.execute("INSERT INTO managed_source_schemas VALUES ('lake','instance','tenant','db')");
+            s.execute("""
+                    INSERT INTO managed_source_heads VALUES('lake','instance','tenant','db','records',
+                        'table-id','s3://bucket/warehouse/table.lance',1,2,1,2,
+                        decode(repeat('ab',32),'hex'),decode('01','hex'))
+                    """);
+            s.execute("""
+                    INSERT INTO tenants(tenant_id,name,status,created_at,updated_at)
+                    VALUES('tenant','fixture tenant','ACTIVE',clock_timestamp(),clock_timestamp())
+                    """);
+            s.execute("INSERT INTO tenant_user_memberships VALUES ('writer','tenant','MEMBER')");
+        }
+    }
+
+    private static void acceptBase(Connection connection) throws Exception {
+        String scope = JdbcSourceNamespace.exactRevisionScope(connection, DEPLOYMENT, ROOT);
+        String fingerprint = "1".repeat(64);
+        String path = "_pangrova/prepared/" + fingerprint + ".manifest";
+        var empty = new SourceTableState(KEY, "table-id", ROOT, 1, 1, 0, 0, SCHEMA, new byte[]{1});
+        var reservation = new SourcePublicationReservation(empty, "initial", fingerprint, path, Optional.empty(), scope);
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
+                    catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
+                    base_version,state,manifest_relative_path,published_version,schema_sha256,intent_owner_id,
+                    intent_owner_incarnation,intent_owner_token,exact_revision_scope_sha256)
+                VALUES(?,'initial','lake','instance',1,'tenant','db','records','table-id',
+                    's3://bucket/warehouse/table.lance',1,1,0,'PREPARING',?,1,decode(repeat('ab',32),'hex'),
+                    'coordinator','process',1,?)
+                """)) {
+            insert.setString(1, fingerprint);
+            insert.setString(2, path);
+            insert.setString(3, scope);
+            insert.executeUpdate();
+        }
+        String manifestDigest = Sha256Digests.sha256Hex("manifest");
+        var snapshot = new AcceptedSourceSnapshot(DEPLOYMENT, "tenant", "table-id", 1, ROOT, 1, path,
+                HexFormat.of().parseHex(manifestDigest), SCHEMA, 7, "V2", fingerprint, 1, scope);
+        var objects = List.of(new SourceObjectPage.ObjectReference(path, 7, SourceObjectPurpose.SOURCE),
+                new SourceObjectPage.ObjectReference("data/first.lance", 13, SourceObjectPurpose.SOURCE));
+        var digest = SourceObjectPage.digest(objects);
+        var publication = new PreparedSourcePublication(snapshot, 2, objects.size(), digest, "");
+        JdbcSourceExactClosures.enroll(connection, DEPLOYMENT, reservation);
+        var now = Instant.now();
+        var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation,
+                new ExecutionAnchor("initial", "coordinator", "process", 1, now, now.plusSeconds(60)),
+                0, "", "https://worker.fixture", SCHEMA);
+        JdbcSourceObjectRegistrar.register(connection, DEPLOYMENT, reservation, publication,
+                new SourceObjectPage(0, "", objects, digest, true));
+        var manifest = new ExactReceipt(ROOT + "/" + path,
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/table.lance/" + path,
+                        "fixture-manifest", 7), manifestDigest);
+        var data = new ExactReceipt(ROOT + "/data/first.lance",
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/table.lance/data/first.lance",
+                        "fixture-data", 13), Sha256Digests.sha256Hex("fixture data"));
+        var exact = new CatalogObjectMembership.Scope(scope, ROOT);
+        var required = List.of(new CatalogObjectMembership.Required(data.uri(), data.revision().sizeBytes()));
+        var membership = CatalogObjectMembership.verifyExact(exact, required.iterator(), List.of(data).iterator())
+                .digest(exact);
+        JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation,
+                SourceExactClosureAck.digest(reservation, publication, invocation, manifest, 1, membership));
+        JdbcSourceExactClosures.admit(connection, reservation, publication, invocation, manifest, 1, membership,
+                required.iterator(), List.of(data).iterator());
+        try (var update = connection.prepareStatement(
+                "UPDATE managed_source_publications SET state='ACCEPTED',payload=decode('01','hex') WHERE fingerprint=?")) {
+            update.setString(1, fingerprint);
+            assertThat(update.executeUpdate()).isOne();
+        }
+    }
+
+    private static LanceMutationSource source(Fixture fixture, AcceptedSourceSnapshot accepted) {
+        var intent = LanceMutationIntent.newBuilder().setPublicationIntentId(
+                        Sha256Digests.sha256Hex(fixture.owner().get().executionId()))
+                .setTransactionUuid(UUID.randomUUID().toString()).setTimestampEpochNanos(1_800_000_000_000_000_000L)
+                .build();
+        return NativeDatasetMutationCodec.bind(accepted, CATALOG, fixture.catalog(), intent);
+    }
+
+    private static LanceMutationCandidate candidate(LanceMutationSource source) {
+        return LanceMutationCandidate.newBuilder().setSourceManifestSha256(source.getAcceptedSnapshot().getManifestSha256())
+                .setCandidateManifestBytes(MANIFEST).setCandidateManifestSha256(ProtocolChecksums.sha256(MANIFEST))
+                .setTransactionSha256(ProtocolChecksums.sha256(TRANSACTION)).setIntent(source.getIntent())
+                .setTransactionRelativePath("_transactions/1-" + source.getIntent().getTransactionUuid() + ".txn")
+                .build();
+    }
+
+    private static ExecutionOwnerIdentity owner(Fixture fixture) {
+        var owner = fixture.owner().get();
+        return ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()).build();
+    }
+
+    private static void requireStored(DataSource source, String execution, String operation, Long targetRows)
+            throws Exception {
+        try (var c = source.getConnection(); var query = c.prepareStatement("""
+                SELECT i.operation,i.target_row_count,m.response_bytes FROM managed_source_mutation_intents i
+                JOIN managed_source_mutation_preparations m USING(execution_id) WHERE i.execution_id=?
+                """)) {
+            query.setString(1, execution);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString("operation")).isEqualTo(operation);
+                assertThat(row.getObject("target_row_count", Long.class)).isEqualTo(targetRows);
+                assertThat(row.getBytes("response_bytes")).isNotEmpty();
+                assertThat(row.next()).isFalse();
+            }
+        }
+    }
+
+    private static byte[] bytes(String value) {
+        return value.getBytes(StandardCharsets.UTF_8);
+    }
+}

@@ -155,10 +155,23 @@ class LancePublishedSchemaEvolutionAuthorityTest {
         fixture.owner().set(recovery);
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
             assertThatThrownBy(() -> statement.executeUpdate(
-                    "UPDATE managed_source_schema_evolution_intents SET target_name='other'"))
+                    "UPDATE managed_source_mutation_intents SET target_name='other'"))
                     .hasMessageContaining("immutable");
-            assertThatThrownBy(() -> statement.execute("TRUNCATE managed_source_schema_evolution_intents"))
-                    .hasMessageContaining("immutable");
+            // PostgreSQL checks the original preparation FK before firing the truncate trigger.
+            assertThatThrownBy(() -> statement.execute("TRUNCATE managed_source_mutation_intents"))
+                    .hasMessageContaining("foreign key constraint")
+                    .hasMessageContaining("managed_source_mutation_preparations");
+            try (var trigger = statement.executeQuery("""
+                    SELECT pg_get_triggerdef(oid) FROM pg_trigger
+                    WHERE tgrelid='managed_source_mutation_intents'::regclass
+                      AND tgname='retain_managed_source_schema_evolution_intent_truncate'
+                      AND tgenabled='O' AND NOT tgisinternal
+                    """)) {
+                assertThat(trigger.next()).isTrue();
+                assertThat(trigger.getString(1)).contains("BEFORE TRUNCATE",
+                        "retain_managed_source_schema_evolution_intent()");
+                assertThat(trigger.next()).isFalse();
+            }
         }
         assertThat(fixture.catalog().snapshot(pair.before().state()).reference().manifestSha256())
                 .containsExactly(digest(pair.before().manifest()));
@@ -193,7 +206,7 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 new SourceSchemaEvolutionIntent(EXECUTION, first, pair.after().state(), pair.rename())))
                 .isInstanceOf(RuntimeException.class);
         try (var connection = source.getConnection(); var query = connection.createStatement();
-                var row = query.executeQuery("SELECT count(*) FROM managed_source_schema_evolution_intents")) {
+                var row = query.executeQuery("SELECT count(*) FROM managed_source_mutation_intents")) {
             assertThat(row.next()).isTrue();
             assertThat(row.getLong(1)).isZero();
         }
@@ -303,7 +316,7 @@ class LancePublishedSchemaEvolutionAuthorityTest {
 
     private static void requireStoredIntent(DataSource source, SdkPair pair, long originalToken) throws Exception {
         try (var connection = source.getConnection(); var query = connection.createStatement();
-                var row = query.executeQuery("SELECT * FROM managed_source_schema_evolution_intents")) {
+                var row = query.executeQuery("SELECT * FROM managed_source_mutation_intents")) {
             assertThat(row.next()).isTrue();
             assertThat(row.getString("execution_id")).isEqualTo(EXECUTION);
             assertThat(row.getBytes("base_manifest_sha256")).containsExactly(digest(pair.before().manifest()));
