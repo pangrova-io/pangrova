@@ -193,7 +193,8 @@ TEST(ArtifactObjectDraftTest, SequentialFilePayloadProvesCompleteContentAndBorro
 }
 
 TEST(ArtifactObjectDraftTest, SharedPreparedPayloadRetainsActualVeloxPoolThroughProviderOwnership) {
-  auto pool = pangrova::test::testLeafPool("original-prepared-payload");
+  auto root = pangrova::test::testRootPool("original-prepared-payload-root");
+  auto pool = root->addLeafChild("original-prepared-payload");
   const auto baseline = pool->usedBytes();
   const std::string bytes(128 * 1024 + 13, 'r');
   std::array<char, 4096> window{};
