@@ -7,7 +7,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordination.api.lease.LeaseEntry;
-import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.coordination.LocalExecutionOwnership;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -42,9 +42,9 @@ import javax.annotation.concurrent.GuardedBy;
  */
 @Internal
 @ThreadSafe
-public final class WorkerCompactionRunHost implements AutoCloseable {
+public final class WorkerCompactionRunHost implements WorkerCompactionExecution, AutoCloseable {
     private final WorkerCompactionCoordinator coordinator;
-    private final HighAvailabilityCoordinationService coordination;
+    private final LocalExecutionOwnership coordination;
     private final DistributedLease leases;
     private final TableControlMaintenanceService history;
     private final String coordinatorId;
@@ -93,27 +93,56 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     }
 
     /** Existing deployment-owned persistence and process authority; no second coordination backend. */
-    public record Authorities(HighAvailabilityCoordinationService coordination, DistributedLease leases,
+    public record Authorities(LocalExecutionOwnership coordination, DistributedLease leases,
             TableControlMaintenanceService history, String coordinatorId) {}
 
     /** Exact target and connector binding supplied by the existing governed maintenance path. */
-    public record Target(TableControlRecord table, MaintenanceOperation operation, String mode, String version,
-            TableIdentity physical, CatalogExecutionBinding catalog, SecurityContext security,
-            Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector, Runnable requireAuthority) {
-        public Target {
-            Objects.requireNonNull(table);
-            Objects.requireNonNull(operation);
-            Objects.requireNonNull(mode);
-            Objects.requireNonNull(version);
-            Objects.requireNonNull(physical);
-            Objects.requireNonNull(catalog);
-            Objects.requireNonNull(security);
-            Objects.requireNonNull(connector);
-            Objects.requireNonNull(requireAuthority);
+    public static final class Target {
+        private final TableControlRecord table;
+        private final MaintenanceOperation operation;
+        private final String mode;
+        private final String version;
+        private final TableIdentity physical;
+        private final Scope scope;
+        private final Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector;
+        private final Runnable requireAuthority;
+
+        /** Captures the original immutable deployment and policy together with the governed connector operation. */
+        public Target(TableControlRecord table, MaintenanceOperation operation, String mode, String version,
+                TableIdentity physical, CatalogExecutionBinding catalog, SecurityContext security,
+                Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector,
+                Runnable requireAuthority) {
+            this.table = Objects.requireNonNull(table);
+            this.operation = Objects.requireNonNull(operation);
+            this.mode = Objects.requireNonNull(mode);
+            this.version = Objects.requireNonNull(version);
+            this.physical = Objects.requireNonNull(physical);
+            scope = new Scope(Objects.requireNonNull(catalog), Objects.requireNonNull(security));
+            this.connector = Objects.requireNonNull(connector);
+            this.requireAuthority = Objects.requireNonNull(requireAuthority);
             if (!operation.isCompaction() || version.isBlank()) {
                 throw new IllegalArgumentException("Worker maintenance requires an exact source version");
             }
         }
+
+        public TableControlRecord table() { return table; }
+        public MaintenanceOperation operation() { return operation; }
+        public String mode() { return mode; }
+        public String version() { return version; }
+        public TableIdentity physical() { return physical; }
+
+        /** Qualifies only the original exact deployment and its tenant in the serving policy. */
+        public boolean qualifiesCatalog(java.util.function.BiPredicate<CatalogExecutionBinding, String> qualifies) {
+            return qualifies.test(scope.catalog(), scope.security().getTenantId());
+        }
+
+        CatalogExecutionBinding catalog() { return scope.catalog(); }
+        SecurityContext security() { return scope.security(); }
+        Function<ConnectorMaintenanceRun, Optional<CompactionMaintenance>> connector() { return connector; }
+        Runnable requireAuthority() { return requireAuthority; }
+
+        /** Both are immutable built messages. Keep their complete exact fields together for the original run. */
+        private record Scope(CatalogExecutionBinding catalog, SecurityContext security) {}
     }
 
     /**
@@ -159,7 +188,8 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
      * Advisory scheduling qualification for this exact source. It does not reserve
      * a run, assign a Worker, or guarantee that the subsequent admission succeeds.
      */
-    boolean qualifiesForScheduling(Target target) {
+    @Override
+    public boolean qualifiesForScheduling(Target target) {
         var visitor = visitors.readLock();
         visitor.lock();
         try {
@@ -177,6 +207,7 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
      * A qualified target uses the actual Worker route; absence before admission preserves the
      * existing governed connector path. An admitted run can never switch to that path.
      */
+    @Override
     public Optional<Outcome> execute(Target target) {
         var visitor = visitors.readLock();
         visitor.lock();

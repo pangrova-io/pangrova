@@ -35,7 +35,7 @@ import org.slf4j.LoggerFactory;
  * ownership registry govern local concurrency; the lease backend governs the cluster.</p>
  */
 @ThreadSafe
-public class HighAvailabilityCoordinationService implements AutoCloseable {
+public class HighAvailabilityCoordinationService implements LocalExecutionOwnership, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(HighAvailabilityCoordinationService.class);
     private static final MetricAttributes LOCAL_RETIREMENT = MetricAttributes.of("path", "local");

@@ -53,7 +53,7 @@ final class PaimonCompactionDeploymentPolicy {
     }
 
     Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
-        return permits(target.catalog(), target.security().getTenantId())
+        return target.qualifiesCatalog(this::permits)
                 && "PAIMON".equals(target.physical().format()) ? Optional.of(limits) : Optional.empty();
     }
 

@@ -13,7 +13,7 @@ import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CompactionStageReceipt;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -27,8 +27,13 @@ import java.util.function.Function;
 public final class PaimonWorkerStageOperations implements AutoCloseable {
     public record Peer(String id, WorkerExecutionIdentity identity) {
         public Peer {
-            if (id == null || id.isBlank() || identity.getAdmissionDomainId().isBlank()
-                    || identity.getIncarnationId().isBlank()) throw new IllegalArgumentException("Invalid Worker peer");
+            if (id == null || id.isBlank() || identity == null) {
+                throw new IllegalArgumentException("Invalid Worker peer");
+            }
+        }
+
+        public Peer(String id, org.pangrova.protocol.v2.WorkerExecutionIdentity identity) {
+            this(id, WorkerExecutionIdentity.from(identity));
         }
     }
 
@@ -100,7 +105,7 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
         }
         var bytes = tasks.originalRequest(ref.run(), ref.page(), ref.group(), ref.attempt()).orElseThrow().bytes();
         var request = TaskRequest.parseFrom(bytes);
-        if (!request.getAttempt().getWorkerExecutionIdentity().equals(authenticated.identity())
+        if (!request.getAttempt().getWorkerExecutionIdentity().equals(authenticated.identity().toProto())
                 || !ref.equals(PaimonStageExchange.Ref.of(request))
                 || !Arrays.equals(event.issuance().admissionSeal(), CanonicalTaskAdmissionSeals.create(request)
                         .toByteArray())) {

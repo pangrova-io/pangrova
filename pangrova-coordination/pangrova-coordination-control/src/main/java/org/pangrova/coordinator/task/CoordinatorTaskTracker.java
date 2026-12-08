@@ -29,7 +29,7 @@ import org.pangrova.scheduler.api.speculation.TaskDuration;
  * Local publication is serialized with issuance sealing; transport operations run outside that gate.
  */
 @ThreadSafe
-public class CoordinatorTaskTracker {
+public class CoordinatorTaskTracker implements CompactionTaskDispatch, CompactionTaskReports {
 
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, TaskStateMachine>> queryTasks =
             new ConcurrentHashMap<>();

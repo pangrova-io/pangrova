@@ -3,7 +3,7 @@ package org.pangrova.coordinator.query.statement;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.TaskJournalEventContext;
-import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.task.CompactionTaskDispatch;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.WorkerInfo;
@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
@@ -35,10 +36,18 @@ import java.util.function.Supplier;
  */
 public final class WorkerCompactionStageDispatcher {
     private final TaskDispatcher dispatcher;
-    private final QueryStateJournal journal;
+    private final Consumer<TaskStateEvent> appendStage;
+    private final JoinedDrainRetention retainDrain;
     private final RecoveredTaskDrainJournal recovered;
     private final CompactionWorkerTaskAuthority authority;
-    private final CoordinatorTaskTracker tracker;
+    private final CompactionTaskDispatch tracker;
+
+    /** Same durable journal owner for the joined physical exit, without its mutation/lifecycle API. */
+    @FunctionalInterface
+    private interface JoinedDrainRetention {
+        void retain(String executionId, String taskId, String ownerIncarnation, long fencingToken,
+                String attemptSha256, byte[] receipt);
+    }
 
     public enum Status {
         DISPATCH_ACKNOWLEDGED,
@@ -49,9 +58,11 @@ public final class WorkerCompactionStageDispatcher {
     /** Connects stage-only dispatch and recovery to the admitted durable authority. */
     public WorkerCompactionStageDispatcher(TaskDispatcher dispatcher, QueryStateJournal journal,
             RecoveredTaskDrainJournal recovered, CompactionWorkerTaskAuthority authority,
-            CoordinatorTaskTracker tracker) {
+            CompactionTaskDispatch tracker) {
         this.dispatcher = Objects.requireNonNull(dispatcher);
-        this.journal = Objects.requireNonNull(journal);
+        Objects.requireNonNull(journal);
+        appendStage = journal::appendTaskEventSync;
+        retainDrain = journal::retainJoinedTaskDrain;
         this.recovered = Objects.requireNonNull(recovered);
         this.authority = Objects.requireNonNull(authority);
         this.tracker = Objects.requireNonNull(tracker);
@@ -283,7 +294,7 @@ public final class WorkerCompactionStageDispatcher {
             var evidence = new TaskStateEvent.CompactionOutput(work.attempt().attemptId(),
                     receipt.outputInventorySha256(), receipt.receiptReference(), receipt.outputFiles(),
                     receipt.outputBytes(), canonicalReport);
-            journal.appendTaskEventSync(new TaskStateEvent(
+            appendStage.accept(new TaskStateEvent(
                     TaskJournalEventContext.create(attempt, sequence, timestampMs),
                     attempt.getQueryOrJobId(), attempt.getTaskId(), workerId, "FINISHED", attempt.getStageId(),
                     sequence, null, new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(),
@@ -311,7 +322,7 @@ public final class WorkerCompactionStageDispatcher {
         var owner = attempt.getExecutionOwner();
         var drain = CanonicalExecutionDrainReports.decode(canonicalReport, attempt);
         var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(drain);
-        journal.retainJoinedTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(),
+        retainDrain.retain(attempt.getQueryOrJobId(), attempt.getTaskId(),
                 owner.getOwnerIncarnation(), owner.getFencingToken(),
                 Sha256Digests.sha256Hex(attempt.toByteArray()), compact.toByteArray());
         if (find(work).filter(CompactionWorkerTaskAuthority.Original::drained).isEmpty()) {

@@ -2,7 +2,7 @@ package org.pangrova.coordinator.query.task;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.query.statement.WorkerCompactionStageDispatcher;
-import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.coordinator.task.CompactionTaskReports;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
@@ -21,12 +21,12 @@ import java.util.function.Consumer;
  */
 @Internal
 public final class CompactionStageReports {
-    private final CoordinatorTaskTracker tracker;
+    private final CompactionTaskReports tracker;
     private final WorkerCompactionStageDispatcher dispatcher;
     private final Consumer<String> progress;
 
     /** Uses the shared tracker and exact original stage dispatcher. */
-    public CompactionStageReports(CoordinatorTaskTracker tracker, WorkerCompactionStageDispatcher dispatcher,
+    public CompactionStageReports(CompactionTaskReports tracker, WorkerCompactionStageDispatcher dispatcher,
             Consumer<String> progress) {
         this.tracker = Objects.requireNonNull(tracker);
         this.dispatcher = Objects.requireNonNull(dispatcher);

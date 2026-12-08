@@ -38,11 +38,12 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
     private final java.util.Map<java.util.UUID, java.util.Set<WorkerExecutionIdentity>> rejected =
             new java.util.LinkedHashMap<>();
     private final QualifiedGrantPolicy grants;
-    private final ExecutionAnchor owner;
-    private final SecurityContext security;
-    private final Instant deadline;
+    private final AdmissionContext admission;
     private final LongSupplier controlEpoch;
     private final Clock clock;
+
+    /** Already built immutable protocol policy and the exact original execution lifetime. */
+    private record AdmissionContext(ExecutionAnchor owner, SecurityContext security, Instant deadline) {}
 
     /** The host must supply a positive per-request deployment qualification and resource grant. */
     public WorkerCompactionAdmissionSelector(WorkerSelector workers, TaskDispatcher transport,
@@ -51,18 +52,18 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
         this.workers = Objects.requireNonNull(workers);
         this.transport = Objects.requireNonNull(transport);
         this.grants = Objects.requireNonNull(grants);
-        this.owner = Objects.requireNonNull(owner);
-        this.security = Objects.requireNonNull(security);
-        this.deadline = Objects.requireNonNull(deadline);
+        admission = new AdmissionContext(Objects.requireNonNull(owner), Objects.requireNonNull(security),
+                Objects.requireNonNull(deadline));
         this.controlEpoch = Objects.requireNonNull(controlEpoch);
         this.clock = Objects.requireNonNull(clock);
     }
 
     @Override
     public synchronized Optional<WorkerCompactionStageDispatcher.Admission> select(CompactionStageCodec.Work work) {
-        if (!deadline.isAfter(clock.instant())) {
+        if (!admission.deadline().isAfter(clock.instant())) {
             throw new IllegalStateException("Compaction run admission deadline expired");
         }
+        var security = admission.security();
         var attempt = work.attempt().attemptId();
         var excluded = priorRejections(attempt);
         try {
@@ -72,7 +73,7 @@ public final class WorkerCompactionAdmissionSelector implements WorkerCompaction
             // Recheck the original exact deployment/resource policy after the actual placement.
             var grant = grants.grant(selected, security, work);
             if (grant.isEmpty()) return Optional.empty();
-            var request = request(work, owner, security, deadline.toEpochMilli(),
+            var request = request(work, admission.owner(), security, admission.deadline().toEpochMilli(),
                     controlEpoch.getAsLong(), selected.workerExecutionIdentity(), grant.orElseThrow());
             // A process can have registered Native capabilities but not this format's
             // exact installed Worker resources. Do not persist issuance until it qualifies.

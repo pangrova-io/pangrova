@@ -6,7 +6,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
-import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.coordination.LocalExecutionOwnership;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.coordinator.query.task.CompactionStageReports;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
@@ -25,6 +25,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.function.LongSupplier;
+import java.util.function.Consumer;
 
 /**
  * Explicit qualified Coordinator composition of the existing task and maintenance authorities.
@@ -33,14 +34,8 @@ import java.util.function.LongSupplier;
  */
 @Internal
 public final class WorkerCompactionCoordinator {
-    private final WorkerCompactionStageDispatcher stages;
-    private final TaskStatusReceiver receiver;
-    private final CoordinatorTaskTracker tracker;
-    private final TaskDispatcher transport;
-    private final CompactionPageAuthority pages;
-    private final WorkerSelector workers;
-    private final WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants;
-    private final LongSupplier controlEpoch;
+    private final Consumer<Consumer<String>> reportRoute;
+    private final RunFactory runs;
     private final Clock clock;
 
     /** Prepares the durable stage route without changing the running report receiver. */
@@ -49,20 +44,31 @@ public final class WorkerCompactionCoordinator {
             CompactionPageAuthority pages, CoordinatorTaskTracker tracker, TaskStatusReceiver reports,
             WorkerSelector workers, WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants,
             LongSupplier controlEpoch, Clock clock) {
-        this.pages = Objects.requireNonNull(pages);
-        this.transport = Objects.requireNonNull(transport);
-        this.workers = Objects.requireNonNull(workers);
-        this.grants = Objects.requireNonNull(grants);
-        this.controlEpoch = Objects.requireNonNull(controlEpoch);
+        Objects.requireNonNull(pages);
+        Objects.requireNonNull(transport);
+        Objects.requireNonNull(workers);
+        Objects.requireNonNull(grants);
+        Objects.requireNonNull(controlEpoch);
         this.clock = Objects.requireNonNull(clock);
-        stages = new WorkerCompactionStageDispatcher(transport, journal, recovered, authority, tracker);
-        receiver = Objects.requireNonNull(reports);
-        this.tracker = Objects.requireNonNull(tracker);
+        Objects.requireNonNull(reports);
+        var stages = new WorkerCompactionStageDispatcher(transport, journal, recovered, authority, tracker);
+        reportRoute = progress ->
+                reports.setCompactionStageReports(new CompactionStageReports(tracker, stages, progress));
+        // A bounded continuation shares one exact page authority for scheduling and publication.
+        // The coordinator only owns construction, not independent access to that authority.
+        runs = (plan, connector, context, anchor, admission, maxWorkerActionsPerVisit, requireOwned) -> {
+            var selector = new WorkerCompactionAdmissionSelector(workers, transport, grants, anchor,
+                    context.security(), admission.deadline(), controlEpoch, clock);
+            var executor = new WorkerCompactionStageExecutor(stages, context.catalog(), context.schema(),
+                    context.table(), anchor, selector, maxWorkerActionsPerVisit);
+            var scheduler = new WorkerCompactionRunScheduler(plan, connector, pages, executor);
+            return new WorkerCompactionRunExecution(plan, scheduler, connector, pages, requireOwned);
+        };
     }
 
     /** Called only when the shared SQL/scheduler owner installs its qualified host. */
     void installReportRoute(java.util.function.Consumer<String> progress) {
-        receiver.setCompactionStageReports(new CompactionStageReports(tracker, stages, progress));
+        reportRoute.accept(progress);
     }
 
     /**
@@ -125,25 +131,19 @@ public final class WorkerCompactionCoordinator {
             throw new IllegalStateException("Compaction planning changed the original admission");
         }
         requireOwned.run();
-        return new WorkerCompactionRunExecution(plan,
-                open(plan, connector, context.catalog(), context.schema(), context.table(), anchor,
-                        context.security(), admission.deadline(), maxWorkerActionsPerVisit),
-                connector, pages, requireOwned);
+        return runs.open(plan, connector, context, anchor, admission, maxWorkerActionsPerVisit, requireOwned);
     }
 
     /** Host-owned exact maintenance identity and actual existing authorities; no fallback. */
     record RecordedRun(java.util.UUID runId, TableControlMaintenanceService history, DistributedLease leases,
-            LeaseEntry lease, HighAvailabilityCoordinationService coordination, CatalogExecutionBinding catalog,
+            LeaseEntry lease, LocalExecutionOwnership coordination, CatalogExecutionBinding catalog,
             String schema, String table, SecurityContext security, Runnable requireAuthority) {}
 
-    /** Opens the lower-level scheduler for a host-owned original plan. */
-    private WorkerCompactionRunScheduler open(CompactionPlan plan, CompactionMaintenance connector,
-            CatalogExecutionBinding catalog, String schema, String table, ExecutionAnchor anchor,
-            SecurityContext security, Instant deadline, int maxWorkerActionsPerVisit) {
-        var selector = new WorkerCompactionAdmissionSelector(workers, transport, grants, anchor, security, deadline,
-                controlEpoch, clock);
-        var executor = new WorkerCompactionStageExecutor(stages, catalog, schema, table, anchor,
-                selector, maxWorkerActionsPerVisit);
-        return new WorkerCompactionRunScheduler(plan, connector, pages, executor);
+    /** Composes a scheduler and exact publication continuation over one original admitted plan. */
+    @FunctionalInterface
+    private interface RunFactory {
+        WorkerCompactionRunExecution open(CompactionPlan plan, CompactionMaintenance connector, RecordedRun context,
+                ExecutionAnchor anchor, WorkerCompactionRunAdmission admission, int maxWorkerActionsPerVisit,
+                Runnable requireOwned);
     }
 }

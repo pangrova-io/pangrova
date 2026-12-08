@@ -104,7 +104,7 @@ public final class ControlledTableMaintenance {
     private volatile CompactionPageAuthority compactionAuthority;
 
     // The process owns host installation and shutdown; both callers borrow the same qualification and execution.
-    private volatile WorkerCompactionRunHost workerCompaction;
+    private volatile WorkerCompactionExecution workerCompaction;
 
     /** Installs the same qualified Worker host used by scheduled maintenance. */
     public synchronized void installWorkerCompaction(WorkerCompactionRunHost host) {
@@ -657,7 +657,7 @@ public final class ControlledTableMaintenance {
         }
     }
 
-    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompactionRunHost host,
+    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompactionExecution host,
             MaintenanceOperation operation, String mode, QuerySession context, QualifiedTableName ref,
             TableControlRecord record, TableMaintenancePolicy policy, ConnectorMetadata metadata,
             ConnectorSession session, ConnectorTableHandle handle, TableControlService control,
