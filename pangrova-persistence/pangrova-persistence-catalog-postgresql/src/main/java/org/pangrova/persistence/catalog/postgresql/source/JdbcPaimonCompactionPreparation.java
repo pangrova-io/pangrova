@@ -13,6 +13,7 @@ import java.sql.SQLException;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 /** Original coordinator metadata phase; Worker outputs are only adopted and independently version-verified. */
 final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority.Preparation {
@@ -62,18 +63,39 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     }
 
     @Override public void begin() {
-        transaction(c -> {
-            try (var insert = c.prepareStatement("""
-                    INSERT INTO paimon_compaction_preparation_starts(fingerprint) VALUES(?)
-                    ON CONFLICT(fingerprint) DO NOTHING
-                    """)) {
-                insert.setString(1, plan.fingerprint());
-                if (insert.executeUpdate() != 1) {
-                    throw new IllegalStateException("Original Paimon preparation already started");
-                }
+        // The one-shot marker grants only this invocation permission to enter SDK preparation.
+        // Its receipt is generated before the transaction so a lost commit acknowledgement
+        // can be observed without executing a second INSERT or reusing another invocation.
+        UUID receipt = UUID.randomUUID();
+        JdbcPaimonCommitAcknowledgement.confirm(() -> transaction(c -> insertStart(c, receipt)),
+                () -> transaction(c -> confirmStart(c, receipt)));
+    }
+
+    private UUID insertStart(Connection c, UUID receipt) throws SQLException {
+        try (var insert = c.prepareStatement("""
+                INSERT INTO paimon_compaction_preparation_starts(fingerprint,start_receipt_id) VALUES(?,?)
+                ON CONFLICT(fingerprint) DO NOTHING
+                """)) {
+            insert.setString(1, plan.fingerprint());
+            insert.setObject(2, receipt);
+            if (insert.executeUpdate() != 1) {
+                throw new IllegalStateException("Original Paimon preparation already started");
             }
-            return null;
-        });
+            return receipt;
+        }
+    }
+
+    private Optional<UUID> confirmStart(Connection c, UUID receipt) throws SQLException {
+        try (var select = c.prepareStatement("""
+                SELECT start_receipt_id FROM paimon_compaction_preparation_starts
+                WHERE fingerprint=? AND start_receipt_id=?
+                """)) {
+            select.setString(1, plan.fingerprint());
+            select.setObject(2, receipt);
+            try (var rows = select.executeQuery()) {
+                return rows.next() ? Optional.of(rows.getObject(1, UUID.class)) : Optional.empty();
+            }
+        }
     }
 
     @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan requested, String uri, long bytes, String sha) {
@@ -192,14 +214,9 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     @Override public PaimonRetainedPublication publish(PaimonCatalogProposal proposal) {
         requireProposal(proposal);
         var original = completed.recorded();
-        var already = authority.published(original);
-        if (already.isPresent()) {
-            var result = already.orElseThrow();
-            if (!result.requestSha256().equals(proposal.requestDigest())
-                    || !result.membershipSha256().equals(proposal.membershipDigest())) throw mismatch();
-            return result;
-        }
-        return transaction(c -> {
+        var already = confirmedPublication(original, proposal);
+        if (already.isPresent()) return already.orElseThrow();
+        return JdbcPaimonCommitAcknowledgement.confirm(() -> transaction(c -> {
             if (!restore(c).filter(proposal::equals).isPresent()) throw mismatch();
             JdbcPaimonCompletedStages.requireCompleted(c, original);
             requireAllOutputs(c);
@@ -232,6 +249,18 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
                 if (update.executeUpdate() != 1) throw mismatch();
             }
             // V254 deferred constraint confirms pointer and exact terminal decision together at commit.
+            return accepted;
+        }), () -> confirmedPublication(original, proposal));
+    }
+
+    private Optional<PaimonRetainedPublication> confirmedPublication(PaimonCompactionAuthority.Recorded original,
+            PaimonCatalogProposal proposal) {
+        return authority.published(original).map(accepted -> {
+            if (!accepted.root().equals(plan.root())
+                    || accepted.snapshot() != Math.addExact(plan.parentSnapshot(), 1)
+                    || !accepted.fingerprint().equals(plan.fingerprint())
+                    || !accepted.requestSha256().equals(proposal.requestDigest())
+                    || !accepted.membershipSha256().equals(proposal.membershipDigest())) throw mismatch();
             return accepted;
         });
     }

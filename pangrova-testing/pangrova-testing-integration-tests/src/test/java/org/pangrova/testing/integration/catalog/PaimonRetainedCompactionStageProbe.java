@@ -77,7 +77,8 @@ final class PaimonRetainedCompactionStageProbe {
         var config = new HashMap<>(admitted.declaration().properties());
         config.put("temp-dir", drafts.toString());
         var coordinatorOpens = new java.util.concurrent.atomic.AtomicInteger();
-        var connector = coordinator(db, admitted, config, () -> {
+        var acknowledgement = new PaimonCommitAcknowledgementFixture(db);
+        var connector = coordinator(acknowledgement.source(), admitted, config, () -> {
             coordinatorOpens.incrementAndGet();
             return stores.get();
         });
@@ -180,6 +181,7 @@ final class PaimonRetainedCompactionStageProbe {
                     .hasMessageContaining("incomplete or has no physical rewrite");
             assertThat(authority.published(recorded)).isEmpty();
             var publication = planner.publish(plan, settlements, () -> {});
+            acknowledgement.requireBothCommitsAcknowledgementLost();
             assertThat(publication.inputFilesReplaced()).isEqualTo(page.groups().get(0).inputFiles());
             assertThat(publication.outputFilesPublished()).isEqualTo(receipt.outputFiles());
             assertThat(publication.alreadyPublished()).isFalse();
