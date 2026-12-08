@@ -120,8 +120,11 @@ or other cloud deployment. See the official
 
 `pangrova-filesystem-api` has a separate content-publication contract used by governed
 FILE values. Its LOCAL, S3 and OSS implementations do not grant Volume/Stage
-access or provide directory metadata. Ordinary OSS FileSpace transfer uses the
-separate object-accessor SPI, including qualified component tests for explicit
+access or provide directory metadata. OSS content-addressed Blob reads use the
+shared bounded response stream with full SHA-256 verification on the final byte;
+a partial close releases the response without claiming complete content verification.
+Ordinary OSS FileSpace transfer uses the separate object-accessor SPI, including
+qualified component tests for explicit
 CNAME addressing. OSS governed FILE publication does not by itself qualify
 COPY source admission or managed storage; those require their own durable
 authority and transfer contracts.

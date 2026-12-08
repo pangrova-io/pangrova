@@ -46,8 +46,11 @@ class OssBlobStorageHttpTest {
         BlobObjectId object = object(bytes);
         Path draft = Files.write(directory.resolve("draft"), bytes);
         http.onVersioning = () -> {
-            try { Files.write(draft, new byte[]{9, 9, 9, 9}); }
-            catch (IOException failure) { throw new UncheckedIOException(failure); }
+            try {
+                Files.write(draft, new byte[]{9, 9, 9, 9});
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
         };
         var storage = storage(AES);
         try (storage) {
@@ -64,12 +67,51 @@ class OssBlobStorageHttpTest {
             storage.publish(object, draft);
             assertThat(http.objects.get(key(object))).isSameAs(stored);
             assertThat(http.gets).hasValue(1);
-            try (var input = storage.open(object)) { assertThat(input.readAllBytes()).containsExactly(bytes); }
+            try (var input = storage.open(object)) {
+                assertThat(input.readAllBytes()).containsExactly(bytes);
+            }
             assertThat(http.puts).hasValue(2);
         }
         assertThatThrownBy(() -> storage.open(object)).isInstanceOf(IOException.class);
         try (var independent = storage(AES); var input = independent.open(object)) {
             assertThat(input.readAllBytes()).containsExactly(bytes);
+        }
+    }
+
+    @Test
+    void largePublishedBlobUsesSharedBoundedDigestReadsAndCanBeReopened() throws Exception {
+        int size = 4 * 1024 * 1024 + 7;
+        byte[] pattern = new byte[64 * 1024];
+        java.util.Arrays.fill(pattern, (byte) 42);
+        var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+        var draft = directory.resolve("large-blob");
+        try (var output = Files.newOutputStream(draft)) {
+            for (int offset = 0; offset < size; offset += pattern.length) {
+                int count = Math.min(pattern.length, size - offset);
+                output.write(pattern, 0, count);
+                digest.update(pattern, 0, count);
+            }
+        }
+        String checksum = HexFormat.of().formatHex(digest.digest());
+        var identity = new BlobObjectId("a".repeat(64), checksum, size);
+        try (var storage = storage(AES)) {
+            storage.publish(identity, draft);
+            byte[] buffer = new byte[512 * 1024];
+            try (var partial = storage.open(identity)) {
+                assertThat(partial.read(buffer)).isPositive().isLessThanOrEqualTo(pattern.length);
+            }
+            long total = 0;
+            var actual = org.pangrova.common.crypto.Sha256Digests.sha256();
+            try (var input = storage.open(identity)) {
+                for (int count; (count = input.read(buffer)) != -1;) {
+                    assertThat(count).isPositive().isLessThanOrEqualTo(pattern.length);
+                    actual.update(buffer, 0, count);
+                    total += count;
+                }
+            }
+            assertThat(total).isEqualTo(size);
+            assertThat(HexFormat.of().formatHex(actual.digest())).isEqualTo(checksum);
+            assertThat(http.gets).hasValue(2);
         }
     }
 
@@ -198,7 +240,9 @@ class OssBlobStorageHttpTest {
                 assertThatThrownBy(() -> storage.open(object)).isInstanceOf(IOException.class);
             }
             http.objects.put(key(object), stored(bytes, object, "KMS", "exact-key-id", null));
-            try (var input = storage.open(object)) { assertThat(input.readAllBytes()).containsExactly(bytes); }
+            try (var input = storage.open(object)) {
+                assertThat(input.readAllBytes()).containsExactly(bytes);
+            }
         }
     }
 
@@ -225,7 +269,9 @@ class OssBlobStorageHttpTest {
                     }
                 }
                 http.bodyBlock = null;
-                try (var input = storage.open(object)) { assertThat(input.readAllBytes()).containsExactly(bytes); }
+                try (var input = storage.open(object)) {
+                    assertThat(input.readAllBytes()).containsExactly(bytes);
+                }
             }
         }
     }

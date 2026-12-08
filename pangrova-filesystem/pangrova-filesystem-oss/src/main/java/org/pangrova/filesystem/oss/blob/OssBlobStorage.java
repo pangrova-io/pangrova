@@ -22,9 +22,9 @@ import com.aliyun.sdk.service.oss2.models.HeadObjectRequest;
 import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
 import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import org.pangrova.common.enums.StorageAddressingMode;
-import org.pangrova.filesystem.api.blob.BlobInputStream;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.BlobStorage;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 
 /** Alibaba OSS publication in a dedicated, never-versioned bucket; not a COPY managed/source adapter. */
 public final class OssBlobStorage implements BlobStorage {
@@ -96,14 +96,14 @@ public final class OssBlobStorage implements BlobStorage {
         try {
             var result = client.getObject(GetObjectRequest.newBuilder()
                     .bucket(settings.bucket()).key(key(object)).build(), ONCE);
-            var body = new BlobInputStream(Objects.requireNonNull(result.body(), "OSS response body"), result::abort);
             try {
                 verify(object, result.contentLength(), result.metadata(), result.serverSideEncryption(),
                         result.serverSideEncryptionKeyId(), result.versionId());
-                return new OssContentStream(body, object);
+                return ExactObjectReadStream.verifyingSha256(result.body(), result::abort, object.size(),
+                        object.checksum());
             } catch (IOException | RuntimeException | Error failure) {
                 try {
-                    body.abort();
+                    result.abort();
                 } catch (RuntimeException | Error cleanup) {
                     if (cleanup != failure) failure.addSuppressed(cleanup);
                 }
