@@ -169,6 +169,24 @@ class TrainingDatasetReadServiceTest {
     }
 
     @Test
+    void physicalDiscoveryKeepsExactCanonicalMemberAndContinuationIdentities() {
+        String plan = "b".repeat(64);
+        String firstMember = "c".repeat(64);
+        String lastMember = "d".repeat(64);
+        var first = new DatasetPhysicalSplitPlan.Checkpoint(plan, firstMember, -1);
+        var second = new DatasetPhysicalSplitPlan.Checkpoint(plan, lastMember, -1);
+        var member = new TrainingDatasetReadService.PhysicalMember(MANIFEST, plan, first.token(), false);
+        var page = new TrainingDatasetReadService.PhysicalMemberPage(
+                MANIFEST, plan, List.of(first.token(), second.token()), lastMember);
+        assertThat(member.checkpointToken()).isEqualTo(first.token());
+        assertThat(page.checkpointTokens()).containsExactly(first.token(), second.token());
+        assertThat(page.nextMemberId()).isEqualTo(lastMember);
+        assertThat(new TrainingDatasetReadService.PhysicalMember(MANIFEST, plan, null, true).complete()).isTrue();
+        assertThat(new TrainingDatasetReadService.PhysicalMemberPage(
+                MANIFEST, plan, List.of(), null).checkpointTokens()).isEmpty();
+    }
+
+    @Test
     void immutableRangeRejectsLatestAliasUnknownSplitOrEmptyProjection() {
         assertThatCode(() -> new TrainingDatasetReadService.Range("cat", "db", "dataset", 1, MANIFEST,
                 "all", 0, TrainingDatasetLifecycleStore.ORDER_VERSION, 0, 10, List.of("id")))

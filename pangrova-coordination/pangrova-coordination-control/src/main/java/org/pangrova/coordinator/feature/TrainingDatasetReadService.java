@@ -249,7 +249,7 @@ public final class TrainingDatasetReadService {
             if (lease.state() != TrainingDatasetReadState.ACTIVE || !request.expiresAt().isAfter(clock.instant())
                     || !request.key().equals(range.key(caller.tenantId()))
                     || !request.principal().equals(caller.userIdentity().principal())
-                    || !request.manifestSha256().equals(range.manifestSha256())
+                    || !Sha256Digests.equalSha256(request.manifestSha256(), range.manifestSha256())
                     || request.start() != range.start() || request.stop() != range.stop()
                     || !request.columns().equals(range.columns())) {
                 cancelRead.accept(readId);
@@ -306,7 +306,7 @@ public final class TrainingDatasetReadService {
             if (!equals(of(request, schemaSha256, DatasetPhysicalSplitPlan.Checkpoint.fromToken(checkpointToken),
                     maxRows, columns))
                     || !opened.readId().equals(request.readId())
-                    || !opened.manifestSha256().equals(request.manifestSha256())
+                    || !Sha256Digests.equalSha256(opened.manifestSha256(), request.manifestSha256())
                     || opened.admissionDeadlineEpochMs() != request.expiresAt().toEpochMilli()) {
                 throw new IllegalStateException("Physical page receipt differs from its exact durable read");
             }
@@ -353,7 +353,7 @@ public final class TrainingDatasetReadService {
             }
             if (!complete) {
                 var cursor = DatasetPhysicalSplitPlan.Checkpoint.fromToken(checkpointToken);
-                if (cursor.exhausted() || !cursor.planSha256().equals(planSha256)) {
+                if (cursor.exhausted() || !Sha256Digests.equalSha256(cursor.planSha256(), planSha256)) {
                     throw new IllegalArgumentException("Physical Dataset member differs from its exact plan");
                 }
             }
@@ -386,13 +386,14 @@ public final class TrainingDatasetReadService {
             String previous = "";
             for (String token : checkpointTokens) {
                 var value = DatasetPhysicalSplitPlan.Checkpoint.fromToken(token);
-                if (!value.planSha256().equals(planSha256) || value.exhausted() || value.confirmedPosition() != -1
+                if (!Sha256Digests.equalSha256(value.planSha256(), planSha256)
+                        || value.exhausted() || value.confirmedPosition() != -1
                         || previous.compareTo(value.memberId()) >= 0) {
                     throw new IllegalArgumentException("Invalid physical member start");
                 }
                 previous = value.memberId();
             }
-            if (nextMemberId != null && (previous.isEmpty() || !previous.equals(nextMemberId))) {
+            if (nextMemberId != null && (previous.isEmpty() || !Sha256Digests.equalSha256(previous, nextMemberId))) {
                 throw new IllegalArgumentException("Physical member continuation differs from its page");
             }
         }

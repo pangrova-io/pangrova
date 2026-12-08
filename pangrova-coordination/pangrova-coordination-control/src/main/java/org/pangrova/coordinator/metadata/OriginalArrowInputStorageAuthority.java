@@ -5,8 +5,8 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogReadAccess;
 import org.pangrova.metadata.api.enums.CatalogState;
-import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
@@ -21,9 +21,10 @@ import java.util.Objects;
 
 /** Derives an attempt-private immutable original-input generation from the actual catalog deployment. */
 public final class OriginalArrowInputStorageAuthority {
-    private final CatalogRegistry catalogs;
+    private final CatalogReadAccess catalogs;
 
-    public OriginalArrowInputStorageAuthority(CatalogRegistry catalogs) {
+    /** Borrows the existing read authority; the catalog registry retains lifecycle ownership. */
+    public OriginalArrowInputStorageAuthority(CatalogReadAccess catalogs) {
         this.catalogs = Objects.requireNonNull(catalogs);
     }
 

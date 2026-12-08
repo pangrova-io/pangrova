@@ -13,6 +13,13 @@ import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogHandle;
+import org.pangrova.metadata.api.catalog.CatalogHealthStatus;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.observability.noop.NoOpTracingProvider;
@@ -42,6 +49,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStores;
 
 class OriginalArrowInputStorageAuthorityTest {
     private static final String ROOT = "s3://warehouse/db/media.lance";
@@ -56,6 +64,10 @@ class OriginalArrowInputStorageAuthorityTest {
                         "native.storage.s3.tls-enabled", "true"), "", Set.of("tenant"), "incarnation", 3);
         var initial = task(descriptor);
         var resolutions = new AtomicInteger();
+        var registry = new CatalogRegistry(memoryTableStores(), new MetadataBootstrapTest.InMemoryCatalogDeployments(),
+                MetadataOnlyHandle::new, null, null);
+        registry.register(descriptor);
+        var authority = new OriginalArrowInputStorageAuthority(registry);
         try (var dispatcher = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(), new NoOpTracingProvider())) {
             dispatcher.setControlEpochSupplier(() -> 7);
             dispatcher.setExecutionOwnerResolver(ignored -> new ExecutionOwnerIdentity("owner", "instance", 5));
@@ -63,7 +75,7 @@ class OriginalArrowInputStorageAuthorityTest {
                 resolutions.incrementAndGet();
                 assertThat(task.getAttempt().getControlEpoch()).isEqualTo(7);
                 assertThat(task.getAttempt().getExecutionOwner().getFencingToken()).isEqualTo(5);
-                return OriginalArrowInputStorageAuthority.resolve(descriptor, task);
+                return authority.resolve(task);
             });
             var issued = dispatcher.bindControlIdentity(SubmitTaskRequest.from(initial));
             var task = issued.taskRequest();
@@ -81,7 +93,25 @@ class OriginalArrowInputStorageAuthorityTest {
                     .containsExactly(root + "/segment-0.arrow", root + "/segment-1.arrow");
             assertThat(dispatcher.bindControlIdentity(issued).taskRequest()).isEqualTo(task);
             assertThat(resolutions.get()).isOne();
+        } finally {
+            registry.shutdown();
         }
+    }
+
+    /** Only deployed catalog identity is used by the original-input planning path. */
+    private record MetadataOnlyHandle(CatalogDescriptor descriptor) implements CatalogHandle {
+        @Override public CatalogDescriptor getDescriptor() { return descriptor; }
+        @Override public CatalogState getState() { return descriptor.state(); }
+        @Override public void setState(CatalogState state) { throw new UnsupportedOperationException(); }
+        @Override public ConnectorMetadata getMetadata(ConnectorSession session) {
+            throw new UnsupportedOperationException();
+        }
+        @Override public ConnectorSplitManager getSplitManager() { throw new UnsupportedOperationException(); }
+        @Override public ConnectorPageSourceProvider getPageSourceProvider() {
+            throw new UnsupportedOperationException();
+        }
+        @Override public CatalogHealthStatus checkHealth() { return CatalogHealthStatus.healthy(); }
+        @Override public void shutdown() { }
     }
 
     private static TaskRequest task(CatalogDescriptor descriptor) {
