@@ -139,7 +139,7 @@ public final class SnapshotGenerationSplitPlanner {
                     || (split.hasCatalog() && !split.getCatalog().equals(expectedCatalog))) {
                 throw validation("Protected artifact split differs from its exact source deployment");
             }
-            result.add(validateSplit(split, snapshotToken, objectIds));
+            result.add(canonicalGenerationSplit(split, snapshotToken, objectIds));
         });
         metadata.validateReadBinding(session, selected);
         deployment.verifyCurrent();
@@ -191,7 +191,7 @@ public final class SnapshotGenerationSplitPlanner {
             ConnectorSplit connectorSplit,
             String snapshotToken,
             Set<String> objectIds) {
-        return validateSplit(canonicalSplit(connectorSplit), snapshotToken, objectIds);
+        return canonicalGenerationSplit(canonicalSplit(connectorSplit), snapshotToken, objectIds);
     }
 
     private static DataSplit canonicalSplit(ConnectorSplit connectorSplit) {
@@ -202,7 +202,10 @@ public final class SnapshotGenerationSplitPlanner {
         }
     }
 
-    private static GenerationSplit validateSplit(DataSplit split, String snapshotToken, Set<String> objectIds) {
+    /** Qualifies one selected physical object within its existing source-local generation allocation. */
+    @org.pangrova.common.api.annotation.Internal
+    public static GenerationSplit canonicalGenerationSplit(
+            DataSplit split, String snapshotToken, Set<String> objectIds) {
         if (!split.getUnknownFields().asMap().isEmpty()
                 || split.getSplitId().isBlank()
                 || split.getConnectorId().isBlank()

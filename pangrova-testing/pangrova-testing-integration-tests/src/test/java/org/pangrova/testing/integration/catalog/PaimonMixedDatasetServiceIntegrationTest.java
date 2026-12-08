@@ -275,12 +275,17 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 assertThat(reopenedStore.reconcileSnapshotRead(request, now.plusSeconds(1))).isTrue();
                 assertThat(reopenedStore.findRead("tenant", readId).orElseThrow().state())
                         .isEqualTo(TrainingDatasetReadState.DRAINED);
+                var plannedKey = verifyMaterializedInputs(reopenedStore, reopened, caller, json, snapshots);
                 assertThat(reopened.retire(key, caller).state()).isEqualTo(TrainingDatasetState.RETIRING);
                 assertThat(reopenedStore.claimSourceReleases(key, now)).isEmpty();
                 service(db, reopenedStore, generation, registry, access, paimon, dispatch,
                         Clock.fixed(retention.plusSeconds(1), ZoneOffset.UTC)).reconcileRetention();
                 assertThat(reopenedStore.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.RETIRED);
                 assertThat(reopenedStore.sourceHolds(key)).hasSize(2).allSatisfy(member ->
+                        assertThat(member.state()).isEqualTo(TrainingDatasetPinState.RELEASED));
+                assertThat(reopenedStore.find(plannedKey).orElseThrow().state())
+                        .isEqualTo(TrainingDatasetState.RETIRED);
+                assertThat(reopenedStore.sourceHolds(plannedKey)).hasSize(2).allSatisfy(member ->
                         assertThat(member.state()).isEqualTo(TrainingDatasetPinState.RELEASED));
                 verifyOwners(db, reopenedStore, key, iceberg, snapshots, false);
             } finally {
@@ -290,6 +295,28 @@ class PaimonMixedDatasetServiceIntegrationTest {
                 tracker.retireQueryIssuance(queryId);
             }
         }
+    }
+
+    private static Key verifyMaterializedInputs(JdbcTrainingDatasetLifecycleStore store,
+            TrainingDatasetStatementService service, QuerySession caller, String definition,
+            Map<String, String> snapshots) {
+        var name = Identifier.of("ice", "ml", "mixed_materialization_input");
+        var key = TrainingDatasetStatementService.key(name, 1, caller);
+        var created = service.createQualificationCandidate(
+                new CreateTrainingDatasetStatement(name, 1, false, definition), caller);
+        assertThat(created.state()).isEqualTo(TrainingDatasetState.DEFINED);
+        var plan = service.qualifyRetainedMaterializationInputs(key, caller);
+        assertThat(plan.sourceSplitCounts()).containsOnlyKeys(snapshots.keySet().toArray(String[]::new))
+                .allSatisfy((source, count) -> assertThat(count).isPositive());
+        assertThat(service.qualifyPublication(key, caller)).isEqualTo(plan.sourceQualification());
+        assertThat(service.qualifyRetainedMaterializationInputs(key, caller)).isEqualTo(plan);
+        var version = store.find(key).orElseThrow();
+        assertThat(version.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+        assertThat(version.pinState()).isEqualTo(TrainingDatasetPinState.PINNED);
+        assertThat(version.export()).isEmpty();
+        assertThat(version.readManifestSha256()).isEmpty();
+        assertThat(service.retire(key, caller).state()).isEqualTo(TrainingDatasetState.RETIRING);
+        return key;
     }
 
     private static void verifyOwners(DataSource db, JdbcTrainingDatasetLifecycleStore store, Key key,

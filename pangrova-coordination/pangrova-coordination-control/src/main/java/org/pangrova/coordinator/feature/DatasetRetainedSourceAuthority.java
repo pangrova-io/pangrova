@@ -340,20 +340,19 @@ public final class DatasetRetainedSourceAuthority {
         return new QualificationPlanner(catalogs, retention);
     }
 
-    @FunctionalInterface
-    private interface Inspection {
-        CandidatePlan apply(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
-                QuerySession caller, AuthorizedRelation relation);
-    }
-
     /** The same concrete planner owns qualification coverage and lease admission; no supplied coverage is trusted. */
     static final class QualificationPlanner {
-        private final Inspection inspect;
+        private final CatalogRegistry catalogs;
+        private final TrainingDatasetSourceRetention retention;
 
         private QualificationPlanner(CatalogRegistry catalogs, TrainingDatasetSourceRetention retention) {
-            Objects.requireNonNull(catalogs);
-            Objects.requireNonNull(retention);
-            inspect = (receipt, caller, relation) -> inspectLocked(receipt, caller, relation, catalogs, retention);
+            this.catalogs = Objects.requireNonNull(catalogs);
+            this.retention = Objects.requireNonNull(retention);
+        }
+
+        private CandidatePlan inspect(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
+                QuerySession caller, AuthorizedRelation relation) {
+            return inspectLocked(receipt, caller, relation, catalogs, retention, ignored -> {});
         }
 
         /** Enumerate real protected split metadata under the same locked version/member observation. */
@@ -362,7 +361,7 @@ public final class DatasetRetainedSourceAuthority {
             requireCandidateCaller(key, intent, caller);
             try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
                 return lifecycle.inspectSnapshotPlanning(key, intent, now, receipt ->
-                        inspect.apply(receipt, caller, relation));
+                        inspect(receipt, caller, relation));
             }
         }
 
@@ -372,7 +371,35 @@ public final class DatasetRetainedSourceAuthority {
             requireCandidateCaller(key, intent, caller);
             try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
                 return lifecycle.snapshotQualifications().recordQualification(key, intent, now, receipt ->
-                        inspect.apply(receipt, caller, relation).coverageSha256());
+                        inspect(receipt, caller, relation).coverageSha256());
+            }
+        }
+
+        /** Qualifies only the frozen relational partition allocation, not an executable generation. */
+        TrainingDatasetStatementService.MaterializationInputQualification qualifyMaterializationInputs(
+                TrainingDatasetLifecycleStore lifecycle, Key key, Intent intent, java.time.Instant now,
+                QuerySession caller, AuthorizedRelation relation) {
+            requireCandidateCaller(key, intent, caller);
+            try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
+                var prepared = new AtomicReference<RetainedMaterializationInputPlan.Summary>();
+                var receipt = lifecycle.snapshotQualifications().recordQualification(key, intent, now, locked -> {
+                    var allocator = new RetainedMaterializationInputPlan(locked.members(), relation);
+                    var coverage = inspectLocked(locked, caller, relation, catalogs, retention,
+                            evidence -> allocator.accept(evidence.descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR)));
+                    var allocation = allocator.finish();
+                    if (caller.queryAuthority().orElseThrow().isClosed()) {
+                        throw new IllegalStateException("Dataset query closed during materialization allocation");
+                    }
+                    if (!prepared.compareAndSet(null, allocation)) {
+                        throw new IllegalStateException(
+                                "Materialization input qualification repeated inside inspection");
+                    }
+                    return coverage.coverageSha256();
+                });
+                var inputs = Objects.requireNonNull(prepared.get(), "Materialization input allocation");
+                return new TrainingDatasetStatementService.MaterializationInputQualification(receipt,
+                        inputs.stageGraphSha256(), inputs.allocationSha256(), inputs.sourceSplitCounts(),
+                        inputs.partitionCount());
             }
         }
 
@@ -393,7 +420,7 @@ public final class DatasetRetainedSourceAuthority {
             try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
                 var inspected = new AtomicReference<CandidatePlan>();
                 var lease = lifecycle.snapshotQualifications().prepareQualification(request, intent, now, receipt -> {
-                    var plan = inspect.apply(receipt, caller, relation);
+                    var plan = inspect(receipt, caller, relation);
                     if (!inspected.compareAndSet(null, plan)) {
                         throw new IllegalStateException(
                                 "Dataset qualification planning repeated inside its lease admission");
@@ -421,7 +448,7 @@ public final class DatasetRetainedSourceAuthority {
 
     private static CandidatePlan inspectLocked(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
             QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs,
-            TrainingDatasetSourceRetention retention) {
+            TrainingDatasetSourceRetention retention, Consumer<RetainedSplitEvidence> additional) {
         var validateOwner = retention.ownerValidator(receipt.version(), receipt.members());
         verifyPlanningSchemas(receipt, relation);
         var fence = pinnedFence(receipt.version(), receipt.logical(), receipt.members(), relation, validateOwner);
@@ -436,9 +463,11 @@ public final class DatasetRetainedSourceAuthority {
             coverage.put(id, new java.util.TreeMap<>(org.pangrova.common.text.Utf8Order::compareUnsigned));
         }
         var guarded = caller.withSourceSnapshots(selectors).withSnapshotReadFence(fence);
-        visitRetainedSplits(receipt.version(), receipt.members(), guarded, relation, catalogs, retention,
-                validateOwner, SplitPlanningBudget.standard(), RetainedDescriptorUse.COVERAGE,
-                split -> recordSplit(split, coverage));
+        visitRetainedEvidence(receipt.version(), receipt.members(), guarded, relation, catalogs, retention,
+                validateOwner, SplitPlanningBudget.standard(), evidence -> {
+                    recordSplit(evidence.descriptor(RetainedDescriptorUse.COVERAGE), coverage);
+                    additional.accept(evidence);
+                });
         var summary = new HashMap<String, SplitCoverage>();
         coverage.forEach((id, descriptors) -> summary.put(id, coverage(id, descriptors)));
         return new CandidatePlan(receipt.manifestSha256(), summary,
@@ -458,6 +487,16 @@ public final class DatasetRetainedSourceAuthority {
         }
     }
 
+    /** Both descriptor domains are derived from the same exact retained source observation. */
+    private record RetainedSplitEvidence(DatasetSourceHold hold, DataSplit ordinary,
+            org.pangrova.protocol.catalog.PaimonRetainedFileRead authoritative) {
+        DataSplit descriptor(RetainedDescriptorUse use) {
+            var selected = authoritative == null ? ordinary : use.fromPaimon(authoritative);
+            DatasetSelectedSourceEvidence.requireSplit(hold, selected);
+            return selected;
+        }
+    }
+
     /**
      * Own one complete retained-source descriptor stream. Ordinary connectors keep their bound split
      * owner; the authoritative Paimon publication is restored and visited directly using its original
@@ -467,6 +506,14 @@ public final class DatasetRetainedSourceAuthority {
             AuthorizedRelation relation, CatalogRegistry catalogs, TrainingDatasetSourceRetention retention,
             Consumer<DatasetSourceHold> validateOwner, SplitPlanningBudget planningBudget,
             RetainedDescriptorUse use, Consumer<DataSplit> visitor) {
+        visitRetainedEvidence(version, retained, guarded, relation, catalogs, retention, validateOwner,
+                planningBudget, evidence -> visitor.accept(evidence.descriptor(use)));
+    }
+
+    private static void visitRetainedEvidence(Version version, List<SourceHoldStatus> retained, QuerySession guarded,
+            AuthorizedRelation relation, CatalogRegistry catalogs, TrainingDatasetSourceRetention retention,
+            Consumer<DatasetSourceHold> validateOwner, SplitPlanningBudget planningBudget,
+            Consumer<RetainedSplitEvidence> visitor) {
         var members = new HashMap<String, DatasetSourceHold>();
         retained.forEach(member -> members.put(member.hold().source().id(), member.hold()));
         var budget = new CoverageBudget(planningBudget);
@@ -476,14 +523,14 @@ public final class DatasetRetainedSourceAuthority {
                 throw new IllegalStateException("Dataset retained metadata query closed during planning");
             }
         };
-        Consumer<DataSplit> visit = split -> {
-            checkpoint.run();
-            budget.record();
-            var hold = members.get(split.getSourceId());
-            if (hold == null) throw new IllegalStateException("Dataset split contains an unretained source");
-            DatasetSelectedSourceEvidence.requireSplit(hold, split);
-            visitor.accept(split);
-        };
+        java.util.function.BiConsumer<DataSplit, org.pangrova.protocol.catalog.PaimonRetainedFileRead> visit =
+                (split, authoritative) -> {
+                    checkpoint.run();
+                    budget.record();
+                    var hold = members.get(split.getSourceId());
+                    if (hold == null) throw new IllegalStateException("Dataset split contains an unretained source");
+                    visitor.accept(new RetainedSplitEvidence(hold, split, authoritative));
+                };
         checkpoint.run();
         retained.forEach(member -> validateOwner.accept(member.hold()));
         var ordinary = relation.sources().stream().filter(scan ->
@@ -494,14 +541,14 @@ public final class DatasetRetainedSourceAuthority {
         }
         SplitFetcher.visitBoundConnectorSplits(ordinary, catalogs, guarded.sourceSnapshots(),
                 relation.outputNames(), guarded, planningBudget,
-                split -> visit.accept(CanonicalConnectorSplit.from(split)));
+                split -> visit.accept(CanonicalConnectorSplit.from(split), null));
         checkpoint.run();
         for (var member : retained) {
             var hold = member.hold();
             if (!retention.usesAuthoritativePublication(hold)) continue;
             checkpoint.run();
             var actual = retention.inspectPaimon(version, member, checkpoint,
-                    file -> visit.accept(use.fromPaimon(file)));
+                    file -> visit.accept(file.candidate().descriptor(), file));
             checkpoint.run();
             for (var scan : relation.sources()) {
                 if (hold.source().id().equals(scan.qualifiedName())) {

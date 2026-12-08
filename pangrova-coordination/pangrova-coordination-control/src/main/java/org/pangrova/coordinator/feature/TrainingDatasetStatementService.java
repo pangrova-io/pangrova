@@ -383,6 +383,40 @@ public final class TrainingDatasetStatementService {
     /** Completes only the protected multi-source metadata qualification, never a public publication. */
     @org.pangrova.common.api.annotation.Internal
     public SnapshotQualificationReceipt qualifyPublication(Key key, QuerySession session) {
+        return qualifyRetainedPlan(key, session, publication -> qualification.qualifyCandidate(lifecycle, key,
+                publication.intent(), clock.instant(), session, publication.relation()));
+    }
+
+    /** Metadata only: the immutable retained source qualification and exact relational allocation. */
+    @org.pangrova.common.api.annotation.Internal
+    public record MaterializationInputQualification(SnapshotQualificationReceipt sourceQualification,
+            String stageGraphSha256, String allocationSha256, Map<String, Integer> sourceSplitCounts,
+            int partitionCount) {
+        public MaterializationInputQualification {
+            Objects.requireNonNull(sourceQualification);
+            sourceSplitCounts = Map.copyOf(sourceSplitCounts);
+            if (!Sha256Digests.isSha256Hex(stageGraphSha256) || !Sha256Digests.isSha256Hex(allocationSha256)
+                    || sourceSplitCounts.size() != sourceQualification.memberCount()
+                    || sourceSplitCounts.values().stream().anyMatch(count -> count < 0)
+                    || partitionCount <= 0) {
+                throw new IllegalArgumentException("Invalid retained materialization input plan receipt");
+            }
+        }
+    }
+
+    /**
+     * Qualifies metadata for a future retained materialization of the exact private snapshot compilation.
+     * The same observation records the existing immutable source qualification and computes the real
+     * relational stage allocation. No job, output reservation, read lease, or Native task is issued.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public MaterializationInputQualification qualifyRetainedMaterializationInputs(Key key, QuerySession session) {
+        return qualifyRetainedPlan(key, session, publication -> qualification.qualifyMaterializationInputs(lifecycle,
+                key, publication.intent(), clock.instant(), session, publication.relation()));
+    }
+
+    private <T> T qualifyRetainedPlan(Key key, QuerySession session,
+            java.util.function.Function<CompiledVersion, T> qualify) {
         var candidate = requireOwner(key, session);
         var version = requireVersion(key);
         var members = authorizeQualification(version, candidate, session);
@@ -393,8 +427,7 @@ public final class TrainingDatasetStatementService {
                 throw invalid("Dataset qualification query closed during compilation");
             }
             confirmPublicationHolds(version, publication);
-            return qualification.qualifyCandidate(lifecycle, key, publication.intent(),
-                    clock.instant(), session, publication.relation());
+            return qualify.apply(publication);
         }
     }
 

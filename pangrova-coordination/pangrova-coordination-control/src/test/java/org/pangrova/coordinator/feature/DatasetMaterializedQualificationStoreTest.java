@@ -120,6 +120,129 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         verifySharedObject(MigratedPostgres.create());
     }
 
+    @Test
+    void retainedInputAllocationReopensWithoutCreatingGenerationOrReadLease() throws Exception {
+        verifyRetainedInputPlan(MigratedPostgres.create());
+    }
+
+    static void verifyRetainedInputPlan(DataSource db) throws Exception {
+        var selections = List.of(selection("a", 42, ROOT), selection("b", 17, ROOT));
+        var pins = new HashSet<SnapshotPinOwner>();
+        var metadata = metadata(selections, pins, new ArrayList<>());
+        var repository = new PostgresCatalogDeploymentRepository(db);
+        repository.saveCatalogDescriptor(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg",
+                CatalogState.ACTIVE, Map.of("warehouse", ROOT), "", Set.of(TENANT)));
+        var catalogs = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), repository,
+                descriptor -> new LocalCatalog(descriptor, metadata, true), null, null);
+        catalogs.initialize();
+        try {
+            qualifyRetainedInputPlan(db, catalogs, selections, pins);
+        } finally {
+            catalogs.shutdown();
+        }
+    }
+
+    private static void qualifyRetainedInputPlan(DataSource db, CatalogRegistry catalogs,
+            List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins) throws Exception {
+        var graph = relation(selections, UNION);
+        var key = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(
+                new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
+                        TENANT, "lake", "ml", "retained_allocation"), 1);
+        var deployment = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(catalogs, "lake", TENANT);
+        var versionOwner = SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("retained_allocation")).id();
+        var holds = new ArrayList<org.pangrova.ai.control.feature.DatasetSourceHold>();
+        for (var selected : selections) {
+            var handle = (Handle) selected.handle();
+            var identity = handle.identity();
+            String source = "lake.raw." + handle.table();
+            var owner = holds.isEmpty() ? versionOwner : SnapshotPinOwner.forTrainingDataset(
+                    org.pangrova.ai.control.feature.DatasetSourceHold.ownerDigest(versionOwner, source)).id();
+            holds.add(new org.pangrova.ai.control.feature.DatasetSourceHold(
+                    new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(source,
+                            Long.toString(handle.snapshot()), identity.format(), identity.formatTableUuid(),
+                            identity.location(), identity.schemaFingerprint()),
+                    deployment.fingerprint(), selected.sourceIdentity(), owner));
+        }
+        var now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+        var snapshots = Map.of("lake.raw.a", "42", "lake.raw.b", "17");
+        var schema = DurableTabularExportPlanner.trainingOutputSchema(graph).toByteArray();
+        var definition = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition(key,
+                holds.get(0).source(), graph.outputNames(), java.util.Base64.getEncoder().encodeToString(schema),
+                Sha256Digests.sha256Hex(schema), now.plusSeconds(120), versionOwner,
+                org.pangrova.ai.control.enums.TrainingDatasetReadStrategy.SNAPSHOT, deployment.fingerprint());
+        var raw = CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of(
+                "source_snapshots", snapshots, "source_query", UNION, "schema", Map.of("id", "BIGINT"),
+                "lineage", List.of("lake.raw.a", "lake.raw.b"), "read_strategy", "SNAPSHOT",
+                "retention_until_epoch_ms", definition.retentionUntil().toEpochMilli()));
+        var logical = new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion(
+                key.id(), key.version(), PRINCIPAL, snapshots, Map.of(), null, graph.planBytes(),
+                Sha256Digests.sha256Hex(graph.planBytes()), org.pangrova.ai.control.enums.FeatureSplitKind.ALL, 0,
+                "{\"kind\":\"ALL\"}", "{\"id\":\"BIGINT\"}", "[\"lake.raw.a\",\"lake.raw.b\"]",
+                raw, Sha256Digests.sha256Hex(raw), now);
+        var scope = DurableTabularExportPlanner.authorizationScope(
+                new DurableTabularExportPlanner.ExportDefinition(TENANT, CatalogExportKind.TRAINING_DATASET,
+                        "lake", "ml", key.id().datasetName(), 1, "lake.raw.a", Sha256Digests.sha256Hex(raw),
+                        "fixture"), graph);
+        GenerationAuthorityFixtures.provision(db, TENANT, PRINCIPAL, scope);
+        var intent = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent(PRINCIPAL, scope);
+        var artifacts = ModelAuthorityFixtures.artifacts();
+        var jobs = artifacts.builds(db);
+        var store = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
+                new JdbcExecutionTransactionFence());
+        store.createWithSources(logical, definition, holds, false, now);
+        store.reservePublication(key, intent, now);
+        var tracker = new CoordinatorTaskTracker();
+        var state = new QueryStateMachine();
+        String queryId = "retained-input-plan-owner";
+        var owner = state.bindConnectorAuthority(tracker.openQueryIssuance(queryId));
+        var actor = new QuerySession(queryId, Map.of("catalog", "lake", "schema", "raw"),
+                new UserIdentity(PRINCIPAL, Set.of(), Map.of(), Instant.EPOCH), TENANT, Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(owner);
+        try {
+            var session = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
+                    actor, "lake", "raw");
+            var retention = new TrainingDatasetSourceRetention(catalogs, Optional.empty());
+            owner.beginMetadata("lake", () -> catalogs.getCatalog("lake").getMetadata(session));
+            for (var hold : holds) {
+                store.confirmSourceHold(key, intent, hold, member -> retention.pin(member.source(), member.owner(),
+                        session, member.catalogSha256()), now);
+            }
+            var planner = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs);
+            var plan = planner.qualifyMaterializationInputs(store, key, intent, now, actor, graph);
+            assertThat(plan.sourceSplitCounts()).containsExactlyInAnyOrderEntriesOf(
+                    Map.of("lake.raw.a", 1, "lake.raw.b", 1));
+            assertThat(plan.stageGraphSha256()).isEqualTo(graph.stageGraph().sha256());
+            assertThat(plan.partitionCount()).isPositive();
+            assertThat(pins).hasSize(2);
+            assertThat(planner.qualifyCandidate(store, key, intent, now, actor, graph))
+                    .isEqualTo(plan.sourceQualification());
+            var reopened = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
+                    new JdbcExecutionTransactionFence());
+            assertThat(DatasetRetainedSourceAuthority.qualificationPlanner(catalogs)
+                    .qualifyMaterializationInputs(reopened, key, intent, now.plusMillis(1), actor, graph)).isEqualTo(plan);
+            var current = reopened.find(key).orElseThrow();
+            assertThat(current.state()).isEqualTo(TrainingDatasetState.PUBLISHING);
+            assertThat(current.export()).isEmpty();
+            assertThat(current.readManifestSha256()).isEmpty();
+            assertThat(reopened.snapshotQualifications().findQualification(TENANT, queryId)).isEmpty();
+            try (var connection = db.getConnection(); var query = connection.createStatement()) {
+                try (var rows = query.executeQuery("SELECT count(*) FROM dataset_snapshot_qualifications")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isOne();
+                }
+                try (var rows = query.executeQuery("SELECT count(*) FROM artifact_build_jobs")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isZero();
+                }
+            }
+        } finally {
+            state.tryTransition(QueryState.CANCELLED);
+            tracker.sealQueryIssuance(queryId);
+            owner.cleanupMetadata().requireSuccess();
+            tracker.retireQueryIssuance(queryId);
+        }
+    }
+
     static void verifySharedObject(DataSource db) throws Exception {
         verify(db, UNION, ROOT, false, "lake", ROOT, true);
     }
@@ -382,8 +505,14 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                     }
                     case "getTableCapabilities" -> new TableCapabilities(false, false, false, true, false, false,
                             Set.of(), Set.of(), WriterFenceKind.NONE);
-                    case "retainedSnapshotUses" -> Set.of(RetainedSnapshotUse.MATERIALIZATION_INPUT);
+                    case "retainedSnapshotUses" -> Set.of(
+                            RetainedSnapshotUse.MATERIALIZATION_INPUT, RetainedSnapshotUse.DIRECT_READ);
                     case "getRetainedSnapshotPinProvider" -> Optional.of(provider);
+                    case "validateColumnAccess" -> {
+                        assertThat(handles).containsValue((Handle) args[1]);
+                        assertThat(args[2]).isEqualTo(List.of("id"));
+                        yield null;
+                    }
                     case "beginQuery", "cleanupQuery" -> null;
                     default -> throw new AssertionError(method);
                 }));
