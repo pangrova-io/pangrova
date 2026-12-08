@@ -19,6 +19,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -40,6 +41,37 @@ class BoundCdcPageSinkWriterTest {
         assertThat(fragments).containsExactly(new byte[]{2});
         assertThat(provider.insertSink.pages).singleElement().satisfies(page ->
                 assertThat(page.getPositionCount()).isEqualTo(2));
+    }
+
+    @Test
+    void evolvedSourceRowsKeepTheirActualFieldsAndTypeWithoutReopeningTheSink() {
+        var provider = new FakeProvider("INSERT");
+        var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
+        var added = new LinkedHashMap<String, Object>();
+        added.put("id", 2);
+        added.put("annotation", "present");
+        var reordered = new LinkedHashMap<String, Object>();
+        reordered.put("annotation", null);
+        reordered.put("id", 3);
+        var fragments = writer.writeBatch(List.of(envelope(CdcOperation.INSERT, null, row(1)),
+                envelope(CdcOperation.INSERT, null, CdcRow.of(added)),
+                envelope(CdcOperation.INSERT, null, CdcRow.of(reordered)),
+                envelope(CdcOperation.INSERT, null, row(4))));
+
+        assertThat(provider.insertHandles).containsExactly(provider.handle);
+        assertThat(fragments).containsExactly(new byte[]{2});
+        assertThat(provider.insertSink.pages).hasSize(3);
+        var first = provider.insertSink.pages.get(0);
+        var evolved = provider.insertSink.pages.get(1);
+        var last = provider.insertSink.pages.get(2);
+        assertThat(first.columns()).containsExactly("id");
+        assertThat(first.rows().get(0).containsColumn("annotation")).isFalse();
+        assertThat(evolved.columns()).containsExactly("id", "annotation");
+        assertThat(evolved.rows()).extracting(row -> row.getInt("id")).containsExactly(2, 3);
+        assertThat(evolved.rows()).extracting(row -> row.getString("annotation")).containsExactly("present", null);
+        assertThat(evolved.rows().get(1).containsColumn("annotation")).isTrue();
+        assertThat(last.columns()).containsExactly("id");
+        assertThat(last.rows().get(0).getInt("id")).isEqualTo(4);
     }
 
     @ParameterizedTest

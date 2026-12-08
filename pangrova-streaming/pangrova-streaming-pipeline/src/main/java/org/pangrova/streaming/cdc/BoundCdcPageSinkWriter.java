@@ -14,7 +14,6 @@ import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.types.value.TypedRow;
 
 import java.util.ArrayList;
-import java.util.LinkedHashSet;
 import java.util.List;
 
 /**
@@ -102,9 +101,7 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
         try (ConnectorPageSink sink = sinkProvider.createCdcAppendPageSink(
                 ConnectorTransactionHandle.empty(), session, outputHandle)) {
             try {
-                if (!rows.isEmpty()) {
-                    sink.appendPage(toPage(rows));
-                }
+                appendInsertPages(sink, rows);
                 return sink.finishWithMetadata();
             } catch (RuntimeException | Error failure) {
                 try {
@@ -132,8 +129,22 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
         return builder.build();
     }
 
-    private static Page toPage(List<CdcRow> rows) {
-        List<String> columns = List.copyOf(new LinkedHashSet<>(rows.get(0).columnNames()));
+    private static void appendInsertPages(ConnectorPageSink sink, List<CdcRow> rows) {
+        // CDC source rows may change shape within one poll. Keep contiguous equal-shape rows in
+        // one Page and retain source order in the same sink, rather than silently projecting
+        // onto the first row or materializing a potentially sparse union of every row's fields.
+        for (int start = 0; start < rows.size();) {
+            var columns = rows.get(start).columnNames();
+            int end = start + 1;
+            while (end < rows.size() && columns.equals(rows.get(end).columnNames())) {
+                end++;
+            }
+            sink.appendPage(toPage(List.copyOf(columns), rows.subList(start, end)));
+            start = end;
+        }
+    }
+
+    private static Page toPage(List<String> columns, List<CdcRow> rows) {
         List<TypedRow> typed = new ArrayList<>(rows.size());
         for (CdcRow row : rows) {
             TypedRow.Builder builder = TypedRow.builder();

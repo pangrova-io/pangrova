@@ -181,6 +181,54 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void mixedSourceShapesPublishNewOptionalColumnValuesThroughRealIcebergSink() throws Exception {
+        var db = (PGSimpleDataSource) MigratedPostgres.create();
+        var name = "cdc-shape-" + UUID.randomUUID();
+        try (var catalog = openCatalog(db, warehouse, name); var worker = openCatalog(db, warehouse, name)) {
+            catalog.createNamespace(Namespace.of("raw"));
+            var table = catalog.createTable(TableIdentifier.of("raw", "events"), SCHEMA,
+                    PartitionSpec.builderFor(SCHEMA).identity("region").build(), Map.of("format-version", "2"));
+            var metadata = new IcebergMetadata(catalog, CATALOG);
+            var sinks = new IcebergPageSinkProvider(worker);
+            appendInitial(metadata, sinks);
+            table.updateSchema().addColumn("annotation", Types.StringType.get()).commit();
+            table.refresh();
+            var stream = stream(false).toBuilder().streamName(name).checkpointId(name)
+                    .streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT")).build();
+            assertThat(new JdbcStreamStateStore(db).createState(stream)).isTrue();
+            var offsets = new JdbcStreamOffsetStore(db);
+            offsets.freezeObservedPositions(stream, inventory(stream.sourceProvider(), 0, 2), Map.of(PARTITION,
+                    new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 2, 0)));
+            assertThat(new JdbcDistributedLease(db).tryAcquire("coordinator_leader", OWNER, Duration.ofMinutes(15)))
+                    .isPresent();
+            var staged = stage(metadata, sinks, stream, new JdbcExecutionAnchorStore(db), name, 0, 2,
+                    Optional.empty(), List.of("""
+                            {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
+                             "data":[{"id":4,"region":"z","value":10}]}
+                            """, """
+                            {"type":"INSERT","database":"raw","table":"events","es":1700000001000,
+                             "data":[{"id":5,"region":"z","value":11,"annotation":"actual"}]}
+                            """));
+            assertThat(staged.ingest().commitFragments()).hasSize(1);
+            commitBounded(metadata, new JdbcWriteCommitJournal(db), staged, offsets, stream, 2L);
+            table.refresh();
+            var values = new ArrayList<String>();
+            try (var tasks = table.newScan().planFiles()) {
+                for (var task : tasks) {
+                    assertThat(task.deletes()).isEmpty();
+                    try (var rows = records(table, task.file().path().toString(), table.schema())) {
+                        for (var row : rows) {
+                            values.add(row.getField("id") + ":" + row.getField("annotation"));
+                        }
+                    }
+                }
+            }
+            assertThat(values).containsExactlyInAnyOrder("1:null", "2:null", "3:null", "4:null", "5:actual");
+            assertThat(new JdbcStreamOffsetStore(db).loadOffsets(name)).containsExactlyEntriesOf(Map.of(PARTITION, 2L));
+        }
+    }
+
+    @Test
     void persistedBatchWidthPublishesOnlyAdmittedRangesAndRecoversBeforeTheNextWidth() throws Exception {
         verifyConfiguredBatchWidth((PGSimpleDataSource) MigratedPostgres.create(), warehouse);
     }
