@@ -18,6 +18,7 @@ import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.Qualified
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -215,8 +216,9 @@ final class JdbcSourceExactClosures {
                     + "FROM managed_source_exact_closure_seals WHERE fingerprint=?")) {
                 query.setString(1, reservation.fingerprint());
                 try (var row = query.executeQuery()) {
-                    if (!row.next() || row.getLong(1) != count || !digest.equals(row.getString(2))
-                            || !Arrays.equals(observationDigest, row.getBytes(3))) {
+                    if (!row.next() || row.getLong(1) != count
+                            || !Sha256Digests.equalSha256(digest, row.getString(2))
+                            || !MessageDigest.isEqual(observationDigest, row.getBytes(3))) {
                         throw new IllegalStateException(
                                 "Original Blob closure replay differs from the joined candidate");
                     }

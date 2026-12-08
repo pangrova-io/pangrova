@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
 
@@ -14,15 +15,15 @@ import java.util.UUID;
 /** Confirms only a format-owned terminal and its original physical exit, before ordinary execution retirement. */
 @Internal
 public final class JdbcPaimonCompactionRecoveryRetirement {
-    private final DataSource data;
+    private final JdbcConnectionSource connections;
 
     public JdbcPaimonCompactionRecoveryRetirement(DataSource data) {
-        this.data = Objects.requireNonNull(data);
+        this.connections = Objects.requireNonNull(data)::getConnection;
     }
 
     /** Observes whether the original run has a retained Paimon compaction admission. */
     public boolean ownsOriginal(UUID runId) {
-        try (var c = data.getConnection(); var select = c.prepareStatement(
+        try (var c = connections.open(); var select = c.prepareStatement(
                 "SELECT 1 FROM paimon_compaction_admissions WHERE run_id=?")) {
             select.setObject(1, runId);
             try (var rows = select.executeQuery()) {
@@ -35,7 +36,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
 
     /** Advisory discovery only; the publication transaction rechecks the full original evidence. */
     public boolean hasRetainedPreparation(UUID runId) {
-        try (var c = data.getConnection(); var select = c.prepareStatement("""
+        try (var c = connections.open(); var select = c.prepareStatement("""
                 SELECT EXISTS(SELECT 1 FROM paimon_compaction_admissions a
                     JOIN paimon_catalog_preparations p ON p.fingerprint=a.fingerprint
                     JOIN paimon_catalog_membership_seals s ON s.fingerprint=a.fingerprint
@@ -68,7 +69,7 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
             return false;
         }
         if (!runId.toString().equals(claim.executionId())) return false;
-        try (var c = data.getConnection()) {
+        try (var c = connections.open()) {
             c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
             c.setAutoCommit(false);
             try {
