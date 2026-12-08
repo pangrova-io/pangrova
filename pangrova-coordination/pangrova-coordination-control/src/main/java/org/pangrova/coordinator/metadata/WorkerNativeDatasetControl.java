@@ -765,6 +765,24 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return context.dispatcher().retire(reservation, context.execution(), context.current());
     }
 
+    /**
+     * Recover the exact replay-cache acknowledgement without preparing, transferring, observing or publishing data.
+     * Only an already admitted original execution may invoke this internal lifecycle operation.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<org.pangrova.protocol.catalog.LanceBlobRetirementProgress> reconcileOriginalBlobRetirement(
+            ConnectorSession session, SourcePublicationReservation reservation) {
+        var query = session.getQueryAuthority().orElseThrow(() ->
+                new IllegalStateException("Blob retirement reconciliation requires its admitted query owner"));
+        if (!query.queryId().equals(reservation.executionId()) || query.isClosed()) {
+            throw new IllegalStateException("Blob retirement reconciliation differs from its original execution");
+        }
+        try (var ignored = query.enterOperation()) {
+            var context = blobStageDispatch(session, reservation);
+            return context.dispatcher().reconcileRetirement(reservation, context.execution(), context.current());
+        }
+    }
+
     /** Read exact retired candidate on another available Worker; not catalog acceptance. */
     Optional<org.pangrova.protocol.v2.LanceBlobCandidateObserveResult> observeOriginalBlobCandidate(
             ConnectorSession session, SourcePublicationReservation reservation) {

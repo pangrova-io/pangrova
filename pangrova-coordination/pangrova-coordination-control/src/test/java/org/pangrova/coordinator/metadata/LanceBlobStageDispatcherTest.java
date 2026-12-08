@@ -12,6 +12,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobRetirementProgress;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
@@ -66,6 +67,7 @@ class LanceBlobStageDispatcherTest {
         var sourceAcks = new java.util.HashMap<Integer, ExactObjectRevision>();
         var retireAcks = new java.util.concurrent.atomic.AtomicInteger();
         var ackUnavailable = new java.util.concurrent.atomic.AtomicBoolean();
+        var ackCleared = new java.util.concurrent.atomic.AtomicBoolean();
         var candidateRequests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobCandidateObserveRequest>());
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/v1/native-dataset/control", exchange -> {
@@ -157,9 +159,11 @@ class LanceBlobStageDispatcherTest {
                             .setMessage("retirement cache acknowledgement outcome unavailable"));
                 } else {
                     status = 200;
+                    var state = ackCleared.getAndSet(true) ? LanceBlobStageControlResult.State.ABSENT
+                            : LanceBlobStageControlResult.State.ACKNOWLEDGED;
                     response.setSuccess(true).setPayload(Any.pack(LanceBlobStageControlResult.newBuilder()
                             .setInvocationId(request.getInvocationId()).setRequestSha256(request.getRequestSha256())
-                            .setState(LanceBlobStageControlResult.State.ACKNOWLEDGED).build()));
+                            .setState(state).build()));
                 }
                 byte[] bytes = response.build().toByteArray();
                 exchange.sendResponseHeaders(status, bytes.length);
@@ -176,6 +180,8 @@ class LanceBlobStageDispatcherTest {
                     ExecutionOwnerIdentity.newBuilder().setOwnerId("owner").setOwnerIncarnation("incarnation")
                             .setFencingToken(1).build(), 1, System.currentTimeMillis() + 30_000);
             var endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/native-dataset/control");
+            assertThat(dispatcher.reconcileRetirement(reservation, execution, () -> {})).isEmpty();
+            assertThat(calls).isEmpty();
             var first = dispatcher.complete(reservation, GRANT, execution, () -> endpoint, () -> {});
             assertThat(first).isEmpty();
             assertThat(authority.issues).isEqualTo(1);
@@ -208,11 +214,20 @@ class LanceBlobStageDispatcherTest {
             assertThat(candidateRequests).isEmpty();
             int beforeRetire = calls.size();
             var retired = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
-            assertThat(retired.workerAcknowledged()).isFalse();
+            assertThat(retired.progress().state()).isEqualTo(LanceBlobRetirementProgress.State.UNRESOLVED);
+            assertThat(retired.progress().attempts()).isEqualTo(2);
+            assertThat(retired.progress().replayCacheClosed()).isFalse();
             assertThat(authority.retirement).isEqualTo(retired.receipt());
+            var reentered = dispatcher.reconcileRetirement(reservation, execution, () -> {}).orElseThrow();
+            assertThat(reentered.state()).isEqualTo(LanceBlobRetirementProgress.State.ACKNOWLEDGED);
+            assertThat(reentered.replayCacheClosed()).isTrue();
+            assertThat(reentered.invocationId()).isEqualTo(retired.progress().invocationId());
+            assertThat(reentered.retirementSha256()).isEqualTo(retired.progress().retirementSha256());
+            assertThat(reentered.requestSha256()).isEqualTo(retired.progress().requestSha256());
             var recovered = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
             assertThat(recovered.receipt()).isEqualTo(retired.receipt());
-            assertThat(recovered.workerAcknowledged()).isTrue();
+            assertThat(recovered.progress().state()).isEqualTo(LanceBlobRetirementProgress.State.ABSENT);
+            assertThat(recovered.progress().replayCacheClosed()).isTrue();
             assertThat(recovered.candidate()).isEqualTo(retired.candidate());
             assertThat(recovered.candidate().inventory()).isEqualTo(inventory());
             assertThat(recovered.candidate().manifest().getRelativePath()).isEqualTo(MANIFEST);
@@ -225,6 +240,7 @@ class LanceBlobStageDispatcherTest {
                             authority.reopenBlobMember(reservation, 1).acknowledged().orElseThrow()));
             assertThat(calls.subList(beforeRetire, calls.size())).containsExactly(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE,
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT);

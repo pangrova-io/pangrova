@@ -6,6 +6,7 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobRetirementProgress;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
@@ -189,7 +190,7 @@ final class LanceBlobStageDispatcher {
                 response.getPayload().unpack(LanceBlobStageMemberResult.class));
     }
 
-    record Retirement(byte[] receipt, boolean workerAcknowledged, LanceBlobStageEvidence.Candidate candidate) {
+    record Retirement(byte[] receipt, LanceBlobRetirementProgress progress, LanceBlobStageEvidence.Candidate candidate) {
         Retirement { receipt = receipt.clone(); }
         @Override public byte[] receipt() { return receipt.clone(); }
     }
@@ -230,12 +231,18 @@ final class LanceBlobStageDispatcher {
     }
 
     /** An independently recovered retirement never treats an unreachable Worker as acknowledged. */
-    private boolean reconcileRetirement(SourcePublicationReservation reservation, Execution execution,
-            Runnable requireCurrent) {
-        var issued = authority.reopenBlobStage(reservation).orElseThrow();
-        var proof = authority.reopenBlobRetirement(reservation).orElseThrow();
-        LanceBlobStageRetirement.verify(issued.invocation(), proof);
-        return acknowledgeRetirement(reservation, issued, proof, execution, requireCurrent);
+    Optional<LanceBlobRetirementProgress> reconcileRetirement(SourcePublicationReservation reservation,
+            Execution execution, Runnable requireCurrent) {
+        requireCurrent.run();
+        if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
+            throw new IllegalArgumentException("Blob retirement differs from its original publication tenant");
+        }
+        var issued = authority.reopenBlobStage(reservation);
+        if (issued.isEmpty()) return Optional.empty();
+        var proof = authority.reopenBlobRetirement(reservation);
+        if (proof.isEmpty()) return Optional.empty();
+        return Optional.of(acknowledgeRetirement(reservation, issued.orElseThrow(), proof.orElseThrow(),
+                execution, requireCurrent));
     }
 
     private static final int MAX_RETIREMENT_ACK_ATTEMPTS = 2;
@@ -243,31 +250,40 @@ final class LanceBlobStageDispatcher {
     // admitted operation deadline for the independent observation/publication.
     private static final long MAX_RETIREMENT_ACK_WINDOW_MS = 1_000;
 
-    private boolean acknowledgeRetirement(SourcePublicationReservation reservation,
+    private LanceBlobRetirementProgress acknowledgeRetirement(SourcePublicationReservation reservation,
             LanceBlobStageAuthority.StageGrant issued, byte[] proof, Execution execution, Runnable requireCurrent) {
+        LanceBlobStageRetirement.verify(issued.invocation(), proof);
         var request = request(reservation, issued, execution)
                 .setRetirementResponseSha256(ProtocolChecksums.sha256(proof).getDigest()).build();
         long started = System.currentTimeMillis();
         long window = Math.min(MAX_RETIREMENT_ACK_WINDOW_MS, (execution.deadline() - started) / 4);
-        if (window <= 0) return false;
+        if (window <= 0) {
+            return LanceBlobRetirementProgress.observed(issued.invocation(), proof,
+                    LanceBlobRetirementProgress.State.UNRESOLVED, 0);
+        }
         long cleanupDeadline = started + window;
+        int attempts = 0;
         for (int attempt = 0; attempt < MAX_RETIREMENT_ACK_ATTEMPTS; attempt++) {
-            if (Thread.currentThread().isInterrupted()) return false;
+            if (Thread.currentThread().isInterrupted()) break;
             requireCurrent.run();
             long now = System.currentTimeMillis();
             long remaining = cleanupDeadline - now;
-            if (remaining < 10) return false;
+            if (remaining < 10) break;
             long deadline = now + Math.max(1, remaining / (MAX_RETIREMENT_ACK_ATTEMPTS - attempt));
             try {
                 // Explicit ACKNOWLEDGED or ABSENT only, validated by the control codec.
-                call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
+                attempts++;
+                var result = call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                         request, deadline);
-                return true;
+                var state = result.getState() == LanceBlobStageControlResult.State.ACKNOWLEDGED
+                        ? LanceBlobRetirementProgress.State.ACKNOWLEDGED : LanceBlobRetirementProgress.State.ABSENT;
+                return LanceBlobRetirementProgress.observed(issued.invocation(), proof, state, attempts);
             } catch (NativeDatasetControlRpcException | InvalidProtocolBufferException uncertain) {
                 // Reconcile the same original response, never rerun a retired stage.
             }
         }
-        return false;
+        return LanceBlobRetirementProgress.observed(issued.invocation(), proof,
+                LanceBlobRetirementProgress.State.UNRESOLVED, attempts);
     }
 
     /** Read the actual durable candidate independently of the original retired SDK Worker. */
