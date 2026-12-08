@@ -49,6 +49,8 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -80,7 +82,7 @@ import java.util.function.Function;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
-        SourceSchemaMutationAuthority,
+        SourceSchemaMutationAuthority, LanceBlobStageAuthority,
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
         org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
@@ -983,6 +985,103 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireScopedReservation(connection, reservation);
             JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, responseSha256);
             return null;
+        });
+    }
+
+    @Override public LanceBlobStageAuthority.StageGrant issueBlobStage(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected grant, String workerEndpoint, byte[] requestSha256) {
+        ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, connection -> {
+            requireScopedReservation(connection, reservation);
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            var binding = parseLanceCreateBinding(intent, reservation);
+            if (!binding.getDatasetUri().equals(reservation.base().datasetUri())) {
+                throw new IllegalArgumentException("Blob CREATE differs from the original source allocation");
+            }
+            if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
+                throw new IllegalStateException("Blob stage issuance requires PREPARING");
+            }
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            return JdbcLanceBlobStages.issue(connection, deployment, reservation, expected, grant,
+                    workerEndpoint, requestSha256);
+        });
+    }
+
+    private static org.pangrova.protocol.v2.LanceWriteBinding parseLanceCreateBinding(
+            WriteCommitEntry intent, SourcePublicationReservation reservation) {
+        try {
+            var binding = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(intent.writeOutputBinding());
+            var lance = binding.getLance();
+            if (!binding.hasLance() || lance.getOperation()
+                    != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                    || lance.getExpectedReadVersion() != 0 || reservation.base().version() != 0
+                    || !lance.getSchemaFenceSha256().equals(org.pangrova.protocol.v2.Checksum.newBuilder()
+                            .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(com.google.protobuf.ByteString.copyFrom(reservation.base().schemaSha256()))
+                            .build())) {
+                throw new IllegalArgumentException("Managed Blob stage requires the original Lance CREATE");
+            }
+            return lance;
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Lance write binding", malformed);
+        }
+    }
+
+    @Override public Optional<LanceBlobStageAuthority.StageGrant> reopenBlobStage(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.reopen(c, reservation));
+    }
+
+    @Override public LanceBlobStageEvidence observeBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalResponse) {
+        return blobStageTransaction(reservation,
+                c -> JdbcLanceBlobStages.observe(c, reservation, invocation, originalResponse));
+    }
+
+    @Override public Optional<LanceBlobStageEvidence> reopenBlobInventory(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.inventory(c, reservation));
+    }
+
+    @Override public void startBlobMember(SourcePublicationReservation reservation, int ordinal) {
+        blobStageTransaction(reservation, c -> {
+            if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
+                throw new IllegalStateException("Blob member START requires PREPARING");
+            }
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            JdbcLanceBlobStages.start(c, reservation, ordinal);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeBlobMember(SourcePublicationReservation reservation, int ordinal,
+            ExactObjectRevision revision) {
+        blobStageTransaction(reservation, c -> {
+            JdbcLanceBlobStages.acknowledge(c, reservation, ordinal, revision);
+            return null;
+        });
+    }
+
+    @Override public Optional<ExactObjectRevision> acknowledgedBlobMember(
+            SourcePublicationReservation reservation, int ordinal) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.acknowledged(c, reservation, ordinal));
+    }
+
+    @Override public LanceBlobStageAuthority.Member confirmBlobMember(SourcePublicationReservation reservation,
+            int ordinal, ExactObjectRevision revision, String observedSha256) {
+        return blobStageTransaction(reservation, c -> new LanceBlobStageAuthority.Member(ordinal,
+                JdbcLanceBlobStages.confirm(c, reservation, ordinal, revision, observedSha256)));
+    }
+
+    @Override public LanceBlobStageEvidence.StageReceipts verifiedBlobStage(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.verified(c, reservation));
+    }
+
+    private <T> T blobStageTransaction(SourcePublicationReservation reservation, SqlOperation<T> operation) {
+        ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, connection -> {
+            requireReservation(connection, reservation, true);
+            requireScopedReservation(connection, reservation);
+            return operation.execute(connection);
         });
     }
 

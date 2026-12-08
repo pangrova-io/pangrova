@@ -1,0 +1,270 @@
+package org.pangrova.persistence.catalog.postgresql.source;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority.StageGrant;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+
+import java.security.MessageDigest;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Optional;
+import java.util.UUID;
+
+/** All methods run in the existing fenced managed source candidate transaction. */
+final class JdbcLanceBlobStages {
+    private JdbcLanceBlobStages() {}
+
+    private record Stage(StageGrant issued, byte[] inventory) {}
+
+    private record Slot(int ordinal, ExactObjectRevision.Target target, String uri, String sha256,
+            CatalogWriteObjectState state, Optional<ExactObjectRevision> revision) {
+        ExactReceipt receipt(ExactObjectRevision actual, String digest) {
+            if (!target.acknowledged(actual.versionId()).equals(actual)
+                    || !Sha256Digests.equalSha256(sha256, digest)) {
+                throw new IllegalArgumentException("Blob receipt differs from original sealed member");
+            }
+            return new ExactReceipt(uri, actual, sha256);
+        }
+    }
+
+    static StageGrant issue(Connection c, SourceCatalogDeployment deployment, SourcePublicationReservation reservation,
+            ExecutionAnchor owner, Expected expected, String endpoint, byte[] requestDigest) throws SQLException {
+        var existing = read(c, reservation);
+        if (existing.isPresent()) {
+            var issued = existing.orElseThrow().issued();
+            var invocation = issued.invocation();
+            if (!issued.expected().equals(expected) || !invocation.workerEndpoint().equals(endpoint)
+                    || !MessageDigest.isEqual(invocation.requestSha256(), requestDigest)) {
+                throw new IllegalArgumentException("Blob stage differs from original durable grant");
+            }
+            return issued;
+        }
+        if (reservation.base().version() != 0 || reservation.baseSnapshot().isPresent()) {
+            throw new IllegalArgumentException("Managed Blob stage requires CREATE");
+        }
+        JdbcSourceExactClosures.enroll(c, deployment, reservation);
+        var invocation = JdbcSourcePreparationInvocations.issue(c, reservation, owner, 0, "", endpoint, requestDigest);
+        try (var insert = c.prepareStatement("""
+                INSERT INTO managed_lance_blob_stages(fingerprint,invocation_id,transaction_uuid,timestamp_nanos,
+                    stage_bytes,metadata_bytes) VALUES(?,?,?,?,?,?)
+                """)) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, invocation.invocationId());
+            insert.setObject(3, expected.transaction());
+            insert.setLong(4, expected.timestampNanos());
+            insert.setLong(5, expected.stageBytes());
+            insert.setLong(6, expected.metadataBytes());
+            insert.executeUpdate();
+        }
+        return new StageGrant(invocation, expected, true);
+    }
+
+    static Optional<StageGrant> reopen(Connection c, SourcePublicationReservation reservation) throws SQLException {
+        return read(c, reservation).map(Stage::issued);
+    }
+
+    private static Optional<Stage> read(Connection c, SourcePublicationReservation reservation) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT s.*,i.execution_id,i.worker_endpoint,i.request_sha256,i.page_index,i.after_path
+                FROM managed_lance_blob_stages s JOIN managed_source_prepare_invocations i USING(invocation_id)
+                WHERE s.fingerprint=? FOR UPDATE OF s
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                var invocation = new SourcePrepareInvocation(row.getString("execution_id"),
+                        reservation.fingerprint(), row.getString("invocation_id"), row.getInt("page_index"),
+                        row.getString("after_path"), row.getString("worker_endpoint"), row.getBytes("request_sha256"));
+                var expected = new Expected(row.getObject("transaction_uuid", UUID.class),
+                        row.getLong("timestamp_nanos"), row.getLong("stage_bytes"), row.getLong("metadata_bytes"));
+                return Optional.of(new Stage(new StageGrant(invocation, expected, false),
+                        row.getBytes("inventory_bytes")));
+            }
+        }
+    }
+
+    static LanceBlobStageEvidence observe(Connection c, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] response) throws SQLException {
+        var stage = read(c, reservation).orElseThrow();
+        var origin = stage.issued().invocation();
+        if (!origin.executionId().equals(invocation.executionId())
+                || !origin.fingerprint().equals(invocation.fingerprint())
+                || !origin.invocationId().equals(invocation.invocationId())
+                || !origin.workerEndpoint().equals(invocation.workerEndpoint())
+                || origin.pageIndex() != invocation.pageIndex() || !origin.afterPath().equals(invocation.afterPath())
+                || !MessageDigest.isEqual(origin.requestSha256(), invocation.requestSha256())) {
+            throw new IllegalArgumentException("Blob stage inventory differs from its original invocation");
+        }
+        var evidence = LanceBlobStageEvidence.verify(reservation, stage.issued().expected(), response);
+        if (stage.inventory() != null) {
+            if (!Arrays.equals(stage.inventory(), response)) {
+                throw new IllegalArgumentException("Blob stage differs from original stored inventory");
+            }
+            return evidence;
+        }
+        // Keep the original SDK invocation ISSUED. The inventory is not retirement
+        // or drain of the live stage; marking DRAINED now would misstate the lifecycle.
+        try (var update = c.prepareStatement("""
+                UPDATE managed_lance_blob_stages SET inventory_bytes=?,member_count=? WHERE fingerprint=?
+                """)) {
+            update.setBytes(1, response);
+            update.setInt(2, evidence.inventory().getMembersCount());
+            update.setString(3, reservation.fingerprint());
+            if (update.executeUpdate() != 1) throw new IllegalStateException("Blob stage reservation lost");
+        }
+        reserveMembers(c, reservation, evidence);
+        return evidence;
+    }
+
+    private static void reserveMembers(Connection c, SourcePublicationReservation reservation,
+            LanceBlobStageEvidence evidence) throws SQLException {
+        try (var insert = c.prepareStatement("""
+                INSERT INTO managed_lance_blob_stage_members(fingerprint,ordinal,role,relative_path,
+                    provider,scope_sha256,object_key,bytes,sha256) VALUES(?,?,?,?,?,?,?,?,?)
+                """)) {
+            for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+                var member = evidence.inventory().getMembers(ordinal);
+                var target = evidence.target(ordinal);
+                insert.setString(1, reservation.fingerprint());
+                insert.setInt(2, ordinal);
+                insert.setString(3, member.getRole().name());
+                insert.setString(4, member.getRelativePath());
+                insert.setString(5, target.provider().name());
+                insert.setString(6, target.scopeSha256());
+                insert.setString(7, target.objectKey());
+                insert.setLong(8, target.sizeBytes());
+                insert.setString(9, HexFormat.of().formatHex(member.getSha256().toByteArray()));
+                insert.addBatch();
+            }
+            insert.executeBatch();
+        }
+    }
+
+    static Optional<LanceBlobStageEvidence> inventory(Connection c, SourcePublicationReservation reservation)
+            throws SQLException {
+        return read(c, reservation).flatMap(stage -> Optional.ofNullable(stage.inventory())
+                .map(bytes -> LanceBlobStageEvidence.verify(reservation, stage.issued().expected(), bytes)));
+    }
+
+    static void start(Connection c, SourcePublicationReservation reservation, int ordinal) throws SQLException {
+        var slot = require(c, reservation, inventory(c, reservation).orElseThrow(), ordinal);
+        if (slot.state() != CatalogWriteObjectState.RESERVED) {
+            throw new IllegalStateException("Blob stage member already started; no physical resubmission");
+        }
+        advance(c, reservation, slot, CatalogWriteObjectState.STARTED, null);
+    }
+
+    static void acknowledge(Connection c, SourcePublicationReservation reservation, int ordinal,
+            ExactObjectRevision revision) throws SQLException {
+        var slot = require(c, reservation, inventory(c, reservation).orElseThrow(), ordinal);
+        slot.receipt(revision, slot.sha256());
+        if (slot.state() == CatalogWriteObjectState.STARTED) {
+            advance(c, reservation, slot, CatalogWriteObjectState.ACKNOWLEDGED, revision.versionId());
+        } else if (!slot.revision().orElseThrow().equals(revision)) {
+            throw new IllegalStateException("Blob member ACK differs from original provider version");
+        }
+    }
+
+    static Optional<ExactObjectRevision> acknowledged(Connection c, SourcePublicationReservation reservation,
+            int ordinal) throws SQLException {
+        return require(c, reservation, inventory(c, reservation).orElseThrow(), ordinal).revision();
+    }
+
+    static ExactReceipt confirm(Connection c, SourcePublicationReservation reservation, int ordinal,
+            ExactObjectRevision revision, String observedSha256) throws SQLException {
+        var slot = require(c, reservation, inventory(c, reservation).orElseThrow(), ordinal);
+        var receipt = slot.receipt(revision, observedSha256);
+        if (!slot.revision().orElseThrow().equals(revision)) {
+            throw new IllegalStateException("Blob member readback differs from original provider ACK");
+        }
+        if (slot.state() == CatalogWriteObjectState.ACKNOWLEDGED) {
+            advance(c, reservation, slot, CatalogWriteObjectState.VERIFIED, revision.versionId());
+        }
+        return receipt;
+    }
+
+    static LanceBlobStageEvidence.StageReceipts verified(Connection c, SourcePublicationReservation reservation)
+            throws SQLException {
+        var evidence = inventory(c, reservation).orElseThrow();
+        var receipts = new ArrayList<ExactReceipt>(evidence.inventory().getMembersCount());
+        try (var query = c.prepareStatement("""
+                SELECT * FROM managed_lance_blob_stage_members WHERE fingerprint=? ORDER BY ordinal FOR UPDATE
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var rows = query.executeQuery()) {
+                for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+                    if (!rows.next()) {
+                        throw new IllegalStateException("Blob stage requires every original verified member");
+                    }
+                    var slot = decodeSlot(rows, reservation, evidence, ordinal);
+                    if (slot.state() != CatalogWriteObjectState.VERIFIED) {
+                        throw new IllegalStateException("Blob stage requires every original verified member");
+                    }
+                    receipts.add(slot.receipt(slot.revision().orElseThrow(), slot.sha256()));
+                }
+                if (rows.next()) throw new IllegalStateException("Unexpected Blob stage member");
+            }
+        }
+        return evidence.verifyReceipts(receipts.iterator());
+    }
+
+    private static Slot require(Connection c, SourcePublicationReservation reservation,
+            LanceBlobStageEvidence evidence, int ordinal) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT * FROM managed_lance_blob_stage_members WHERE fingerprint=? AND ordinal=? FOR UPDATE
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            query.setInt(2, ordinal);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Blob stage member is not reserved");
+                return decodeSlot(row, reservation, evidence, ordinal);
+            }
+        }
+    }
+
+    private static Slot decodeSlot(ResultSet row, SourcePublicationReservation reservation,
+            LanceBlobStageEvidence evidence, int ordinal) throws SQLException {
+        var target = evidence.target(ordinal);
+        var member = evidence.inventory().getMembers(ordinal);
+        var digest = HexFormat.of().formatHex(member.getSha256().toByteArray());
+        if (row.getInt("ordinal") != ordinal
+                || !member.getRole().name().equals(row.getString("role"))
+                || !member.getRelativePath().equals(row.getString("relative_path"))
+                || !target.provider().name().equals(row.getString("provider"))
+                || !target.scopeSha256().equals(row.getString("scope_sha256"))
+                || !target.objectKey().equals(row.getString("object_key"))
+                || target.sizeBytes() != row.getLong("bytes") || !digest.equals(row.getString("sha256"))) {
+            throw new IllegalStateException("Blob member reservation differs from original inventory");
+        }
+        return new Slot(ordinal, target, reservation.base().datasetUri() + "/" + member.getRelativePath(), digest,
+                CatalogWriteObjectState.valueOf(row.getString("state")),
+                Optional.ofNullable(row.getString("version_id")).map(target::acknowledged));
+    }
+
+    private static void advance(Connection c, SourcePublicationReservation reservation, Slot slot,
+            CatalogWriteObjectState state, String version) throws SQLException {
+        try (var update = c.prepareStatement("""
+                UPDATE managed_lance_blob_stage_members SET state=?,version_id=?
+                WHERE fingerprint=? AND ordinal=? AND state=?
+                """)) {
+            update.setString(1, state.name());
+            update.setString(2, version);
+            update.setString(3, reservation.fingerprint());
+            update.setInt(4, slot.ordinal());
+            update.setString(5, slot.state().name());
+            if (update.executeUpdate() != 1) throw new IllegalStateException("Blob member reservation lost");
+        }
+    }
+}

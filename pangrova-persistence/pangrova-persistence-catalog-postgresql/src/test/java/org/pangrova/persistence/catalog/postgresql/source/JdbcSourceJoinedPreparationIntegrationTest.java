@@ -22,6 +22,11 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -42,6 +47,8 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
@@ -50,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -121,6 +129,75 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.load(KEY).orElseThrow().version()).isZero();
     }
 
+    @Test
+    void originalManagedBlobStageUsesTheExistingOwnerAndCatalogTransaction() throws Exception {
+        var fixture = fixture();
+        var reservation = fixture.reservation();
+        var authority = fixture.authority();
+        var transaction = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
+        var grant = new LanceBlobStageEvidence.Expected(transaction, 100L, 65536, 65536);
+        var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", SCHEMA_BYTES);
+        assertThat(issued.firstDispatch()).isTrue();
+        assertThat(authority.reopenBlobStage(reservation).orElseThrow().firstDispatch()).isFalse();
+        assertThat(authority.reopenBlobInventory(reservation)).isEmpty();
+
+        var evidence = authority.observeBlobStage(reservation, issued.invocation(),
+                stageInventory(reservation, transaction));
+        for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+            authority.startBlobMember(reservation, ordinal);
+            var revision = evidence.target(ordinal).acknowledged("fixture-original-" + ordinal);
+            authority.acknowledgeBlobMember(reservation, ordinal, revision);
+            var recorded = authority.acknowledgedBlobMember(reservation, ordinal).orElseThrow();
+            assertThat(recorded).isEqualTo(revision);
+            authority.confirmBlobMember(reservation, ordinal, recorded, HexFormat.of().formatHex(
+                    evidence.inventory().getMembers(ordinal).getSha256().toByteArray()));
+        }
+        var receipts = authority.verifiedBlobStage(reservation);
+        assertThat(receipts.dataAndMedia()).hasSize(2);
+        assertThat(authority.load(KEY).orElseThrow().version()).isZero();
+        assertThat(count(fixture.source(), "managed_lance_blob_stage_members")).isEqualTo(4);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
+        // A normal abort retains the original live-stage lease and all acknowledged versions.
+        authority.abort(reservation);
+        assertThat(authority.reserveCleanup(reservation)).isEmpty();
+        assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
+    }
+
+    private static byte[] stageInventory(SourcePublicationReservation reservation, UUID transaction) {
+        var members = List.of(
+                stageMember(Member.Role.MEDIA, "_blobs/media", "media"),
+                stageMember(Member.Role.MANIFEST, reservation.manifestRelativePath(), "manifest"),
+                stageMember(Member.Role.TRANSACTION, "_transactions/0-" + transaction + ".txn", "transaction"),
+                stageMember(Member.Role.DATA, "data/chunk.lance", "data"));
+        var digest = Sha256Digests.sha256();
+        digest.update("pangrova.lance.managed-blob.members.v1\0".getBytes(StandardCharsets.UTF_8));
+        digest.update(ByteBuffer.allocate(4).putInt(members.size()).array());
+        for (var member : members) {
+            var bytes = member.getRelativePathBytes();
+            digest.update(ByteBuffer.allocate(8).putInt(member.getRoleValue()).putInt(bytes.size()).array());
+            digest.update(bytes.asReadOnlyByteBuffer());
+            digest.update(ByteBuffer.allocate(8).putLong(member.getSizeBytes()).array());
+            digest.update(member.getSha256().asReadOnlyByteBuffer());
+        }
+        return LanceBlobStageInventory.newBuilder()
+                .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())))
+                .setTransactionUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
+                        .putLong(transaction.getMostSignificantBits()).putLong(transaction.getLeastSignificantBits())
+                        .array()))
+                .setTimestampNanos(100L).setVersion(1).setRows(2).setBlobFieldId(0)
+                .setTotalBytes(members.stream().mapToLong(Member::getSizeBytes).sum())
+                .setInventorySha256(ByteString.copyFrom(digest.digest()))
+                .setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
+                .setSemanticSchemaSha256(ByteString.copyFrom(SCHEMA_BYTES))
+                .addAllMembers(members).build().toByteArray();
+    }
+
+    private static Member stageMember(Member.Role role, String path, String text) {
+        var bytes = text.getBytes(StandardCharsets.UTF_8);
+        return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(bytes.length)
+                .setSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(bytes))).build();
+    }
+
     private static Fixture fixture() throws Exception {
         var source = MigratedPostgres.create();
         provision(source);
@@ -131,7 +208,9 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setCatalogRevision(DEPLOYMENT.revision())
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
         byte[] output = WriteOutputBinding.newBuilder().setLance(LanceWriteBinding.newBuilder()
-                .setCatalog(catalog).setDatasetUri(ROOT)).build().toByteArray();
+                .setCatalog(catalog).setDatasetUri(ROOT)
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                .setSchemaFenceSha256(checksum(SCHEMA_BYTES))).build().toByteArray();
         var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
         var declaration = new WriteDeclarationSnapshot(name, SCHEMA, SCHEMA, false);
         var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(List.of(
