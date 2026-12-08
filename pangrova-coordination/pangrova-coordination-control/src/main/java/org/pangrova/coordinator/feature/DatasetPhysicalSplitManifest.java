@@ -105,183 +105,62 @@ final class DatasetPhysicalSplitManifest {
             TrainingDatasetLifecycleStore.Intent intent, java.time.Clock clock,
             DatasetPhysicalManifest.Members enumerate) {
         var publication = DatasetPhysicalSplitPlan.requireRoute(context, route);
-        var existing = store.find(key, intent, clock.instant());
-        DatasetPhysicalManifest.Header header;
-        if (existing.isPresent()) {
-            header = existing.orElseThrow();
-        } else {
-            var sealed = store.sealMembers(key, intent, context.storageScopeSha256(), enumerate, clock);
-            header = store.find(key, intent, clock.instant()).orElseThrow();
-            if (!sealed.equals(header)) {
-                throw new IllegalStateException("Persisted physical Dataset header differs from its seal");
-            }
-        }
-        if (!header.logicalManifestSha256().equals(context.manifestSha256())
-                || !header.storageScopeSha256().equals(context.storageScopeSha256())) {
-            throw new IllegalStateException("Stored physical Dataset manifest differs from its admitted context");
-        }
-        return new StoredPlan(context, route, publication, store, key, intent, clock, header);
+        var manifest = DatasetStoredManifest.openOrSeal(context, store, key, intent, clock, enumerate,
+                member -> decodeFile(context, route, publication, member));
+        return new StoredPlan(context, manifest);
     }
 
-    /**
-     * Borrowed immutable header and bounded store access. No descriptor list or per-file cache
-     * is retained across calls; each access rechecks the exact live lifecycle owner.
-     */
+    /** Existing private whole-object serving retains its exact reader domain. */
     static final class StoredPlan {
         private final DatasetPhysicalSplitPlan.Context context;
-        private final ObjectLocation route;
-        private final ExactSourceReadContract.PhysicalLocatorPublication publication;
-        private final DatasetPhysicalManifest.Store store;
-        private final TrainingDatasetLifecycleStore.Key key;
-        private final TrainingDatasetLifecycleStore.Intent intent;
-        private final java.time.Clock clock;
-        private final DatasetPhysicalManifest.Header header;
+        private final DatasetStoredManifest<DatasetPhysicalSplitPlan.QualifiedFile> manifest;
 
-        StoredPlan(DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
-                ExactSourceReadContract.PhysicalLocatorPublication publication, DatasetPhysicalManifest.Store store,
-                TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
-                java.time.Clock clock, DatasetPhysicalManifest.Header header) {
+        StoredPlan(DatasetPhysicalSplitPlan.Context context,
+                DatasetStoredManifest<DatasetPhysicalSplitPlan.QualifiedFile> manifest) {
             this.context = context;
-            this.route = route;
-            this.publication = publication;
-            this.store = store;
-            this.key = key;
-            this.intent = intent;
-            this.clock = clock;
-            this.header = header;
+            this.manifest = manifest;
         }
 
-        String sha256() { return header.planSha256(); }
+        String sha256() { return manifest.sha256(); }
 
-        Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() {
-            if (header.memberCount() == 0) return Optional.empty();
-            var page = readNext("", 0);
-            return Optional.of(initial(page.page().members().get(0).id()));
-        }
+        Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() { return manifest.begin(); }
 
         Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
-            var located = locate(checkpoint);
-            var page = located.page();
-            if (!checkpoint.exhausted()) return Optional.of(checkpoint);
-            int index = located.index();
-            if (index + 1 < page.members().size()) {
-                return Optional.of(initial(page.members().get(index + 1).id()));
-            }
-            if (located.finalPage()) return Optional.empty();
-            var next = readNext(page.lastMemberId(), Math.addExact(page.ordinal(), 1));
-            return Optional.of(initial(next.page().members().get(0).id()));
+            return manifest.resume(checkpoint);
         }
 
-        /** Discover only bounded opaque member identities, independently from consumer progress. */
         DatasetPhysicalSplitPlan.MetadataPage metadataPage(
                 Optional<DatasetPhysicalSplitPlan.MetadataCursor> after, int limit) {
-            Objects.requireNonNull(after);
-            if (limit <= 0 || limit > MAX_PAGE_MEMBERS) {
-                throw new IllegalArgumentException("Invalid Dataset metadata page limit");
-            }
-            Page page;
-            boolean finalPage;
-            int start;
-            if (after.isEmpty()) {
-                if (header.memberCount() == 0) return emptyMetadataPage();
-                var first = readNext("", 0);
-                page = first.page();
-                finalPage = first.finalPage();
-                start = 0;
-            } else {
-                var cursor = after.orElseThrow();
-                var located = locate(new DatasetPhysicalSplitPlan.Checkpoint(
-                        cursor.planSha256(), cursor.lastMemberId(), -1));
-                page = located.page();
-                finalPage = located.finalPage();
-                start = located.index() + 1;
-                if (start == page.members().size()) {
-                    if (finalPage) return emptyMetadataPage();
-                    var next = readNext(page.lastMemberId(), Math.addExact(page.ordinal(), 1));
-                    page = next.page();
-                    finalPage = next.finalPage();
-                    start = 0;
-                }
-            }
-            // A response contains identities from at most one stored page. A
-            // short response may therefore still have a continuation.
-            int end = Math.min(page.members().size(), start + limit);
-            var ids = page.members().subList(start, end).stream().map(DatasetPhysicalSplitPlan.Member::id).toList();
-            var next = end < page.members().size() || !finalPage
-                    ? Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(sha256(), ids.get(ids.size() - 1)))
-                    : Optional.<DatasetPhysicalSplitPlan.MetadataCursor>empty();
-            return new DatasetPhysicalSplitPlan.MetadataPage(ids, next);
-        }
-
-        private static DatasetPhysicalSplitPlan.MetadataPage emptyMetadataPage() {
-            return new DatasetPhysicalSplitPlan.MetadataPage(List.of(), Optional.empty());
+            return manifest.metadataPage(after, limit);
         }
 
         DatasetPhysicalSplitPlan.Member requireCheckpoint(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
-            var located = locate(checkpoint);
-            return located.page().members().get(located.index());
+            var member = manifest.requireCheckpoint(checkpoint);
+            return new DatasetPhysicalSplitPlan.Member(member.id(), member.descriptor());
         }
 
         DatasetPhysicalSplitPlan.PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint from,
                 org.pangrova.planner.analysis.AuthorizedRelation current, int maxRows) {
             return DatasetPhysicalSplitPlan.preparePage(context, requireCheckpoint(from), from, current, maxRows);
         }
+    }
 
-        private DatasetPhysicalSplitPlan.Checkpoint initial(String memberId) {
-            return new DatasetPhysicalSplitPlan.Checkpoint(sha256(), memberId, -1);
-        }
-
-        private Located locate(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
-            if (!sha256().equals(checkpoint.planSha256())) {
-                throw new IllegalStateException("Checkpoint belongs to another Dataset plan");
+    private static DatasetStoredManifest.Decoded<DatasetPhysicalSplitPlan.QualifiedFile> decodeFile(
+            DatasetPhysicalSplitPlan.Context context, ObjectLocation route,
+            ExactSourceReadContract.PhysicalLocatorPublication publication,
+            DatasetPhysicalManifest.Member member) {
+        try {
+            var split = org.pangrova.protocol.v2.DataSplit.parseFrom(member.split().canonicalSplitBytes());
+            var file = new DatasetPhysicalSplitPlan.QualifiedFile(member.split(),
+                    ExactSourceReadContract.require(split));
+            DatasetPhysicalSplitPlan.requireQualified(context, route, publication, file);
+            if (!member.memberId().equals(DatasetPhysicalSplitPlan.memberId(context, file))) {
+                throw new IllegalStateException("Physical Dataset member differs from its committed descriptor");
             }
-            var stored = store.pageContaining(key, intent, sha256(), checkpoint.memberId(), clock.instant())
-                    .orElseThrow(() -> new IllegalStateException("Checkpoint does not address an admitted member"));
-            var page = decode(stored.page());
-            for (int index = 0; index < page.members().size(); index++) {
-                if (page.members().get(index).id().equals(checkpoint.memberId())) {
-                    return new Located(page, index, stored.finalPage());
-                }
-            }
-            throw new IllegalStateException("Stored physical page does not contain its requested member");
+            return new DatasetStoredManifest.Decoded<>(file, DatasetPhysicalSplitPlan.retainedBytes(file));
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Invalid stored physical descriptor", failure);
         }
-
-        private Located readNext(String previous, int ordinal) {
-            var stored = store.page(key, intent, sha256(), previous, clock.instant()).orElseThrow(
-                    () -> new IllegalStateException("Sealed physical Dataset page is missing"));
-            var page = decode(stored.page());
-            if (page.ordinal() != ordinal || !page.previousMemberId().orElse("").equals(previous)
-                    || (ordinal == 0 && stored.finalPage() != (page.members().size() == header.memberCount()))) {
-                throw new IllegalStateException("Sealed physical Dataset successor differs from its page chain");
-            }
-            return new Located(page, 0, stored.finalPage());
-        }
-
-        private Page decode(DatasetPhysicalManifest.Page stored) {
-            if (!sha256().equals(stored.planSha256()) || stored.members().size() > header.memberCount()) {
-                throw new IllegalStateException("Stored physical page differs from its immutable header");
-            }
-            var members = stored.members().stream().map(member -> {
-                try {
-                    var split = org.pangrova.protocol.v2.DataSplit.parseFrom(member.split().canonicalSplitBytes());
-                    var file = new DatasetPhysicalSplitPlan.QualifiedFile(member.split(),
-                            ExactSourceReadContract.require(split));
-                    DatasetPhysicalSplitPlan.requireQualified(context, route, publication, file);
-                    if (!member.memberId().equals(DatasetPhysicalSplitPlan.memberId(context, file))) {
-                        throw new IllegalStateException(
-                                "Physical Dataset member differs from its committed descriptor");
-                    }
-                    return new DatasetPhysicalSplitPlan.Member(member.memberId(), file);
-                } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-                    throw new IllegalArgumentException("Invalid stored physical descriptor", failure);
-                }
-            }).toList();
-            return new Page(stored.planSha256(), stored.ordinal(),
-                    Optional.of(stored.previousMemberId()).filter(value -> !value.isEmpty()),
-                    members, stored.pageSha256());
-        }
-
-        private record Located(Page page, int index, boolean finalPage) {}
     }
 
     @FunctionalInterface

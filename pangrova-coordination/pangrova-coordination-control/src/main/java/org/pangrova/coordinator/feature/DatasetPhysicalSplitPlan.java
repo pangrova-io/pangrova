@@ -237,7 +237,7 @@ public final class DatasetPhysicalSplitPlan {
                 new SplitPlanningBudget.EncodedMetadataBudget(DatasetPhysicalManifest.MAX_ROOT_BYTES));
     }
 
-    private static Context context(TrainingDatasetLifecycleStore.Version version,
+    static Context context(TrainingDatasetLifecycleStore.Version version,
             QuerySession.SnapshotReadFence fence, ObjectLocation route, Instant now) {
         var definition = version.definition();
         var format = definition.source().format();
@@ -283,7 +283,7 @@ public final class DatasetPhysicalSplitPlan {
                 PhysicalLocatorPagePlan.forRelation(current).page(from.confirmedPosition(), maxRows));
     }
 
-    private static void requireCompilation(Context context, AuthorizedRelation relation) {
+    static void requireCompilation(Context context, AuthorizedRelation relation) {
         if (relation.sources().size() != 1 || !relation.splitIndependent()
                 || relation.stageGraph().stages().size() != 1 || !relation.stageGraph().transfers().isEmpty()
                 || !Sha256Digests.matchesSha256(relation.planBytes(), context.planSha256())) {

@@ -1,0 +1,191 @@
+package org.pangrova.coordinator.feature;
+
+import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
+import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
+import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import org.pangrova.protocol.v2.DataSplit;
+
+import java.time.Clock;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Supplier;
+
+/** Private candidate for a retained Native manifest partition; does not admit a Worker or a public cursor. */
+final class DatasetNativePartitionPlan {
+    private DatasetNativePartitionPlan() {}
+
+    static Stored prepare(TrainingDatasetStatementService.SnapshotRead read,
+            CatalogRegistry registry, TrainingDatasetSourceRetention retention,
+            TrainingDatasetLifecycleStore lifecycle, Clock clock) {
+        var source = read.version().definition().source();
+        var fence = read.session().snapshotReadFence().orElseThrow();
+        if (ConnectorFormat.fromFormatName(source.format()) != ConnectorFormat.LANCE
+                || read.members().size() != 1) {
+            throw new IllegalArgumentException("Native partition inventory requires one retained Lance source");
+        }
+        var handle = registry.getCatalog(TrainingDatasetSourceRetention.name(source).catalog());
+        var descriptor = handle.getDescriptor();
+        if (handle.getState() != CatalogState.ACTIVE
+                || !Sha256Digests.matchesSha256(CatalogExecutionBindingFactory.from(descriptor).toByteArray(),
+                        fence.catalogSha256())) {
+            throw new IllegalStateException("Partition inventory requires its original catalog deployment");
+        }
+        var properties = descriptor.properties();
+        CatalogStorageRoutingContract.requireS3Routing(properties);
+        // Use the original managed-source namespace, not a new synthetic file-revision profile.
+        var route = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, source.location(),
+                properties.get("native.storage.s3.endpoint"), properties.get("native.storage.s3.region"),
+                Map.of(), Map.of("path-style-access", properties.get("native.storage.s3.path-style-access")));
+        var context = DatasetPhysicalSplitPlan.context(read.version(), fence, route, clock.instant());
+        RetainedScanEvidence.requireComplete(fence, read.relation().sources());
+        DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
+        var verifier = new DatasetPhysicalManifest.MemberVerifier(read.version(), route.revisionScopeSha256());
+        return owned(read, () -> {
+            var manifest = DatasetStoredManifest.openOrSeal(context, lifecycle.physicalManifests(),
+                    read.version().definition().key(), read.intent(), clock, visitor -> {
+                        var count = new java.util.concurrent.atomic.AtomicInteger();
+                        DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),
+                                read.session(), read.relation(), registry, retention, read.validateOwner(),
+                                DatasetPhysicalSplitPlan.durableEnrollmentBudget(),
+                                DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR, split -> {
+                                    visitor.accept(verifier.enroll(split));
+                                    count.incrementAndGet();
+                                });
+                        // The retained route is currently established by the original exact partition
+                        // descriptor. An empty selection needs an independently joined acceptance scope.
+                        if (count.get() == 0) {
+                            throw new IllegalStateException(
+                                    "Empty partition inventory lacks an exact scope observation");
+                        }
+                    }, member -> decode(verifier, member));
+            if (manifest.count() == 0) {
+                throw new IllegalStateException("Empty partition inventory lacks an exact scope observation");
+            }
+            return new Stored(read, context, route, manifest);
+        });
+    }
+
+    private record Partition(DatasetPhysicalLocator.ManifestPartition locator, DataSplit split) {}
+
+    private static DatasetStoredManifest.Decoded<Partition> decode(DatasetPhysicalManifest.MemberVerifier verifier,
+            DatasetPhysicalManifest.Member member) {
+        var locator = verifier.require(member);
+        if (!(locator instanceof DatasetPhysicalLocator.ManifestPartition partition)) {
+            throw new IllegalStateException("Stored member is not an accepted manifest partition");
+        }
+        try {
+            return new DatasetStoredManifest.Decoded<>(new Partition(partition,
+                    DataSplit.parseFrom(member.split().canonicalSplitBytes())), locator.retainedBytes(member.split()));
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Invalid stored partition descriptor", failure);
+        }
+    }
+
+    private static void validateOwner(TrainingDatasetStatementService.SnapshotRead read) {
+        if (read.session().queryAuthority().orElseThrow().isClosed()) {
+            throw new IllegalStateException("Partition metadata query is closed");
+        }
+        read.members().forEach(member -> read.validateOwner().accept(member.hold()));
+    }
+
+    private static <T> T owned(TrainingDatasetStatementService.SnapshotRead read, Supplier<T> action) {
+        try (var operation = read.session().queryAuthority().orElseThrow().enterOperation()) {
+            validateOwner(read);
+            T result = action.get();
+            validateOwner(read);
+            return result;
+        }
+    }
+
+    /** Reopened metadata under the same current source owner. No persisted carrier subset is reused. */
+    static final class Stored {
+        private final TrainingDatasetStatementService.SnapshotRead read;
+        private final DatasetPhysicalSplitPlan.Context context;
+        private final ObjectLocation route;
+        private final DatasetStoredManifest<Partition> manifest;
+
+        private Stored(TrainingDatasetStatementService.SnapshotRead read, DatasetPhysicalSplitPlan.Context context,
+                ObjectLocation route, DatasetStoredManifest<Partition> manifest) {
+            this.read = read;
+            this.context = context;
+            this.route = route;
+            this.manifest = manifest;
+        }
+
+        String sha256() { return manifest.sha256(); }
+
+        Optional<DatasetPhysicalSplitPlan.Checkpoint> begin() {
+            return owned(read, manifest::begin);
+        }
+
+        Optional<DatasetPhysicalSplitPlan.Checkpoint> resume(DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
+            return owned(read, () -> manifest.resume(checkpoint));
+        }
+
+        DatasetPhysicalSplitPlan.MetadataPage metadataPage(Optional<DatasetPhysicalSplitPlan.MetadataCursor> after,
+                int limit) {
+            return owned(read, () -> manifest.metadataPage(after, limit));
+        }
+
+        PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows,
+                NativeDatasetReadReceiptPort receipts) {
+            return owned(read, () -> {
+                var partition = manifest.requireCheckpoint(checkpoint).descriptor();
+                DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
+                if (checkpoint.exhausted() || checkpoint.confirmedPosition() >= partition.locator().physicalRows()) {
+                    throw new IllegalArgumentException("Partition checkpoint is outside its recorded physical extent");
+                }
+                byte[] page = PhysicalLocatorPagePlan.forRelation(read.relation())
+                        .page(checkpoint.confirmedPosition(), maxRows);
+                var source = read.relation().sources().get(0);
+                var connectorSession = SessionContextConverter.toConnectorSession(
+                        read.session(), source.catalogName(), source.schemaName());
+                return hydrate(checkpoint, page, partition.split(), route, connectorSession, receipts);
+            });
+        }
+    }
+
+    /** Candidate for future independently qualified Native dispatch; no reader receipt or checkpoint advancement. */
+    record PreparedPage(DatasetPhysicalSplitPlan.Checkpoint from, byte[] planBytes, DataSplit split,
+            long exactObjectBytes, int exactObjectCount) {
+        PreparedPage { planBytes = planBytes.clone(); }
+        @Override public byte[] planBytes() { return planBytes.clone(); }
+    }
+
+    /** Reuse the actual projection/receipt transport; count exactly the original selected objects. */
+    static PreparedPage hydrate(DatasetPhysicalSplitPlan.Checkpoint checkpoint, byte[] page, DataSplit split,
+            ObjectLocation route, org.pangrova.connector.api.session.ConnectorSession session,
+            NativeDatasetReadReceiptPort receipts) {
+        try {
+            var projection = NativeDatasetReadPlanCodec.physicalProjection(SubstraitPlanCodec.parse(page));
+            var planned = receipts.planReadSplit(session, split, projection);
+            var partition = planned.getFileDetail().getScanPartition();
+            var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
+            route.requireRevisionPath(StorageType.S3, selection.manifest().revision());
+            long bytes = selection.manifest().revision().sizeBytes();
+            for (var receipt : selection.objects()) {
+                route.requireRevisionPath(StorageType.S3, receipt.revision());
+                bytes = Math.addExact(bytes, receipt.revision().sizeBytes());
+            }
+            return new PreparedPage(checkpoint, page, planned, bytes, Math.addExact(1, selection.objects().size()));
+        } catch (InvalidProtocolBufferException failure) {
+            throw new IllegalArgumentException("Invalid protected partition page plan", failure);
+        }
+    }
+}

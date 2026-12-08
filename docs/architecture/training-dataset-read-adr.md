@@ -233,6 +233,20 @@ runtime operations. Durable preparation alone grants neither an execution
 lease nor public partition cursor admission. The current public/private
 whole-object serving cohort is unchanged.
 
+The private Coordinator partition plan now uses the original managed-source
+filesystem namespace and the same guarded retained connector iterator. Its
+durable lookup, page-chain verification and metadata cursor are shared with
+the whole-object plan. Preparing one partition page uses the current protected
+projection/filter/keyset plan with the physical row-position field and asks
+the existing Native partition receipt port for exactly the format-derived
+carrier set. The candidate charges the original manifest and selected object
+versions independently of unselected carriers, while retaining the same
+logical partition identity. It neither persists the projection-specific
+carrier subset nor advances consumer checkpoints. Empty partition inventory
+requires separate accepted-scope observation before qualification; no
+provider route is inferred from an empty enumeration. The public stable-cursor
+gate and actual Native admission remain unchanged.
+
 V253 binds descriptor pages and their immutable manifest header to the original
 published scalar Dataset row, logical manifest and durable source owner. Page
 insertions and the complete header seal commit in one lifecycle transaction:

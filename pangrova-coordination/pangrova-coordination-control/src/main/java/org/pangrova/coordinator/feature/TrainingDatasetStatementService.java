@@ -72,6 +72,7 @@ public final class TrainingDatasetStatementService {
     private final DatasetRetainedSourceAuthority.QualificationPlanner qualification;
     private final StorageAuthorityResolver storageAuthority;
     private final PhysicalManifestPlanner physicalManifestPlanner;
+    private final PartitionManifestPlanner partitionManifestPlanner;
     private final TrainingDatasetRetentionMaintenance retentionMaintenance;
     private final TrainingDatasetDefinitionValidator validator = new TrainingDatasetDefinitionValidator();
     private final Clock clock;
@@ -84,6 +85,11 @@ public final class TrainingDatasetStatementService {
     @FunctionalInterface
     private interface PhysicalManifestPlanner {
         DatasetPhysicalSplitManifest.StoredPlan prepare(SnapshotRead read, Clock clock);
+    }
+
+    @FunctionalInterface
+    private interface PartitionManifestPlanner {
+        DatasetNativePartitionPlan.Stored prepare(SnapshotRead read, Clock clock);
     }
 
     /** Borrowed V215/V180 authority for accepted Paimon metadata and durable Dataset owners. */
@@ -132,6 +138,8 @@ public final class TrainingDatasetStatementService {
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
         storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
         physicalManifestPlanner = (read, lifecycleClock) -> DatasetPhysicalSplitPlan.prepareStored(
+                read, catalogs, retention, lifecycle, lifecycleClock);
+        partitionManifestPlanner = (read, lifecycleClock) -> DatasetNativePartitionPlan.prepare(
                 read, catalogs, retention, lifecycle, lifecycleClock);
         this.clock = Objects.requireNonNull(clock);
         retentionMaintenance = new TrainingDatasetRetentionMaintenance(lifecycle, jobs, this::releaseSources,
@@ -710,6 +718,14 @@ public final class TrainingDatasetStatementService {
     /** The read service already owns the guarded compilation and its durable read lease. */
     DatasetPhysicalSplitManifest.StoredPlan preparePhysicalManifest(SnapshotRead read) {
         return physicalManifestPlanner.prepare(read, clock);
+    }
+
+    /** Private Native partition preparation under the same ordinary retained read authority. */
+    @org.pangrova.common.api.annotation.Internal
+    DatasetNativePartitionPlan.Stored preparePartitionManifest(Key key, String manifestSha256, QuerySession caller) {
+        try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
+            return partitionManifestPlanner.prepare(snapshotRead(key, caller, manifestSha256), clock);
+        }
     }
 
     private static ConnectorReadSelection exactSelection(AuthorizedRelation relation, SourceSelector selector) {

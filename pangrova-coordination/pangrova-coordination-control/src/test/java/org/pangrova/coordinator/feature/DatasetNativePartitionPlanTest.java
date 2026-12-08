@@ -1,0 +1,160 @@
+package org.pangrova.coordinator.feature;
+
+import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Plan;
+import io.substrait.proto.PlanRel;
+import io.substrait.proto.ReadRel;
+import io.substrait.proto.Rel;
+import io.substrait.proto.RelRoot;
+import io.substrait.proto.Type;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+class DatasetNativePartitionPlanTest {
+    private static final String ROOT = "s3://bucket/warehouse/table";
+    private static final String SOURCE = "lake.db.records";
+    private static final String MEMBERSHIP = Sha256Digests.sha256Hex("accepted-member");
+    private static final String MANIFEST = "_pangrova/prepared/" + MEMBERSHIP + ".manifest";
+    private final ObjectLocation route = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE,
+            StorageType.S3, ROOT, "", "us-east-1", Map.of(), Map.of());
+    private final CatalogExecutionBinding catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+            .setCatalogIncarnationId("instance").setCatalogRevision(1).setConnectorProvider("lance")
+            .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32])).build();
+    private final AcceptedSourceSnapshot accepted = new AcceptedSourceSnapshot(
+            new SourceCatalogDeployment("lake", "instance", 1), "tenant", "table", 1, ROOT, 3, MANIFEST,
+            HexFormat.of().parseHex(Sha256Digests.sha256Hex("manifest")), new byte[32],
+            8, "V2", MEMBERSHIP, 1, route.revisionScopeSha256());
+
+    @Test
+    void finalPageProjectionHydratesTwoCarriersAndBudgetsOnlyOriginalSelectedRevisions() {
+        var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
+        byte[] page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records"))
+                .page(checkpoint.confirmedPosition(), 64);
+        var raw = split(7);
+        var fixture = new ReceiptFixture(route, accepted);
+        var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, raw, route, session(), fixture);
+        assertThat(prepared.from()).isEqualTo(checkpoint);
+        assertThat(prepared.planBytes()).isEqualTo(page);
+        assertThat(prepared.split().getSplitId()).isEqualTo(raw.getSplitId());
+        assertThat(prepared.split().getFileDetail().getScanPartition().getExactReadReceipts()
+                .getPhysicalProjectionList()).containsExactly("key", "$pangrova$row_position");
+        var receipts = NativeDatasetReadReceiptCodec.decodeOriginalSelection(
+                prepared.split().getFileDetail().getScanPartition());
+        assertThat(receipts.objects()).containsExactly(fixture.first, fixture.second);
+        assertThat(receipts.completeDataObjects()).isEqualTo(3);
+        assertThat(prepared.exactObjectCount()).isEqualTo(3);
+        assertThat(prepared.exactObjectBytes()).isEqualTo(17L);
+        assertThat(raw.getFileDetail().getScanPartition().hasExactReadReceipts()).isFalse();
+    }
+
+    private DataSplit split(long id) {
+        var reference = SourceSnapshotCodec.encode(accepted, catalog);
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
+                .setScanPartition(ScanPartitionDetail.newBuilder().setAcceptedSnapshot(reference).setPartitionId(id)
+                        .setPhysicalRows(32).setManifestSha256(reference.getManifestSha256())
+                        .setPhysicalSchemaSha256(reference.getPhysicalSchemaSha256())).build();
+        return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "lance", SOURCE, "3", "table:3:" + id, ROOT, 0, 0, Map.of(), detail))
+                .toBuilder().setCatalog(catalog).build();
+    }
+
+    private static ConnectorSession session() {
+        var query = new org.pangrova.query.api.session.QuerySession("test-read", Map.of(),
+                new org.pangrova.security.api.identity.UserIdentity("trainer", Set.of(), Map.of(), Instant.EPOCH),
+                "tenant", Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        return SessionContextConverter.toConnectorSession(query, "lake", "db");
+    }
+
+    private static byte[] protectedPlan() {
+        var keyType = Type.newBuilder().setI64(Type.I64.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)).build();
+        var schema = NamedStruct.newBuilder().addNames("key")
+                .setStruct(Type.Struct.newBuilder().addTypes(keyType));
+        return Plan.newBuilder().setVersion(SubstraitProtocolVersion.build())
+                .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder().addNames("key")
+                        .setInput(Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
+                                .setNamedTable(ReadRel.NamedTable.newBuilder()
+                                        .addAllNames(List.of("lake", "db", "records")))))))
+                .build().toByteArray();
+    }
+
+    /** Protocol-level transport fixture only. The installed Native SDK still owns production requirements. */
+    private static final class ReceiptFixture implements NativeDatasetReadReceiptPort {
+        private final SourceRetentionIdentity identity;
+        private final CatalogObjectMembership.Scope scope;
+        private final ExactReceipt first;
+        private final ExactReceipt second;
+        private final AcceptedSourceClosure closure;
+
+        ReceiptFixture(ObjectLocation route, AcceptedSourceSnapshot accepted) {
+            identity = SourceRetentionIdentity.from(accepted);
+            scope = new CatalogObjectMembership.Scope(route.revisionScopeSha256(), ROOT);
+            var manifest = receipt(route, MANIFEST, "manifest-v1", "manifest");
+            first = receipt(route, "data/a.lance", "object-v1", "part");
+            second = receipt(route, "data/b.lance", "object-v2", "other");
+            var unused = receipt(route, "data/c.lance", "object-v3", "not-selected");
+            var complete = CatalogObjectMembership.retained(scope,
+                    List.of(first, second, unused).stream().map(item -> item.toMembershipReceipt(scope)).iterator());
+            closure = new AcceptedSourceClosure(identity, manifest, 3, complete.digest(scope));
+        }
+
+        @Override
+        public ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session, ScanPartitionDetail partition,
+                AcceptedSourceSnapshot snapshot, List<String> projection) {
+            assertThat(projection).containsExactly("key", "$pangrova$row_position");
+            var requirements = new Requirements(identity, partition.getPartitionId(), partition.getPhysicalRows(),
+                    List.of(new ObjectRequirement("data/a.lance", 4), new ObjectRequirement("data/b.lance", 5)));
+            return NativeDatasetReadPlanCodec.freezeProjection(
+                    hydratePartitionReadReceipts(session, partition, snapshot, requirements), projection);
+        }
+
+        @Override
+        public Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+                Requirements requirements) {
+            var selected = CatalogObjectMembership.verifyExact(scope, requirements.required(snapshot).iterator(),
+                    List.of(first, second).iterator());
+            return new Hydrated(snapshot, requirements, new SelectedMembers(
+                    closure, List.of(first, second), selected.digest(scope)));
+        }
+
+        private static ExactReceipt receipt(ObjectLocation route, String relative, String version, String contents) {
+            return new ExactReceipt(ROOT + "/" + relative,
+                    route.exactRevision(relative, version, contents.getBytes(StandardCharsets.UTF_8).length),
+                    Sha256Digests.sha256Hex(contents));
+        }
+    }
+}
