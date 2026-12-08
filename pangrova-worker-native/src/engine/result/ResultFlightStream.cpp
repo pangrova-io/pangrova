@@ -141,27 +141,27 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
                        << " detached=" << info_.ownership->detached()
                        << " reader_epoch=" << reader_epoch_
                        << " failure=" << (failure_.ok() ? std::string() : failure_.ToString());
-    // A detach or a resume superseded this stream, so its reader already handed the attempt on.
-    // Only the current reader may end the attempt destructively.
-    if (!current()) {
+    // Retire and revoke in one epoch-checked transition: a detach or resume that superseded this
+    // stream in between must keep its successor's authority and queue intact.
+    if (!info_.ownership->retireReader(reader_epoch_)) {
       schema_frame_ = ResultPayloadQueue::Frame{};
       return failure_.ok() || failure_.IsCancelled() ? arrow::Status::OK() : failure_;
     }
-    const auto release = folly::makeGuard([this] { info_.ownership->releaseReader(reader_epoch_); });
     if (failure_.ok()) {
       if (!committed) {
-        (void)fail(arrow::Status::IOError("Result reader closed before committed EOF"));
+        failure_ = arrow::Status::IOError("Result reader closed before committed EOF");
+        reportTerminalFailure(failure_);
       } else if (info_.report_stream_finished) {
         try {
           delivery_.set_transport_complete_nanos(elapsedNanos());
           info_.report_stream_finished(delivery_);
         } catch (const std::exception& error) {
-          (void)fail(arrow::Status::IOError("Cannot commit result delivery: ", error.what()));
+          failure_ = arrow::Status::IOError("Cannot commit result delivery: ", error.what());
+          reportTerminalFailure(failure_);
         }
       }
     }
     schema_frame_ = ResultPayloadQueue::Frame{};
-    info_.ownership->revokeAuthority();
     info_.queue->abort(arrow::Status::Cancelled("Result Flight reader closed"));
     info_.ownership->revokeAndClearQueue();
     return failure_;
@@ -184,9 +184,18 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
         info_.authority.deadline_epoch_ms() > static_cast<uint64_t>(epochMillis());
   }
 
+  void reportTerminalFailure(const arrow::Status& status) {
+    if (!info_.report_stream_failure) return;
+    try {
+      info_.report_stream_failure(status.ToString());
+    } catch (const std::exception& error) {
+      logFailure(arrow::Status::IOError("Result stream failure report failed: ", error.what()));
+    }
+  }
+
   arrow::Status fail(const arrow::Status& status) {
     failure_ = status;
-    if (info_.ownership->revokeAuthority() && info_.report_stream_failure) {
+    if (info_.ownership->revokeAuthorityFor(reader_epoch_) && info_.report_stream_failure) {
       try {
         info_.report_stream_failure(status.ToString());
       } catch (const std::exception& error) {

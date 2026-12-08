@@ -21,6 +21,27 @@ bool ResultOwnershipState::revokeAuthority() {
   std::lock_guard<std::mutex> lock(mutex_);
   return !authority_revoked_.exchange(true, std::memory_order_acq_rel);
 }
+bool ResultOwnershipState::revokeAuthorityFor(uint64_t epoch) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (epoch == 0 || epoch != reader_epoch_) return false;
+  return !authority_revoked_.exchange(true, std::memory_order_acq_rel);
+}
+bool ResultOwnershipState::retireReader(uint64_t epoch) {
+  std::function<void()> notify;
+  bool retired = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (epoch == 0 || epoch != reader_epoch_) return false;
+    authority_revoked_.store(true, std::memory_order_release);
+    if (active_readers_ == 0) std::terminate();
+    --active_readers_;
+    reader_epoch_ = 0;
+    notify = takeDrainedListenerLocked();
+    retired = true;
+  }
+  if (notify) notify();
+  return retired;
+}
 void ResultOwnershipState::revokeAndClearQueue() {
   std::function<void()> notify;
   {

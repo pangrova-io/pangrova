@@ -21,6 +21,12 @@ class ResultOwnershipState {
   void stopProducer();
   // Returns true for the caller that first revokes this authority.
   bool revokeAuthority();
+  // Revokes only if the caller still owns the current reader epoch. A stream that a detach or
+  // resume superseded must never revoke the authority or report terminal failure for its successor.
+  bool revokeAuthorityFor(uint64_t epoch);
+  // Atomically revokes the authority and releases the current reader. Returns false without any
+  // effect when epoch is no longer current, so a superseded completion cannot abort its successor.
+  bool retireReader(uint64_t epoch);
   // Flight checks admission on every payload without taking the lifetime mutex.
   bool authorityRevoked() const noexcept {
     return authority_revoked_.load(std::memory_order_acquire);

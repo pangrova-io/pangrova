@@ -100,6 +100,25 @@ TEST_F(ResultOwnershipStateTest, EveryDetachMintsANewGeneration) {
   state_->releaseReader(latest);
 }
 
+TEST_F(ResultOwnershipStateTest, SupersededReaderCannotRevokeOrRetireTheResumedAuthority) {
+  const auto first_reader = state_->acquireReader();
+  const auto generation = state_->beginDetach();
+  ASSERT_TRUE(generation.has_value());
+  const auto resumed_reader = state_->resumeReader(*generation);
+  // A completion that interleaved with detach/resume must not touch its successor.
+  EXPECT_FALSE(state_->revokeAuthorityFor(first_reader));
+  EXPECT_FALSE(state_->retireReader(first_reader));
+  EXPECT_FALSE(state_->authorityRevoked());
+  EXPECT_TRUE(state_->isCurrentReader(resumed_reader));
+  // The current reader owns the single destructive transition.
+  EXPECT_TRUE(state_->retireReader(resumed_reader));
+  EXPECT_TRUE(state_->authorityRevoked());
+  EXPECT_FALSE(state_->retireReader(resumed_reader));
+  state_->stopProducer();
+  state_->revokeAndClearQueue();
+  EXPECT_TRUE(state_->evidence().drained());
+}
+
 TEST_F(ResultOwnershipStateTest, RevokedAuthorityRefusesResume) {
   state_->acquireReader();
   const auto generation = state_->beginDetach();
