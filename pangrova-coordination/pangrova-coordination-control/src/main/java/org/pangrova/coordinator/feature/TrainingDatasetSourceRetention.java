@@ -19,7 +19,6 @@ import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
 import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
-import org.pangrova.protocol.v2.DataSplit;
 import java.util.function.Consumer;
 import org.pangrova.query.api.session.QuerySession;
 
@@ -262,8 +261,20 @@ final class TrainingDatasetSourceRetention {
         }
     }
 
+    /** Verify the original authoritative namespace even when its selected file inventory is empty. */
+    void requirePhysicalPublicationScope(Version version, SourceHoldStatus member,
+            org.pangrova.filesystem.api.object.ObjectLocation route) {
+        if (!usesAuthoritativePublication(member.hold())) return;
+        var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs,
+                requirePaimonAuthority()::restore);
+        if (!publication.root().scope().namespaceId().equals(route.revisionScopeSha256())) {
+            throw new IllegalStateException("Physical Dataset scope differs from its original retained publication");
+        }
+    }
+
+    /** Preserve the accepted membership proof for the caller's explicit descriptor use. */
     ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, Runnable checkpoint,
-            Consumer<DataSplit> visitor) {
+            Consumer<org.pangrova.protocol.catalog.PaimonRetainedFileRead> visitor) {
         checkpoint.run();
         var authority = requirePaimonAuthority();
         var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs, authority::restore);
@@ -274,7 +285,7 @@ final class TrainingDatasetSourceRetention {
                 if (!publication.equals(file.publication())) {
                     throw new IllegalStateException("Paimon file differs from the retained Dataset publication");
                 }
-                visitor.accept(file.candidate().descriptor());
+                visitor.accept(file);
             });
             checkpoint.run();
             validate(version, member);

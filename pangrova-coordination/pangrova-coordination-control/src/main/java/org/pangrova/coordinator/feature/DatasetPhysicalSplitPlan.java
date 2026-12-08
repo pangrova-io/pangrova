@@ -43,7 +43,7 @@ import org.pangrova.query.api.session.QuerySession;
 /**
  * Content-addressed preparation of a narrow stable physical plan. A content commitment is not a
  * provider lease: dispatch must independently enforce every exact object revision in the actual reader.
- * The internal plan consumes original retained Iceberg publications on S3. It does not
+ * The internal plan consumes qualified retained whole-file publications on S3. It does not
  * advertise a stable-split read capability or admit a Native execution.
  */
 @Internal
@@ -209,13 +209,18 @@ public final class DatasetPhysicalSplitPlan {
         var context = context(version, fence, route, now);
         RetainedScanEvidence.requireComplete(fence, relation.sources());
         requireCompilation(context, relation);
+        if (read.members().size() != 1) {
+            throw new IllegalStateException("Physical Dataset manifest requires one retained source");
+        }
+        retention.requirePhysicalPublicationScope(version, read.members().get(0), route);
         return DatasetPhysicalSplitManifest.openOrSeal(context, route, lifecycle.physicalManifests(),
                 version.definition().key(),
                 version.intent().orElseThrow(), clock,
                 visitor -> {
                     var publication = requireRoute(context, route);
                     DatasetRetainedSourceAuthority.visitRetainedSplits(version, read.members(), guarded, relation,
-                            registry, retention, read.validateOwner(), durableEnrollmentBudget(), split -> {
+                            registry, retention, read.validateOwner(), durableEnrollmentBudget(),
+                            DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR, split -> {
                                 var file = new QualifiedFile(split);
                                 requireQualified(context, route, publication, file);
                                 visitor.accept(new DatasetPhysicalManifest.Member(memberId(context, file),

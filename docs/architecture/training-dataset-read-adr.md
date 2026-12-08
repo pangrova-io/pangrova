@@ -174,13 +174,18 @@ version set.
 
 ### Stable physical locator page qualification
 
-Whole-file Iceberg Parquet is the first narrow internal planning cohort. It
-requires a provider-acknowledged exact object version for the entire file, the
-same authorized storage root/bucket, a current retained source selection and
-a deterministic single-source projection/filter. Byte ranges, deletes lacking
-their own immutable version receipts, Paimon and unresolved Lance object
-memberships are rejected. A physical cursor never treats an Iceberg path,
-Lance manifest counter or estimated row count as a provider version.
+The private physical-locator candidate uses whole-file Iceberg snapshot
+Parquet and authoritative append-only Paimon whole-file Parquet on S3.
+It requires a provider-acknowledged exact object version for the entire file,
+the same authorized storage root/bucket, a current retained source selection,
+and a deterministic single-source projection/filter. Paimon must provide its
+original accepted membership, exact selected schema and full physical row domain;
+merge, deletion vectors, schema evolution and dependent sidecars are outside this
+cohort. Byte ranges, unresolved Lance logical partition memberships and OSS
+physical cursors remain outside it. This does not activate public resumable reads
+or assert independently completed Native/Flight qualification. A physical
+cursor never treats a file path, Lance manifest counter or estimated row count as
+a provider version.
 
 The complete candidate split plan is content-addressed from the immutable
 Dataset manifest/schema/protected plan, selected catalog/source, exact object
@@ -193,8 +198,11 @@ the narrow physical-locator receipt cohort; the coordinator binds the same
 non-secret filesystem scope and source selection without hardcoding a format.
 The planner cannot mint a revision from a current object lookup. Its version-scoped split identity cannot be restored as a path-only
 descriptor or change to another revision. Candidate plan commitments created
-before this typed identity are not reusable checkpoints. It reuses ordinary guarded
-whole-object enumeration; list order cannot change identity, while a changed
+before this typed identity are not reusable checkpoints. It reuses guarded
+whole-object enumeration and the authoritative retained Paimon visitor. Paimon
+metadata coverage preserves the existing candidate transcript; physical
+enrollment consumes the rooted submission descriptor from the accepted member.
+List order cannot change identity, while a changed
 version, schema mapping, split descriptor or source selection changes it. It
 has explicit descriptor, member count and metadata byte budgets. Preparation
 visits admitted connector splits in bounded batches, validating and charging each

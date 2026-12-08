@@ -132,8 +132,11 @@ TEST(ParquetRangeScanTest, RetainedIcebergAndPaimonUseTheSameExactProviderBounda
         };
 
     std::vector<int64_t> actual;
+    std::vector<int64_t> positions;
+    const auto projection = sdk::ROW(
+        {std::string(kPhysicalRowPositionColumnName), "id"}, {sdk::BIGINT(), sdk::BIGINT()});
     {
-      PangrovaVeloxDataSource source(pool.get(), rows->rowType(), rows->rowType(),
+      PangrovaVeloxDataSource source(pool.get(), projection, rows->rowType(),
           "", "", nullptr, kDefaultBatchTargetBytes, 1L * 1024 * 1024, nullptr, nullptr, provider);
       source.setReadBudget(budget);
       split::SplitConfig selected;
@@ -158,13 +161,18 @@ TEST(ParquetRangeScanTest, RetainedIcebergAndPaimonUseTheSameExactProviderBounda
           PangrovaVeloxConnector::kConnectorId, selected));
       sdk::ContinueFuture future = folly::makeSemiFuture();
       for (auto batch = source.next(2, future); batch && *batch; batch = source.next(2, future)) {
-        sdk::DecodedVector decoded(*(*batch)->childAt(0));
+        ASSERT_EQ((*batch)->type()->toString(), projection->toString());
+        sdk::DecodedVector locators(*(*batch)->childAt(0));
+        sdk::DecodedVector decoded(*(*batch)->childAt(1));
         for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+          ASSERT_FALSE(locators.isNullAt(row));
+          positions.push_back(locators.valueAt<int64_t>(row));
           actual.push_back(decoded.valueAt<int64_t>(row));
         }
       }
     }
     EXPECT_EQ(actual, expected);
+    EXPECT_EQ(positions, (std::vector<int64_t>{0, 1, 2, 3, 4, 5}));
     EXPECT_EQ(opens, 1);
     EXPECT_GT(probe->calls, 0);
     const auto reads = budget->snapshot();

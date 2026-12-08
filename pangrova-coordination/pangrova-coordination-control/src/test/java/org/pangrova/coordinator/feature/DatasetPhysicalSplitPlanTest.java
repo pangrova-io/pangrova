@@ -57,6 +57,69 @@ class DatasetPhysicalSplitPlanTest {
     }
 
     @Test
+    void retainedPaimonCoverageAndPhysicalReplayUseDistinctOriginalDescriptorDomains() {
+        var paimonRoute = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                StorageType.S3, TABLE_ROOT, "", "us-east-1", Map.of(), Map.of());
+        var retained = retainedPaimon(paimonRoute);
+        var coverage = DatasetRetainedSourceAuthority.RetainedDescriptorUse.COVERAGE.fromPaimon(retained);
+        var serving = DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR.fromPaimon(retained);
+        assertThat(coverage).isEqualTo(retained.candidate().descriptor());
+        assertThat(ExactSourceReadContract.publicationScope(coverage)).isEmpty();
+        assertThat(serving.getPaimonExactTableRoot()).isEqualTo(TABLE_ROOT);
+        assertThat(serving.getSplitId()).isNotEqualTo(coverage.getSplitId());
+        assertThat(ExactSourceReadContract.require(serving)).isEqualTo(ExactSourceReadContract.require(coverage));
+        var context = new DatasetPhysicalSplitPlan.Context("a".repeat(64), "b".repeat(64), "c".repeat(64),
+                SOURCE, "1", retained.publication().reference().readIdentity(),
+                Sha256Digests.sha256Hex(serving.getCatalog().toByteArray()), paimonRoute.revisionScopeSha256(),
+                ConnectorFormat.PAIMON, TABLE_ROOT);
+        var plan = DatasetPhysicalSplitPlan.prepare(context, paimonRoute,
+                List.of(new DatasetPhysicalSplitPlan.QualifiedFile(serving)));
+        var pages = new ArrayList<DatasetPhysicalSplitManifest.Page>();
+        DatasetPhysicalSplitManifest.visit(plan, pages::add);
+        var reopened = DatasetPhysicalSplitManifest.reopen(DatasetPhysicalSplitManifest.header(plan),
+                context, paimonRoute, visitor -> pages.forEach(visitor));
+        var initial = reopened.begin().orElseThrow();
+        assertThat(reopened.requireCheckpoint(initial).file().descriptor()).isEqualTo(serving);
+        assertThat(reopened.resume(new DatasetPhysicalSplitPlan.Checkpoint(
+                initial.planSha256(), initial.memberId(), 0))).isPresent();
+        assertThat(reopened.resume(new DatasetPhysicalSplitPlan.Checkpoint(
+                initial.planSha256(), initial.memberId(), 1, true))).isEmpty();
+    }
+
+    private static org.pangrova.protocol.catalog.PaimonRetainedFileRead retainedPaimon(ObjectLocation route) {
+        var catalog = CATALOG.toBuilder().setConnectorProvider("paimon").build();
+        String uri = TABLE_ROOT + "/data.parquet";
+        var scan = org.pangrova.protocol.v2.PhysicalFileScanDetail.newBuilder().setPhysicalRows(2).setRowEnd(2)
+                .setFileSchemaId(1).setSchemaEvolution(org.pangrova.protocol.v2.SchemaEvolution.getDefaultInstance());
+        var file = org.pangrova.protocol.v2.PhysicalFileReference.newBuilder().setOpaqueLocation(uri)
+                .setFileSize(SIZE).setFileFormat(FileFormat.FILE_FORMAT_PARQUET).setScan(scan);
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
+                .setPhysicalFileScan(scan).setPaimon(org.pangrova.protocol.v2.PaimonSplitDetail.newBuilder()
+                        .setReadMode(org.pangrova.protocol.v2.PaimonReadMode.PAIMON_READ_MODE_APPEND)
+                        .setSnapshotId(1).setMergeEngine(org.pangrova.protocol.v2.PaimonMergeEngine
+                                .PAIMON_MERGE_ENGINE_DEDUPLICATE)
+                        .setChangelogProducer(org.pangrova.protocol.v2.PaimonChangelogProducer
+                                .PAIMON_CHANGELOG_PRODUCER_NONE)
+                        .setMergePolicy(org.pangrova.protocol.v2.PaimonMergePolicy.getDefaultInstance())
+                        .addLsmLevels(org.pangrova.protocol.v2.LsmLevelDetail.newBuilder()
+                                .setTotalRecordCount(2).addFiles(file))).build();
+        var raw = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "paimon", SOURCE, "1", uri, uri, 0, SIZE, Map.of(), detail)).toBuilder().setCatalog(catalog).build();
+        var candidate = ExactSourceReadContract.attach(raw, route.exactRevision("data.parquet", "v1", SIZE));
+        var scope = new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                route.revisionScopeSha256(), TABLE_ROOT);
+        var root = new org.pangrova.protocol.catalog.PaimonRetainedPublication.Root(
+                new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", "instance", 1),
+                "tenant", java.util.UUID.randomUUID(), "main", "db", "records", scope, 1, "a".repeat(64));
+        var publication = new org.pangrova.protocol.catalog.PaimonRetainedPublication(root,
+                java.util.UUID.randomUUID(), 1, "a".repeat(64), "b".repeat(64), "c".repeat(64), 1);
+        return new org.pangrova.protocol.catalog.PaimonRetainedFileRead(publication,
+                new org.pangrova.protocol.catalog.PaimonRetainedFileRead.Candidate(0, candidate),
+                new org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt(
+                        scope.namespaceId(), uri, "v1", SIZE, "d".repeat(64)));
+    }
+
+    @Test
     void retainedConnectorReceiptSurvivesCanonicalPagingAndConsumption() {
         var a = exactFile("a.parquet", "v1");
         var b = exactFile("b.parquet", "v2");

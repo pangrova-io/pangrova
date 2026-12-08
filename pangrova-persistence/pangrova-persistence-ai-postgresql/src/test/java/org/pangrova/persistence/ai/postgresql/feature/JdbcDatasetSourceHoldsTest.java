@@ -164,14 +164,30 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     }
 
     static void verifyPhysicalManifest(DataSource db, Runnable upgrade, Runnable afterSeal) throws Exception {
+        verifyPhysicalManifest(db, upgrade, afterSeal, false);
+    }
+
+    @Test
+    void physicalManifestPaimonReceiptUsesTheSameDurableLifecycle() throws Exception {
+        verifyPaimonPhysicalManifest(MigratedPostgres.create());
+    }
+
+    static void verifyPaimonPhysicalManifest(DataSource db) throws Exception {
+        verifyPhysicalManifest(db, () -> {}, () -> {}, true);
+    }
+
+    private static void verifyPhysicalManifest(DataSource db, Runnable upgrade, Runnable afterSeal,
+            boolean paimon) throws Exception {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "physical_manifest"), 88);
         String root = "s3://bucket/table";
+        String format = paimon ? "paimon" : "iceberg";
         var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
                 .setCatalogName("lake").setCatalogIncarnationId("instance").setCatalogRevision(1)
-                .setConnectorProvider("iceberg").setConfigurationFingerprint(
+                .setConnectorProvider(format).setConfigurationFingerprint(
                         org.pangrova.protocol.checksum.ProtocolChecksums.sha256(new byte[32])).build();
         String catalogSha = Sha256Digests.sha256Hex(catalog.toByteArray());
-        var source = new Source("lake.raw.source", "42", "ICEBERG", "uuid", root, "schema");
+        var source = new Source("lake.raw.source", "42", format.toUpperCase(java.util.Locale.ROOT),
+                "uuid", root, "schema");
         var base = definition(key, source);
         var definition = new Definition(key, source, base.columns(), base.outputSchemaBase64(),
                 base.outputSchemaSha256(), base.retentionUntil(), base.pinOwner(), base.strategy(), catalogSha);
@@ -196,18 +212,20 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         String scopeSha = "c".repeat(64);
         for (String name : List.of("a.parquet", "b.parquet")) {
             String uri = root + "/" + name;
-            var detail = org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
+            var detail = paimon ? paimonPhysicalDetail(uri) : org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
                     .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET)
                     .setIceberg(org.pangrova.protocol.v2.IcebergSplitDetail.newBuilder()
                             .setReadMode(org.pangrova.protocol.v2.IcebergReadMode.ICEBERG_READ_MODE_SNAPSHOT)
                             .setSnapshotId(42).setDataFileSizeBytes(200)).build();
             var raw = org.pangrova.protocol.source.DataSplitProtoCodec.buildFileSplit(
                     new org.pangrova.protocol.source.DataSplitProtoCodec.FileSplitInput(
-                            "iceberg", source.id(), source.snapshot(), uri, uri, 0, 200, Map.of(), detail))
+                            format, source.id(), source.snapshot(), uri, uri, 0, 200, Map.of(), detail))
                     .toBuilder().setCatalog(catalog).build();
             var revision = new org.pangrova.common.file.ExactObjectRevision(
                     org.pangrova.common.enums.StorageType.S3, scopeSha, "table/" + name, "v1", 200);
-            var descriptor = org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(raw, revision, root);
+            var descriptor = paimon
+                    ? org.pangrova.protocol.source.ExactSourceReadContract.attachPaimon(raw, revision, root)
+                    : org.pangrova.protocol.source.ExactSourceReadContract.attachIceberg(raw, revision, root);
             byte[] bytes = descriptor.toByteArray();
             var member = Sha256Digests.sha256();
             frame(member, "dataset-physical-member-v2", manifest, "S3", scopeSha,
@@ -287,6 +305,24 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(privateInventory(db).pages()).isZero();
         assertThat(reopened.reclaimRetiredPhysicalManifests(1)).isZero();
 
+    }
+
+    private static org.pangrova.protocol.v2.FileSplitDetail paimonPhysicalDetail(String uri) {
+        var parquet = org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_PARQUET;
+        var scan = org.pangrova.protocol.v2.PhysicalFileScanDetail.newBuilder().setPhysicalRows(2)
+                .setRowEnd(2).setFileSchemaId(1)
+                .setSchemaEvolution(org.pangrova.protocol.v2.SchemaEvolution.getDefaultInstance());
+        var file = org.pangrova.protocol.v2.PhysicalFileReference.newBuilder().setOpaqueLocation(uri)
+                .setFileSize(200).setFileFormat(parquet).setScan(scan);
+        var paimon = org.pangrova.protocol.v2.PaimonSplitDetail.newBuilder().setSnapshotId(42)
+                .setReadMode(org.pangrova.protocol.v2.PaimonReadMode.PAIMON_READ_MODE_APPEND)
+                .setMergeEngine(org.pangrova.protocol.v2.PaimonMergeEngine.PAIMON_MERGE_ENGINE_DEDUPLICATE)
+                .setChangelogProducer(org.pangrova.protocol.v2.PaimonChangelogProducer.PAIMON_CHANGELOG_PRODUCER_NONE)
+                .setMergePolicy(org.pangrova.protocol.v2.PaimonMergePolicy.getDefaultInstance())
+                .addLsmLevels(org.pangrova.protocol.v2.LsmLevelDetail.newBuilder()
+                        .setTotalRecordCount(2).addFiles(file));
+        return org.pangrova.protocol.v2.FileSplitDetail.newBuilder().setFileFormat(parquet)
+                .setPhysicalFileScan(scan).setPaimon(paimon).build();
     }
 
     @Test

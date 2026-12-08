@@ -437,11 +437,25 @@ public final class DatasetRetainedSourceAuthority {
         }
         var guarded = caller.withSourceSnapshots(selectors).withSnapshotReadFence(fence);
         visitRetainedSplits(receipt.version(), receipt.members(), guarded, relation, catalogs, retention,
-                validateOwner, SplitPlanningBudget.standard(), split -> recordSplit(split, coverage));
+                validateOwner, SplitPlanningBudget.standard(), RetainedDescriptorUse.COVERAGE,
+                split -> recordSplit(split, coverage));
         var summary = new HashMap<String, SplitCoverage>();
         coverage.forEach((id, descriptors) -> summary.put(id, coverage(id, descriptors)));
         return new CandidatePlan(receipt.manifestSha256(), summary,
                 receipt.version().definition().privateSingletonQualification());
+    }
+
+    /** Candidate transcript and serving receipt are intentionally distinct identity domains. */
+    enum RetainedDescriptorUse {
+        COVERAGE,
+        PHYSICAL_LOCATOR;
+
+        DataSplit fromPaimon(org.pangrova.protocol.catalog.PaimonRetainedFileRead file) {
+            return switch (this) {
+                case COVERAGE -> file.candidate().descriptor();
+                case PHYSICAL_LOCATOR -> file.submissionSplit();
+            };
+        }
     }
 
     /**
@@ -452,7 +466,7 @@ public final class DatasetRetainedSourceAuthority {
     static void visitRetainedSplits(Version version, List<SourceHoldStatus> retained, QuerySession guarded,
             AuthorizedRelation relation, CatalogRegistry catalogs, TrainingDatasetSourceRetention retention,
             Consumer<DatasetSourceHold> validateOwner, SplitPlanningBudget planningBudget,
-            Consumer<DataSplit> visitor) {
+            RetainedDescriptorUse use, Consumer<DataSplit> visitor) {
         var members = new HashMap<String, DatasetSourceHold>();
         retained.forEach(member -> members.put(member.hold().source().id(), member.hold()));
         var budget = new CoverageBudget(planningBudget);
@@ -486,7 +500,8 @@ public final class DatasetRetainedSourceAuthority {
             var hold = member.hold();
             if (!retention.usesAuthoritativePublication(hold)) continue;
             checkpoint.run();
-            var actual = retention.inspectPaimon(version, member, checkpoint, visit);
+            var actual = retention.inspectPaimon(version, member, checkpoint,
+                    file -> visit.accept(use.fromPaimon(file)));
             checkpoint.run();
             for (var scan : relation.sources()) {
                 if (hold.source().id().equals(scan.qualifiedName())) {

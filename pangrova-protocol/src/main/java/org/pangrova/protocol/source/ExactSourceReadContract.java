@@ -130,15 +130,54 @@ public final class ExactSourceReadContract {
     }
 
     /**
-     * The currently qualified private physical-locator planning cohort. This is intentionally
-     * narrower than exact ordinary file reads: a version-aware reader alone does not establish a
-     * stable physical row locator. No Native dispatch or public Dataset capability follows from it.
+     * The exact whole-Parquet row domains supported by the private locator candidate.
+     * These are protocol shapes, not connector SDK implementations or public serving grants.
+     */
+    private enum PhysicalLocatorDomain {
+        ICEBERG_SNAPSHOT(ConnectorFormat.ICEBERG) {
+            @Override void requireWholeObject(DataSplit split, ExactObjectRevision revision) {
+                requireWholeParquet(split, revision);
+            }
+        },
+        PAIMON_APPEND(ConnectorFormat.PAIMON) {
+            @Override void requireWholeObject(DataSplit split, ExactObjectRevision revision) {
+                PaimonExactSourceFileContract.requireShape(split, revision);
+            }
+        };
+
+        private final ConnectorFormat format;
+
+        PhysicalLocatorDomain(ConnectorFormat format) { this.format = format; }
+
+        static PhysicalLocatorDomain forFormat(ConnectorFormat format) {
+            return switch (format) {
+                case ICEBERG -> ICEBERG_SNAPSHOT;
+                case PAIMON -> PAIMON_APPEND;
+                case LANCE -> throw new IllegalArgumentException(
+                        "Logical partition needs its own exact physical-locator domain");
+            };
+        }
+
+        // Both domains use the already version-aware DWIO whole-file reader. The
+        // Paimon canonical cohort additionally has exactly one append Parquet file,
+        // complete physical rows and immutable schema, without merge/deletes.
+        abstract void requireWholeObject(DataSplit split, ExactObjectRevision revision);
+
+        PublicationScope scope(String root) { return new PublicationScope(format, root); }
+    }
+
+    /**
+     * Private physical-locator planning cohort, bound to the original immutable whole-object
+     * receipt. A version-aware reader alone does not establish a stable physical row locator.
+     * No public Dataset capability or Native execution authority follows from this record.
      */
     public record PhysicalLocatorPublication(ConnectorFormat format, StorageType provider, String scopeProfile,
             String tableRoot, String scopeSha256) {
         public PhysicalLocatorPublication {
-            if (format != ConnectorFormat.ICEBERG || provider != StorageType.S3
-                    || !ICEBERG_REVISION_PROFILE.equals(scopeProfile) || !Sha256Digests.isSha256Hex(scopeSha256)) {
+            var domain = PhysicalLocatorDomain.forFormat(format);
+            var scope = domain.scope(tableRoot);
+            if (provider != StorageType.S3 || !scope.scopeProfile().equals(scopeProfile)
+                    || !Sha256Digests.isSha256Hex(scopeSha256)) {
                 throw new IllegalArgumentException("Unsupported physical-locator publication cohort");
             }
             URI root = StorageObjectScope.canonical(provider.name().toLowerCase(Locale.ROOT), tableRoot);
@@ -147,21 +186,24 @@ public final class ExactSourceReadContract {
             }
         }
 
-        /** Restore the same narrow physical-locator cohort from an immutable retained logical source. */
+        /** Restore the same private physical-locator cohort from an immutable retained logical source. */
         public static PhysicalLocatorPublication forSelectedSource(String format, String tableRoot,
                 String scopeSha256) {
-            return new PhysicalLocatorPublication(ConnectorFormat.fromFormatName(format), StorageType.S3,
-                    ICEBERG_REVISION_PROFILE, tableRoot, scopeSha256);
+            var typedFormat = ConnectorFormat.fromFormatName(format);
+            var scope = PhysicalLocatorDomain.forFormat(typedFormat).scope(tableRoot);
+            return new PhysicalLocatorPublication(typedFormat, StorageType.S3, scope.scopeProfile(),
+                    tableRoot, scopeSha256);
         }
 
-        /** Resolve the original immutable revision and publication before a member is committed. */
+        /** Resolve the original immutable revision and whole-object row domain before committing a member. */
         public ExactObjectRevision requireReceipt(DataSplit split) {
             var revision = require(split);
+            var domain = PhysicalLocatorDomain.forFormat(format);
             if (revision.provider() != provider || !scopeSha256.equals(revision.scopeSha256())
-                    || !format.connectorId().equals(split.getConnectorId())
-                    || !publicationRoot(split).filter(tableRoot::equals).isPresent()) {
+                    || !publicationScope(split).filter(domain.scope(tableRoot)::equals).isPresent()) {
                 throw new IllegalArgumentException("Physical split differs from its qualified publication");
             }
+            // require() already validated the domain's canonical whole-file shape.
             return revision;
         }
     }
@@ -172,7 +214,7 @@ public final class ExactSourceReadContract {
         return split.getSplitId();
     }
 
-    /** The S3 whole-file read consumes its original Iceberg publication receipt under a local Worker lease. */
+    /** The qualified S3 whole-file read consumes its original publication receipt under a local Worker lease. */
     public static void requireTaskReaderSupported(DataSplit split, TaskKind kind) {
         if (kind == TaskKind.TASK_KIND_READ && publicationScope(split)
                 .filter(scope -> scope.format() != ConnectorFormat.LANCE).isPresent()) {
@@ -203,11 +245,8 @@ public final class ExactSourceReadContract {
             StorageObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
                     split.getOpaqueLocation());
         }
-        if ("paimon".equals(split.getConnectorId())) {
-            PaimonExactSourceFileContract.requireShape(split, revision);
-        } else {
-            requireWholeParquet(split, revision);
-        }
+        PhysicalLocatorDomain.forFormat(ConnectorFormat.fromConnectorId(split.getConnectorId()))
+                .requireWholeObject(split, revision);
         requireCanonicalUri(split.getOpaqueLocation(), revision);
     }
 

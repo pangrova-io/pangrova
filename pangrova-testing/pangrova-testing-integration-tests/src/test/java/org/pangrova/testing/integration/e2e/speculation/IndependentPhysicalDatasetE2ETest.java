@@ -239,7 +239,12 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
 
     private static DatasetPhysicalSplitPlan.Checkpoint discover(IndependentDatasetSnapshotE2ETest.Api api,
             String manifest, String token) throws Exception {
-        var member = api.json("POST", MEMBER, request(manifest, token, null));
+        return discover(api, MEMBER, manifest, token);
+    }
+
+    static DatasetPhysicalSplitPlan.Checkpoint discover(IndependentDatasetSnapshotE2ETest.Api api,
+            String memberPath, String manifest, String token) throws Exception {
+        var member = api.json("POST", memberPath, request(manifest, token, null));
         assertThat(member.path("manifestSha256").asText()).isEqualTo(manifest);
         assertThat(member.path("complete").asBoolean()).isFalse();
         var cursor = DatasetPhysicalSplitPlan.Checkpoint.fromToken(member.path("checkpointToken").asText());
@@ -250,7 +255,13 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
     private static DatasetPhysicalSplitPlan.Checkpoint readAndConfirm(IndependentLocalProcesses processes,
             IndependentDatasetSnapshotE2ETest.Api api, String manifest,
             DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows, List<Long> confirmed) throws Exception {
-        var receipt = api.json("POST", PAGE, request(manifest, checkpoint.token(), maxRows));
+        return readAndConfirm(processes, api, PAGE, manifest, checkpoint, maxRows, confirmed);
+    }
+
+    static DatasetPhysicalSplitPlan.Checkpoint readAndConfirm(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, String pagePath, String manifest,
+            DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows, List<Long> confirmed) throws Exception {
+        var receipt = api.json("POST", pagePath, request(manifest, checkpoint.token(), maxRows));
         var read = receipt.path("read");
         var scope = receipt.path("scope");
         assertThat(read.path("manifestSha256").asText()).isEqualTo(manifest);

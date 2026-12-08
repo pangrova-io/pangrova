@@ -79,6 +79,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
             }
             try {
                 processes.allowCatalog("lake", "db");
+                if (!mixed) processes.enablePhysicalDatasetQualification();
                 processes.startCoordinatorAndFirstWorker();
                 processes.createSourceCatalog();
                 processes.command("CREATE CATALOG lake WITH ('connector'='paimon','metastore'='pangrova',"
@@ -127,6 +128,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 var request = JsonMapperFactory.shared().valueToTree(Map.of(
                         "manifestSha256", metadata.path("manifestSha256").asText()));
                 readAndDrain(processes, api, db, request, expected);
+                if (!mixed) verifyPhysicalPages(processes, api, request.path("manifestSha256").asText(), expected);
                 assertThat(activeOwners(db, old.publication().fingerprint())).isEqualTo(2);
                 var grants = new JdbcGrantStore(db);
                 assertThat(grants.revokeGrants("spec_process_operator", Privilege.ALL, "lake", "*", "*")).isOne();
@@ -163,6 +165,34 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    /** The private cursor must read the original SDK-published row after a later append. */
+    private static void verifyPhysicalPages(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, String manifest, List<Long> expected) throws Exception {
+        String memberPath = API + "/qualification/physical-member";
+        String pagePath = API + "/qualification/physical-page";
+        var first = IndependentPhysicalDatasetE2ETest.discover(api, memberPath, manifest, null);
+        assertThat(first.confirmedPosition()).isEqualTo(-1);
+        var confirmed = new ArrayList<Long>();
+        var checkpoint = IndependentPhysicalDatasetE2ETest.readAndConfirm(
+                processes, api, pagePath, manifest, first, 1, confirmed);
+        assertThat(checkpoint.confirmedPosition()).isZero();
+        assertThat(checkpoint.exhausted()).isFalse();
+        assertThat(confirmed).containsExactlyElementsOf(expected);
+        var replay = new ArrayList<Long>();
+        assertThat(IndependentPhysicalDatasetE2ETest.readAndConfirm(
+                processes, api, pagePath, manifest, first, 1, replay)).isEqualTo(checkpoint);
+        assertThat(replay).containsExactlyElementsOf(expected);
+        var end = IndependentPhysicalDatasetE2ETest.readAndConfirm(
+                processes, api, pagePath, manifest, checkpoint, 1, confirmed);
+        assertThat(end.exhausted()).isTrue();
+        assertThat(confirmed).containsExactlyElementsOf(expected);
+        var done = api.json("POST", memberPath, JsonMapperFactory.shared().valueToTree(Map.of(
+                "manifestSha256", manifest, "checkpointToken", end.token())));
+        assertThat(done.path("complete").asBoolean()).isTrue();
+        assertThat(done.path("planSha256").asText()).isEqualTo(first.planSha256());
+        assertThat(api.get(API).path("readCapability").asText()).isEqualTo("SNAPSHOT_SQL");
     }
 
     private static Duration remainingUntil(Instant deadline) {

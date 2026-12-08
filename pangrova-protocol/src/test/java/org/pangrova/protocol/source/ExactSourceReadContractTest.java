@@ -216,6 +216,26 @@ class ExactSourceReadContractTest {
     }
 
     @Test
+    void privatePhysicalLocatorRequiresOriginalPaimonWholeFilePublication() {
+        var scope = ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
+                "PAIMON", "s3://bucket/warehouse", SCOPE);
+        var receipt = revision(StorageType.S3, "version-a");
+        var candidate = ExactSourceReadContract.attach(paimonSplit(), receipt);
+        var exact = ExactSourceReadContract.attachPaimon(paimonSplit(), receipt, "s3://bucket/warehouse");
+        assertThat(scope.scopeProfile()).isEqualTo(ExactSourceReadContract.PAIMON_REVISION_PROFILE);
+        assertThat(scope.requireReceipt(exact)).isEqualTo(receipt);
+        assertThat(exact.getFileDetail().getPhysicalFileScan().getPhysicalRows()).isOne();
+        assertThatThrownBy(() -> scope.requireReceipt(candidate)).hasMessageContaining("qualified publication");
+        var iceberg = ExactSourceReadContract.attachIceberg(split(URI), receipt, "s3://bucket/warehouse");
+        assertThatThrownBy(() -> scope.requireReceipt(iceberg)).hasMessageContaining("qualified publication");
+        assertThatThrownBy(() -> ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
+                "LANCE", "s3://bucket/warehouse", SCOPE)).hasMessageContaining("own exact physical-locator domain");
+        assertThatThrownBy(() -> new ExactSourceReadContract.PhysicalLocatorPublication(
+                ConnectorFormat.PAIMON, StorageType.OSS, ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                "oss://bucket/warehouse", SCOPE)).hasMessageContaining("Unsupported physical-locator");
+    }
+
+    @Test
     void rejectsUnqualifiedPaimonDependentInputsAndReadModes() {
         var legacy = paimonSplit();
         var receipt = revision(StorageType.S3, "version-a");
