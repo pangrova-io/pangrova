@@ -55,6 +55,8 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableCapabilities;
+import org.pangrova.connector.api.enums.WriterFenceKind;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
@@ -907,6 +909,13 @@ class ControlledTableMaintenanceTest {
         public Optional<TableVersionToken> observeVersion(ConnectorSession session,
                 ConnectorTableHandle handle) {
             return version.get();
+        }
+
+        @Override
+        public TableCapabilities getTableCapabilities(ConnectorSession session, ConnectorTableHandle handle) {
+            return new TableCapabilities(false, false, false, false, false, false, Set.of(),
+                    Set.of("COMPACT", "OPTIMIZE", "VACUUM", "REMOVE_ORPHAN_FILES", "EXPIRE_SNAPSHOTS",
+                            "REWRITE_MANIFESTS"), WriterFenceKind.NONE);
         }
 
         @Override

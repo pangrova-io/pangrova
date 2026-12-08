@@ -11,7 +11,6 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.enums.TableControlState;
-import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.types.value.ColumnValue;
@@ -39,6 +38,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.EnumSet;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
@@ -61,6 +61,9 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
             LoggerFactory.getLogger(CoordinatorTableMaintenance.class);
     private static final String SYSTEM_ACTOR = "system:maintenance";
     private static final int RUN_HISTORY_LIMIT = 100;
+    private static final List<MaintenanceOperation> SCHEDULED_OPERATIONS = List.of(
+            MaintenanceOperation.COMPACT, MaintenanceOperation.EXPIRE_SNAPSHOTS,
+            MaintenanceOperation.REMOVE_ORPHAN_FILES);
 
     private final CatalogRegistry catalogs;
     private final TableControlMaintenanceService policies;
@@ -138,17 +141,17 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
     @Override
     public boolean isScheduledMaintenanceDue(String tableName) {
         QualifiedTableName ref = parse(tableName);
-        return controlled(ref).map(record -> {
-            TableMaintenancePolicy policy = policies.policyFor(record);
-            return (policy.allows(MaintenanceOperation.COMPACT)
-                        && due(record, MaintenanceOperation.COMPACT, config.compactionInterval()))
-                    || (policy.allows(MaintenanceOperation.EXPIRE_SNAPSHOTS)
-                        && due(record, MaintenanceOperation.EXPIRE_SNAPSHOTS,
-                                config.snapshotExpirationInterval()))
-                    || (policy.allows(MaintenanceOperation.REMOVE_ORPHAN_FILES)
-                        && due(record, MaintenanceOperation.REMOVE_ORPHAN_FILES,
-                                config.orphanCleanupInterval()));
-        }).orElse(false);
+        return controlled(ref).map(record -> !executor.automaticOperations(ref, dueOperations(record)).isEmpty())
+                .orElse(false);
+    }
+
+    private Set<MaintenanceOperation> dueOperations(TableControlRecord record) {
+        var policy = policies.policyFor(record);
+        var due = EnumSet.noneOf(MaintenanceOperation.class);
+        for (var operation : SCHEDULED_OPERATIONS) {
+            if (policy.allows(operation) && due(record, operation, intervalFor(operation))) due.add(operation);
+        }
+        return due;
     }
 
     @Override
@@ -167,21 +170,16 @@ public final class CoordinatorTableMaintenance implements TableMaintenance {
             return ScheduledMaintenanceOutcome.SKIPPED;
         }
         TableControlRecord record = found.orElseThrow();
-        TableMaintenancePolicy policy = policies.policyFor(record);
+        var available = executor.automaticOperations(ref, dueOperations(record));
         var outcome = ScheduledMaintenanceOutcome.SKIPPED;
-        for (MaintenanceOperation operation : List.of(
-                MaintenanceOperation.COMPACT,
-                MaintenanceOperation.EXPIRE_SNAPSHOTS,
-                MaintenanceOperation.REMOVE_ORPHAN_FILES)) {
-            if (!policy.allows(operation) || !due(record, operation, intervalFor(operation))) {
-                continue;
-            }
+        for (MaintenanceOperation operation : SCHEDULED_OPERATIONS) {
+            if (!available.contains(operation)) continue;
             // Let failed or ambiguous issued attempts remain failures. An authority
             // exception may happen after the connector call; it is not skip proof.
             var result = executor.executeAutomatic(operation, ref);
             if (operation == MaintenanceOperation.COMPACT) {
                 if (!performedNoWork(result)) outcome = ScheduledMaintenanceOutcome.COMPACTION_COMPLETED;
-            } else if (outcome == ScheduledMaintenanceOutcome.SKIPPED) {
+            } else if (!performedNoWork(result) && outcome == ScheduledMaintenanceOutcome.SKIPPED) {
                 outcome = ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED;
             }
         }

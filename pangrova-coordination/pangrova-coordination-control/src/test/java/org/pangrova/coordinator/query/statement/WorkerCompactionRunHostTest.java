@@ -94,11 +94,16 @@ class WorkerCompactionRunHostTest {
                         () -> {
                             if (!firstVisitorActive.get()) throw new IllegalStateException("First visitor expired");
                         });
+                assertThat(host.qualifiesForScheduling(target)).isFalse();
                 assertThatThrownBy(() -> host.execute(target))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("report route is not installed");
                 assertThat(history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
                 assertThat(leases.currentHolder("table-maintenance:" + target.table().tableId())).isEmpty();
                 owner.installWorkerCompaction(host);
+                assertThat(host.qualifiesForScheduling(target)).isTrue();
+                assertThat(history.findPendingWorkerCompaction(target.table().tableId())).isEmpty();
+                assertThat(leases.currentHolder("table-maintenance:" + target.table().tableId())).isEmpty();
+                assertThat(calls).hasValue(0);
                 assertThatThrownBy(() -> owner.installWorkerCompaction(host))
                         .isInstanceOf(IllegalStateException.class).hasMessageContaining("execution owner");
                 try (var competitor = new WorkerCompactionRunHost(coordinator, authorities,

@@ -48,6 +48,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableCapabilities;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
@@ -60,6 +61,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -101,13 +103,8 @@ public final class ControlledTableMaintenance {
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
     private volatile CompactionPageAuthority compactionAuthority;
 
-    @FunctionalInterface
-    private interface WorkerCompaction {
-        Optional<WorkerCompactionRunHost.Outcome> execute(WorkerCompactionRunHost.Target target);
-    }
-
-    // The process owns host installation and shutdown; both maintenance callers borrow only execution.
-    private volatile WorkerCompaction workerCompaction;
+    // The process owns host installation and shutdown; both callers borrow the same qualification and execution.
+    private volatile WorkerCompactionRunHost workerCompaction;
 
     /** Installs the same qualified Worker host used by scheduled maintenance. */
     public synchronized void installWorkerCompaction(WorkerCompactionRunHost host) {
@@ -115,7 +112,7 @@ public final class ControlledTableMaintenance {
             throw new IllegalStateException("A compaction execution owner is already installed");
         }
         java.util.Objects.requireNonNull(host).install();
-        workerCompaction = host::execute;
+        workerCompaction = host;
     }
 
     public ControlledTableMaintenance(CatalogRegistry catalogs,
@@ -426,6 +423,58 @@ public final class ControlledTableMaintenance {
         return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of());
     }
 
+    /**
+     * Discovers presently executable automatic operations without admitting a run.
+     * The current connector declaration, maintenance policy and installed Worker
+     * qualification are independent evidence; none implies the other.
+     */
+    public Set<MaintenanceOperation> automaticOperations(QualifiedTableName ref,
+            Set<MaintenanceOperation> candidates) {
+        var control = catalogs.tableControl();
+        if (candidates.isEmpty() || !control.enabled()) return Set.of();
+        var record = control.find(ref.catalog(), ref.schema(), ref.table())
+                .filter(value -> value.state() == TableControlState.ACTIVE
+                        && value.ownershipMode() != OwnershipMode.OBSERVED);
+        if (record.isEmpty()) return Set.of();
+        var table = record.orElseThrow();
+        var policy = policyService.policyFor(table);
+        var session = SessionContextConverter.toConnectorSession(systemContext(ref), ref.catalog(), ref.schema());
+        var metadata = ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
+        var handle = metadata.getTableHandle(session, new SchemaTableName(ref.schema(), ref.table()));
+        if (handle == null) return Set.of();
+        var source = new WorkerCompactionStatement.Source(ref, table, metadata, session, handle);
+        var capabilities = metadata.getTableCapabilities(session, handle);
+        var supported = EnumSet.noneOf(MaintenanceOperation.class);
+        for (var operation : candidates) {
+            if (policy.allows(operation) && allowsAutomatic(control, source, capabilities, operation)) {
+                supported.add(operation);
+            }
+        }
+        return Set.copyOf(supported);
+    }
+
+    private boolean allowsAutomatic(TableControlService control, WorkerCompactionStatement.Source source,
+            TableCapabilities capabilities, MaintenanceOperation operation) {
+        boolean declared = capabilities.allowsMaintenanceOperation(operation.name());
+        if (!operation.isCompaction()) return declared;
+        if (locallyDeclaredCompaction(source, capabilities, operation)) return true;
+        var host = workerCompaction;
+        if (host == null) return false;
+        // A Worker-only compaction may be scheduled only by its actual qualified
+        // deployment. Never infer it from a local connector capability or policy.
+        var descriptor = catalogs.getCatalog(source.name().catalog()).getDescriptor();
+        String tenant = source.session().getProperties().getOrDefault("tenant_id", "");
+        if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)) return false;
+        return WorkerCompactionStatement.bind(catalogs, control, source, operation, MODE_AUTOMATIC)
+                .filter(host::qualifiesForScheduling).isPresent();
+    }
+
+    private static boolean locallyDeclaredCompaction(WorkerCompactionStatement.Source source,
+            TableCapabilities capabilities, MaintenanceOperation operation) {
+        return capabilities.allowsMaintenanceOperation(operation.name())
+                && !source.metadata().requiresQualifiedWorkerCompaction(source.session(), source.handle());
+    }
+
     private List<TypedRow> execute(MaintenanceOperation operation, QualifiedTableName ref,
             QuerySession context, String mode, Map<String, String> arguments) {
         TableControlService control = catalogs.tableControl();
@@ -441,6 +490,15 @@ public final class ControlledTableMaintenance {
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(
                 catalogs, ref.catalog(), session);
         ConnectorTableHandle handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        boolean automatic = MODE_AUTOMATIC.equals(mode);
+        var automaticSource = new WorkerCompactionStatement.Source(ref, record, metadata, session, handle);
+        var automaticCapabilities = automatic ? metadata.getTableCapabilities(session, handle)
+                : TableCapabilities.UNSUPPORTED;
+        if (automatic && !allowsAutomatic(control, automaticSource, automaticCapabilities, operation)) {
+            // Only a capability decision before any lease/run/connector execution is a skip.
+            // Failures after issuance keep their original durable outcome and always propagate.
+            return List.of();
+        }
         Map<String, String> connectorArguments = connectorArguments(
                 ref, metadata, session, handle, operation, policy, arguments);
         String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
@@ -449,6 +507,14 @@ public final class ControlledTableMaintenance {
             var distributed = executeWorkerCompaction(host, operation, mode, context, ref, record,
                     policy, metadata, session, handle, control);
             if (distributed.isPresent()) return distributed.orElseThrow();
+        }
+        if (automatic && operation.isCompaction()
+                && !locallyDeclaredCompaction(automaticSource, automaticCapabilities, operation)) {
+            // A qualified Worker may become unavailable since discovery. If it
+            // declined before admission, a missing local declaration is still
+            // not permission to switch to a connector procedure.
+            requireNoPendingWorkerCompaction(record);
+            return List.of();
         }
         if (operation.isCompaction() && metadata.requiresQualifiedWorkerCompaction(session, handle)) {
             // This table has no local rewrite path. An unqualified deployment is not a
@@ -572,7 +638,7 @@ public final class ControlledTableMaintenance {
         }
     }
 
-    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompaction host,
+    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompactionRunHost host,
             MaintenanceOperation operation, String mode, QuerySession context, QualifiedTableName ref,
             TableControlRecord record, TableMaintenancePolicy policy, ConnectorMetadata metadata,
             ConnectorSession session, ConnectorTableHandle handle, TableControlService control) {

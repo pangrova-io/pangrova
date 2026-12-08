@@ -154,6 +154,24 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     }
 
     /**
+     * Advisory scheduling qualification for this exact source. It does not reserve
+     * a run, assign a Worker, or guarantee that the subsequent admission succeeds.
+     */
+    boolean qualifiesForScheduling(Target target) {
+        var visitor = visitors.readLock();
+        visitor.lock();
+        try {
+            synchronized (this) {
+                if (isClosed() || !installed) return false;
+            }
+            target.requireAuthority().run();
+            return policy.qualify(target).isPresent();
+        } finally {
+            visitor.unlock();
+        }
+    }
+
+    /**
      * A qualified target uses the actual Worker route; absence before admission preserves the
      * existing governed connector path. An admitted run can never switch to that path.
      */

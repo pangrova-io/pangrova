@@ -37,6 +37,8 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableCapabilities;
+import org.pangrova.connector.api.enums.WriterFenceKind;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
@@ -120,6 +122,67 @@ class CoordinatorTableMaintenanceTest {
         assertThat(metadata.procedures()).containsExactlyInAnyOrder(
                 "compact", "expire_snapshots", "remove_orphan_files");
         assertThat(lease.released).isTrue();
+    }
+
+    @Test
+    void onlyDeclaredAutomaticOperationsAreDiscoveredAndExecuted() {
+        TableControlRecord record = managed("orders");
+        String name = record.qualifiedName();
+        metadata.maintenanceOperations = Set.of("EXPIRE_SNAPSHOTS", "REMOVE_ORPHAN_FILES");
+
+        assertThat(spi.isScheduledMaintenanceDue(name)).isTrue();
+        assertThat(spi.compactAsync(name).join().outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+                .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
+        assertThat(metadata.procedures()).containsExactly("expire_snapshots", "remove_orphan_files");
+        assertThat(policies.listRuns(record.tableId(), 10)).extracting(TableMaintenanceRun::operation)
+                .containsExactlyInAnyOrder(MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                        MaintenanceOperation.REMOVE_ORPHAN_FILES);
+        assertThat(spi.isScheduledMaintenanceDue(name)).isFalse();
+
+        clock.advance(Duration.ofDays(14));
+        metadata.maintenanceOperations = Set.of();
+        assertThat(spi.isScheduledMaintenanceDue(name)).isFalse();
+        assertThat(spi.runScheduledMaintenanceAsync(name).join()).isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
+        assertThat(metadata.procedures()).hasSize(2);
+    }
+
+    @Test
+    void workerOnlyCompactionWithoutQualifiedHostDoesNotBlockOtherDeclaredOperations() {
+        TableControlRecord record = managed("paimon_tbl");
+        String name = record.qualifiedName();
+        metadata.workerOnlyCompaction = true;
+        metadata.maintenanceOperations = Set.of("COMPACT", "EXPIRE_SNAPSHOTS");
+        assertThat(spi.isScheduledMaintenanceDue(name)).isTrue();
+        assertThat(spi.compactAsync(name).join().outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(spi.runScheduledMaintenanceAsync(name).join())
+                .isEqualTo(ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED);
+        assertThat(metadata.procedures()).containsExactly("expire_snapshots");
+        assertThat(policies.listRuns(record.tableId(), 10)).extracting(TableMaintenanceRun::operation)
+                .containsExactly(MaintenanceOperation.EXPIRE_SNAPSHOTS);
+        assertThat(spi.isScheduledMaintenanceDue(name)).isFalse();
+    }
+
+    @Test
+    void capabilityDisappearingDuringCycleIsRecheckedBeforeTheNextOperation() {
+        var record = managed("orders");
+        metadata.maintenanceOperations = Set.of("COMPACT", "EXPIRE_SNAPSHOTS");
+        metadata.afterProcedure = () -> metadata.maintenanceOperations = Set.of("COMPACT");
+        assertThat(spi.runScheduledMaintenanceAsync(record.qualifiedName()).join())
+                .isEqualTo(ScheduledMaintenanceOutcome.COMPACTION_COMPLETED);
+        assertThat(metadata.procedures()).containsExactly("compact");
+        assertThat(policies.listRuns(record.tableId(), 10)).extracting(TableMaintenanceRun::operation)
+                .containsExactly(MaintenanceOperation.COMPACT);
+    }
+
+    @Test
+    void noWorkRetentionDoesNotReportCompletedOperation() {
+        var record = managed("orders");
+        metadata.maintenanceOperations = Set.of("EXPIRE_SNAPSHOTS");
+        metadata.resultRows = List.of();
+        assertThat(spi.runScheduledMaintenanceAsync(record.qualifiedName()).join())
+                .isEqualTo(ScheduledMaintenanceOutcome.SKIPPED);
+        assertThat(metadata.procedures()).containsExactly("expire_snapshots");
     }
 
     @Test
@@ -416,6 +479,8 @@ class CoordinatorTableMaintenanceTest {
         private boolean statisticsFailure;
         private List<TypedRow> resultRows;
         private Runnable afterProcedure = () -> {};
+        private Set<String> maintenanceOperations = Set.of("COMPACT", "EXPIRE_SNAPSHOTS", "REMOVE_ORPHAN_FILES");
+        private boolean workerOnlyCompaction;
 
         void create(String schema, String table, String uuid, String format) {
             SchemaTableName name = new SchemaTableName(schema, table);
@@ -504,6 +569,17 @@ class CoordinatorTableMaintenanceTest {
                 ConnectorTableHandle handle) {
             String key = ((Handle) handle).key;
             return Optional.of(TableVersionToken.of(formats.get(key), uuids.get(key), "v1"));
+        }
+
+        @Override
+        public TableCapabilities getTableCapabilities(ConnectorSession session, ConnectorTableHandle handle) {
+            return new TableCapabilities(false, false, false, false, false, false,
+                    Set.of(), maintenanceOperations, WriterFenceKind.NONE);
+        }
+
+        @Override
+        public boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle handle) {
+            return workerOnlyCompaction;
         }
 
         @Override
