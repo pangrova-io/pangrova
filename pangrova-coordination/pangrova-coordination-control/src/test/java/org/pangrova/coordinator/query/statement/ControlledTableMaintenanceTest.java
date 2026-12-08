@@ -217,6 +217,8 @@ class ControlledTableMaintenanceTest {
         assertThat(executing.rows()).singleElement().satisfies(row -> {
             assertThat(row.getString("state")).isEqualTo("RUNNING");
             assertThat(row.getLong("files_compacted")).isNull();
+            assertThat(row.getString("execution_state")).isNull();
+            assertThat(row.getLong("latest_page")).isNull();
         });
         var counts = new org.pangrova.connector.api.compaction.CompactionPublicationMetrics(6, 2);
         policies.finishRun(run, MaintenanceRunState.SUCCEEDED, "published-version", counts.details());

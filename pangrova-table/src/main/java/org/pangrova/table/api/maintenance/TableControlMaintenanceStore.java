@@ -57,6 +57,18 @@ public interface TableControlMaintenanceStore {
     /** Latest Worker compaction in the requested table and tenant, not an unscoped history scan. */
     Optional<TableMaintenanceRun> findLatestWorkerCompaction(UUID tableId, String tenant);
 
+    /**
+     * Read one original receipt and its available durable execution/page observation.
+     * Stores without cross-process authority must leave physical progress unavailable.
+     */
+    default Optional<WorkerCompactionStatus> findWorkerCompactionStatus(
+            UUID tableId, String tenant, Optional<UUID> runId) {
+        var observed = runId.isPresent() ? findRun(runId.orElseThrow()) : findLatestWorkerCompaction(tableId, tenant);
+        return observed.filter(run -> run.tableId().equals(tableId) && run.isWorkerCompaction()
+                        && tenant.equals(run.details().get("maintenance_tenant")))
+                .map(run -> new WorkerCompactionStatus(run, Optional.empty()));
+    }
+
     Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation);
 
     List<TableMaintenanceRun> listRuns(UUID tableId, int limit);

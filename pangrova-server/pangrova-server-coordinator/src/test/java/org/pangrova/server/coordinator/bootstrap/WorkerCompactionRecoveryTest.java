@@ -14,6 +14,7 @@ import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMai
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -49,6 +50,11 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         var previous = begin(db, tableId);
         var restarted = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
         assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
+        var original = status(restarted, previous);
+        assertThat(original.observation().orElseThrow().executionState())
+                .isEqualTo(WorkerCompactionStatus.ExecutionState.ORIGINAL_ACTIVE);
+        assertThat(original.observation().orElseThrow().originalLeaseLive()).contains(true);
+        assertThat(original.observation().orElseThrow().latestPage()).isEmpty();
 
         retireExecution(db, previous);
         assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
@@ -61,6 +67,13 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
                 .containsEntry("compaction_recovery", "RETIRED_BEFORE_FIRST_PAGE");
         assertThat(restarted.confirmedTerminal(previous.run())).contains(recovered);
         assertThat(restarted.findPendingWorkerCompaction(tableId)).isEmpty();
+        var observed = status(restarted, previous);
+        assertThat(observed.run()).isEqualTo(recovered);
+        assertThat(observed.recoveryDisposition()).contains("RETIRED_BEFORE_FIRST_PAGE");
+        assertThat(observed.observation().orElseThrow().executionState())
+                .isEqualTo(WorkerCompactionStatus.ExecutionState.RETIRED);
+        assertThat(observed.observation().orElseThrow().originalLeaseLive()).contains(false);
+        assertThat(observed.observation().orElseThrow().latestPage()).isEmpty();
 
         var replacement = begin(db, tableId);
         assertThat(replacement.run().runId()).isNotEqualTo(previous.run().runId());
@@ -77,7 +90,10 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
                 new TableIdentity("fixture", "physical-id", "/tmp/fixture", "schema"),
                 new TableVersionToken("fixture", "1"), "a".repeat(64),
                 new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096));
-        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(), Optional.empty());
+        var group = new CompactionPlan.Group(0,
+                new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), java.util.OptionalInt.of(0)),
+                "d".repeat(64), "input-inventory", 1, 10, 4096);
+        var page = new CompactionPlanPage(CompactionPlanPage.Cursor.start(plan), List.of(group), Optional.empty());
         new JdbcCompactionPageAuthority(db).issue(page);
         retireExecution(db, previous);
         releaseLease(db, previous);
@@ -85,6 +101,20 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
         assertThat(restarted.requireRun(previous.run().runId())).isEqualTo(previous.run());
         assertThat(new JdbcCompactionPageAuthority(db).load(page.cursor())).isPresent();
+        var observed = status(restarted, previous);
+        assertThat(observed.run()).isEqualTo(previous.run());
+        assertThat(observed.recoveryDisposition()).isEmpty();
+        assertThat(observed.observation().orElseThrow().executionState())
+                .isEqualTo(WorkerCompactionStatus.ExecutionState.RETIRED);
+        assertThat(observed.observation().orElseThrow().latestPage())
+                .contains(new WorkerCompactionStatus.Page(0, 1, 0, 0, 0, false));
+        assertThat(restarted.findWorkerCompactionStatus(previous.run().tableId(), TENANT, Optional.empty()))
+                .contains(observed);
+    }
+
+    private static WorkerCompactionStatus status(TableControlMaintenanceService history, Admission admitted) {
+        return history.findWorkerCompactionStatus(admitted.run().tableId(), TENANT,
+                Optional.of(admitted.run().runId())).orElseThrow();
     }
 
     record Admission(TableMaintenanceRun run, ConnectorMaintenanceRun source,
@@ -101,6 +131,9 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         var source = new ConnectorMaintenanceRun(tableId, runId, holder, lease.epoch(), version);
         var details = new java.util.HashMap<>(ConnectorMaintenanceRun.admission(TENANT, holder, lease.epoch()));
         details.put("compaction_execution", "WORKER");
+        details.put("compaction_owner_id", anchor.ownerId());
+        details.put("compaction_owner_incarnation", anchor.ownerIncarnation());
+        details.put("compaction_execution_fence", Long.toString(anchor.fencingToken()));
         var run = new TableMaintenanceRun(runId, tableId, MaintenanceOperation.COMPACT, "MANUAL",
                 MaintenanceRunState.RUNNING, version, "", Map.copyOf(details), "operator", Instant.now(), null);
         new JdbcTableControlMaintenanceStore(db).createRun(run);
@@ -110,10 +143,15 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
     private static void retireExecution(DataSource db, Admission previous) {
         var original = new JdbcExecutionAnchorStore(db);
         assertThat(original.yield(previous.anchor())).isTrue();
+        var history = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
+        assertThat(status(history, previous).observation().orElseThrow().executionState())
+                .isEqualTo(WorkerCompactionStatus.ExecutionState.EXPIRED);
         var restarted = new JdbcExecutionAnchorStore(db);
         var claim = restarted.claimExpired("successor", UUID.randomUUID().toString(), LEASE, 256).stream()
                 .filter(anchor -> anchor.executionId().equals(previous.run().runId().toString()))
                 .findFirst().orElseThrow();
+        assertThat(status(history, previous).observation().orElseThrow().executionState())
+                .isEqualTo(WorkerCompactionStatus.ExecutionState.RECOVERY_ACTIVE);
         assertThat(restarted.release(claim)).isTrue();
         assertThat(restarted.isQueryRetired(claim.executionId())).isTrue();
     }

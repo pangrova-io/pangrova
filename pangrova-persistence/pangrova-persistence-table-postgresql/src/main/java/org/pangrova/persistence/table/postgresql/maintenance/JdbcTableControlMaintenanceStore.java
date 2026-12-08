@@ -8,6 +8,7 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
@@ -120,6 +121,11 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE')
               AND details->>'compaction_execution'='WORKER' AND details->>'maintenance_tenant'=?
             ORDER BY started_at DESC, run_id DESC LIMIT 1
+            """;
+
+    private static final String EXACT_WORKER_COMPACTION = FIND_RUN + """
+             AND table_id=? AND operation IN ('COMPACT','OPTIMIZE')
+             AND details->>'compaction_execution'='WORKER' AND details->>'maintenance_tenant'=?
             """;
 
     private final DataSource dataSource;
@@ -418,6 +424,40 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             }
         } catch (SQLException failure) {
             throw new TableControlException("Failed to read Worker compaction history for tableId=" + tableId, failure);
+        }
+    }
+
+    @Override
+    public Optional<WorkerCompactionStatus> findWorkerCompactionStatus(
+            UUID tableId, String tenant, Optional<UUID> runId) {
+        try (Connection conn = dataSource.getConnection()) {
+            conn.setReadOnly(true);
+            conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            conn.setAutoCommit(false);
+            try (var select = conn.prepareStatement(runId.isPresent()
+                    ? EXACT_WORKER_COMPACTION : LATEST_WORKER_COMPACTION)) {
+                int parameter = 1;
+                if (runId.isPresent()) select.setObject(parameter++, runId.orElseThrow());
+                select.setObject(parameter++, tableId);
+                select.setString(parameter, tenant);
+                Optional<WorkerCompactionStatus> status;
+                try (var rows = select.executeQuery()) {
+                    if (rows.next()) {
+                        var run = mapRun(rows);
+                        status = Optional.of(new WorkerCompactionStatus(run,
+                                Optional.of(JdbcWorkerCompactionObservation.read(conn, run))));
+                    } else {
+                        status = Optional.empty();
+                    }
+                }
+                conn.commit();
+                return status;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to observe original compaction progress", failure);
         }
     }
 

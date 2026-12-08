@@ -9,6 +9,7 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.security.api.exception.AccessDeniedException;
@@ -245,6 +246,13 @@ public final class TableControlMaintenanceService {
                 : store.findLatestWorkerCompaction(tableId, tenant);
         return observed.filter(run -> run.tableId().equals(tableId) && run.isWorkerCompaction()
                 && tenant.equals(run.details().get("maintenance_tenant")));
+    }
+
+    /** Read current physical evidence without joining mutable state outside the backend snapshot. */
+    public Optional<WorkerCompactionStatus> findWorkerCompactionStatus(
+            UUID tableId, String tenant, Optional<UUID> runId) {
+        if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Compaction tenant is required");
+        return store.findWorkerCompactionStatus(tableId, tenant, runId);
     }
 
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {

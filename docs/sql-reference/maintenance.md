@@ -106,7 +106,18 @@ most recently admitted Worker compaction in the current tenant and table.
 The result includes its task ID, state, mode, source version, published
 version and exact published file counts when the format durably retained
 them. Pending or unavailable counts are `NULL`; a missing run returns no
-rows. This operation requires the table's existing `ALTER` privilege and
+rows. For durable deployments it also reports the observed execution
+ownership state, whether the original maintenance lease is still live,
+and the latest issued page's groups, issued Workers, confirmed drains and
+settled groups. These are bounded observations of the **latest page**, not
+totals for the run, nor proof that publication or physical retirement is
+safe. A missing page or unavailable physical observation has `NULL`
+fields. No raw lease, Worker identity, or execution token is returned.
+`ORIGINAL_ACTIVE` and `RECOVERY_ACTIVE` refer to the observed execution
+anchor, not format publication authority. `EXPIRED`, `RETIRED` (anchor
+and tenant permit both absent), and `UNRESOLVED` do not by themselves
+establish physical safety. `UNAVAILABLE` means an original owner was
+not recorded. This operation requires the table's existing `ALTER` privilege and
 an authenticated tenant, and reopens only its current controlled table
 identity. It does not acquire a maintenance lease, restart physical work,
 or claim that an unresolved run's resources have drained.

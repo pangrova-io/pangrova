@@ -41,6 +41,7 @@ import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -79,7 +80,8 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
         var source = new TableVersionToken("fixture", "1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
         new JdbcTableControlMaintenanceStore(dataSource).createRun(new TableMaintenanceRun(run.runId(), run.tableId(),
-                operation, "MANUAL", MaintenanceRunState.RUNNING, source.token(), "", Map.of(),
+                operation, "MANUAL", MaintenanceRunState.RUNNING, source.token(), "",
+                Map.of("compaction_execution", "WORKER", "maintenance_tenant", "tenant"),
                 "leader", Instant.now(), null));
         var plan = new CompactionPlan(run, new TableIdentity("fixture", "physical-id", "/tmp/fixture", "schema"),
                 source, "a".repeat(64), new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096));
@@ -138,6 +140,7 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
             var enrolled = authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow();
             assertTrue(enrolled.bound());
             assertFalse(enrolled.drained());
+            assertPageObservation(run, new WorkerCompactionStatus.Page(0, 1, 1, 0, 0, false));
             assertThrows(TableControlException.class, () -> pages.settleAfterDrains(issued, List.of(stageReceipt)));
             assertTrue(pages.load(page.cursor()).orElseThrow().settled().isEmpty());
 
@@ -173,13 +176,23 @@ class JdbcCompactionWorkerAuthorityTest extends ContainerTestBase {
                     "coordinator-incarnation", anchor.fencingToken(), attemptSha, compact);
             assertFalse(new JdbcCompactionWorkerAuthority(dataSource).enroll(event, request.toByteArray()));
             assertTrue(authority.original(run.runId(), 0, 0, work.attempt().attemptId()).orElseThrow().drained());
+            assertPageObservation(run, new WorkerCompactionStatus.Page(0, 1, 1, 1, 0, false));
             var settled = new JdbcCompactionPageAuthority(dataSource).settleAfterDrains(issued, List.of(stageReceipt));
             assertEquals(Optional.of(List.of(stageReceipt)), settled.settled());
             assertEquals(settled, pages.load(page.cursor()).orElseThrow());
+            assertPageObservation(run, new WorkerCompactionStatus.Page(0, 1, 1, 1, 1, true));
             journal.appendTaskEventSync(terminal);
             assertEquals(retained, authority.stageEvidence(run.runId(), 0, 0, work.attempt().attemptId())
                     .orElseThrow());
         }
+    }
+
+    private void assertPageObservation(ConnectorMaintenanceRun run, WorkerCompactionStatus.Page expected) {
+        var status = new JdbcTableControlMaintenanceStore(dataSource)
+                .findWorkerCompactionStatus(run.tableId(), "tenant", Optional.of(run.runId())).orElseThrow();
+        // This existing protocol/journal fixture verifies only observation of durable evidence.
+        assertEquals(MaintenanceRunState.RUNNING, status.run().state());
+        assertEquals(Optional.of(expected), status.observation().orElseThrow().latestPage());
     }
 
     private void registerWorker(String workerId, WorkerExecutionIdentity worker) throws Exception {

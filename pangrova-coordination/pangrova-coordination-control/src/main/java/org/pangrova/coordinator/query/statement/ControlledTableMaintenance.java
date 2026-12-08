@@ -24,6 +24,7 @@ import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -366,7 +367,11 @@ public final class ControlledTableMaintenance {
         var identity = metadata.getTableIdentity(session, handle).orElseThrow(() ->
                 new AccessDeniedException("Compaction status requires the registered table identity"));
         control.requireRetainedReadIdentity(record, identity, "COMPACTION STATUS");
-        var rows = policyService.findWorkerCompaction(record.tableId(), context.tenantId(), runId).stream().map(run -> {
+        var rows = policyService.findWorkerCompactionStatus(record.tableId(), context.tenantId(), runId)
+                .stream().map(status -> {
+            var run = status.run();
+            var observed = status.observation();
+            var page = observed.flatMap(WorkerCompactionStatus.Observation::latestPage);
             var published = run.state() == MaintenanceRunState.SUCCEEDED
                     ? CompactionPublicationMetrics.fromDetails(run.details())
                     : Optional.<CompactionPublicationMetrics>empty();
@@ -381,6 +386,16 @@ public final class ControlledTableMaintenance {
                             .orElse(null))
                     .putString("started_at", run.startedAt().toString())
                     .putString("finished_at", run.finishedAt() == null ? null : run.finishedAt().toString())
+                    .putString("execution_state", observed.map(o -> o.executionState().name()).orElse(null))
+                    .putRaw("original_lease_live",
+                            observed.flatMap(WorkerCompactionStatus.Observation::originalLeaseLive).orElse(null))
+                    .putRaw("latest_page", page.map(WorkerCompactionStatus.Page::ordinal).orElse(null))
+                    .putRaw("page_groups", page.map(WorkerCompactionStatus.Page::groups).orElse(null))
+                    .putRaw("page_issued_groups", page.map(WorkerCompactionStatus.Page::issued).orElse(null))
+                    .putRaw("page_drained_groups", page.map(WorkerCompactionStatus.Page::drained).orElse(null))
+                    .putRaw("page_settled_groups", page.map(WorkerCompactionStatus.Page::settled).orElse(null))
+                    .putRaw("page_settled", page.map(WorkerCompactionStatus.Page::pageSettled).orElse(null))
+                    .putString("recovery_disposition", status.recoveryDisposition().orElse(null))
                     .build();
         }).toList();
         control.requireReadOwner(record, "COMPACTION STATUS");
