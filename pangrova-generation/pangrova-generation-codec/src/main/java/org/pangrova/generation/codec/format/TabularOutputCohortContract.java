@@ -226,7 +226,7 @@ public final class TabularOutputCohortContract {
     }
 
     /** Verifies a restored output against the exact storage authority originally persisted for the export. */
-    public static void requirePersistedRevision(byte[] storedAuthority, GenerationOutput output) {
+    public static void requireStoredRevision(byte[] storedAuthority, GenerationOutput output) {
         try {
             requirePersistedRevision(ArtifactStorageAuthority.parseFrom(storedAuthority), output);
         } catch (com.google.protobuf.InvalidProtocolBufferException invalidAuthority) {
@@ -272,7 +272,7 @@ public final class TabularOutputCohortContract {
     private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected) {
         requireReportBytes(bytes.length);
-        var verified = GenerationArtifactReportEvidence.verifyOrderedReport(
+        var verified = GenerationArtifactReportEvidence.verifyOrderedReportWithAuthority(
                 bytes, reportSha256, expected, authority);
         requireReportSchema(verified.tabularOutputSchemaSha256());
         var reported = verified.outputs();

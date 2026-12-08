@@ -170,6 +170,7 @@ class TabularOutputCohortContractTest {
                 GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "", java.util.Optional.of(receipt));
         contract.requireOutputs("page", List.of(projected));
         TabularOutputCohortContract.requirePersistedRevision(authority, projected);
+        TabularOutputCohortContract.requireStoredRevision(authority.toByteArray(), projected);
         var object = ArtifactObject.newBuilder().setObjectId(projected.objectId()).setOpaqueUri(projected.opaqueUri())
                 .setObjectRole(projected.objectRole()).setSourceObjectId(projected.sourceObjectId())
                 .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setRowCount(projected.rowCount())

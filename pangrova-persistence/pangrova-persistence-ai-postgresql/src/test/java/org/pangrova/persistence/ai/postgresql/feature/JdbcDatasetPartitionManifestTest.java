@@ -26,7 +26,6 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
-import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.FileFormat;
@@ -136,7 +135,7 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
             pages++;
             for (var member : located.page().members()) {
                 var locator = (DatasetPhysicalLocator.ManifestPartition) verifier.require(member);
-                assertThat(locator.identity().domain()).isEqualTo(ExactSourceReadContract.LocatorKind.MANIFEST_PARTITION);
+                assertThat(locator.identity().domain()).isEqualTo(DatasetPhysicalLocator.Domain.MANIFEST_PARTITION);
                 assertThat(locator.publication().membershipId()).isEqualTo(MEMBERSHIP);
                 assertThat(locator.physicalRows()).isEqualTo(locator.partitionId() + 1);
                 assertThat(encountered.add(locator.partitionId())).isTrue();

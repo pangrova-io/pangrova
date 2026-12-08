@@ -35,7 +35,7 @@ final class JdbcDatasetUnpublishedReclaim {
         // Historical S3 may have received the typed scope at durable acceptance.
         // OSS must retain the original typed provider observation in the report.
         String authority = version.export().orElseThrow().storageAuthorityBase64();
-        TabularOutputCohortContract.requirePersistedRevision(Base64.getDecoder().decode(authority), persisted);
+        TabularOutputCohortContract.requireStoredRevision(Base64.getDecoder().decode(authority), persisted);
         var admitted = original.exactRevision().isPresent()
                 ? original : persisted.exactRevision().map(original::withExactRevision).orElse(original);
         if (!admitted.equals(persisted)) {

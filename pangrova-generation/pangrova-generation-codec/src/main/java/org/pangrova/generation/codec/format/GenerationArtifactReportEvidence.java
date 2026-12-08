@@ -62,7 +62,7 @@ public final class GenerationArtifactReportEvidence {
     public static VerifiedReport verifyOrderedReport(byte[] bytes, String reportSha256, Identity expected,
             byte[] storedAuthority) {
         try {
-            return verifyOrderedReport(bytes, reportSha256, expected,
+            return verifyOrderedReportWithAuthority(bytes, reportSha256, expected,
                     ArtifactStorageAuthority.parseFrom(storedAuthority));
         } catch (InvalidProtocolBufferException invalidAuthority) {
             throw new IllegalArgumentException("Invalid frozen artifact storage authority", invalidAuthority);
@@ -70,7 +70,7 @@ public final class GenerationArtifactReportEvidence {
     }
 
     /** Shared codec-owned projection for the originally admitted ordered output. */
-    static VerifiedReport verifyOrderedReport(byte[] bytes, String reportSha256, Identity expected,
+    static VerifiedReport verifyOrderedReportWithAuthority(byte[] bytes, String reportSha256, Identity expected,
             ArtifactStorageAuthority authority) {
         return ArtifactStorageAuthorityContract.isOssCandidate(authority)
                 ? verify(bytes, reportSha256, expected, object -> output(object,

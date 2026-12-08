@@ -8,7 +8,6 @@ import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
-import org.pangrova.protocol.source.ExactSourceReadContract.LocatorKind;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
@@ -24,8 +23,11 @@ import java.util.Objects;
  */
 @Internal
 public sealed interface DatasetPhysicalLocator {
+    /** Stable physical identity domain independent of the descriptor's encoding. */
+    enum Domain { OBJECT_REVISION, MANIFEST_PARTITION }
+
     /** Exact uniqueness key inside one already-enrolled source publication. */
-    record Identity(LocatorKind domain, String key, String revision) {}
+    record Identity(Domain domain, String key, String revision) {}
 
     Identity identity();
 
@@ -46,7 +48,7 @@ public sealed interface DatasetPhysicalLocator {
 
         @Override
         public Identity identity() {
-            return new Identity(LocatorKind.OBJECT_REVISION, revision.objectKey(), revision.versionId());
+            return new Identity(Domain.OBJECT_REVISION, revision.objectKey(), revision.versionId());
         }
 
         @Override
@@ -70,7 +72,7 @@ public sealed interface DatasetPhysicalLocator {
         @Override
         public Identity identity() {
             // A single frozen manifest may contain multiple partitions in a shared carrier object.
-            return new Identity(LocatorKind.MANIFEST_PARTITION, publication.membershipId() + ":" + partitionId,
+            return new Identity(Domain.MANIFEST_PARTITION, publication.membershipId() + ":" + partitionId,
                     publication.manifestSha256());
         }
 
