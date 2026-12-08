@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalSelection;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort.InputRequest;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.LanceBlobStageControlCodec;
@@ -295,11 +296,13 @@ class LanceBlobStageDispatcherTest {
         private int memberAcks;
         private int memberVerifications;
 
-        @Override public LanceBlobStageInputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
-                LanceBlobStageEvidence.Expected expected) {
-            return LanceBlobStageInputRequest.newBuilder().setPublicationIntentSha256(bytes(INTENT))
+        @Override public InputRequest originalBlobInputRequest(
+                SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected) {
+            var wire = LanceBlobStageInputRequest.newBuilder().setPublicationIntentSha256(bytes(INTENT))
                     .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
                     .setStageBytes(expected.stageBytes()).setMetadataBytes(expected.metadataBytes()).setRows(4).build();
+            return new InputRequest(
+                    wire, reservation.base().datasetUri());
         }
         @Override public StageGrant issueBlobStage(SourcePublicationReservation reservation,
                 LanceBlobStageEvidence.Expected expected, String endpoint, byte[] digest) {

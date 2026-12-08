@@ -988,12 +988,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
-    @Override public org.pangrova.protocol.v2.LanceBlobStageInputRequest originalBlobInputRequest(
+    @Override public org.pangrova.protocol.catalog.LanceOriginalInputCohort.InputRequest originalBlobInputRequest(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) {
         return blobStageTransaction(reservation, connection -> {
             var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
-            return JdbcLanceOriginalInputs.reopen(connection, intent, reservation,
-                    parseLanceCreateBinding(intent, reservation), grant);
+            return JdbcLanceOriginalInputs.reopen(connection, intent, reservation, grant);
         });
     }
 
@@ -1003,14 +1002,12 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return preparationTransaction(reservation, expected, connection -> {
             requireScopedReservation(connection, reservation);
             var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
-            var binding = parseLanceCreateBinding(intent, reservation);
-            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, binding, grant);
+            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, grant);
             if (!java.security.MessageDigest.isEqual(requestSha256,
-                    org.pangrova.protocol.checksum.ProtocolChecksums.sha256(original.toByteArray())
-                            .getDigest().toByteArray())) {
+                    original.sha256())) {
                 throw new IllegalArgumentException("Blob stage dispatch differs from the durable original input");
             }
-            if (!binding.getDatasetUri().equals(reservation.base().datasetUri())) {
+            if (!original.datasetUri().equals(reservation.base().datasetUri())) {
                 throw new IllegalArgumentException("Blob CREATE differs from the original source allocation");
             }
             if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
@@ -1020,26 +1017,6 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             return JdbcLanceBlobStages.issue(connection, deployment, reservation, expected, grant,
                     workerEndpoint, requestSha256);
         });
-    }
-
-    private static org.pangrova.protocol.v2.LanceWriteBinding parseLanceCreateBinding(
-            WriteCommitEntry intent, SourcePublicationReservation reservation) {
-        try {
-            var binding = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(intent.writeOutputBinding());
-            var lance = binding.getLance();
-            if (!binding.hasLance() || lance.getOperation()
-                    != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                    || lance.getExpectedReadVersion() != 0 || reservation.base().version() != 0
-                    || !lance.getSchemaFenceSha256().equals(org.pangrova.protocol.v2.Checksum.newBuilder()
-                            .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
-                            .setDigest(com.google.protobuf.ByteString.copyFrom(reservation.base().schemaSha256()))
-                            .build())) {
-                throw new IllegalArgumentException("Managed Blob stage requires the original Lance CREATE");
-            }
-            return lance;
-        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Malformed original Lance write binding", malformed);
-        }
     }
 
     @Override public Optional<LanceBlobStageAuthority.StageGrant> reopenBlobStage(
@@ -1052,15 +1029,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return blobStageTransaction(reservation, connection -> {
             var issued = JdbcLanceBlobStages.reopen(connection, reservation).orElseThrow();
             var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
-            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation,
-                    parseLanceCreateBinding(intent, reservation), issued.expected());
+            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, issued.expected());
             if (!java.security.MessageDigest.isEqual(issued.invocation().requestSha256(),
-                    org.pangrova.protocol.checksum.ProtocolChecksums.sha256(original.toByteArray())
-                            .getDigest().toByteArray())) {
+                    original.sha256())) {
                 throw new IllegalStateException("Retained Blob stage differs from the original elected input");
             }
             var evidence = JdbcLanceBlobStages.observe(connection, reservation, invocation, originalResponse);
-            if (evidence.inventory().getRows() != original.getRows()) {
+            if (evidence.rows() != original.rows()) {
                 throw new IllegalArgumentException("Blob stage rows differ from the original elected input");
             }
             return evidence;
@@ -1149,16 +1124,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             if (intent.state() != WriteCommitState.PENDING || intent.publication() != null) {
                 throw new IllegalStateException("Blob publication requires its original pending write");
             }
-            var binding = parseLanceCreateBinding(intent, reservation);
             var stage = JdbcLanceBlobStages.reopen(connection, reservation).orElseThrow();
-            var input = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, binding, stage.expected());
+            var input = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, stage.expected());
             if (!java.security.MessageDigest.isEqual(stage.invocation().requestSha256(),
-                    ProtocolChecksums.sha256(input.toByteArray()).getDigest().toByteArray())) {
+                    input.sha256())) {
                 throw new IllegalStateException("Blob publication differs from its original elected producer");
             }
             var prepared = JdbcLanceBlobPublication.prepare(connection, deployment, reservation, stage);
             requireCandidateReference(reservation, prepared);
-            if (prepared.rows() != input.getRows()) {
+            if (prepared.rows() != input.rows()) {
                 throw new IllegalStateException("Blob publication differs from its original elected row count");
             }
             return prepared;

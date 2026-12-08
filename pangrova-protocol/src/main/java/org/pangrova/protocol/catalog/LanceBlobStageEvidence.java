@@ -57,6 +57,8 @@ public final class LanceBlobStageEvidence {
         }
     }
 
+    public long rows() { return inventory.getRows(); }
+
     public int memberCount() { return inventory.getMembersCount(); }
 
     public MemberSummary member(int ordinal) { return MemberSummary.of(inventory.getMembers(ordinal)); }

@@ -5,7 +5,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
-import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
@@ -68,7 +67,7 @@ public interface LanceBlobStageAuthority {
     }
 
     /** Reopens the exact elected, versioned input cohort for canonical stage dispatch. */
-    LanceBlobStageInputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
+    LanceOriginalInputCohort.InputRequest originalBlobInputRequest(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected);
 
     StageGrant issueBlobStage(SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,

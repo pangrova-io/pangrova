@@ -187,8 +187,9 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         var transaction = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
         var grant = new LanceBlobStageEvidence.Expected(transaction, 100L, 65536, 65536);
         var request = authority.originalBlobInputRequest(reservation, grant);
-        assertThat(request.getRows()).isEqualTo(2);
-        assertThat(request.getWinnersList().stream().map(winner -> winner.getTaskAttempt().getPartitionId()).toList())
+        assertThat(request.rows()).isEqualTo(2);
+        assertThat(request.wireRequest().getWinnersList())
+                .extracting(winner -> winner.getTaskAttempt().getPartitionId())
                 .containsExactly(0, 1);
         assertThat(authority.originalBlobInputRequest(reservation, grant)).isEqualTo(request);
         // Normal journal history retirement retains the exact original physical issuance.
@@ -199,7 +200,7 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         }
         assertThat(count(fixture.source(), "retired_physical_write_issuance")).isEqualTo(2);
         assertThat(authority.originalBlobInputRequest(reservation, grant)).isEqualTo(request);
-        var requestDigest = ProtocolChecksums.sha256(request.toByteArray()).getDigest().toByteArray();
+        var requestDigest = request.sha256();
         var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", requestDigest);
         assertThat(issued.firstDispatch()).isTrue();
         assertThat(authority.reopenBlobStage(reservation).orElseThrow().firstDispatch()).isFalse();

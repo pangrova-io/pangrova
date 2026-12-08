@@ -5,9 +5,7 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.protocol.catalog.OriginalSdkWriteIssuance;
 import org.pangrova.protocol.catalog.PaimonIssuedWrite;
 import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
-import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
-import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
-import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.catalog.LanceOriginalInputCohort.NativeWinnerIssuance;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 
 import java.sql.Connection;
@@ -26,22 +24,16 @@ final class JdbcOriginalWorkerIssuance {
     }
 
     /** Joins a typed Native original-input winner to the same V156 event inventory. */
-    static UUID requireNativeInputEvent(Connection c, TaskAttemptId attempt,
-            PhysicalWriteIssuance expected) throws SQLException {
-        return requireFinishedEvent(c, attempt.getQueryOrJobId(), attempt.getTaskId(), row -> {
+    static UUID requireNativeInputEvent(Connection c, NativeWinnerIssuance winner) throws SQLException {
+        return requireFinishedEvent(c, winner.executionId(), winner.taskId(), row -> {
             try {
-                var seal = TaskAdmissionSealRequest.parseFrom(row.getBytes("admission_seal"));
-                CanonicalTaskAdmissionSeals.validate(seal, attempt.getTaskId());
-                var owner = attempt.getExecutionOwner();
-                return row.getBoolean("finished_or_retired") && seal.getAttempt().equals(attempt)
-                        && attempt.hasWorkerExecutionIdentity()
-                        && owner.getOwnerId().equals(row.getString("coordinator_id"))
-                        && owner.getOwnerIncarnation().equals(row.getString("owner_incarnation"))
-                        && owner.getFencingToken() == row.getLong("owner_fencing_token")
-                        && expected.equals(CanonicalJsonMapper.readValue(
+                boolean exact = winner.matchesOriginalSeal(row.getBytes("admission_seal"),
+                        row.getString("coordinator_id"), row.getString("owner_incarnation"),
+                        row.getLong("owner_fencing_token"));
+                return row.getBoolean("finished_or_retired") && exact
+                        && winner.inventory().equals(CanonicalJsonMapper.readValue(
                                 row.getString("physical_write_allocation"), PhysicalWriteIssuance.class));
-            } catch (com.google.protobuf.InvalidProtocolBufferException
-                    | com.fasterxml.jackson.core.JsonProcessingException malformed) {
+            } catch (com.fasterxml.jackson.core.JsonProcessingException malformed) {
                 throw new IllegalStateException("Malformed retained Native original-input issuance", malformed);
             }
         });

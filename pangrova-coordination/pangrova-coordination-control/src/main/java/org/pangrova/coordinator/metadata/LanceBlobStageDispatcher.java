@@ -83,7 +83,7 @@ final class LanceBlobStageDispatcher {
         var existing = authority.reopenBlobStage(reservation);
         var original = authority.originalBlobInputRequest(reservation,
                 existing.map(LanceBlobStageAuthority.StageGrant::expected).orElse(expected));
-        byte[] digest = ProtocolChecksums.sha256(original.toByteArray()).getDigest().toByteArray();
+        byte[] digest = original.sha256();
         var issued = existing.orElseGet(() -> authority.issueBlobStage(reservation, expected,
                 selectWorker.get().toString(), digest));
         var invocation = issued.invocation();
@@ -99,7 +99,7 @@ final class LanceBlobStageDispatcher {
         var request = request(reservation, issued, execution);
         var type = issued.firstDispatch() ? RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE
                 : RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE;
-        if (issued.firstDispatch()) request.setInput(original);
+        if (issued.firstDispatch()) request.setInput(original.wireRequest());
         var frozen = request.build();
         LanceBlobStageControlCodec.requireRequest(type, frozen);
         requireCurrent.run();
