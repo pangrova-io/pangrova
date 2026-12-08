@@ -47,11 +47,17 @@ public final class GenerationSourceAllocation {
         }
         var result = new ArrayList<DataSplit>(stored.size());
         var splitIds = new HashSet<String>();
+        var sourceObjects = new HashSet<SourceObject>();
         for (GenerationSplit durable : stored) {
             try {
                 DataSplit split = DataSplit.parseFrom(durable.canonicalSplitBytes());
                 validateSplitIdentity(stageSources, durable, split, requireLocalScan);
                 DataSplitProtoCodec.fileDetail(split);
+                // The same object may appear under independent logical source identities.
+                // Within one source, an object still has exactly one allocated scan.
+                if (!sourceObjects.add(new SourceObject(split.getSourceId(), split.getDataObjectId()))) {
+                    throw new IllegalArgumentException("Duplicate durable source-object allocation");
+                }
                 if (!splitIds.add(split.getSplitId())) {
                     throw new IllegalArgumentException("Duplicate durable canonical split identity");
                 }
@@ -73,6 +79,8 @@ public final class GenerationSourceAllocation {
         }
         return new GenerationSourceAllocation(Map.of(job.sourceId(), job.sourceSnapshot()));
     }
+
+    private record SourceObject(String sourceId, String objectId) {}
 
     private void validateSplitIdentity(Set<String> stageSources, GenerationSplit durable, DataSplit split,
             boolean requireLocalScan) {

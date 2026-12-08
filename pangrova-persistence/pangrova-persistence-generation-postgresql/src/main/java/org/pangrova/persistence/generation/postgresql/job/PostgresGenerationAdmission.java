@@ -86,14 +86,7 @@ final class PostgresGenerationAdmission {
             if (stage == null || stage.pageKind() != page.kind() || page.partitionId() >= stage.parallelism()) {
                 throw new IllegalArgumentException("artifact page changes its persisted stage contract");
             }
-            if (page.kind().isRelational() && (contract.isVector() || consumers.contains(page.stageId()))) {
-                // A stage can read local splits AND a remote exchange. The exchange does not own
-                // those splits: only the compiled stage's declared local scans can receive them.
-                if (stage.sourceKeys().isEmpty() && !page.splits().isEmpty()) {
-                    throw new IllegalArgumentException("Exchange-only stages cannot enumerate source splits");
-                }
-                contract.decode(page.splits(), stage.sourceKeys(), true);
-            }
+            validatePageAllocation(contract, page, stage, consumers.contains(page.stageId()));
             counts.merge(page.stageId(), 1, Integer::sum);
         }
         for (var stage : graph.stages()) {
@@ -111,6 +104,26 @@ final class PostgresGenerationAdmission {
                     .anyMatch(page -> !page.dependencyPageIds().containsAll(producers))) {
                 throw new IllegalArgumentException("durable exchange is missing a complete producer barrier");
             }
+        }
+    }
+
+    private static void validatePageAllocation(GenerationSourceAllocation contract, GenerationPage page,
+            org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan stage, boolean consumesExchange) {
+        if (!page.kind().isRelational()) {
+            return;
+        }
+        // Single-source pages retain physical-object uniqueness. A vector page checks the
+        // exact source-qualified object allocations in the codec.
+        if (!contract.isVector() && new HashSet<>(page.sourceObjectIds()).size() != page.splits().size()) {
+            throw new IllegalArgumentException("Single-source artifact page repeats a physical object");
+        }
+        if (contract.isVector() || consumesExchange) {
+            // A stage can read local splits AND a remote exchange. Only its compiled
+            // local scans own those splits, never the exchange.
+            if (stage.sourceKeys().isEmpty() && !page.splits().isEmpty()) {
+                throw new IllegalArgumentException("Exchange-only stages cannot enumerate source splits");
+            }
+            contract.decode(page.splits(), stage.sourceKeys(), true);
         }
     }
 

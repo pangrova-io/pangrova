@@ -81,6 +81,35 @@ class PostgresGenerationJobStoreTest {
                 dataSource, "tenant-2", "principal-tenant-2", dispatchSpec("tenant-2").authorizationScope());
     }
 
+    @Test
+    void sourceMapRetainsItsOriginalPhysicalObjectIdentityAfterReopen() throws Exception {
+        verifySourceMapReopen(dataSource);
+    }
+
+    /** Shares the same positive source-map fixture with migration qualification. */
+    static void verifySourceMapReopen(javax.sql.DataSource source) throws Exception {
+        var pages = pages(2);
+        var spec = dispatchSpec(TENANT, pages);
+        var initial = GenerationAuthorityFixtures.artifacts().builds(source);
+        initial.createJob(job(2), spec, pages);
+        var reopened = GenerationAuthorityFixtures.artifacts().builds(source);
+        reopened.createJob(job(2), spec, pages);
+        assertThat(reopened.findDispatchSpec(TENANT, "job-1")).contains(spec);
+        try (var connection = source.getConnection()) {
+            var restored = new PostgresGenerationQueries().loadPages(connection, TENANT, "job-1");
+            assertThat(restored).isEqualTo(pages);
+            assertThat(restored).allSatisfy(page -> {
+                assertThat(page.kind()).isEqualTo(GenerationPageKind.SOURCE_MAP);
+                assertThat(page.sourceObjectIds()).hasSize(1);
+            });
+        }
+    }
+
+    static void provisionSourceMapFixture(javax.sql.DataSource source) {
+        GenerationAuthorityFixtures.provision(source, TENANT, "principal-" + TENANT,
+                dispatchSpec(TENANT).authorizationScope());
+    }
+
     @ParameterizedTest(name = "job insertion: primary={0}, rollback={1}")
     @MethodSource("org.pangrova.metadata.generation.jdbc.GenerationTransactionFailureAssertions#failures")
     void failedJobInsertionPreservesWholeCohortAndPrimaryFailure(String kind, String rollbackKind) throws Exception {

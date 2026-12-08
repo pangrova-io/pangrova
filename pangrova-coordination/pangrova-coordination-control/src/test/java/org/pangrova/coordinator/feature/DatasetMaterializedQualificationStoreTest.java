@@ -115,6 +115,15 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
         verifyDestination(MigratedPostgres.create());
     }
 
+    @Test
+    void distinctRetainedSourcesShareOrdinaryPhysicalObjectAcrossPersistedExport() throws Exception {
+        verifySharedObject(MigratedPostgres.create());
+    }
+
+    static void verifySharedObject(DataSource db) throws Exception {
+        verify(db, UNION, ROOT, false, "lake", ROOT, true);
+    }
+
     static void verifyDestination(DataSource db) throws Exception {
         verify(db, UNION, ROOT, false, "training", "oss://warehouse/training");
     }
@@ -133,6 +142,11 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
 
     private static void verify(DataSource db, String query, String root, boolean publish,
             String destination, String destinationRoot) throws Exception {
+        verify(db, query, root, publish, destination, destinationRoot, false);
+    }
+
+    private static void verify(DataSource db, String query, String root, boolean publish,
+            String destination, String destinationRoot, boolean sharedObject) throws Exception {
         var first = selection("a", 42, root);
         var second = selection("b", 17, root);
         var selections = List.of(first, second);
@@ -153,10 +167,11 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                             "native.storage.oss.secret-key", "fixture"), "", Set.of(TENANT)));
         }
         var catalogs = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)), repository,
-                descriptor -> new LocalCatalog(descriptor, metadata), null, null);
+                descriptor -> new LocalCatalog(descriptor, metadata, sharedObject), null, null);
         catalogs.initialize();
         try {
-            verifyPublication(db, catalogs, selections, pins, observed, query, destination, destinationRoot, publish);
+            verifyPublication(db, catalogs, selections, pins, observed, query, destination, destinationRoot, publish,
+                    sharedObject);
         } finally {
             catalogs.shutdown();
         }
@@ -164,7 +179,7 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
 
     private static void verifyPublication(DataSource db, CatalogRegistry catalogs,
             List<ConnectorReadSelection> selections, Set<SnapshotPinOwner> pins, List<String> observed,
-            String query, String destination, String destinationRoot, boolean publish) throws Exception {
+            String query, String destination, String destinationRoot, boolean publish, boolean sharedObject) throws Exception {
         var relation = relation(selections, query);
         var name = Identifier.of(destination, "ml", "materialized_qualification");
         var snapshots = Map.of("lake.raw.a", "42", "lake.raw.b", "17");
@@ -236,6 +251,9 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             assertThat(jobs.loadAuthorizedDispatchSpec(TENANT, job.jobId()).stageGraph().stages().stream()
                     .flatMap(stage -> stage.sourceKeys().stream()).distinct())
                     .containsExactlyInAnyOrderElementsOf(snapshots.keySet());
+            if (sharedObject) {
+                verifySharedInputs(db, job, snapshots);
+            }
             var reopened = new JdbcTrainingDatasetLifecycleStore(db, jobs, artifacts.authority(),
                     new JdbcExecutionTransactionFence());
             var restarted = services.apply(reopened);
@@ -257,6 +275,50 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
             tracker.sealQueryIssuance(queryId);
             authority.cleanupMetadata().requireSuccess();
             tracker.retireQueryIssuance(queryId);
+        }
+    }
+
+    private static void verifySharedInputs(DataSource db,
+            org.pangrova.generation.api.job.GenerationJob job, Map<String, String> snapshots)
+            throws Exception {
+        var sources = new HashMap<String, String>();
+        var pages = new HashSet<String>();
+        var ids = new HashSet<String>();
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT page_id,source_object_id,split_bytes,split_sha256 FROM artifact_build_page_sources
+                WHERE tenant_id=? AND job_id=? ORDER BY page_id,source_ordinal
+                """)) {
+            query.setString(1, TENANT);
+            query.setString(2, job.jobId());
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    byte[] bytes = rows.getBytes("split_bytes");
+                    var data = DataSplit.parseFrom(bytes);
+                    assertThat(rows.getString("source_object_id")).isEqualTo("shared-object");
+                    assertThat(data.getDataObjectId()).isEqualTo("shared-object");
+                    assertThat(data.getOpaqueLocation()).isEqualTo(ROOT + "/shared.parquet");
+                    assertThat(rows.getString("split_sha256")).isEqualTo(Sha256Digests.sha256Hex(bytes));
+                    pages.add(rows.getString("page_id"));
+                    ids.add(data.getSplitId());
+                    sources.put(data.getSourceId(), data.getSourceSnapshot());
+                }
+            }
+        }
+        assertThat(sources).isEqualTo(snapshots);
+        assertThat(ids).hasSize(2);
+        assertThat(pages).hasSize(1);
+        // Reopen the actual persisted page through the same input reader and allocation codec
+        // used at durable Worker dispatch, rather than re-enumerating the source.
+        try (var connection = db.getConnection()) {
+            var persisted = new org.pangrova.persistence.generation.postgresql.query.PostgresGenerationQueries()
+                    .loadPages(connection, TENANT, job.jobId());
+            var page = persisted.stream().filter(input -> input.pageId().equals(pages.iterator().next()))
+                    .findFirst().orElseThrow();
+            var decoded = org.pangrova.generation.codec.execution.GenerationSourceAllocation.of(job)
+                    .decode(page.splits(), List.copyOf(snapshots.keySet()), true);
+            assertThat(decoded).hasSize(2);
+            assertThat(decoded).extracting(DataSplit::getSplitId).containsExactlyInAnyOrderElementsOf(ids);
+            assertThat(page.sourceObjectIds()).containsExactly("shared-object", "shared-object");
         }
     }
 
@@ -334,11 +396,13 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
     private static final class LocalCatalog implements CatalogHandle {
         private final CatalogDescriptor descriptor;
         private final ConnectorMetadata metadata;
+        private final boolean sharedObject;
         private CatalogState state = CatalogState.ACTIVE;
 
-        LocalCatalog(CatalogDescriptor descriptor, ConnectorMetadata metadata) {
+        LocalCatalog(CatalogDescriptor descriptor, ConnectorMetadata metadata, boolean sharedObject) {
             this.descriptor = descriptor;
             this.metadata = metadata;
+            this.sharedObject = sharedObject;
         }
         @Override public CatalogDescriptor getDescriptor() { return descriptor; }
         @Override public CatalogState getState() { return state; }
@@ -349,7 +413,9 @@ class DatasetMaterializedQualificationStoreTest extends ContainerTestBase {
                 var handle = (Handle) table;
                 var split = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
                         "iceberg", "lake.raw." + handle.table(), Long.toString(handle.snapshot()),
-                        "object-" + handle.table(), descriptor.properties().get("warehouse") + "/" + handle.table() + ".parquet",
+                        sharedObject ? "shared-object" : "object-" + handle.table(),
+                        descriptor.properties().get("warehouse") + "/"
+                                + (sharedObject ? "shared" : handle.table()) + ".parquet",
                         0, 1024, Map.of(), FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET)
                                 .build()));
                 return ConnectorSplitSource.fixed(List.of(new Split(split)));
