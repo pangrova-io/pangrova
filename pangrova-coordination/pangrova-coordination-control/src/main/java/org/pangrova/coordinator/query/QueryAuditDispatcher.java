@@ -60,7 +60,13 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
     public void emitAuditSubmitted(String queryId, String sql, QuerySession session, QueryStateMachine state) {
         String principal = session.userIdentity() == null ? "anonymous" : session.userIdentity().principal();
         QueryLineageFact fact = prepareSubmittedLineage(queryId, sql, session, state);
-        if (fact != null && !(journalCommitsLineage && state.hasJournalOwnership())) lineageEmitter.record(fact);
+        if (fact != null) {
+            if (journalCommitsLineage && state.hasJournalOwnership()) {
+                lineageEmitter.committedFactAvailable();
+            } else {
+                lineageEmitter.record(fact);
+            }
+        }
         events.fireQueryCreated(new QueryCreatedEvent(queryId, sql, principal, state.getCreatedAt().toEpochMilli()));
         if (auditEmitter != null) auditEmitter.emitQuerySubmitted(queryId, sql, session);
     }
@@ -138,7 +144,13 @@ final class QueryAuditDispatcher implements org.pangrova.query.lifecycle.QueryAu
         QueryLineageFact fact = terminalFact(queryId, state, state.getState());
         QueryLineageMetadata lineage = terminalLineage(queryId, state);
         // Cleanup already published both facts for unjournaled work. The durable journal publishes owned facts.
-        if (fact != null && state.hasJournalOwnership() && !journalCommitsLineage) lineageEmitter.record(fact);
+        if (fact != null && state.hasJournalOwnership()) {
+            if (journalCommitsLineage) {
+                lineageEmitter.committedFactAvailable();
+            } else {
+                lineageEmitter.record(fact);
+            }
+        }
         queryDispatcher.releaseLineage(queryId);
         events.fireQueryCompleted(new QueryCompletedEvent(queryId, null, state.getAuditPrincipal(), finalState,
                 state.getCreatedAt().toEpochMilli(), fact == null ? System.currentTimeMillis() : fact.timestampMs(),
