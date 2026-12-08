@@ -105,7 +105,7 @@ public final class GenerationArtifactReportEvidence {
         return output(object, ArtifactStorageAuthorityContract.decodeTypedRevision(object));
     }
 
-    private static GenerationOutput output(ArtifactObject object,
+    static GenerationOutput output(ArtifactObject object,
             java.util.Optional<org.pangrova.common.file.ExactObjectRevision> exactRevision) {
         if (object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || object.getChecksum().getDigest().size() != 32) {

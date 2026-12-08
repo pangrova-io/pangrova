@@ -179,6 +179,12 @@ public final class TabularOutputCohortContract {
         }
     }
 
+    /** Project a report object under the already verified, frozen ordered binding. */
+    public GenerationOutput projectReportOutput(org.pangrova.protocol.v2.ArtifactObject object) {
+        return GenerationArtifactReportEvidence.output(object,
+                ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object));
+    }
+
     /** Canonical chunk shape shared by publication and manifest readers. */
     public static void requireChunk(GenerationOutput output, String workUnitId, int ordinal, int count) {
         if (!output.objectRole().equals("TABULAR_DATA") || output.scope() != GenerationOutputScope.WORK_UNIT

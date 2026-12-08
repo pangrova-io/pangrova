@@ -87,10 +87,17 @@ Training Read operator uses the same typed authority and existing scoped
 artifact cache. The cache binds the complete original receipt, generation
 root and catalog scope before exact-version read or reuse. Typed OSS
 artifacts use the existing bounded provider transfer rather than an
-unversioned filesystem read. The public Worker/Coordinator admission,
-Dataset authority construction, actual Native SDK execution and physical
-reclamation remain separate qualification gates. A PostgreSQL receipt
-fixture or local file-range test is not proof of a qualified OSS Dataset.
+unversioned filesystem read. The private materialized-vector planner
+constructs the explicit OSS authority from the original tenant catalog
+route. Its durable report sink reopens the exact terminal binding before
+projecting the original receipt; its range plan preserves the same typed
+version through the direct-read carrier. The private Worker owner must be
+installed explicitly in-process and leases only the declared artifact
+route, never an ordinary OSS source or connector write. The ordinary
+bootstrap and public Dataset path remain unchanged. Independent Native
+SDK execution and physical reclamation remain separate qualification
+gates; PostgreSQL receipt, Worker HTTP admission or local file-range tests
+are not proof of a qualified OSS Dataset.
 
 ## What a retained source receipt proves
 

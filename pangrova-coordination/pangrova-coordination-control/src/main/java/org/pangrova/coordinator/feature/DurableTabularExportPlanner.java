@@ -101,7 +101,11 @@ final class DurableTabularExportPlanner {
 
     /** Validate configured storage scope before creating a durable connector hold. */
     void validateTrainingStorage(QualifiedTableName source, ConnectorSession session) {
-        TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
+        validateTrainingStorage(source, session, false);
+    }
+
+    void validateTrainingStorage(QualifiedTableName source, ConnectorSession session, boolean privateMaterialized) {
+        TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2", privateMaterialized);
     }
 
     /** Creates or reuses one exact immutable export job. */
@@ -114,13 +118,19 @@ final class DurableTabularExportPlanner {
         if (feature.kind() != CatalogExportKind.FEATURE_VIEW) {
             throw validation("Training export requires exact retained inputs");
         }
-        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of());
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(), false);
     }
 
     /** Restricted training path: callers must validate every retained owner before and after preparation. */
     Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
             List<RetainedTrainingExportSources.Member> members) {
+        return prepareRetained(feature, requestedBy, compiled, members, false);
+    }
+
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members, boolean privateMaterialized) {
         if (feature.kind() != CatalogExportKind.TRAINING_DATASET || members.isEmpty()
+                || (privateMaterialized && members.size() < 2)
                 || members.size() > DatasetSourceHold.MAX_SOURCES) {
             throw validation("Training export requires its canonical retained input cohort");
         }
@@ -130,11 +140,13 @@ final class DurableTabularExportPlanner {
         if (!feature.sourceTable().equals(primary.hold().source().id())) {
             throw validation("Training export primary differs from its canonical source vector");
         }
-        return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members);
+        return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
+                privateMaterialized);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
-            String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members) {
+            String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
+            boolean privateMaterialized) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -150,7 +162,7 @@ final class DurableTabularExportPlanner {
         var deployment = members.isEmpty() ? null : members.get(0).deployment();
         var sourcePlan = members.isEmpty() ? planFeatureSource(source, sourceSnapshot, connectorSession, compiled)
                 : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner,
-                        catalogs, baseArtifactUri + "/v2");
+                        catalogs, baseArtifactUri + "/v2", privateMaterialized);
         var storageScope = sourcePlan.storageScope();
         var splits = sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
@@ -179,10 +191,12 @@ final class DurableTabularExportPlanner {
                 sourceSnapshot, identity.stagingUri(), identity.dependencies());
         ArtifactStorageAuthority storage = null;
         if (storageScope != null) {
-            storage = TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession, identity.stagingUri());
+            storage = TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession,
+                    identity.stagingUri(), privateMaterialized);
             RetainedTrainingExportSources.requireStorageDeployment(storage, deployment);
             if (!storage.getCatalog().equals(storageScope.getCatalog())
-                    || storage.getRequireS3Version() != storageScope.getRequireS3Version()) {
+                    || storage.getRequireS3Version() != storageScope.getRequireS3Version()
+                    || storage.getExactRevisionProvider() != storageScope.getExactRevisionProvider()) {
                 throw validation("Training Dataset storage deployment changed during export preparation");
             }
             output = output.toBuilder().setStorageAuthority(storage)

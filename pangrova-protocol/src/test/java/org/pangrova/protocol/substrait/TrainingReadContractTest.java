@@ -128,6 +128,36 @@ class TrainingReadContractTest {
     }
 
     @Test
+    void qualifiesExactOssReadProjectionWithoutChangingOrdinaryAdmission() {
+        var provider = org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS;
+        var scope = ByteString.copyFrom(new byte[32]);
+        var read = range().toBuilder().setStorageAuthority(
+                org.pangrova.protocol.v2.ArtifactStorageAuthority.newBuilder()
+                        .setCatalog(org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                                .setCatalogName("lake").setConnectorProvider("iceberg")
+                                .setCatalogIncarnationId("deployment").setCatalogRevision(1)
+                                .setConfigurationFingerprint(ProtocolChecksums.sha256(ByteString.EMPTY)))
+                        .setRootUri("oss://bucket/generation/1").setExactRevisionProvider(provider)
+                        .setExactRevisionScopeSha256(scope));
+        for (int i = 0; i < read.getObjectRangesCount(); i++) {
+            var object = read.getObjectRangesBuilder(i).getObjectBuilder();
+            object.setOpaqueUri("oss://bucket/generation/1/" + i)
+                    .setExactRevision(org.pangrova.protocol.v2.ExactObjectRevisionRef.newBuilder()
+                            .setProvider(provider).setScopeSha256(scope).setObjectKey("generation/1/" + i)
+                            .setVersionId("original-" + i).setSizeBytes(object.getSizeBytes()));
+        }
+        var candidate = read.build();
+        assertThat(TrainingReadContract.validateQualifiedCandidate(candidate)).isEqualTo(candidate.getOutputSchema());
+        assertThat(TrainingReadContract.objectBytes(candidate)).isEqualTo(200);
+        assertThatThrownBy(() -> TrainingReadContract.validate(candidate)).isInstanceOf(IllegalArgumentException.class);
+        var leaf = Rel.newBuilder().setExtensionLeaf(ExtensionLeafRel.newBuilder().setDetail(Any.pack(
+                RelationDetailEnvelope.newBuilder().setSchemaVersion(1).setTrainingRead(candidate).build()))).build();
+        assertThat(SubstraitRelationLayout.rootSchema(RelRoot.newBuilder().setInput(leaf)
+                .addAllNames(candidate.getOutputSchema().getNamesList()).build()))
+                .isEqualTo(candidate.getOutputSchema());
+    }
+
+    @Test
     void admitsZeroRowSchemaBearingObjectWithoutInventingRows() {
         var read = range().toBuilder().setSplitRowCount(0).setRangeStart(0).setRangeStop(0)
                 .clearObjectRanges().addObjectRanges(object("empty", 0, 0, 0)).build();

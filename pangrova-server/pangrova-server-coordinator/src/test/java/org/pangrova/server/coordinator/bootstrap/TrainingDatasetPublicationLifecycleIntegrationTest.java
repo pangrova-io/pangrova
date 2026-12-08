@@ -143,9 +143,10 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                     "TABULAR_DATA", lease.pageId(), 0, GenerationOutputScope.WORK_UNIT, 7, 3, SHA, "", "",
                     Optional.of(exact));
             byte[] report = report(job, lease, owner, List.of(output));
-            assertThat(jobs.completePage(new GenerationPageCompletion(job.tenantId(), job.jobId(),
-                    lease.pageId(), lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
-                    List.of(output), Instant.now(), owner))).isTrue();
+            var sink = new org.pangrova.coordinator.query.task.report.DurableGenerationWorkReportSink(
+                    jobs, ModelAuthorityFixtures.artifacts().stages(ds));
+            assertThat(sink.commit(job.tenantId(), org.pangrova.protocol.rest.task.TaskReportEvidence.decode(
+                    com.google.protobuf.ByteString.copyFrom(report)))).isTrue();
             var reopened = ModelAuthorityFixtures.artifacts().builds(ds);
             assertThat(reopened.loadCompleteOutputs(job.tenantId(), job.jobId())).containsExactly(output);
             assertThat(reopened.findJob(job.tenantId(), job.jobId()).orElseThrow().state())

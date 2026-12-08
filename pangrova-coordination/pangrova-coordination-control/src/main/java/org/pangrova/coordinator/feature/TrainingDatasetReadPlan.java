@@ -63,6 +63,13 @@ final class TrainingDatasetReadPlan {
 
     static ReadPlan create(TrainingDatasetStatementService.PublishedPage publication,
             String readId, long start, long stop, List<String> columns) {
+        return create(publication, readId, start, stop, columns,
+                TrainingDatasetStatementService.MaterializedReadAdmission.ORDINARY);
+    }
+
+    static ReadPlan create(TrainingDatasetStatementService.PublishedPage publication,
+            String readId, long start, long stop, List<String> columns,
+            TrainingDatasetStatementService.MaterializedReadAdmission admission) {
         var manifest = publication.manifest();
         validateRange(publication, start, stop);
         var source = sourceSchema(publication);
@@ -84,14 +91,22 @@ final class TrainingDatasetReadPlan {
                 .setSplitRowCount(manifest.rowCount()).setRangeStart(start).setRangeStop(stop)
                 .setFormat(BuiltInCapabilityCatalog.tabularExportFormat())
                 .setStorageAuthority(storageAuthority(publication));
+        boolean candidate = admission == TrainingDatasetStatementService.MaterializedReadAdmission.QUALIFICATION;
+        boolean oss = org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.isOssCandidate(
+                read.getStorageAuthority());
+        if (oss && (!candidate || !publication.version().definition()
+                .privateMaterializedVector(publication.sourceSnapshots().size()))) {
+            throw new IllegalArgumentException("OSS materialized Dataset requires private retained qualification");
+        }
         for (var range : ranges) {
             org.pangrova.generation.codec.format.TabularOutputCohortContract.requirePersistedRevision(
                     read.getStorageAuthority(), range.output());
-            read.addObjectRanges(TrainingReadObjectRange.newBuilder().setObject(object(range.output()))
+            read.addObjectRanges(TrainingReadObjectRange.newBuilder().setObject(object(range.output(), oss))
                     .setStartRow(range.start()).setStopRow(range.stop()));
         }
         var detail = read.build();
-        var validatedOutput = TrainingReadContract.validate(detail);
+        var validatedOutput = candidate ? TrainingReadContract.validateQualifiedCandidate(detail)
+                : TrainingReadContract.validate(detail);
         if (TrainingReadContract.objectBytes(detail) != page.fullObjectBytes()) {
             throw new IllegalStateException("Training page bytes differ from verified object ranges");
         }
@@ -173,14 +188,15 @@ final class TrainingDatasetReadPlan {
         return indices;
     }
 
-    private static ArtifactObject object(GenerationOutput output) {
+    private static ArtifactObject object(GenerationOutput output, boolean oss) {
         var object = ArtifactObject.newBuilder().setObjectId(output.objectId()).setOpaqueUri(output.opaqueUri())
                 .setObjectRole(output.objectRole()).setSourceObjectId(output.sourceObjectId())
                 .setOrdinal(output.ordinal()).setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
                 .setSizeBytes(output.sizeBytes()).setRowCount(output.rowCount())
                 .setChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(digest(output.checksumSha256())))
-                .setEncryptionKeyRef(output.encryptionKeyRef()).setS3VersionId(output.wireS3VersionId());
+                .setEncryptionKeyRef(output.encryptionKeyRef())
+                .setS3VersionId(oss ? output.s3VersionId() : output.wireS3VersionId());
         output.exactRevision().ifPresent(revision -> object.setExactRevision(ObjectRevisionCodec.encode(revision)));
         return object.build();
     }

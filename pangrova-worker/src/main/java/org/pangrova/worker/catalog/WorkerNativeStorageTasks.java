@@ -5,6 +5,7 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.TrainingReadDetail;
+import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.FileFormat;
@@ -31,14 +32,19 @@ public final class WorkerNativeStorageTasks {
         }
         request.getSplitsList().forEach(split ->
                 ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
-        var trainingRead = directTrainingRead(request);
-        var bindings = bindings(request, trainingRead);
+        boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
+        var trainingRead = directTrainingRead(request, qualification);
+        var candidates = qualifiedArtifactBindings(request, trainingRead, qualification);
+        var bindings = bindings(request, trainingRead, qualification);
         if (bindings.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
         for (var entry : bindings.entrySet()) {
-            try (var lease = catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue())) {
-                requireLocations(request, trainingRead, entry.getKey(), lease);
+            var candidate = candidates.get(entry.getKey());
+            try (var lease = candidate == null
+                    ? catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue())
+                    : catalogs.leaseQualifiedTrainingArtifact(candidate, request.getSecurity())) {
+                requireLocations(request, trainingRead, entry.getKey(), lease, qualification);
                 local.addWorkerLocalStorageBindings(lease.storageBinding());
             }
         }
@@ -46,7 +52,7 @@ public final class WorkerNativeStorageTasks {
     }
 
     private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings(
-            TaskRequest request, Optional<TrainingReadDetail> trainingRead) {
+            TaskRequest request, Optional<TrainingReadDetail> trainingRead, boolean qualification) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         var bindings = new LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>>();
         if (output.hasLance()) bindings.put(output.getLance().getCatalog(), Optional.of(output));
@@ -57,19 +63,58 @@ public final class WorkerNativeStorageTasks {
         for (var operator : request.getOperatorBindingsList()) {
             if (operator.getOutputArtifact().hasStorageAuthority()) {
                 var authority = operator.getOutputArtifact().getStorageAuthority();
-                ArtifactStorageAuthorityContract.validate(authority);
+                validateArtifactAuthority(authority, qualification);
                 bindings.putIfAbsent(authority.getCatalog(), Optional.empty());
             }
         }
         trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read -> {
-            ArtifactStorageAuthorityContract.validate(read.getStorageAuthority());
+            validateArtifactAuthority(read.getStorageAuthority(), qualification);
             bindings.putIfAbsent(read.getStorageAuthority().getCatalog(), Optional.empty());
         });
         return bindings;
     }
 
+    private static void validateArtifactAuthority(ArtifactStorageAuthority authority, boolean qualification) {
+        if (qualification) ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+        else ArtifactStorageAuthorityContract.validate(authority);
+    }
+
+    private static LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority> qualifiedArtifactBindings(
+            TaskRequest request, Optional<TrainingReadDetail> trainingRead, boolean qualification) {
+        var qualified = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
+        if (!qualification) return qualified;
+        for (var operator : request.getOperatorBindingsList()) {
+            var artifact = operator.getOutputArtifact();
+            if (artifact.hasStorageAuthority()
+                    && ArtifactStorageAuthorityContract.isOssCandidate(artifact.getStorageAuthority())) {
+                if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                        || !artifact.getArtifactType().equals("TABULAR_EXPORT")
+                        || artifact.getTabularOutputCohort()
+                                != TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                        || !artifact.hasTabularOutputSchema()) {
+                    throw new IllegalArgumentException("Private qualified OSS output requires ordered Native export");
+                }
+                if (qualified.putIfAbsent(artifact.getStorageAuthority().getCatalog(),
+                        artifact.getStorageAuthority()) != null) {
+                    throw new IllegalArgumentException("Private OSS artifact requires one ordered output");
+                }
+            }
+        }
+        trainingRead.filter(read -> read.hasStorageAuthority()
+                && ArtifactStorageAuthorityContract.isOssCandidate(read.getStorageAuthority())).ifPresent(read ->
+                    qualified.put(read.getStorageAuthority().getCatalog(), read.getStorageAuthority()));
+        if (!qualified.isEmpty() && (qualified.size() != 1
+                || request.getExecutionOptions().hasWrite()
+                || request.getSplitsList().stream().anyMatch(split -> qualified.containsKey(split.getCatalog())))) {
+            // This lease authorizes only artifact I/O. An ordinary OSS source
+            // or write requires its independent exact Native qualification.
+            throw new IllegalArgumentException("Private OSS artifact lease must not bind ordinary source or write I/O");
+        }
+        return qualified;
+    }
+
     private static void requireLocations(TaskRequest request, Optional<TrainingReadDetail> trainingRead,
-            CatalogExecutionBinding catalog, CatalogControlLease lease) {
+            CatalogExecutionBinding catalog, CatalogControlLease lease, boolean qualification) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (output.hasLance() && output.getLance().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getLance().getDatasetUri());
@@ -98,7 +143,7 @@ public final class WorkerNativeStorageTasks {
             if (artifact.hasStorageAuthority() && artifact.getStorageAuthority().getCatalog().equals(catalog)) {
                 var authority = artifact.getStorageAuthority();
                 lease.requireDatasetLocation(authority.getRootUri());
-                requireRevisionScope(authority, lease.storageBinding());
+                requireArtifactRevisionScope(authority, lease.storageBinding(), qualification);
                 lease.requireDatasetLocation(artifact.getStagingUri());
                 requireArtifactChild(authority, artifact.getStagingUri(), true);
             }
@@ -107,7 +152,7 @@ public final class WorkerNativeStorageTasks {
                 && read.getStorageAuthority().getCatalog().equals(catalog)).ifPresent(read -> {
                     var authority = read.getStorageAuthority();
                     lease.requireDatasetLocation(authority.getRootUri());
-                    requireRevisionScope(authority, lease.storageBinding());
+                    requireArtifactRevisionScope(authority, lease.storageBinding(), qualification);
                     read.getObjectRangesList().forEach(range -> {
                         lease.requireDatasetLocation(range.getObject().getOpaqueUri());
                         requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
@@ -190,7 +235,16 @@ public final class WorkerNativeStorageTasks {
                 authority.getRootUri(), authority.getExactRevisionScopeSha256(), storage);
     }
 
-    private static Optional<TrainingReadDetail> directTrainingRead(TaskRequest request) {
+    private static void requireArtifactRevisionScope(ArtifactStorageAuthority authority,
+            ObjectStoreExecutionBinding storage, boolean qualification) {
+        if (qualification && ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
+            WorkerStorageRevisionScope.requireQualifiedTrainingArtifact(authority, storage);
+        } else {
+            requireRevisionScope(authority, storage);
+        }
+    }
+
+    private static Optional<TrainingReadDetail> directTrainingRead(TaskRequest request, boolean qualification) {
         // The internal range carrier is a complete direct result task only.
         // Do not parse ordinary scans or write tasks a second time.
         if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
@@ -210,7 +264,11 @@ public final class WorkerNativeStorageTasks {
             var envelope = detail.unpack(RelationDetailEnvelope.class);
             if (!envelope.hasTrainingRead()) return Optional.empty();
             var read = envelope.getTrainingRead();
-            org.pangrova.protocol.substrait.TrainingReadContract.validate(read);
+            if (qualification) {
+                org.pangrova.protocol.substrait.TrainingReadContract.validateQualifiedCandidate(read);
+            } else {
+                org.pangrova.protocol.substrait.TrainingReadContract.validate(read);
+            }
             return Optional.of(read);
         } catch (com.google.protobuf.InvalidProtocolBufferException error) {
             throw new IllegalArgumentException("Malformed Native result relation", error);

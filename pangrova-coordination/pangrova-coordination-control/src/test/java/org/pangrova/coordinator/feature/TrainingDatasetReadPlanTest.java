@@ -134,6 +134,32 @@ class TrainingDatasetReadPlanTest {
     }
 
     @Test
+    void privateMaterializedReadCarriesExactTypedOssReceiptsAndFullObjectBudget() throws Exception {
+        String scope = "c".repeat(64);
+        var original = new ExactObjectRevision(StorageType.OSS, scope, "export/generation/a.arrow", "original", 100);
+        var output = new GenerationOutput("object-a", "oss://acceptance/export/generation/a.arrow",
+                "TABULAR_DATA", "a", 0, GenerationOutputScope.WORK_UNIT, 100, 3,
+                "b".repeat(64), "", "", Optional.of(original));
+        var sources = java.util.Map.of("cat.db.source", "5", "cat.db.tags", "19");
+        var fixture = publication(List.of(output), ByteString.copyFrom(java.util.HexFormat.of().parseHex(scope)),
+                sources);
+        var page = fixture.page(0, 3);
+        var candidate = new TrainingDatasetStatementService.PublishedPage(
+                page.version(), page.manifest(), page.page(), sources);
+        var planned = TrainingDatasetReadPlan.create(candidate, "candidate", 0, 3, List.of("id"),
+                TrainingDatasetStatementService.MaterializedReadAdmission.QUALIFICATION);
+        var detail = Plan.parseFrom(planned.bytes()).getRelations(0).getRoot().getInput()
+                .getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class).getTrainingRead();
+        var object = detail.getObjectRanges(0).getObject();
+        assertThat(object.getS3VersionId()).isEmpty();
+        assertThat(ObjectRevisionCodec.decode(object.getExactRevision())).isEqualTo(original);
+        assertThat(planned.objectBytes()).isEqualTo(100);
+        assertThat(TrainingReadContract.validateQualifiedCandidate(detail)).isEqualTo(detail.getOutputSchema());
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.create(candidate, "ordinary", 0, 3, List.of("id")))
+                .hasMessageContaining("private retained qualification");
+    }
+
+    @Test
     void rejectsChangedObjectVersionAndProjectionRatherThanRegeneratingManifest() {
         var publication = publication(List.of(FIRST, SECOND));
         var changed = new PublicationFixture(publication.version(),
@@ -300,7 +326,11 @@ class TrainingDatasetReadPlanTest {
         var intent = new TrainingDatasetLifecycleStore.Intent("trainer", DeferredAuthorizationScope.raw(
                 new QualifiedTableName("cat", "db", "source"), Set.copyOf(columns),
                 new QualifiedTableName("cat", "db", "dataset")));
-        var storage = ArtifactStorageAuthority.newBuilder().setRootUri(ROOT).setRequireS3Version(true)
+        boolean oss = objects.get(0).exactRevision().filter(r -> r.provider() == StorageType.OSS).isPresent();
+        var storage = ArtifactStorageAuthority.newBuilder()
+                .setRootUri(oss ? "oss://acceptance/export/generation" : ROOT).setRequireS3Version(!oss)
+                .setExactRevisionProvider(oss ? org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS
+                        : org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_UNSPECIFIED)
                 .setExactRevisionScopeSha256(scope)
                 .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("cat").setConnectorProvider("iceberg")
                         .setCatalogIncarnationId("05333dd7-1303-4c53-9f31-12bb1043d01d").setCatalogRevision(1)

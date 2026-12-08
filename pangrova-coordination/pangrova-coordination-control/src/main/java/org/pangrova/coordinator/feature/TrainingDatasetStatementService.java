@@ -136,7 +136,8 @@ public final class TrainingDatasetStatementService {
         planner = new DurableTabularExportPlanner(splitPlanner, artifactUri, catalogs);
         retention = new TrainingDatasetSourceRetention(catalogs, paimonSourceAuthority);
         qualification = DatasetRetainedSourceAuthority.qualificationPlanner(catalogs, retention);
-        storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version);
+        storageAuthority = version -> TrainingDatasetStorageAuthority.requireCurrent(catalogs, version,
+                lifecycle.sourceHolds(version.definition().key()).size());
         physicalManifestPlanner = (read, lifecycleClock) -> DatasetPhysicalSplitPlan.prepareStored(
                 read, catalogs, retention, lifecycle, lifecycleClock);
         partitionManifestPlanner = (read, lifecycleClock) -> DatasetNativePartitionPlan.prepare(
@@ -328,7 +329,8 @@ public final class TrainingDatasetStatementService {
                     context.deployment()));
         }
         var prepared = planner.prepareRetained(
-                publication.exportDefinition(), principal, publication.relation(), inputs);
+                publication.exportDefinition(), principal, publication.relation(), inputs,
+                version.definition().privateMaterializedVector(statuses.size()));
         statuses.forEach(member -> retention.validate(version, member));
         checkOwner.run();
         return lifecycle.bindExport(key, prepared.request(), prepared.job(), prepared.dispatch(), prepared.pages(),
@@ -450,7 +452,8 @@ public final class TrainingDatasetStatementService {
                         mode.metadataQualification())).toList();
         if (version.definition().privateSingletonQualification()) requirePrivateSingleton(contexts);
         if (definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED) {
-            planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector());
+            planner.validateTrainingStorage(definition.primary().name(), contexts.get(0).connector(),
+                    mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION);
         }
         var compiled = compileSelected(definition.query(), selectedSession, contexts, mode);
         var output = validator.verifyCompiled(definition, compiled);

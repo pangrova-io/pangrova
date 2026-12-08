@@ -2,6 +2,10 @@ package org.pangrova.coordinator.query.task.report;
 
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.generation.codec.format.GenerationArtifactReportEvidence;
+import org.pangrova.generation.codec.format.TabularOutputCohortContract;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.identity.GenerationJobKey;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
@@ -11,6 +15,7 @@ import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskReport;
 
 import java.time.Clock;
+import java.util.List;
 import java.util.Objects;
 
 /** Converts validated canonical reports into durable metadata-only page commits. */
@@ -58,13 +63,31 @@ public final class DurableGenerationWorkReportSink implements GenerationWorkRepo
                 tenantId,
                 job.jobId(), report.getPageId(), report.getFencingToken(),
                 status.getAttempt().getControlEpoch(), bytes, Sha256Digests.sha256Hex(bytes),
-                report.getOutputsList().stream()
-                        .map(GenerationArtifactReportEvidence::output)
-                        .toList(),
+                outputs(job, status),
                 clock.instant(), new org.pangrova.generation.api.execution.GenerationExecutionOwner(
                         status.getAttempt().getExecutionOwner().getOwnerId(),
                         status.getAttempt().getExecutionOwner().getOwnerIncarnation(),
                         status.getAttempt().getExecutionOwner().getFencingToken())));
+    }
+
+    private List<GenerationOutput> outputs(GenerationJobKey key, TaskReport status) {
+        var objects = status.getArtifactWork().getOutputsList();
+        if (objects.stream().noneMatch(object -> object.hasExactRevision()
+                && object.getExactRevision().getProvider() == ExactObjectRevisionRef.Provider.PROVIDER_OSS)) {
+            return objects.stream().map(GenerationArtifactReportEvidence::output).toList();
+        }
+        // A provider observation is not a route grant. Reopen the original
+        // authorized terminal binding rather than deriving scope from the report.
+        var job = store.findJob(key.tenantId(), key.jobId()).orElseThrow();
+        var dispatch = store.loadAuthorizedDispatchSpec(key.tenantId(), key.jobId());
+        var cohort = TabularOutputCohortContract.fromFrozenStage(
+                dispatch.stageGraph().requireStage(status.getAttempt().getStageId()), job.artifactId(),
+                job.stagingGeneration(), job.sourceId(), job.sourceSnapshot()).orElseThrow();
+        cohort.requireJob(job);
+        var result = objects.stream().map(cohort::projectReportOutput).toList();
+        cohort.requireOutputs(status.getArtifactWork().getPageId(), result);
+        cohort.requireWriteBudget(result, dispatch.maxSpillBytes());
+        return result;
     }
 
     private boolean completeProducer(org.pangrova.generation.api.identity.GenerationJobKey job,

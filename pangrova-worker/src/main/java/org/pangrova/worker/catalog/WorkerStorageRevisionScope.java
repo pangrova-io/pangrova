@@ -10,6 +10,8 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
@@ -40,6 +42,22 @@ public final class WorkerStorageRevisionScope {
         if (scope.isEmpty()) return;
         requireQualifiedS3(scope, storage);
         verify(scope, location(profile, rootUri, storage, Map.of()));
+    }
+
+    /** Pure route comparison for the existing private ordered artifact qualification. */
+    static void requireQualifiedTrainingArtifact(ArtifactStorageAuthority authority,
+            ObjectStoreExecutionBinding storage) {
+        ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+        if (!ArtifactStorageAuthorityContract.isOssCandidate(authority)
+                || !authority.getCatalog().equals(storage.getCatalog()) || !storage.hasOss()
+                || storage.hasS3() || storage.getTenantId().isBlank()) {
+            throw new SecurityException("Qualified artifact scope differs from its admitted OSS deployment");
+        }
+        var settings = storage.getOss();
+        var route = sourceFileRoute(ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                authority.getRootUri(), StorageType.OSS, settings.getEndpoint(), settings.getRegion(),
+                CatalogStorageRoutingContract.ossAddressing(settings), settings.getTlsEnabled(), Map.of());
+        verify(authority.getExactRevisionScopeSha256(), route);
     }
 
     /** Resolve only credentials from the already leased, admitted Worker-local deployment. */

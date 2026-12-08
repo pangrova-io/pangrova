@@ -72,5 +72,37 @@ class TrainingDatasetStorageAuthorityTest {
                 .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(new byte[32])).build(),
                 descriptor, java.util.Map.of())).hasMessageContaining("persisted scope");
     }
+    @Test
+    void qualifiedOssAuthorityDerivesSameCanonicalRouteAndRetainsOriginalRevision() {
+        var properties = java.util.Map.of("warehouse", "oss://bucket/warehouse",
+                "native.storage.oss.endpoint", "https://127.0.0.1:9000",
+                "native.storage.oss.region", "cn-hangzhou",
+                "native.storage.oss.path-style-access", "true",
+                "native.storage.oss.tls-enabled", "true");
+        var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor("lake",
+                org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "iceberg",
+                org.pangrova.metadata.api.enums.CatalogState.ACTIVE, properties, "", java.util.Set.of("tenant"),
+                "instance", 1);
+        String root = "oss://bucket/warehouse/generation-001";
+        // The same independent canonical C++ artifact-generation-v2 fixture.
+        String scope = "7c46c1bc61d7f1dac6e037f0a2c15191077ddafd0befb404259091a52f8a0c03";
+        var authority = ArtifactStorageAuthority.newBuilder()
+                .setCatalog(org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor))
+                .setRootUri(root).setExactRevisionProvider(org.pangrova.protocol.v2.ExactObjectRevisionRef
+                        .Provider.PROVIDER_OSS)
+                .setExactRevisionScopeSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(scope))).build();
+        var location = TrainingDatasetStorageAuthority.exactLocation(authority, descriptor, java.util.Map.of());
+        assertThat(location.revisionScopeSha256()).isEqualTo(scope);
+        assertThat(location.profile().type()).isEqualTo(org.pangrova.common.enums.StorageType.OSS);
+        var original = location.exactRevision("artifact.bin", "original", 17);
+        var output = new GenerationOutput("object", root + "/artifact.bin", "TABULAR_DATA", "work-unit", 0,
+                GenerationOutputScope.WORK_UNIT, 17, 3, "b".repeat(64), "", "",
+                java.util.Optional.of(original));
+        assertThatCode(() -> TrainingDatasetStorageAuthority.requireOutput(authority, output))
+                .doesNotThrowAnyException();
+        assertThat(TrainingDatasetStorageAuthority.ownsObject(authority, output.opaqueUri())).isTrue();
+    }
+
 
 }

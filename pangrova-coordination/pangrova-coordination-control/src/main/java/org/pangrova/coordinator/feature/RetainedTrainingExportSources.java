@@ -46,7 +46,8 @@ final class RetainedTrainingExportSources {
     record Member(DatasetSourceHold hold, ConnectorSession session, RetainedCatalogDeployment deployment) {}
 
     static Selection plan(String tenant, String principal, AuthorizedRelation relation, List<Member> members,
-            SnapshotGenerationSplitPlanner splitPlanner, CatalogRegistry catalogs, String outputRoot) {
+            SnapshotGenerationSplitPlanner splitPlanner, CatalogRegistry catalogs, String outputRoot,
+            boolean privateMaterialized) {
         var scans = new LinkedHashMap<String, SplitSourceDescriptor>();
         for (var scan : relation.sources()) {
             if (scans.putIfAbsent(scan.qualifiedName(), scan) != null) {
@@ -95,7 +96,7 @@ final class RetainedTrainingExportSources {
         var scan = scans.get(primary.hold().source().id());
         var storage = TrainingDatasetStorageAuthority.bind(catalogs,
                 new QualifiedTableName(scan.catalogName(), scan.schemaName(), scan.tableName()),
-                primary.session(), outputRoot);
+                primary.session(), outputRoot, privateMaterialized);
         requireStorageDeployment(storage, primary.deployment());
         return new Selection(Map.copyOf(splits), Map.copyOf(snapshots), storage,
                 members.size() == 1 ? "" : HexFormat.of().formatHex(digest.digest()));

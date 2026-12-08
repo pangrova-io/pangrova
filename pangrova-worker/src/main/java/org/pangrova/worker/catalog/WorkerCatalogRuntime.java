@@ -10,6 +10,9 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.worker.connector.session.TaskConnectorSession;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -38,15 +41,18 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     private final WorkerCatalogRegistry catalogs;
     private final ConnectorPluginInventory plugins;
     private final Optional<PaimonIssuedTaskRuntime> issuedPaimon;
+    private final boolean trainingArtifactQualification;
     private final ConcurrentHashMap<String, TaskCatalogResources> taskBindings = new ConcurrentHashMap<>();
 
     /** Creates a runtime from trusted deployment and plugin inventories. */
     private WorkerCatalogRuntime(
             CatalogDeploymentClient deployments,
             ConnectorPluginInventory plugins,
-            SecretResolver secrets, Optional<PaimonIssuedTaskRuntime> issuedPaimon) {
+            SecretResolver secrets, Optional<PaimonIssuedTaskRuntime> issuedPaimon,
+            boolean trainingArtifactQualification) {
         this.plugins = plugins;
         this.issuedPaimon = issuedPaimon;
+        this.trainingArtifactQualification = trainingArtifactQualification;
         catalogs = new WorkerCatalogRegistry(deployments, plugins, secrets);
     }
 
@@ -59,7 +65,8 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     /** Opens a role-scoped inventory with separately deployed connector plugin JARs. */
     public static WorkerCatalogRuntime discover(String coordinatorUrl, String internalAuthSecret,
             ClassLoader classLoader, Optional<Path> pluginDirectory) {
-        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory, plugins -> Optional.empty());
+        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
+                plugins -> Optional.empty(), false);
     }
 
     /** Explicitly trusted in-process qualification only; ordinary Worker bootstrap never installs this authority. */
@@ -68,19 +75,33 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             ClassLoader classLoader, PaimonTaskReadAccess authority,
             Path drafts, long spoolLimit) {
         return open(coordinatorUrl, internalAuthSecret, classLoader, Optional.empty(),
-                plugins -> Optional.of(PaimonIssuedTaskRuntime.discover(plugins, authority, drafts, spoolLimit)));
+                plugins -> Optional.of(PaimonIssuedTaskRuntime.discover(plugins, authority, drafts, spoolLimit)),
+                false);
+    }
+
+    /** Trusted, in-process qualification only. Normal Worker bootstrap never installs this owner. */
+    @Internal
+    public static WorkerCatalogRuntime discoverTrainingArtifactQualification(String coordinatorUrl,
+            String internalAuthSecret, ClassLoader classLoader, Optional<Path> pluginDirectory) {
+        return open(coordinatorUrl, internalAuthSecret, classLoader, pluginDirectory,
+                plugins -> Optional.empty(), true);
+    }
+
+    boolean trainingArtifactQualification() {
+        return trainingArtifactQualification;
     }
 
     private static WorkerCatalogRuntime open(String coordinatorUrl, String internalAuthSecret,
             ClassLoader classLoader, Optional<Path> pluginDirectory,
-            Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon) {
+            Function<ConnectorPluginInventory, Optional<PaimonIssuedTaskRuntime>> issuedPaimon,
+            boolean trainingArtifactQualification) {
         var client = new CatalogDeploymentClient(coordinatorUrl, internalAuthSecret);
         var secrets = SecretResolverRegistry.discover(classLoader);
         var plugins = ConnectorPluginInventory.open(classLoader, ConnectorRole.WORKER, pluginDirectory);
         Optional<PaimonIssuedTaskRuntime> issued = Optional.empty();
         try {
             issued = issuedPaimon.apply(plugins);
-            return new WorkerCatalogRuntime(client, plugins, secrets, issued);
+            return new WorkerCatalogRuntime(client, plugins, secrets, issued, trainingArtifactQualification);
         } catch (RuntimeException | Error failure) {
             var admitted = issued;
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure,
@@ -310,6 +331,26 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             if (!leased) {
                 catalogs.releaseCatalog(entry);
             }
+        }
+    }
+
+    /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
+    CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
+        if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)
+                || security.getTenantId().isBlank() || security.getPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Private materialized artifact qualification is not installed");
+        }
+        ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+        var lease = catalogs.acquirePrivateDeclaration(authority.getCatalog(), security.getTenantId());
+        try {
+            var storage = NativeStorageScopeResolver.createOssCandidate(
+                    authority.getCatalog(), security.getTenantId(), lease.declaration().resolved());
+            NativeStorageScopeResolver.requireLocation(storage, authority.getRootUri());
+            WorkerStorageRevisionScope.requireQualifiedTrainingArtifact(authority, storage);
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
         }
     }
 

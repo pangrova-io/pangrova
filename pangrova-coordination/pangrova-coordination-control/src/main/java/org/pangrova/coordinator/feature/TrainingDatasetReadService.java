@@ -602,7 +602,7 @@ public final class TrainingDatasetReadService {
                 range.start(), range.stop(), TrainingDatasetReadPlan.MAX_PAGE_OBJECT_BYTES,
                 TrainingDatasetReadPlan.MAX_PAGE_OBJECTS, admission);
         var plan = TrainingDatasetReadPlan.create(publication, session.queryId(),
-                range.start(), range.stop(), range.columns());
+                range.start(), range.stop(), range.columns(), admission);
         var selector = workerPlacement.get().bindStagePlacement(session.tenantId());
         // Require the actual Native-configured cache ceiling in its admitted
         // immutable inventory. This is not free bytes or a reservation; Worker
