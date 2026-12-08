@@ -1,4 +1,4 @@
-package org.pangrova.query.api.journal;
+package org.pangrova.execution.api.ownership;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.common.api.annotation.Experimental;

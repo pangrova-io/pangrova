@@ -2,7 +2,7 @@ package org.pangrova.coordinator.task;
 
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.lifecycle.QueryOperation;

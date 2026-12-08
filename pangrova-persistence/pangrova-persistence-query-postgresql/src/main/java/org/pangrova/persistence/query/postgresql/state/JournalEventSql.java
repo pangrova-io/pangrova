@@ -11,7 +11,7 @@ import org.pangrova.query.api.journal.QueryAcceptanceAdmission;
 import org.pangrova.query.api.journal.QueryStateEvent;
 import org.pangrova.query.api.journal.QueryTerminalOutcome;
 import org.pangrova.query.api.journal.TaskIssuance;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.persistence.query.postgresql.lineage.QueryLineageFactSql;

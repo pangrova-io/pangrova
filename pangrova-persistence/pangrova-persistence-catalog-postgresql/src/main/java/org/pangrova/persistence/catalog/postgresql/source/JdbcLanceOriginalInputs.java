@@ -9,7 +9,7 @@ import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
 import org.pangrova.protocol.v2.LanceBlobStageInputRequest;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 
 import java.nio.ByteBuffer;
 import java.sql.Connection;

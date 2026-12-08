@@ -36,7 +36,7 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.query.api.journal.JournalEventContext;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;

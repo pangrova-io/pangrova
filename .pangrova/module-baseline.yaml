@@ -2561,7 +2561,6 @@ artifacts:
         - pangrova-persistence-security-postgresql
         - pangrova-persistence-workflow-api
         - pangrova-protocol
-        - pangrova-query
         - pangrova-security-api
         - pangrova-security-codec
       test:

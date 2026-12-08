@@ -10,7 +10,7 @@ import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.ManagedSourceReadSet;
 
 import java.util.HexFormat;
