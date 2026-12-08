@@ -8,7 +8,10 @@
 
 #include <arrow/type.h>
 
+#include <algorithm>
 #include <stdexcept>
+
+#include "pangrova/protocol/v2/task.pb.h"
 #include <utility>
 
 namespace pangrova::lance {
@@ -17,7 +20,7 @@ LanceBlobInputWriter::LanceBlobInputWriter(
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
     facebook::velox::RowTypePtr planOutput, const LanceBlobInputSchema& allocation,
     LanceBlobInputWriterConfig config)
-    : pool_(std::move(pool)), plan_output_(std::move(planOutput)) {
+    : pool_(std::move(pool)), plan_output_(std::move(planOutput)), allocation_(allocation) {
   if (!pool_ || !plan_output_ ||
       plan_output_->size() != static_cast<size_t>(allocation.schema()->num_fields())) {
     throw std::invalid_argument("Original Blob input requires the task pool and its allocated output");
@@ -33,6 +36,48 @@ LanceBlobInputWriter::LanceBlobInputWriter(
   spool_ = std::make_unique<LanceBlobInputSpool>(std::move(config.privateDirectory),
       allocation.schema(), arrow_pool_.get(), config.maximumRows, config.maximumObjectBytes,
       config.maximumTotalBytes, config.maximumObjects, std::move(config.stopped), physical);
+}
+
+std::unique_ptr<LanceBlobInputWriter> LanceBlobInputWriter::fromAllocation(
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    facebook::velox::RowTypePtr planOutput,
+    const protocol::v2::OriginalArrowInputAllocation& input,
+    const protocol::v2::LanceWriteBinding& original,
+    LanceBlobInputWriterConfig grants) {
+  using namespace protocol::v2;
+  if (!pool || original.operation() != LANCE_WRITE_OPERATION_CREATE ||
+      original.expected_read_version() != 0 || original.write_id().empty() ||
+      input.write_id() != original.write_id() || original.generation().empty() ||
+      input.generation() != original.generation() ||
+      input.dataset_schema_fence_sha256().SerializeAsString() != original.schema_fence_sha256().SerializeAsString() ||
+      original.schema_fence_sha256().algorithm() != Checksum::ALGORITHM_SHA256 ||
+      original.schema_fence_sha256().digest().size() != 32 ||
+      input.logical_schema_sha256().algorithm() != Checksum::ALGORITHM_SHA256 ||
+      input.logical_schema_sha256().digest().size() != 32 ||
+      input.write_column_names_size() != original.write_column_names_size() ||
+      !std::equal(input.write_column_names().begin(), input.write_column_names().end(),
+          original.write_column_names().begin()) ||
+      input.maximum_rows() == 0 || input.maximum_rows() > grants.maximumRows ||
+      input.maximum_object_bytes() == 0 || input.maximum_object_bytes() > grants.maximumObjectBytes ||
+      input.maximum_total_bytes() == 0 || input.maximum_total_bytes() > grants.maximumTotalBytes ||
+      input.maximum_object_bytes() > input.maximum_total_bytes() ||
+      input.maximum_objects() == 0 || input.maximum_objects() > grants.maximumObjects) {
+    throw std::invalid_argument("Original Blob input differs from the original CREATE or local task grant");
+  }
+  auto schemaPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
+  auto allocation = LanceBlobInputSchema::fromAllocation(input.logical_schema_ipc(),
+      input.logical_schema_sha256().digest(), schemaPool.get());
+  const auto names = allocation.schema()->field_names();
+  if (names.size() != static_cast<size_t>(input.write_column_names_size()) ||
+      !std::equal(names.begin(), names.end(), input.write_column_names().begin())) {
+    throw std::invalid_argument("Original Blob logical schema differs from allocated column order");
+  }
+  grants.maximumRows = input.maximum_rows();
+  grants.maximumObjectBytes = input.maximum_object_bytes();
+  grants.maximumTotalBytes = input.maximum_total_bytes();
+  grants.maximumObjects = input.maximum_objects();
+  return std::make_unique<LanceBlobInputWriter>(
+      std::move(pool), std::move(planOutput), allocation, std::move(grants));
 }
 
 LanceBlobInputWriter::~LanceBlobInputWriter() = default;

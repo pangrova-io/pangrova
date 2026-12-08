@@ -2,6 +2,7 @@
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputSpool.h"
 #include "lance/LanceBlobInputSchema.h"
+#include "lance/LanceBlobInputRetention.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "TestTempDirectory.h"
 
@@ -11,7 +12,11 @@
 #include <arrow/io/memory.h>
 #include <arrow/ipc/writer.h>
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
+#include <fstream>
+#include <unordered_map>
 #include <iostream>
 #include <stdexcept>
 
@@ -79,6 +84,78 @@ pangrova::lance::LanceBlobInputSchema allocatedSchema(
   return pangrova::lance::LanceBlobInputSchema::fromAllocation(serialized, digest.finish().sha256, pool);
 }
 
+// Bounded local provider implementation for this test. Every input obtains
+// an immutable version from the actual scoped storage interface.
+class LocalOriginalStorage final : public pangrova::resource::ScopedArtifactStorage {
+ public:
+  pangrova::resource::ArtifactObjectProvider provider() const noexcept override {
+    return pangrova::resource::ArtifactObjectProvider::S3;
+  }
+  int writes() const { return writes_; }
+ protected:
+  pangrova::resource::ArtifactObjectRevision putPreparedVersion(
+      std::istream& source, const pangrova::resource::ArtifactObjectDraft& draft,
+      facebook::velox::memory::MemoryPool*) override {
+    ++writes_;
+    std::string payload;
+    std::array<char, 127> window{};
+    pangrova::resource::copyExactFileContent(source, draft.content(), window,
+        [&](std::string_view bytes) { payload.append(bytes); });
+    auto original = pangrova::resource::ArtifactObjectRevision(provider(), draft.uri(),
+        "local-" + std::to_string(writes_), draft.content().size, draft.content().sha256);
+    versions_.emplace(original.version(), std::move(payload));
+    return original;
+  }
+  void readOriginalVersionRange(const pangrova::resource::ArtifactObjectRevision& original,
+      uint64_t offset, uint64_t count, char* output) override {
+    const auto& payload = versions_.at(original.version());
+    require(offset <= payload.size() && count <= payload.size() - offset, "local exact immutable range");
+    std::copy_n(payload.data() + offset, count, output);
+  }
+ private:
+  std::unordered_map<std::string, std::string> versions_;
+  int writes_ = 0;
+};
+
+std::vector<pangrova::artifact::TabularRangeFile> retainAndRestore(
+    const std::vector<pangrova::artifact::TabularRangeFile>& originals,
+    const std::filesystem::path& reopened) {
+  using namespace pangrova::lance;
+  LocalOriginalStorage storage;
+  std::vector<OriginalBlobInputTarget> targets;
+  for (size_t ordinal = 0; ordinal < originals.size(); ++ordinal) {
+    const auto identity = std::to_string(ordinal);
+    targets.push_back({"original-" + identity, "s3://local/input/" + identity + ".arrow"});
+  }
+  std::array<char, 4096> scratch{};
+  uint32_t starts = 0, acks = 0;
+  auto members = retainOriginalBlobInput(originals, targets, storage, nullptr, 94, 16384,
+      scratch, [] {},
+      [&](uint32_t ordinal) { require(ordinal == starts++, "ordered original START"); },
+      [&](const RetainedBlobInputMember& member) {
+        require(member.ordinal == acks++ && member.objectId == targets[member.ordinal].objectId,
+            "actual ordered ACK");
+      });
+  require(members.size() == originals.size() && starts == acks && storage.writes() == static_cast<int>(acks),
+      "actual retained output cohort complete");
+  std::vector<pangrova::artifact::TabularRangeFile> files;
+  for (const auto& member : members) {
+    auto path = reopened / (member.objectId + ".arrow");
+    std::ofstream output(path, std::ios::binary);
+    const auto& rev = member.revision;
+    for (uint64_t offset = 0; offset < rev.size();) {
+      const auto count = std::min<uint64_t>(scratch.size(), rev.size() - offset);
+      storage.readVersionRange(rev, offset, count, scratch.data());
+      output.write(scratch.data(), static_cast<std::streamsize>(count));
+      offset += count;
+    }
+    output.close();
+    require(output.good(), "restore exact retained original");
+    files.push_back({path.string(), rev.size(), rev.sha256(), member.rows, 0, member.rows});
+  }
+  return files;
+}
+
 void runPhysicalProjection() {
   auto pool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
   const auto frozen = allocatedSchema(logicalSchema(), pool.get());
@@ -106,7 +183,10 @@ void runPhysicalProjection() {
   LanceBlobInputSpool spool(directory.path(), logical, pool.get(), 94, 3500, 16384, 8,
       [] { return false; }, physical->schema());
   spool.appendPhysical(physical);
-  auto input = checked(LanceBlobInputReader::open(spool.finish(), logical, 94, 16384, pool,
+  pangrova::test::TestTempDirectory reopened;
+  const auto originals = spool.finish();
+  auto retained = retainAndRestore(originals, reopened.path());
+  auto input = checked(LanceBlobInputReader::open(std::move(retained), logical, 94, 16384, pool,
       [] { return false; }));
   int64_t rowId = 3;
   for (;;) {
@@ -212,7 +292,7 @@ int main() {
   try {
     run();
     runPhysicalProjection();
-    std::cout << "Managed Blob frozen IPC schema, physical input, bounded spool and ordered Arrow replay passed\n";
+    std::cout << "Managed Blob frozen IPC schema, physical input, retained original versions and ordered Arrow replay passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

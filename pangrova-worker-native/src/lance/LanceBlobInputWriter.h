@@ -9,6 +9,7 @@
 
 namespace facebook::velox::memory { class MemoryPool; }
 namespace pangrova::memory { class ColumnarMemoryPool; }
+namespace pangrova::protocol::v2 { class OriginalArrowInputAllocation; class LanceWriteBinding; }
 
 namespace pangrova::lance {
 
@@ -30,13 +31,25 @@ class LanceBlobInputWriter final {
   LanceBlobInputWriter(std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
       facebook::velox::RowTypePtr planOutput, const LanceBlobInputSchema& allocation,
       LanceBlobInputWriterConfig config);
+  // The owning connector allocation and the private metadata companion are
+  // received together by an admitted Worker host. Local task grants are
+  // independently supplied and are never raised by the metadata companion.
+  static std::unique_ptr<LanceBlobInputWriter> fromAllocation(
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+      facebook::velox::RowTypePtr planOutput,
+      const protocol::v2::OriginalArrowInputAllocation& input,
+      const protocol::v2::LanceWriteBinding& original,
+      LanceBlobInputWriterConfig localGrants);
   ~LanceBlobInputWriter();
+  const LanceBlobInputSchema& allocation() const { return allocation_; }
+
   void writeBatch(const facebook::velox::RowVectorPtr& batch);
   std::vector<artifact::TabularRangeFile> finish();
 
  private:
   const std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
   const facebook::velox::RowTypePtr plan_output_;
+  const LanceBlobInputSchema allocation_;
   facebook::velox::RowTypePtr logical_output_;
   std::shared_ptr<memory::ColumnarMemoryPool> arrow_pool_;
   std::unique_ptr<LanceBlobInputSpool> spool_;

@@ -5,6 +5,7 @@
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputWriter.h"
+#include "lance/LanceBlobInputRetention.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/executor/driver/PlanExecutionWriteSinks.h"
@@ -21,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -154,11 +156,29 @@ void sdkInventoryAndTransfer() {
   const auto frozenIpc = checked(schemaBytes->Finish())->ToString();
   FileContentDigest schemaDigest;
   schemaDigest.append(frozenIpc);
-  auto frozen = LanceBlobInputSchema::fromAllocation(frozenIpc, schemaDigest.finish().sha256, arrowPool.get());
+  LanceWriteBinding base;
+  base.set_operation(LANCE_WRITE_OPERATION_CREATE);
+  base.set_write_id("native-blob-fixture");
+  base.set_generation("original-1");
+  base.mutable_schema_fence_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
+  base.mutable_schema_fence_sha256()->set_digest(std::string(32, 0x31));
+  for (const auto& name : schema->field_names()) base.add_write_column_names(name);
+  OriginalArrowInputAllocation inputAllocation;
+  inputAllocation.set_write_id(base.write_id());
+  inputAllocation.set_generation(base.generation());
+  *inputAllocation.mutable_dataset_schema_fence_sha256() = base.schema_fence_sha256();
+  *inputAllocation.mutable_write_column_names() = base.write_column_names();
+  inputAllocation.set_logical_schema_ipc(frozenIpc);
+  inputAllocation.mutable_logical_schema_sha256()->set_algorithm(Checksum::ALGORITHM_SHA256);
+  inputAllocation.mutable_logical_schema_sha256()->set_digest(schemaDigest.finish().sha256);
+  inputAllocation.set_maximum_rows(1);
+  inputAllocation.set_maximum_object_bytes(8ULL << 20);
+  inputAllocation.set_maximum_total_bytes(16ULL << 20);
+  inputAllocation.set_maximum_objects(2);
 
   auto vector = pangrova::velox::importArrowRecordBatch(*batch, pool.get());
   auto planType = std::dynamic_pointer_cast<const facebook::velox::RowType>(vector->type());
-  LanceBlobInputWriter original(pool, planType, frozen,
+  auto original = LanceBlobInputWriter::fromAllocation(pool, planType, inputAllocation, base,
       {originalInput.path(), 1, 8ULL << 20, 16ULL << 20, 2, [] { return false; }});
   pangrova::executor::OutputQueue queue(1);
   auto outcome = std::make_shared<std::atomic<pangrova::executor::WriteProducerOutcome>>(
@@ -166,10 +186,43 @@ void sdkInventoryAndTransfer() {
   require(queue.tryPush(vector), "actual Native output queue");
   require(pangrova::executor::markWriteProducerSucceeded(outcome), "completed producer");
   queue.close();
-  auto facts = pangrova::executor::drainOutputToOriginalLanceInput(&queue, outcome, original);
+  auto facts = pangrova::executor::drainOutputToOriginalLanceInput(&queue, outcome, *original);
   require(facts.has_value(), "original result only after completed producer drain");
+  // Retain actual input bytes through the same scoped provider contract
+  // before reconstructing the independent SDK stage. The local provider
+  // fixture proves the ordered receipt contract, not remote qualification.
+  require(facts->size() == 1, "fixture single whole-object input");
+  LocalVersion retainedStorage(ArtifactObjectProvider::S3);
+  std::array<char, 4096> retainedScratch{};
+  int inputStarts = 0, inputAcks = 0;
+  auto retained = retainOriginalBlobInput(*facts,
+      {{"input-0", "s3://local-bucket/retained/original.arrow"}}, retainedStorage,
+      pool.get(), 1, 16ULL << 20, retainedScratch, [] {},
+      [&](uint32_t ordinal) { require(ordinal == 0 && ++inputStarts == 1, "one input START"); },
+      [&](const RetainedBlobInputMember& member) {
+        require(member.rows == 1 && ++inputAcks == 1, "one original input ACK");
+      });
+  ArtifactStorageAuthority authority;
+  authority.set_root_uri("s3://local-bucket/retained");
+  authority.set_require_s3_version(true);
+  authority.set_exact_revision_scope_sha256(std::string(32, 0x63));
+  auto receipts = retainedBlobInputObjects(retained, authority, "fixture-work-unit");
+  require(receipts.size() == 1 && receipts[0].exact_revision().version_id() == "local-version-1",
+      "real input ACK becomes the existing typed artifact receipt");
+  pangrova::test::TestTempDirectory restored;
+  const auto restoredPath = restored.path() / "retained.arrow";
+  const auto& originalRevision = retained[0].revision;
+  auto readBudget = std::make_shared<TaskObjectReadBudget>(originalRevision.size());
+  {
+    std::ofstream file(restoredPath, std::ios::binary);
+    retainedStorage.copyVersionedFile(originalRevision, retainedScratch, *readBudget,
+        [&](std::string_view bytes) { file.write(bytes.data(), bytes.size()); }, [] {});
+    file.close();
+    require(file.good(), "restore exact retained IPC artifact");
+  }
   auto reader = checked(LanceBlobInputReader::open(
-      std::move(*facts), frozen.schema(), 1, 16ULL << 20, arrowPool, [] { return false; }));
+      {{restoredPath.string(), receipts[0].size_bytes(), receipts[0].checksum().digest(), 1, 0, 1}},
+      original->allocation().schema(), 1, 16ULL << 20, arrowPool, [] { return false; }));
   ArrowArrayStream input{};
   const auto status = arrow::ExportRecordBatchReader(std::move(reader), &input);
   if (!status.ok()) throw std::runtime_error(status.ToString());

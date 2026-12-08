@@ -328,6 +328,22 @@ message LanceWriteBinding {
   AcceptedSourceSnapshotRef base_snapshot = 12;
 }
 
+// Private original Arrow producer allocation. The ordinary LanceWriteBinding
+// remains the original Dataset CREATE owner; this metadata-only companion does
+// not grant a public write operation, object-store permissions or publication.
+message OriginalArrowInputAllocation {
+  string write_id = 1;
+  string generation = 2;
+  Checksum dataset_schema_fence_sha256 = 3;
+  repeated string write_column_names = 4;
+  bytes logical_schema_ipc = 5;
+  Checksum logical_schema_sha256 = 6;
+  uint64 maximum_rows = 7;
+  uint64 maximum_object_bytes = 8;
+  uint64 maximum_total_bytes = 9;
+  uint32 maximum_objects = 10;
+}
+
 // Connector-owned, versioned serialization of the exact output handle
 // allocated by beginInsert/beginOverwrite/beginDelete on the Coordinator.
 message SerializedConnectorOutputHandle {

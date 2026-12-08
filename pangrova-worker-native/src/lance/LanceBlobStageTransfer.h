@@ -12,6 +12,7 @@ namespace pangrova::protocol::v2 { class ArtifactObject; class ArtifactStorageAu
 
 namespace pangrova::lance {
 class LanceBlobInputSchema;
+struct RetainedBlobInputMember;
 
 // Bound by the original publisher, never inferred from observing an SDK
 // filename. The provider key and the SDK-relative member are separate facts.
@@ -46,6 +47,14 @@ class OriginalBlobMember {
   virtual resource::ArtifactObjectRevision acknowledged() const = 0;
   virtual void confirm(const resource::ArtifactObjectRevision& revision) = 0;
 };
+
+// Convert actual, retained input receipts to the exact artifact representation
+// consumed by the existing cache. Only the already admitted S3 typed route is
+// supported here; Native OSS receipts require separate transport qualification.
+std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
+    const std::vector<RetainedBlobInputMember>& retained,
+    const protocol::v2::ArtifactStorageAuthority& authority,
+    const std::string& originalWorkUnit);
 
 // One task, one process. Never serialize a pointer or a private spill path.
 class LanceBlobStageTransfer final {

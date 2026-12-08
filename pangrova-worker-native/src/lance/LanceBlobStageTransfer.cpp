@@ -4,6 +4,7 @@
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputLimits.h"
 #include "lance/LanceBlobInputSchema.h"
+#include "lance/LanceBlobInputRetention.h"
 #include "capabilities/artifact/ImmutableArtifactCache.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include <arrow/c/bridge.h>
@@ -101,6 +102,48 @@ void verify(OriginalBlobMember& original, resource::ScopedArtifactStorage& stora
   original.confirm(revision);
 }
 }  // namespace
+
+std::vector<protocol::v2::ArtifactObject> retainedBlobInputObjects(
+    const std::vector<RetainedBlobInputMember>& retained,
+    const protocol::v2::ArtifactStorageAuthority& authority,
+    const std::string& originalWorkUnit) {
+  using namespace protocol::v2;
+  if (retained.empty() || retained.size() > blob_input::kMaxInputs || originalWorkUnit.empty()) {
+    throw std::invalid_argument("Original Blob retained cohort requires its allocated work unit");
+  }
+  std::vector<ArtifactObject> objects;
+  objects.reserve(retained.size());
+  for (size_t ordinal = 0; ordinal < retained.size(); ++ordinal) {
+    const auto& member = retained[ordinal];
+    const auto& revision = member.revision;
+    if (member.ordinal != ordinal || member.rows == 0 || member.objectId.empty() ||
+        revision.provider() != resource::ArtifactObjectProvider::S3) {
+      throw std::invalid_argument("Original Blob receipt differs from its admitted artifact route");
+    }
+    ArtifactObject object;
+    object.set_object_id(member.objectId);
+    object.set_opaque_uri(revision.uri());
+    object.set_size_bytes(revision.size());
+    object.mutable_checksum()->set_algorithm(Checksum::ALGORITHM_SHA256);
+    object.mutable_checksum()->set_digest(revision.sha256());
+    object.set_object_role("TABULAR_DATA");
+    object.set_source_object_id(originalWorkUnit);
+    object.set_row_count(member.rows);
+    object.set_ordinal(member.ordinal);
+    object.set_scope(ARTIFACT_OBJECT_SCOPE_WORK_UNIT);
+    object.set_s3_version_id(revision.version());
+    auto* typed = object.mutable_exact_revision();
+    typed->set_provider(ExactObjectRevisionRef::PROVIDER_S3);
+    typed->set_scope_sha256(authority.exact_revision_scope_sha256());
+    const auto location = resource::requireExactObjectLocation(typed->provider(), revision.uri(), false);
+    typed->set_object_key(std::string(location.second));
+    typed->set_version_id(revision.version());
+    typed->set_size_bytes(revision.size());
+    resource::requireTypedArtifactRevision(authority, object);
+    objects.emplace_back(std::move(object));
+  }
+  return objects;
+}
 
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options) {
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());

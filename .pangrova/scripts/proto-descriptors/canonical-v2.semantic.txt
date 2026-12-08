@@ -3593,6 +3593,19 @@ file {
     field { name: "base_snapshot" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "baseSnapshot" }
   }
   message_type {
+    name: "OriginalArrowInputAllocation"
+    field { name: "write_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "writeId" }
+    field { name: "generation" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "generation" }
+    field { name: "dataset_schema_fence_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "datasetSchemaFenceSha256" }
+    field { name: "write_column_names" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "writeColumnNames" }
+    field { name: "logical_schema_ipc" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "logicalSchemaIpc" }
+    field { name: "logical_schema_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "logicalSchemaSha256" }
+    field { name: "maximum_rows" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumRows" }
+    field { name: "maximum_object_bytes" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumObjectBytes" }
+    field { name: "maximum_total_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "maximumTotalBytes" }
+    field { name: "maximum_objects" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maximumObjects" }
+  }
+  message_type {
     name: "SerializedConnectorOutputHandle"
     field { name: "type_url" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "typeUrl" }
     field { name: "codec_version" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "codecVersion" }
