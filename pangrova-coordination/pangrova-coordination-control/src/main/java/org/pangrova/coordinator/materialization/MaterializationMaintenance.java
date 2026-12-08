@@ -18,6 +18,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.pangrova.common.concurrency.ExecutorDrain;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
@@ -75,11 +76,10 @@ public final class MaterializationMaintenance implements AutoCloseable {
     private final MaterializationScheduler scheduler;
     private final ScheduledExecutorService ticker;
     private final ExecutorService controlExecutor;
-    private final ExecutorService refreshExecutor;
+    private final MaterializationRefreshAdmission scheduledRefreshes;
     private final Settings settings;
     private final AtomicBoolean running = new AtomicBoolean();
     private final AtomicBoolean controlScheduled = new AtomicBoolean();
-    private final AtomicBoolean schedulesScheduled = new AtomicBoolean();
     private volatile ScheduledFuture<?> tickTask;
     private boolean retainedExtraBudget;
 
@@ -113,7 +113,8 @@ public final class MaterializationMaintenance implements AutoCloseable {
         this.scheduler = new MaterializationScheduler(repository, this::refresh, settings.scheduler());
         this.ticker = dependencies.ticker();
         this.controlExecutor = dependencies.controlExecutor();
-        this.refreshExecutor = dependencies.refreshExecutor();
+        this.scheduledRefreshes = new MaterializationRefreshAdmission(dependencies.refreshExecutor(),
+                settings.schedulesPerTick());
     }
 
     /** Construction-time collaborators of the maintenance loops. */
@@ -143,13 +144,16 @@ public final class MaterializationMaintenance implements AutoCloseable {
     }
 
     private void tick() {
-        if (!running.get() || !isElected()) {
-            return;
-        }
+        long leaderEpoch = coordination.getActiveLeaderEpoch();
+        if (!ownsLeadership(leaderEpoch)) return;
         submit(controlScheduled, controlExecutor, this::runControlPlane,
                 "materialization_maintenance_failed");
-        submit(schedulesScheduled, refreshExecutor, this::runSchedules,
-                "materialization_schedules_failed");
+        scheduledRefreshes.offer(() -> ownsLeadership(leaderEpoch), () -> runSchedule(leaderEpoch));
+    }
+
+    private boolean ownsLeadership(long leaderEpoch) {
+        return running.get() && leaderEpoch > 0 && coordination.isLeader(coordinatorId)
+                && coordination.getActiveLeaderEpoch() == leaderEpoch;
     }
 
     /**
@@ -165,7 +169,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
             return;
         }
         try {
-            executor.execute(() -> {
+            executor.execute(() -> ExecutorDrain.runOwned(executor, () -> {
                 try {
                     task.run();
                 } catch (RuntimeException failure) {
@@ -173,16 +177,11 @@ public final class MaterializationMaintenance implements AutoCloseable {
                 } finally {
                     scheduled.set(false);
                 }
-            });
+            }));
         } catch (RejectedExecutionException rejected) {
             scheduled.set(false);
             LOG.debug("event=materialization_maintenance_rejected eventName={}", failureEvent);
         }
-    }
-
-    void runOnce() {
-        runControlPlane();
-        runSchedules();
     }
 
     /** Reconciliation, source-pin reclamation, and generation GC. */
@@ -206,36 +205,32 @@ public final class MaterializationMaintenance implements AutoCloseable {
         }
     }
 
-    private void runSchedules() {
-        if (!running.get() || !isElected()) {
+    private void runSchedule(long leaderEpoch) {
+        MaterializationScheduler.Run run;
+        try {
+            var claimed = scheduler.runOnce(() -> ownsLeadership(leaderEpoch));
+            if (claimed.isEmpty()) return;
+            run = claimed.orElseThrow();
+        } catch (RuntimeException failure) {
+            LOG.warn("event=materialization_scheduler_tick_failed error={}",
+                    failure.getMessage(), failure);
             return;
         }
-        for (int executed = 0; executed < settings.schedulesPerTick() && running.get(); executed++) {
-            MaterializationScheduler.Run run;
-            try {
-                Optional<MaterializationScheduler.Run> claimed = scheduler.runOnce();
-                if (claimed.isEmpty()) {
-                    return;
-                }
-                run = claimed.orElseThrow();
-            } catch (RuntimeException failure) {
-                LOG.warn("event=materialization_scheduler_tick_failed error={}",
-                        failure.getMessage(), failure);
-                return;
-            }
-            if (run.settlementStatus() == ScheduleSettlementStatus.CLAIM_LOST) {
-                LOG.warn("event=materialization_schedule_claim_lost object={} refreshSucceeded={} "
-                        + "refreshDeferred={} error={}",
-                        run.claimed().object().canonicalName(), run.succeeded(), run.deferred(),
-                        run.failure() == null ? "none" : run.failure().getMessage());
-            } else if (run.deferred()) {
-                LOG.debug("event=materialization_schedule_deferred object={}",
-                        run.claimed().object().canonicalName());
-            } else if (!run.succeeded()) {
-                LOG.warn("event=materialization_schedule_failed object={} error={}",
-                        run.claimed().object().canonicalName(),
-                        run.failure() == null ? "unknown" : run.failure().getMessage());
-            }
+        if (run.settlementStatus() == ScheduleSettlementStatus.OWNER_INACTIVE) {
+            LOG.debug("event=materialization_schedule_admission_ended object={}",
+                    run.claimed().object().canonicalName());
+        } else if (run.settlementStatus() == ScheduleSettlementStatus.CLAIM_LOST) {
+            LOG.warn("event=materialization_schedule_claim_lost object={} refreshSucceeded={} "
+                    + "refreshDeferred={} error={}",
+                    run.claimed().object().canonicalName(), run.succeeded(), run.deferred(),
+                    run.failure() == null ? "none" : run.failure().getMessage());
+        } else if (run.deferred()) {
+            LOG.debug("event=materialization_schedule_deferred object={}",
+                    run.claimed().object().canonicalName());
+        } else if (!run.succeeded()) {
+            LOG.warn("event=materialization_schedule_failed object={} error={}",
+                    run.claimed().object().canonicalName(),
+                    run.failure() == null ? "unknown" : run.failure().getMessage());
         }
     }
 
@@ -404,8 +399,10 @@ public final class MaterializationMaintenance implements AutoCloseable {
         if (task != null) {
             task.cancel(false);
         }
-        ExecutorDrain.shutdownAndAwait(controlExecutor, SHUTDOWN_TIMEOUT_MILLIS);
-        ExecutorDrain.shutdownAndAwait(refreshExecutor, SHUTDOWN_TIMEOUT_MILLIS);
+        scheduledRefreshes.seal();
+        ResourceCloser.closeAll(null,
+                () -> ExecutorDrain.shutdownAndAwait(controlExecutor, SHUTDOWN_TIMEOUT_MILLIS),
+                () -> scheduledRefreshes.drain(SHUTDOWN_TIMEOUT_MILLIS));
         LOG.info("event=materialization_maintenance_stopped coordinatorId={}", coordinatorId);
     }
 
@@ -413,7 +410,7 @@ public final class MaterializationMaintenance implements AutoCloseable {
      * Maintenance policy.
      *
      * @param tickInterval delay between maintenance ticks
-     * @param schedulesPerTick maximum due schedules claimed per tick
+     * @param schedulesPerTick maximum concurrent scheduled callbacks and new admissions per tick
      * @param sourcePinsPerTick maximum settled attempts whose source pins are reclaimed per tick
      * @param recoveryGrace minimum attempt age before reconciliation
      * @param recoveryLease publication fence lease for recovered attempts

@@ -187,6 +187,71 @@ class JdbcMaterializationRepositoryTest extends ContainerTestBase {
     }
 
     @Test
+    void independentDueSchedulesCanClaimAndPublishConcurrently() throws Exception {
+        verifyParallelDueClaims(MigratedPostgres.create());
+    }
+
+    static void verifyParallelDueClaims(DataSource dataSource) throws Exception {
+        var repository = new JdbcMaterializationRepository(dataSource);
+        var now = Instant.now().minusSeconds(10).truncatedTo(ChronoUnit.MICROS);
+        var principal = new Principal("role:analytics");
+        var source = new SourceRef("iceberg", "lake", "raw", "events");
+        var objects = new java.util.HashMap<MaterializationId, DefinitionRevision>();
+        for (int i = 0; i < 3; i++) {
+            var object = objectId(uniqueTenant());
+            var header = MaterializationObject.creating(object, MaterializationKind.DYNAMIC_TABLE,
+                    IncarnationId.random(), principal, SecurityMode.DEFINER, RefreshMode.FULL, Optional.empty(), now);
+            var definition = definition(object, source, principal, now);
+            var lag = new TargetLag(Duration.ofSeconds(2));
+            var schedule = Schedule.scheduled(object, lag, now.plus(lag.value()));
+            var command = CommandId.random();
+            repository.createObject(header, definition, schedule, command,
+                    definitionIntent(header, definition, schedule),
+                    event(MaterializationEventType.OBJECT_CREATED, object, principal, principal, now));
+            var first = reserveRetentionAttempt(dataSource, repository, header, definition,
+                    scheduledVector(source, now, 1), command, TriggerKind.CREATION, now);
+            publishRetentionAttempt(dataSource, repository, first, now.plusSeconds(1));
+            objects.put(object, definition);
+        }
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        var start = new java.util.concurrent.CountDownLatch(1);
+        try {
+            var claims = new java.util.ArrayList<java.util.concurrent.Future<ScheduleClaim>>();
+            for (int i = 0; i < 3; i++) {
+                int slot = i;
+                claims.add(pool.submit(() -> {
+                    assertThat(start.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+                    return new JdbcMaterializationRepository(dataSource)
+                            .claimDueSchedule("parallel-" + slot, Duration.ofMinutes(1)).orElseThrow();
+                }));
+            }
+            start.countDown();
+            var accepted = new java.util.ArrayList<ScheduleClaim>();
+            for (var claim : claims) accepted.add(claim.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertThat(accepted).extracting(ScheduleClaim::object)
+                    .containsExactlyInAnyOrderElementsOf(objects.keySet());
+            assertThat(repository.claimDueSchedule("other", Duration.ofMinutes(1))).isEmpty();
+            // Publish one exact claim while the other independent schedules are still leased.
+            var completed = accepted.get(0);
+            var current = repository.findObject(completed.object()).orElseThrow();
+            var next = reserveRetentionAttempt(dataSource, repository, current, objects.get(completed.object()),
+                    scheduledVector(source, now.plusSeconds(3), 2), completed.commandId(), TriggerKind.SCHEDULED,
+                    now.plusSeconds(3), Optional.of(completed));
+            publishRetentionAttempt(dataSource, repository, next, Instant.now().truncatedTo(ChronoUnit.MICROS));
+            assertThat(repository.settleScheduleClaim(completed, new ScheduleSettlement.Success())).isTrue();
+            assertThat(repository.findSchedule(completed.object()).orElseThrow().lease()).isEmpty();
+            for (var waiting : accepted.subList(1, accepted.size())) {
+                assertThat(repository.findSchedule(waiting.object())).contains(waiting.schedule());
+                assertThat(repository.settleScheduleClaim(waiting,
+                        new ScheduleSettlement.Deferred(Duration.ofMinutes(1)))).isTrue();
+            }
+        } finally {
+            pool.shutdown();
+            assertThat(pool.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
     void successiveScheduledPublicationsKeepTheOriginalCadenceAcrossRepositories() throws Exception {
         verifySuccessiveScheduledPublications(MigratedPostgres.create());
     }

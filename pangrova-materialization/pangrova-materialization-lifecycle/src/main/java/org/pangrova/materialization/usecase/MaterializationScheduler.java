@@ -3,6 +3,8 @@ package org.pangrova.materialization.usecase;
 import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
@@ -56,11 +58,22 @@ public final class MaterializationScheduler {
      * @return completed run, or empty when no schedule is due
      */
     public Optional<Run> runOnce() {
+        return runOnce(() -> true);
+    }
+
+    /** Checks the actual scheduling owner before claiming and before invoking the refresh callback. */
+    public Optional<Run> runOnce(BooleanSupplier mayStart) {
+        Objects.requireNonNull(mayStart, "mayStart");
+        if (!mayStart.getAsBoolean()) return Optional.empty();
         Optional<ScheduleClaim> claimed = repository.claimDueSchedule(settings.owner(), settings.leaseDuration());
         if (claimed.isEmpty()) {
             return Optional.empty();
         }
         ScheduleClaim claim = claimed.orElseThrow();
+        if (!mayStart.getAsBoolean()) {
+            // Retain the original lease for normal expiry/reclaim. No absent callback can settle success or failure.
+            return Optional.of(new Run(claim, false, false, null, ScheduleSettlementStatus.OWNER_INACTIVE));
+        }
         try {
             refresher.refresh(claim);
         } catch (RuntimeException failure) {

@@ -715,6 +715,8 @@ final class QueryBootstrap {
                 kernels.catalogs(), new OtelExecutionTraceContextFactory());
         var recovery = new org.pangrova.coordinator.materialization.NativeCommitRecovery(
                 metadataDataSource, store, kernels.catalogs());
+        var maintenanceSettings = org.pangrova.coordinator.materialization.MaterializationMaintenance.Settings
+                .defaults(config.coordinatorId());
         materializationMaintenance =
                 new org.pangrova.coordinator.materialization.MaterializationMaintenance(
                         kernels, service, config.coordinatorId(), queryManager,
@@ -724,10 +726,10 @@ final class QueryBootstrap {
                                         org.pangrova.common.concurrency.ManagedExecutorFactory
                                                 .newSingleThreadExecutor("materialization-control"),
                                         org.pangrova.common.concurrency.ManagedExecutorFactory
-                                                .newSingleThreadExecutor("materialization-refresh"),
-                                        org.pangrova.coordinator.materialization
-                                                .MaterializationMaintenance.Settings.defaults(
-                                                        config.coordinatorId())),
+                                                .newBoundedThreadPool("materialization-refresh",
+                                                        maintenanceSettings.schedulesPerTick(),
+                                                        maintenanceSettings.schedulesPerTick()),
+                                        maintenanceSettings),
                                                                 new OtelExecutionTraceContextFactory());
         materializationMaintenance.start();
     }

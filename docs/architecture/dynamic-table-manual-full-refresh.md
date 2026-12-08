@@ -129,10 +129,15 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 
 `SHOW` and `DESCRIBE` report the published revision, refresh strategy, schedule
 state, target lag, and published generation. The maintenance tick is
-leader-gated. Scheduled refreshes run on a dedicated executor, independently
+leader-gated. Scheduled refreshes claim independent due schedules in a bounded pool
+(four concurrent callbacks by default, including queued admissions), independently
 of the control-plane executor that processes attempt reconciliation, source-pin
-sweeping, and GC in that order. A due claim returns the persisted schedule row
-from its versioned update, including database timestamp precision. The ordinary
+sweeping, and GC in that order. A new callback rechecks the elected epoch before
+its claim and before refresh admission. If leadership ends after claiming but
+before entry, the existing lease remains for ordinary expiry and replay; no
+refresh outcome is invented. Shutdown seals admission and joins entered callbacks.
+A due claim returns the persisted schedule row from its versioned update,
+including database timestamp precision. The ordinary
 sweeper has no eligible holds without positive original authority; the original retained-read release lifecycle
 remains distinct and exact. Recovery resumes from the published head rather
 than treating a process timeout as a release receipt.
