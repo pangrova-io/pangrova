@@ -36,11 +36,12 @@ class JdbcPaimonCatalogMembersReceiptTest extends ContainerTestBase {
     static void verifyStoredMembership(DataSource db) throws SQLException {
         String schema = "membership_receipt_" + UUID.randomUUID().toString().replace("-", "");
         try (var c = db.getConnection(); var sql = c.createStatement()) {
+            String sourceSchema = c.getSchema();
             sql.execute("CREATE SCHEMA " + schema);
             sql.execute("CREATE TABLE " + schema + ".paimon_catalog_members "
-                    + "(LIKE public.paimon_catalog_members INCLUDING DEFAULTS INCLUDING INDEXES)");
+                    + "(LIKE " + sourceSchema + ".paimon_catalog_members INCLUDING DEFAULTS INCLUDING INDEXES)");
             sql.execute("CREATE TABLE " + schema + ".paimon_catalog_membership_seals "
-                    + "(LIKE public.paimon_catalog_membership_seals INCLUDING DEFAULTS INCLUDING INDEXES)");
+                    + "(LIKE " + sourceSchema + ".paimon_catalog_membership_seals INCLUDING DEFAULTS INCLUDING INDEXES)");
         }
         try {
             var scope = new CatalogObjectMembership.Scope("a".repeat(64),
