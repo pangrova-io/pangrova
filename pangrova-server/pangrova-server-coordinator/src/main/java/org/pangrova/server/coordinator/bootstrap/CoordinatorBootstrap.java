@@ -655,6 +655,14 @@ public final class CoordinatorBootstrap {
         }
         return query.queryDispatcher();
     }
+    /** Existing Native control owner for the internal retained-Blob qualification fixture. */
+    org.pangrova.connector.api.metadata.NativeDatasetControlPlane originalInputQualificationStorage(
+            org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {
+        if (!lifecycle.isRunning() || nativeDatasetControl == null) {
+            throw new IllegalStateException("Original input qualification requires running Native control");
+        }
+        return nativeDatasetControl.forCatalog(catalog).orElseThrow();
+    }
     DataSource metadataDataSource() { return metadataDataSource; }
     QueryBootstrap.DatasetQualificationServices datasetQualificationServices() {
         return query.datasetQualificationServices();

@@ -90,6 +90,12 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(entry.commitFingerprint()).isEqualTo(receipt.fingerprint());
         assertThat(entry.publication().publishedVersion()).isOne();
+        assertThat(receipt.readBytes()).isEqualTo(ManagedBlobQualificationMain.MEDIA_BYTES);
+        byte[] expected = new byte[ManagedBlobQualificationMain.MEDIA_BYTES];
+        java.util.Arrays.fill(expected, ManagedBlobQualificationMain.MEDIA_VALUE);
+        assertThat(receipt.readSha256()).isEqualTo(HexFormat.of().formatHex(
+                Sha256Digests.sha256().digest(expected)));
+        verifyReleasedRead(db, receipt);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT h.visible_version,h.row_count,p.state,b.member_count,b.candidate_observation_bytes,
                        b.retirement_bytes,s.candidate_observation_sha256,s.data_count
@@ -118,6 +124,22 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 assertThat(observed.getMediaRowsSha256().toByteArray()).isEqualTo(expectedMediaRows());
                 int members = row.getInt("member_count");
                 assertThat(verifyExactMembers(db, receipt.fingerprint(), s3)).isEqualTo(members);
+                assertThat(row.next()).isFalse();
+            }
+        }
+    }
+
+    private static void verifyReleasedRead(DataSource db, ManagedBlobQualificationMain.Receipt receipt)
+            throws Exception {
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT released_at FROM managed_source_retained_snapshot_pins
+                WHERE fingerprint=? AND owner_namespace=? AND owner_generation=0 AND owner_attempt='read'
+                """)) {
+            query.setString(1, receipt.fingerprint());
+            query.setString(2, receipt.readOwner());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getTimestamp("released_at")).isNotNull();
                 assertThat(row.next()).isFalse();
             }
         }

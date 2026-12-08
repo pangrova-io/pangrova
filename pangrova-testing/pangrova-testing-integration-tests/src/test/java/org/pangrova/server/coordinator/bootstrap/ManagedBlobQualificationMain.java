@@ -2,6 +2,11 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.coordinator.metadata.ManagedBlobRetainedQualification;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
 import org.pangrova.connector.api.metadata.NativeOriginalInputLimits;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
@@ -27,6 +32,7 @@ import org.pangrova.types.primitive.VarcharType;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicReference;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
@@ -57,7 +63,7 @@ public final class ManagedBlobQualificationMain {
         }
     }
 
-    public record Receipt(String executionId, String fingerprint) {}
+    public record Receipt(String executionId, String fingerprint, String readOwner, long readBytes, String readSha256) {}
 
     private ManagedBlobQualificationMain() {}
 
@@ -110,8 +116,98 @@ public final class ManagedBlobQualificationMain {
             throw new IllegalStateException("Original Blob write has no actual committed publication");
         }
         Path staging = directory.resolve("receipt.staging");
-        JsonMapperFactory.shared().writeValue(staging.toFile(), new Receipt(queryId, entry.commitFingerprint()));
+        var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint());
+        JsonMapperFactory.shared().writeValue(staging.toFile(), new Receipt(queryId, entry.commitFingerprint(),
+                read.owner(), read.payload().bytes(), read.payload().sha256()));
         Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private record RetainedRead(String owner, ManagedBlobRetainedQualification.Read payload) {}
+
+    private static RetainedRead readRetainedBlob(CoordinatorBootstrap bootstrap, QuerySession caller,
+            String fingerprint) throws Exception {
+        int fieldId = acceptedFieldId(bootstrap, fingerprint);
+        String id = UUID.randomUUID().toString();
+        var result = new AtomicReference<RetainedRead>();
+        String select = "SELECT payload FROM " + CATALOG + "." + SCHEMA + "." + TABLE;
+        var submitted = bootstrap.getQueryManager().submitAdmittedRead(id, select, caller.withQueryId(id),
+                (state, session) -> {
+                    if (!state.hasJournalOwnership() || !state.tryTransition(QueryState.PLANNING)) {
+                        throw new IllegalStateException("Retained Blob read requires its ordinary query owner");
+                    }
+                    result.set(readWithHold(bootstrap, session, select, fingerprint, fieldId));
+                    state.markNoResult();
+                    state.toFinisher().run();
+                    return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+                }).toCompletableFuture().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
+        if (!id.equals(submitted.queryId()) || submitted.state() != QueryState.FINISHED
+                || submitted.resultDisposition() != ResultDisposition.NONE || result.get() == null) {
+            throw new IllegalStateException("Retained Blob qualification did not finish");
+        }
+        return result.get();
+    }
+
+    private static RetainedRead readWithHold(CoordinatorBootstrap bootstrap, QuerySession session, String select,
+            String fingerprint, int fieldId) {
+        var name = new QualifiedTableName(CATALOG, SCHEMA, TABLE);
+        var table = new SchemaTableName(SCHEMA, TABLE);
+        var catalog = bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG);
+        var connector = SessionContextConverter.toConnectorSession(session, CATALOG, SCHEMA);
+        var metadata = catalog.getMetadata(connector);
+        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table));
+        var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
+        if (snapshot.version() != 1 || !snapshot.membershipId().equals(fingerprint)) {
+            throw new IllegalStateException("Retained fixture read differs from its original accepted publication");
+        }
+        var bound = session.withSourceSnapshots(Map.of(
+                PlanningSnapshotSelectors.tableKey(CATALOG, SCHEMA, TABLE), snapshot.version()));
+        var relation = bootstrap.originalInputQualificationDispatcher()
+                .compileSelectedAuthorizedRelation(select, bound, Map.of(name, selected), Map.of());
+        var permissions = relation.requireReadPermissions();
+        if (permissions.size() != 1 || !permissions.get(0).table().equals(name)
+                || !permissions.get(0).columns().contains("payload")
+                || permissions.get(0).observedPolicy().rowFilter().isPresent()
+                || permissions.get(0).observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent)) {
+            throw new IllegalStateException("Raw media fixture requires its exact untransformed SELECT authorization");
+        }
+        var identity = selected.schemaIdentity().map(field -> field.tableIdentity())
+                .or(selected.handle()::tableIdentity).orElseThrow();
+        var owner = new SnapshotPinOwner("managed-blob-qualification-" + session.queryId(), 0, "read");
+        var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
+        String version = Long.toString(snapshot.version());
+        pins.pinRetainedSnapshot(CATALOG, SCHEMA, TABLE, version, owner, identity);
+        ManagedBlobRetainedQualification.Read media;
+        try {
+            media = ManagedBlobRetainedQualification.read(
+                    bootstrap.originalInputQualificationStorage(catalog.getDescriptor()), connector,
+                    new SourceTableKey(session.tenantId(), table), owner, snapshot, fieldId);
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException(failure);
+        }
+        // Retain uncertain failures for lifecycle reconciliation. Release only after joined Worker
+        // reads and the owning sink have both completed, never merely because a request ended.
+        pins.unpinRetainedSnapshot(CATALOG, SCHEMA, TABLE, version, owner, identity);
+        return new RetainedRead(owner.indexId(), media);
+    }
+
+    private static int acceptedFieldId(CoordinatorBootstrap bootstrap, String fingerprint) throws Exception {
+        try (var connection = bootstrap.metadataDataSource().getConnection();
+                var query = connection.prepareStatement("""
+                        SELECT b.inventory_bytes FROM managed_lance_blob_stages b
+                        JOIN managed_source_publications p USING(fingerprint)
+                        WHERE b.fingerprint=? AND p.state='ACCEPTED'
+                        """)) {
+            query.setString(1, fingerprint);
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Accepted Blob inventory is absent");
+                var inventory = LanceBlobStageInventory.parseFrom(row.getBytes(1));
+                if (!inventory.hasBlobFieldId() || inventory.getVersion() != 1 || inventory.getRows() != 1
+                        || row.next()) {
+                    throw new IllegalStateException("Retained Blob fixture lacks the exact accepted SDK field");
+                }
+                return inventory.getBlobFieldId();
+            }
+        }
     }
 
     private static void createDefinition(CoordinatorBootstrap bootstrap, QuerySession caller) throws Exception {

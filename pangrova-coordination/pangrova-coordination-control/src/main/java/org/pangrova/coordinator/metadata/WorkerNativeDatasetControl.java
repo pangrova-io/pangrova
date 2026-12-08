@@ -444,6 +444,16 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return plan.getBlobDescriptor().getLength();
         }
 
+        /** Stream an admitted exact range while retaining the original query operation through sink delivery. */
+        long transfer(ConnectorSession session, long offset, long length, int windowBytes,
+                java.io.OutputStream sink) throws java.io.IOException {
+            var query = session.getQueryAuthority().orElseThrow();
+            try (var ignored = query.enterOperation()) {
+                return RetainedBlobTransfer.copy(size(), offset, length, windowBytes,
+                        (position, count) -> read(session, position, count), sink);
+            }
+        }
+
         /** One exact bounded page, consumed before requesting the next. No whole Blob collection. */
         LanceBlobReadResult read(ConnectorSession session, long offset, int length) {
             var query = session.getQueryAuthority().orElseThrow();

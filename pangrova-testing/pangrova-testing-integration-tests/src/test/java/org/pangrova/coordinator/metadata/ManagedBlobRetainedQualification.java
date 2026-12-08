@@ -1,0 +1,62 @@
+package org.pangrova.coordinator.metadata;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.security.DigestOutputStream;
+import java.util.HexFormat;
+import java.util.OptionalLong;
+
+/** Test-only ordinary read of the fixture's first SDK-stable row, after its snapshot hold. */
+public final class ManagedBlobRetainedQualification {
+    private static final int WINDOW_BYTES = 32 * 1024;
+
+    public record Read(long bytes, String sha256) {}
+
+    private ManagedBlobRetainedQualification() {}
+
+    public static Read read(NativeDatasetControlPlane nativeControl, ConnectorSession session, SourceTableKey key,
+            SnapshotPinOwner owner, AcceptedSourceSnapshot snapshot, int fieldId) throws IOException {
+        if (!(nativeControl instanceof WorkerNativeDatasetControl worker)) {
+            throw new IllegalStateException("Independent Blob fixture requires the actual Worker control plane");
+        }
+        var page = worker.scanPartitions(session, snapshot, OptionalLong.empty(), 2);
+        if (page.totalPartitions() != 1 || page.partitions().size() != 1 || page.nextAfter().isPresent()
+                || page.partitions().get(0).physicalRows() != 1) {
+            throw new IllegalStateException("First managed Blob fixture requires one physical SDK row");
+        }
+        var partition = page.partitions().get(0);
+        var catalog = CatalogExecutionBinding.parseFrom(page.serializedCatalogBinding());
+        var descriptor = ScanPartitionDetail.newBuilder().setPartitionId(partition.id())
+                .setPhysicalRows(partition.physicalRows()).setManifestSha256(checksum(page.manifestSha256()))
+                .setPhysicalSchemaSha256(checksum(page.schemaFingerprint()))
+                .setAcceptedSnapshot(SourceSnapshotCodec.encode(snapshot, catalog)).build();
+        // The fixture always creates version one with exactly one row in the official stable-row-ID domain
+        // (first allocated stable ID 0). Native descriptor planning independently verifies that ID.
+        var cell = worker.openRetainedBlobCell(session, key, owner, snapshot, descriptor, 0, 0, fieldId);
+        if (cell.isNull()) throw new IllegalStateException("Published fixture Blob is null");
+        var digest = Sha256Digests.sha256();
+        long copied;
+        try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            copied = cell.transfer(session, 0, cell.size(), WINDOW_BYTES, sink);
+            if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
+        }
+        return new Read(copied, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static Checksum checksum(byte[] digest) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(digest)).build();
+    }
+}
