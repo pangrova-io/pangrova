@@ -29,6 +29,11 @@ public record CompactionPublicationMetrics(long inputFilesReplaced, long outputF
                 PUBLISHED, Long.toString(outputFilesPublished));
     }
 
+    /**
+     * Decodes the atomically retained publication counts; absent evidence stays unknown.
+     * @param details original terminal maintenance details
+     * @return exact counts when the complete supported evidence is present
+     */
     public static Optional<CompactionPublicationMetrics> fromDetails(Map<String, String> details) {
         if (!details.containsKey(SCHEMA) && !details.containsKey(REPLACED) && !details.containsKey(PUBLISHED)) {
             return Optional.empty();
