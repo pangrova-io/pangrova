@@ -127,6 +127,36 @@ TEST_F(TaskObjectReadBudgetTest, WholeContentQualificationAdmitsBeforeAnyMultiWi
   EXPECT_EQ(owner->snapshot().payload_calls, 4u);
 }
 
+TEST_F(TaskObjectReadBudgetTest, LargeBorrowedReadJoinsBoundedBackendRangesIntoCallerAllocation) {
+  constexpr uint64_t offset = 13;
+  constexpr uint64_t bytes = 2 * kExactReadRangeBytes + 17;
+  std::string contents(offset + bytes, '\0');
+  for (size_t i = 0; i < contents.size(); ++i) contents[i] = static_cast<char>(i % 251);
+  {
+    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    output.close();
+    ASSERT_TRUE(output.good());
+  }
+  auto owner = std::make_shared<TaskObjectReadBudget>(bytes + 4);
+  TaskBudgetReadFile input(open(), owner, {});
+  std::string output(bytes, '\0');
+  const auto view = input.pread(offset, bytes, output.data());
+  EXPECT_EQ(view.data(), output.data());
+  EXPECT_TRUE(view == std::string_view(contents).substr(offset, bytes));
+  const auto sample = owner->snapshot();
+  EXPECT_EQ(sample.requested_bytes, bytes);
+  EXPECT_EQ(sample.returned_bytes, bytes);
+  EXPECT_EQ(sample.payload_calls, 3u);
+  EXPECT_EQ(sample.metadata_calls, 1u);
+  EXPECT_EQ(sample.failed_calls, 0u);
+  EXPECT_EQ(owner->activeReads(), 0u);
+  std::array<char, 4> small{};
+  EXPECT_EQ(input.pread(0, small.size(), small.data()), std::string_view(contents).substr(0, small.size()));
+  EXPECT_EQ(owner->snapshot().payload_calls, 4u);
+  EXPECT_EQ(owner->completedReturnedBytes(), bytes + small.size());
+}
+
 TEST_F(TaskObjectReadBudgetTest, DownloadQualificationAndHydrationShareOneActualReadGrant) {
   auto owner = std::make_shared<TaskObjectReadBudget>(24);
   TaskBudgetReadFile download(open(), owner, {});

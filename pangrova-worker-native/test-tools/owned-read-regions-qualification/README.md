@@ -23,3 +23,13 @@ file. An invalid later original range now causes zero payload admission or
 read, while a genuine short backend response after valid original bounds
 still retains earlier joined range accounting. Run `./run.sh region-preflight`
 for only this small fixture.
+
+
+The shared borrowed payload transfer also reads an actual 19 MiB + 137-byte
+local file interval into one existing caller allocation in three joined
+ranges of at most 8 MiB. It checks all output bytes and exact cumulative
+accounting, including a separate observed provider view copied to the
+caller span. Run `./run.sh bounded-payload` for only this component. The Native
+gtest exercises the corresponding production `TaskBudgetReadFile::pread`
+through the actual Velox local filesystem; compile/run its CI target
+separately when the pinned Velox/Folly toolchain is available.

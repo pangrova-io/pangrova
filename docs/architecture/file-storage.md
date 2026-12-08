@@ -176,8 +176,13 @@ already-entered provider transport before its own bounded timeout. Whole-file
 Native artifact materialization and task-file digest verification reserve the
 original complete payload in one shared read-budget owner; each joined range
 reports its actual returned bytes, and the owner remains active through private
-output consumption and the final digest checkpoint. Provider closure joins the
-synchronous reader and preserves the original cleanup failure on repeated close,
+output consumption and the final digest checkpoint. Large contiguous Native
+task-file reads also fill the caller's existing payload in joined ranges of at
+most 8 MiB under one prospective reservation, reusing the task-owned region
+range transfer. Small reads keep their single-call path and coalescible
+borrowed vectors retain their backend behavior. This bounds the individual
+backend transfer, not the size of the output already owned by the caller.
+Provider closure joins the synchronous reader and preserves the original cleanup failure on repeated close,
 rather than reporting a false successful drain. S3 and OSS
 historical reads, including the OSS CNAME TLS route, are exercised through the
 same private task entry; this does not install a Native DWIO adapter or qualify

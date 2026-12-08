@@ -3,6 +3,7 @@
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/RetainedPoolBuffer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
+#include "engine/resource/TaskPayloadReadRanges.h"
 
 #include <algorithm>
 #include <array>
@@ -188,6 +189,71 @@ ssize_t readLocal(int descriptor, char* destination, size_t bytes, off_t offset)
   do { received = ::pread(descriptor, destination, bytes, offset); }
   while (received < 0 && errno == EINTR);
   return received;
+}
+
+void actualBorrowedPayload() {
+  constexpr uint64_t start = 13;
+  constexpr size_t bytes = 2 * kExactReadRangeBytes + 3 * 1024 * 1024 + 137;
+  const auto close = [](std::FILE* file) { (void)std::fclose(file); };
+  std::unique_ptr<std::FILE, decltype(close)> file(std::tmpfile(), close);
+  require(static_cast<bool>(file), "Cannot create actual Native large-read fixture");
+  const auto dataAt = [](uint64_t position) { return static_cast<char>(position % 251); };
+  std::array<char, 64 * 1024> scratch{};
+  for (uint64_t offset = 0; offset < start + bytes;) {
+    const auto count = std::min<uint64_t>(scratch.size(), start + bytes - offset);
+    for (uint64_t i = 0; i < count; ++i) scratch[i] = dataAt(offset + i);
+    require(std::fwrite(scratch.data(), 1, count, file.get()) == count, "Cannot write large-read fixture");
+    offset += count;
+  }
+  require(std::fflush(file.get()) == 0, "Cannot flush large-read fixture");
+  const auto descriptor = ::fileno(file.get());
+  require(descriptor >= 0, "Cannot obtain large-read source descriptor");
+  // The same component used by production borrowed pread and task-owned
+  // regions writes directly into the caller's existing contiguous allocation.
+  std::vector<char> destination(bytes);
+  auto budget = std::make_shared<TaskObjectReadBudget>(bytes);
+  unsigned calls = 0;
+  {
+    auto operation = budget->begin(bytes);
+    readBoundedTaskPayload(start, destination, operation,
+        [&](uint64_t offset, std::span<char> window) -> std::string_view {
+          require(offset == start + calls * kExactReadRangeBytes
+              && window.data() == destination.data() + (offset - start)
+              && window.size() <= kExactReadRangeBytes
+              && budget->activeReads() == 1,
+              "Large borrowed read lost destination offset or original ownership");
+          const auto received = readLocal(descriptor, window.data(), window.size(), offset);
+          require(received == static_cast<ssize_t>(window.size()), "Actual large local read ended early");
+          ++calls;
+          return {window.data(), window.size()};
+        }, [&] { require(budget->activeReads() == 1, "Large read lost ownership"); });
+  }
+  for (size_t i = 0; i < destination.size(); ++i) {
+    require(destination[i] == dataAt(start + i), "Actual large borrowed payload differs");
+  }
+  const auto stats = budget->snapshot();
+  require(calls == 3 && stats.payload_calls == 3 && stats.requested_bytes == bytes
+      && stats.returned_bytes == bytes && stats.failed_calls == 0 && budget->activeReads() == 0,
+      "Actual large Native borrowed-read accounting differs");
+  // Some actual ReadFile implementations supply a separate borrowed view.
+  // Copy that observed view into the requested caller span, without a second
+  // whole-payload allocation or a second provider request.
+  auto alternateBudget = std::make_shared<TaskObjectReadBudget>(scratch.size());
+  {
+    auto operation = alternateBudget->begin(scratch.size());
+    readBoundedTaskPayload(start, std::span<char>(destination.data(), scratch.size()), operation,
+        [&](uint64_t offset, std::span<char> window) -> std::string_view {
+          const auto received = readLocal(descriptor, scratch.data(), window.size(), offset);
+          require(received == static_cast<ssize_t>(window.size()), "Actual alternate local view read ended early");
+          return {scratch.data(), window.size()};
+        }, [] {});
+  }
+  require(std::equal(scratch.begin(), scratch.end(), destination.begin())
+      && alternateBudget->completedReturnedBytes() == scratch.size()
+      && alternateBudget->snapshot().payload_calls == 1,
+      "Actual alternate backend result view did not complete caller destination");
+  std::cout << "PASS actual borrowed 19 MiB + 137 file read: 3 joined <=8 MiB ranges, "
+               "one caller payload, exact accounting and alternate view" << '\n';
 }
 
 void completeRegionPreflight() {
@@ -435,10 +501,16 @@ void actualSingleCallComparison() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 1 && (argc != 2 || std::string_view(argv[1]) != "region-preflight")) return 2;
+  if (argc != 1 && (argc != 2 || (std::string_view(argv[1]) != "region-preflight"
+      && std::string_view(argv[1]) != "bounded-payload"))) return 2;
   try {
+    if (argc == 2 && std::string_view(argv[1]) == "bounded-payload") {
+      actualBorrowedPayload();
+      return 0;
+    }
     completeRegionPreflight();
     if (argc == 2) return 0;
+    actualBorrowedPayload();
     retainedActualPayload();
     stagedFailureAndPublication();
     actualBoundedRangeAccounting();
