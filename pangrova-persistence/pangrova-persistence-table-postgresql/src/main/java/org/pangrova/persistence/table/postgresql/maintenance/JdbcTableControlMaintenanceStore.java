@@ -11,6 +11,7 @@ import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -99,6 +100,17 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             FROM table_control_maintenance_run
             WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE') AND state='RUNNING'
               AND details->>'compaction_execution'='WORKER'
+            """;
+
+    // The exact run row is locked before this statement; the page authority takes the
+    // same lock before issuance. The original lease row is also locked before sampling
+    // database time. Retired execution is the same predicate as the execution backend.
+    private static final String UNISSUED_RECOVERY_TIME = """
+            SELECT clock_timestamp() AS recovered_at
+            WHERE NOT EXISTS (SELECT 1 FROM distributed_lease
+                WHERE lease_key=? AND holder_id=? AND epoch=? AND expires_at>clock_timestamp())
+              AND NOT EXISTS (SELECT 1 FROM compaction_pages WHERE run_id=?)
+              AND NOT EXISTS (SELECT 1 FROM task_state_journal WHERE query_id=?)
             """;
 
     private static final String LATEST_WORKER_COMPACTION = """
@@ -313,6 +325,85 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             }
         } catch (SQLException failure) {
             throw new TableControlException("Failed to reopen pending compaction for tableId=" + tableId, failure);
+        }
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> recoverUnissuedWorkerCompaction(TableMaintenanceRun original) {
+        if (!original.isWorkerCompaction() || original.state() != MaintenanceRunState.RUNNING) {
+            throw new IllegalArgumentException("Expected an original running Worker compaction");
+        }
+        String holder = original.details().get("lease_holder");
+        String epochText = original.details().get("lease_epoch");
+        String leaseKey = "table-maintenance:" + original.tableId();
+        if (holder == null || holder.isBlank() || epochText == null) return Optional.empty();
+        long epoch = Long.parseLong(epochText);
+        if (epoch <= 0) return Optional.empty();
+        try (Connection conn = dataSource.getConnection()) {
+            // The next statement must observe any owner that finished while we waited for its lock.
+            conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            conn.setAutoCommit(false);
+            try {
+                JdbcExecutionIdentityLock.lock(conn, original.runId().toString());
+                if (!lockOriginalRun(conn, original)
+                        || !JdbcExecutionIdentityLock.isRetired(conn, original.runId().toString())) {
+                    conn.commit();
+                    return Optional.empty();
+                }
+                lockLease(conn, leaseKey);
+                var recoveredAt = recoveryTime(conn, original, leaseKey, holder, epoch);
+                if (recoveredAt.isEmpty()) {
+                    conn.commit();
+                    return Optional.empty();
+                }
+                var terminal = original.finished(MaintenanceRunState.FAILED, "",
+                        Map.of("compaction_recovery", "RETIRED_BEFORE_FIRST_PAGE"),
+                        recoveredAt.orElseThrow());
+                var result = applyTerminal(conn, new MaintenanceRunTransition(original, terminal));
+                if (result.filter(terminal::equals).isEmpty()) {
+                    throw TableControlException.staleWrite("Original compaction changed during retirement");
+                }
+                conn.commit();
+                return result;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            // Do not admit a replacement if the original decision has an uncertain acknowledgement.
+            throw new TableControlException("Failed to confirm unissued compaction recovery", failure);
+        }
+    }
+
+    private static boolean lockOriginalRun(Connection conn, TableMaintenanceRun original) throws SQLException {
+        try (var lock = conn.prepareStatement(FIND_RUN + " FOR UPDATE")) {
+            lock.setObject(1, original.runId());
+            try (var rows = lock.executeQuery()) {
+                return rows.next() && original.equals(mapRun(rows));
+            }
+        }
+    }
+
+    private static void lockLease(Connection conn, String key) throws SQLException {
+        try (var lock = conn.prepareStatement("SELECT lease_key FROM distributed_lease WHERE lease_key=? FOR UPDATE")) {
+            lock.setString(1, key);
+            lock.execute(); // An existing lease row remains locked until transaction completion.
+        }
+    }
+
+    private static Optional<java.time.Instant> recoveryTime(Connection conn, TableMaintenanceRun original,
+            String key, String holder, long epoch) throws SQLException {
+        try (var test = conn.prepareStatement(UNISSUED_RECOVERY_TIME)) {
+            test.setString(1, key);
+            test.setString(2, holder);
+            test.setLong(3, epoch);
+            test.setObject(4, original.runId());
+            test.setString(5, original.runId().toString());
+            try (var rows = test.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var recovered = JdbcOperations.getInstant(rows, "recovered_at");
+                return recovered.isBefore(original.startedAt()) ? Optional.empty() : Optional.of(recovered);
+            }
         }
     }
 

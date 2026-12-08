@@ -44,6 +44,16 @@ public interface TableControlMaintenanceStore {
     /** Finds unresolved Worker compaction independently of newer skipped history. */
     Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId);
 
+    /**
+     * Settles an abandoned original run only when durable execution retirement,
+     * expiration of the original lease, and absence of any issued compaction page
+     * are established together. Returns empty if evidence is unavailable or work commenced.
+     * A local store cannot establish this cross-process evidence.
+     */
+    default Optional<TableMaintenanceRun> recoverUnissuedWorkerCompaction(TableMaintenanceRun original) {
+        return Optional.empty();
+    }
+
     /** Latest Worker compaction in the requested table and tenant, not an unscoped history scan. */
     Optional<TableMaintenanceRun> findLatestWorkerCompaction(UUID tableId, String tenant);
 

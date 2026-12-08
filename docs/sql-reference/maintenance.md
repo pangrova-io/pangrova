@@ -111,6 +111,15 @@ an authenticated tenant, and reopens only its current controlled table
 identity. It does not acquire a maintenance lease, restart physical work,
 or claim that an unresolved run's resources have drained.
 
+After a Coordinator restart, a new qualified maintenance request may
+retire an original run that never issued its first physical page. The
+durable backend checks execution retirement and the original table lease
+together with the absence of physical page and task records. The original
+run remains visible as `FAILED` with its original source and no published
+version; the new request must acquire fresh ownership. Issued physical
+work remains unresolved until its own recovery and publication authority
+can establish a terminal disposition.
+
 For ordinary Iceberg tables, COMPACT streams surviving rows from unsorted,
 same-partition, whole Parquet files into rolling output files. Position deletes
 are applied per input file; when several Iceberg v3 deletion vectors share a

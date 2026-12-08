@@ -230,6 +230,14 @@ public final class TableControlMaintenanceService {
         return store.findPendingWorkerCompaction(tableId);
     }
 
+    /** A retired execution that did not issue a physical page may end without publishing. */
+    public Optional<TableMaintenanceRun> recoverUnissuedWorkerCompaction(TableMaintenanceRun original) {
+        if (!original.isWorkerCompaction() || original.state() != MaintenanceRunState.RUNNING) {
+            throw new IllegalArgumentException("Expected an original running Worker compaction");
+        }
+        return store.recoverUnissuedWorkerCompaction(original);
+    }
+
     /** Read-only original Worker receipt; neither latest lookup nor point read grants execution ownership. */
     public Optional<TableMaintenanceRun> findWorkerCompaction(UUID tableId, String tenant, Optional<UUID> runId) {
         if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Compaction tenant is required");

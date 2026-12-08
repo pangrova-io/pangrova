@@ -171,12 +171,19 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
     private Optional<Outcome> executeWhileOpen(Target target) {
         target.requireAuthority().run();
         var pending = history.findPendingWorkerCompaction(target.table().tableId());
-        if (pending.filter(run -> run.operation() != target.operation()
-                || !run.mode().equals(target.mode()) || !run.actor().equals(target.security().getPrincipal()))
-                .isPresent()) {
-            throw new IllegalStateException("Original Worker compaction belongs to another maintenance request");
-        }
+        requirePendingTarget(target, pending);
         var limits = policy.qualify(target);
+        // Only the ordinary qualified path can clear an original run that is proven
+        // never to have issued physical work. No lease or anchor is acquired here.
+        if (limits.isPresent() && pending.isPresent() && !hasActiveSession(target.table().tableId())) {
+            var original = pending.orElseThrow();
+            WorkerCompactionRunAdmission.reopen(original);
+            if (history.recoverUnissuedWorkerCompaction(original).isPresent()) {
+                target.requireAuthority().run();
+                pending = history.findPendingWorkerCompaction(target.table().tableId());
+                requirePendingTarget(target, pending);
+            }
+        }
         Session session;
         synchronized (this) {
             if (isClosed()) throw new IllegalStateException("Distributed compaction host is closed");
@@ -226,6 +233,18 @@ public final class WorkerCompactionRunHost implements AutoCloseable {
             throw failure;
         } finally {
             finishVisit(session, primary);
+        }
+    }
+
+    private synchronized boolean hasActiveSession(UUID tableId) {
+        return active.containsKey(tableId);
+    }
+
+    private static void requirePendingTarget(Target target, Optional<TableMaintenanceRun> pending) {
+        if (pending.filter(run -> run.operation() != target.operation()
+                || !run.mode().equals(target.mode()) || !run.actor().equals(target.security().getPrincipal())
+                || !target.security().getTenantId().equals(run.details().get("maintenance_tenant"))).isPresent()) {
+            throw new IllegalStateException("Original Worker compaction belongs to another maintenance request");
         }
     }
 
