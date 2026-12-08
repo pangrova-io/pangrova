@@ -198,6 +198,41 @@ class RuntimeClasspathTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "differs from the staged standalone"):
                 stage.verify_isolated_lance(self.home, role)
 
+    def test_installed_lance_roles_are_consumed_by_the_ordered_launcher(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        private = self.home / "lance-private.jar"
+        private.write_bytes(b"module runtime dependency")
+        application = self.package(stage.LANCE_MODULE, "pangrova-connector-lance", [private])
+        application.write_bytes(b"actual provider bytes")
+        flat = self.home / "lib" / application.name
+        flat.parent.mkdir(parents=True)
+        flat.write_bytes(application.read_bytes())
+        closure = stage.lance_runtime_closure(self.home)
+        shared_manifest = self.home / "bundled-classpath.list"
+        bundled_names = f"host.jar\n{application.name}\n"
+        shared_manifest.write_text(bundled_names)
+        for role in stage.CONNECTOR_ROLES:
+            with self.subTest(role=role):
+                directory = self.home / "lib" / role
+                directory.mkdir()
+                (directory / "host.jar").write_bytes(b"host role")
+                (directory / application.name).write_bytes(application.read_bytes())
+                os.link(shared_manifest, directory / "classpath.list")
+                with patch.object(stage, "probe_isolated_lance") as probe:
+                    root = stage.install_isolated_lance_role(role, directory, closure)
+                artifact = root / "lance" / application.name
+                probe.assert_called_once_with(role, directory.resolve(), ["host.jar"], root, artifact)
+                self.assertEqual(artifact.read_bytes(), application.read_bytes())
+                self.assertEqual((root / "lance" / private.name).read_bytes(), private.read_bytes())
+                self.assertFalse((directory / application.name).exists())
+                result = self.resolve(role)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), str(directory / "host.jar"))
+        self.assertEqual(flat.read_bytes(), application.read_bytes())
+        self.assertEqual(shared_manifest.read_text(), bundled_names)
+
     def test_stager_checks_binary_contents_even_under_unrelated_artifact_names(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
         stage = importlib.util.module_from_spec(spec)

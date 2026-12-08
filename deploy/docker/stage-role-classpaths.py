@@ -458,37 +458,76 @@ def lance_runtime_closure(project):
     return closure
 
 
-def verify_isolated_lance(project, role_dir):
-    """Qualify a private candidate using the actual staged standalone role and Maven module closure."""
-    role_dir = role_dir.resolve()
-    application, *dependencies = lance_runtime_closure(project)
+def lance_role_host(role, role_dir, application):
     names = (role_dir / "classpath.list").read_text().splitlines()
     if application.name not in names or not filecmp.cmp(application, role_dir / application.name, shallow=False):
-        raise ValueError("Lance plugin module differs from the staged standalone artifact")
-    host = os.pathsep.join(str(role_dir / name) for name in names if name != application.name)
+        raise ValueError(f"Lance plugin module differs from the staged {role} artifact")
+    return [name for name in names if name != application.name]
+
+
+def stage_lance_plugin(root, closure):
+    plugin = root / "lance"
+    plugin.mkdir(parents=True)
+    for artifact in closure:
+        target = plugin / artifact.name
+        try:
+            os.link(artifact, target)
+        except OSError:
+            shutil.copyfile(artifact, target)
+    return plugin / closure[0].name
+
+
+def probe_isolated_lance(role, role_dir, names, root, plugin_artifact):
+    host = os.pathsep.join(str(role_dir / name) for name in names)
     env = dict(os.environ)
     for key in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
         env.pop(key, None)
     java = str(Path(env["JAVA_HOME"]) / "bin/java") if env.get("JAVA_HOME") else "java"
     with tempfile.TemporaryDirectory(prefix="pangrova-lance-plugin-probe-") as work:
-        root = Path(work) / "plugins"
-        plugin = root / "lance"
-        plugin.mkdir(parents=True)
-        # Temporary qualification only. No second runtime inventory is installed in
-        # the shipped role and the default serving classpath is not changed.
-        for artifact in (application, *dependencies):
-            target = plugin / artifact.name
-            try:
-                os.link(artifact, target)
-            except OSError:
-                shutil.copyfile(artifact, target)
         source = Path(work) / "ReleaseIsolatedLanceProbe.java"
         source.write_text(ISOLATED_LANCE_PROBE)
-        subprocess.run([java, "-cp", host, str(source), str(root), str(plugin / application.name),
-                        *CONNECTOR_ROLES["standalone"]], env=env, cwd=work, check=True, timeout=120)
+        subprocess.run([java, "-cp", host, str(source), str(root), str(plugin_artifact),
+                        *CONNECTOR_ROLES[role]], env=env, cwd=work, check=True, timeout=120)
 
 
-def stage(project, library, qualify_lance=False):
+def verify_isolated_lance(project, role_dir):
+    """Qualify a temporary private candidate using the actual standalone role and module closure."""
+    role_dir = role_dir.resolve()
+    closure = lance_runtime_closure(project)
+    names = lance_role_host("standalone", role_dir, closure[0])
+    with tempfile.TemporaryDirectory(prefix="pangrova-lance-plugin-candidate-") as work:
+        root = Path(work) / "plugins"
+        artifact = stage_lance_plugin(root, closure)
+        probe_isolated_lance("standalone", role_dir, names, root, artifact)
+
+
+def install_isolated_lance_role(role, role_dir, closure):
+    """Stage an installed role candidate, not a temporary second inventory.
+
+    Launchers consume this role's ordered classpath.list. The deployment's existing
+    connector.plugin-directory option must select this role's plugins directory.
+    The flat regression artifacts are untouched.
+    """
+    role_dir = role_dir.resolve()
+    application = closure[0]
+    names = lance_role_host(role, role_dir, application)
+    root = role_dir / "plugins"
+    artifact = stage_lance_plugin(root, closure)
+    # Remove the bundled provider from both the host inventory and role directory.
+    # The independently resolved plugin closure now owns the provider artifact.
+    manifest = role_dir / "classpath.list"
+    replacement = role_dir / "classpath.list.next"
+    replacement.write_text("\n".join(names) + "\n")
+    replacement.replace(manifest)
+    (role_dir / application.name).unlink()
+    # Verify the installed location and exact launcher inventory, not a synthesized
+    # classpath with exclusions. Failure aborts staging; no bundled fallback.
+    installed = (role_dir / "classpath.list").read_text().splitlines()
+    probe_isolated_lance(role, role_dir, installed, root, artifact)
+    return root
+
+
+def stage(project, library, qualify_lance=False, install_lance=False):
     iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
     for role, module in ROLES.items():
@@ -538,13 +577,21 @@ def stage(project, library, qualify_lance=False):
         verify_filesystem_roles(role, role_dir, names)
     if qualify_lance:
         verify_isolated_lance(project, library / "standalone")
+    if install_lance:
+        closure = lance_runtime_closure(project)
+        for role in ROLES:
+            install_isolated_lance_role(role, library / role, closure)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
     parser.add_argument("library", type=Path)
-    parser.add_argument("--qualify-isolated-lance", action="store_true",
-                        help="Verify the actual private Lance candidate without changing the release layout")
+    lance = parser.add_mutually_exclusive_group()
+    lance.add_argument("--qualify-isolated-lance", action="store_true",
+                       help="Verify the actual private Lance candidate without changing the release layout")
+    lance.add_argument("--install-isolated-lance", action="store_true",
+                       help="Stage an isolated Lance qualification layout in each role; "
+                            "configure connector.plugin-directory to that role's plugins directory")
     args = parser.parse_args()
-    stage(args.project, args.library, args.qualify_isolated_lance)
+    stage(args.project, args.library, args.qualify_isolated_lance, args.install_isolated_lance)
