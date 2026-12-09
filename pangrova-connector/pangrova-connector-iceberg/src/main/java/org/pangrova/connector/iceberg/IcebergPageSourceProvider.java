@@ -92,7 +92,7 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
                     records, new DeletePositionFilter(deletedPositions));
         }
 
-        return new IcebergPageSource(records, projected);
+        return new IcebergPageSource(records, projected, selectedSchema);
     }
 
     /**

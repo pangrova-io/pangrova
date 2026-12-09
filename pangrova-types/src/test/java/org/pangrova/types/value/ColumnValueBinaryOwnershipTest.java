@@ -2,6 +2,8 @@ package org.pangrova.types.value;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -38,6 +40,19 @@ class ColumnValueBinaryOwnershipTest {
         firstRead[1] = 99;
 
         assertArrayEquals(new byte[]{1, 2, 3}, (byte[]) row.getRaw("binary"));
+    }
+
+    @Test
+    void byteBufferRemainingWindowBecomesAnOwnedBinaryValue() {
+        byte[] source = {9, 1, 2, 3, 8};
+        var buffer = java.nio.ByteBuffer.wrap(source).position(1).limit(4);
+        var value = assertInstanceOf(ColumnValue.BytesValue.class, ColumnValue.of(buffer));
+        assertEquals(1, buffer.position());
+        assertEquals(4, buffer.limit());
+        source[2] = 99;
+        assertArrayEquals(new byte[]{1, 2, 3}, value.value());
+        value.value()[0] = 42;
+        assertArrayEquals(new byte[]{1, 2, 3}, value.value());
     }
 
     @Test

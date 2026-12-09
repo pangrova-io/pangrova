@@ -143,6 +143,13 @@ public sealed interface ColumnValue {
         if (raw instanceof byte[] bytes) {
             return new BytesValue(bytes);
         }
+        if (raw instanceof java.nio.ByteBuffer buffer) {
+            // The SDK owns its buffer. Copy exactly its visible remaining bytes without moving its cursor.
+            var view = buffer.duplicate();
+            byte[] bytes = new byte[view.remaining()];
+            view.get(bytes);
+            return new BytesValue(bytes);
+        }
         if (raw instanceof float[] floats) {
             return new VectorValue(floats);
         }
