@@ -516,6 +516,7 @@
                                 <include>org/pangrova/coordinator/metadata/ManagedBlobRetainedQualification*.class</include>
                                 <include>org/pangrova/coordinator/testinfra/QueryManagerTestContexts.class</include>
                                 <include>org/pangrova/coordinator/feature/DatasetSnapshotReadAssertions.class</include>
+                                <include>org/pangrova/coordinator/query/statement/CompactionAdmissionTestRequests.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>
