@@ -67,6 +67,6 @@ class PangrovaErrorCodeTest {
 
     @Test
     void enumHasExpectedSize() {
-        assertThat(PangrovaErrorCode.values()).hasSize(197);
+        assertThat(PangrovaErrorCode.values()).hasSize(217);
     }
 }
