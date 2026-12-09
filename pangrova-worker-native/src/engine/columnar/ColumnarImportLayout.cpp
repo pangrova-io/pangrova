@@ -36,6 +36,24 @@ arrow::Result<std::shared_ptr<arrow::DataType>> normalizeType(
       ARROW_ASSIGN_OR_RAISE(auto values, normalizeType(dictionary.value_type()));
       return arrow::dictionary(arrow::int32(), std::move(values), dictionary.ordered());
     }
+    case arrow::Type::EXTENSION: {
+      // The data pass below dispatches on the type id, so an extension wrapper hides its storage
+      // layout: nested storage would keep non-zero child offsets and a native importer would then
+      // read the wrong window. A fixed-width storage is imported through its unwrapped buffers.
+      const auto storage = static_cast<const arrow::ExtensionType&>(*type).storage_type()->id();
+      switch (storage) {
+        case arrow::Type::LIST:
+        case arrow::Type::LARGE_LIST:
+        case arrow::Type::FIXED_SIZE_LIST:
+        case arrow::Type::MAP:
+        case arrow::Type::STRUCT:
+        case arrow::Type::DICTIONARY:
+          return arrow::Status::NotImplemented(
+              "Extension-typed column with nested Arrow storage cannot be imported: ", type->ToString());
+        default:
+          return type;
+      }
+    }
     default:
       return type;
   }
@@ -103,11 +121,23 @@ arrow::Status normalizeVariableWindow(
     const arrow::ArrayData& source, arrow::ArrayData& output,
     const std::shared_ptr<arrow::MemoryPool>& pool, ColumnarImportUsage& usage) {
   constexpr int64_t width = sizeof(Offset);
+  if (source.buffers.size() < 3) {
+    return arrow::Status::Invalid("Variable-width column carries ", source.buffers.size(),
+        " buffers instead of validity, offsets and payload");
+  }
   if (source.length > std::numeric_limits<int64_t>::max() / width - 1) {
     return arrow::Status::CapacityError("Visible variable-width offsets exceed task range");
   }
   const auto* original = source.GetValues<Offset>(1);
-  if (!original && source.length == 0) return arrow::Status::OK();
+  if (!original) {
+    // A null offset buffer means no rows; visible rows without it cannot be windowed, and
+    // reading through the null pointer would take down the whole Worker process.
+    if (source.length != 0) {
+      return arrow::Status::Invalid("Variable-width column selects ", source.length,
+          " rows but carries no offset buffer");
+    }
+    return arrow::Status::OK();
+  }
   const int64_t bytes = (source.length + 1) * width;
   const int64_t begin = original[0];
   const int64_t end = original[source.length];
@@ -174,7 +204,16 @@ arrow::Status normalizeOffsetBuffers(
       width = fixed->bit_width() / 8;
     }
   }
-  if (!source.buffers.at(1) && source.length == 0) return arrow::Status::OK();
+  if (source.buffers.size() < 2) {
+    return arrow::Status::Invalid("Fixed-width column carries no value buffer");
+  }
+  if (!source.buffers.at(1)) {
+    if (source.length != 0) {
+      return arrow::Status::Invalid("Fixed-width column selects ", source.length,
+          " rows but carries no value buffer");
+    }
+    return arrow::Status::OK();
+  }
   output.buffers.at(1) = arrow::SliceBuffer(source.buffers.at(1), source.offset * width, source.length * width);
   return arrow::Status::OK();
 }

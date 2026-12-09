@@ -28,6 +28,18 @@ inline arrow::Result<ListOffsetWindow32> listOffsetWindow32(
     const Array& source, arrow::MemoryPool* pool) {
   using Offset = typename Array::offset_type;
   const auto* original = source.raw_value_offsets();
+  if (original == nullptr) {
+    // A null offsets buffer is Arrow's legal encoding of "no rows selected". An empty window
+    // still needs one zero offset so the exported child keeps the layout the importer requires;
+    // any visible row count without offsets has no representable window and must refuse.
+    if (source.length() != 0) {
+      return arrow::Status::Invalid(
+          "List column selects ", source.length(), " rows but carries no offset buffer");
+    }
+    ARROW_ASSIGN_OR_RAISE(auto empty, arrow::AllocateBuffer(sizeof(int32_t), pool));
+    *reinterpret_cast<int32_t*>(empty->mutable_data()) = 0;
+    return ListOffsetWindow32{std::move(empty), 0, 0, true};
+  }
   const int64_t begin = original[0];
   const int64_t end = original[source.length()];
   const int64_t length = end - begin;

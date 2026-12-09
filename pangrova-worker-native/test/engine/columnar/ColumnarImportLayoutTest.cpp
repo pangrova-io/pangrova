@@ -458,5 +458,78 @@ TEST(ColumnarImportLayoutTest, MalformedFixedVectorRefusesBeforeConversionAndZer
   EXPECT_EQ(converted->num_columns(), 0);
   EXPECT_EQ(converted->num_rows(), 3);
 }
+
+/// Domain extension type over variable-length storage, standing in for a packed vector or geoshape
+/// carried over list storage rather than Arrow's canonical fixed-size-binary uuid layout.
+class ListStorageExtension final : public arrow::ExtensionType {
+ public:
+  ListStorageExtension() : ExtensionType(arrow::list(arrow::int32())) {}
+
+  std::string extension_name() const override { return "pangrova.test.list_storage"; }
+
+  bool ExtensionEquals(const arrow::ExtensionType& other) const override {
+    return other.extension_name() == extension_name();
+  }
+
+  std::shared_ptr<arrow::Array> MakeArray(std::shared_ptr<arrow::ArrayData> data) const override {
+    return std::make_shared<arrow::ExtensionArray>(std::move(data));
+  }
+
+  arrow::Result<std::shared_ptr<arrow::DataType>> Deserialize(
+      std::shared_ptr<arrow::DataType>, const std::string&) const override {
+    return std::make_shared<ListStorageExtension>();
+  }
+
+  std::string Serialize() const override { return {}; }
+};
+
+std::shared_ptr<arrow::ListArray> listStorage() {
+  arrow::Int32Builder values;
+  for (int32_t value : {1, 2, 3, 4, 5}) EXPECT_TRUE(values.Append(value).ok());
+  arrow::BufferBuilder offsets;
+  for (int32_t offset : {0, 3, 5}) EXPECT_TRUE(offsets.Append(offset).ok());
+  return std::make_shared<arrow::ListArray>(arrow::list(arrow::int32()), 2,
+      offsets.Finish().ValueOrDie(), values.Finish().ValueOrDie());
+}
+
+// The data pass dispatches on the extension wrapper, so nested storage would keep its original
+// child offsets and a native importer would read the window that follows the visible rows.
+TEST(ColumnarImportLayoutTest, ExtensionOverNestedStorageRefusesInsteadOfImportingWrongWindow) {
+  auto source = arrow::ExtensionType::WrapArray(std::make_shared<ListStorageExtension>(),
+      listStorage())->Slice(1, 1);
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(
+      pangrova::test::testLeafPool("extension-nested-storage"));
+  ColumnarImportUsage usage;
+  auto refused = normalizeImportLayout(*batch(source), pool, usage).status();
+  EXPECT_TRUE(refused.IsNotImplemented()) << refused.ToString();
+  EXPECT_EQ(usage.allocatedOffsetBytes, 0);
+  EXPECT_EQ(usage.copiedBytes, 0);
+}
+
+// A null offset buffer is Arrow's encoding of "nothing selected"; visible rows without one have no
+// representable window, and reading through the null pointer would take down the whole Worker.
+TEST(ColumnarImportLayoutTest, ListWindowSynthesizesEmptyOffsetsAndRefusesVisibleRows) {
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(
+      pangrova::test::testLeafPool("list-window-null-offsets"));
+  auto emptyData = listStorage()->data()->Copy();
+  emptyData->length = 0;
+  emptyData->buffers[1] = nullptr;
+  auto empty = std::static_pointer_cast<arrow::ListArray>(arrow::MakeArray(emptyData));
+  auto window = listOffsetWindow32(*empty, pool.get());
+  ASSERT_TRUE(window.ok()) << window.status().ToString();
+  auto taken = window.ValueOrDie();
+  ASSERT_NE(taken.offsets, nullptr);
+  EXPECT_EQ(taken.offsets->size(), sizeof(int32_t));
+  EXPECT_EQ(*reinterpret_cast<const int32_t*>(taken.offsets->data()), 0);
+  EXPECT_EQ(taken.childStart, 0);
+  EXPECT_EQ(taken.childLength, 0);
+  EXPECT_TRUE(taken.allocatedOffsets);
+
+  auto visible = listStorage()->data()->Copy();
+  visible->buffers[1] = nullptr;
+  auto malformed = std::static_pointer_cast<arrow::ListArray>(arrow::MakeArray(visible));
+  auto refused = listOffsetWindow32(*malformed, pool.get()).status();
+  EXPECT_TRUE(refused.IsInvalid()) << refused.ToString();
+}
 }  // namespace
 }  // namespace pangrova::columnar
