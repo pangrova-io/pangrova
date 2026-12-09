@@ -4,6 +4,7 @@ import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
@@ -84,7 +85,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         // Establish that the configured SDK policy can honor the exact
         // Worker resource admission before issuing any physical group.
         var snapshot = metadata.currentSnapshot().snapshotId();
-        var fingerprint = planFingerprint(identity, snapshot, budget);
+        var fingerprint = planFingerprint(table, identity, snapshot, budget);
         return new CompactionPlan(run, admittedTable, source, fingerprint, budget);
     }
 
@@ -269,7 +270,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         if (!IcebergTableIdentity.currentVersion(metadata).token().equals(plan.source().token())) {
             throw new IllegalStateException("Iceberg table version differs from the admitted plan");
         }
-        if (!plan.fingerprint().equals(planFingerprint(plan.table(), snapshot, plan.budget()))) {
+        if (!plan.fingerprint().equals(planFingerprint(table, plan.table(), snapshot, plan.budget()))) {
             throw new IllegalStateException("Iceberg compaction policy differs from the original plan");
         }
         return snapshot;
@@ -283,11 +284,16 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         return identity;
     }
 
-    private String planFingerprint(TableIdentity identity, long snapshot, CompactionPlan.Budget budget) {
+    private String planFingerprint(Table table, TableIdentity identity, long snapshot, CompactionPlan.Budget budget) {
         var admitted = limits.forAdmission(budget);
+        var format = IcebergCompactionOutputPolicy.configuredFormat(table);
         var digest = Sha256Digests.sha256();
+        // The exact existing Parquet plan identity is unchanged. A newly
+        // qualified ORC writer is an explicitly different original policy.
+        String planVersion = format == FileFormat.PARQUET
+                ? "pangrova-iceberg-compaction-plan-v2" : "pangrova-iceberg-compaction-plan-v3";
         for (String part : new String[] {
-            "pangrova-iceberg-compaction-plan-v2", identity.formatTableUuid(), identity.location(),
+            planVersion, identity.formatTableUuid(), identity.location(),
             identity.schemaFingerprint(), Long.toString(snapshot),
             Integer.toString(admitted.maxInputFiles()), Long.toString(admitted.maxInputBytes()),
             Integer.toString(admitted.maxOutputFiles()), Long.toString(admitted.maxOutputBytes()),
@@ -296,6 +302,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             Long.toString(window.maxSortInputBytes())
         }) {
             Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        if (format != FileFormat.PARQUET) {
+            IcebergCompactionOutputPolicy.appendDistributedFormat(digest, table, format, admitted.targetFileBytes());
         }
         return HexFormat.of().formatHex(digest.digest());
     }
@@ -525,6 +534,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         }
 
         long snapshot = requireSnapshot(plan, table);
+        var outputFormat = IcebergCompactionOutputPolicy.configuredFormat(table);
 
         // Decode all input files from all groups across all pages
         // Use file path as key to deduplicate DataFile objects across multiple settlements
@@ -555,9 +565,10 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 for (String line : receipt.receiptReference().split("\n")) {
                     if (line.isBlank()) continue;
                     var parsedFile = ContentFileParser.fromJson(parseJsonNode(line), table.spec());
-                    if (parsedFile instanceof DataFile dataFile) {
-                        newDataFiles.add(dataFile);
+                    if (!(parsedFile instanceof DataFile dataFile) || dataFile.format() != outputFormat) {
+                        throw new IllegalStateException("Iceberg compaction receipt differs from its output format");
                     }
+                    newDataFiles.add(dataFile);
                 }
             }
         });

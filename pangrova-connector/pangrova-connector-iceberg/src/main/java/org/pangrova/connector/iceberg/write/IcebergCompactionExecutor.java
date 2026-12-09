@@ -273,8 +273,8 @@ public final class IcebergCompactionExecutor {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
         requireWithinCommitCeiling(countSourceFiles(table, baseSnapshot.snapshotId()));
-        var output = new RewriteOutput(targetFileSizeBytes, configuredOutputFormat(table), stagedPathPrefix,
-                stagedPathPrefix == null);
+        var output = new RewriteOutput(targetFileSizeBytes,
+                IcebergCompactionOutputPolicy.configuredFormat(table), stagedPathPrefix, stagedPathPrefix == null);
 
         Set<DataFile> oldDataFiles = new HashSet<>();
         Set<DeleteFile> oldDeleteFiles = new HashSet<>();
@@ -369,16 +369,6 @@ public final class IcebergCompactionExecutor {
     public static long configuredTarget(Table table) {
         return PropertyUtil.propertyAsLong(table.properties(),
                 TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, DEFAULT_TARGET_FILE_SIZE_BYTES);
-    }
-
-    /** Ordinary SDK COMPACT respects the table's official output setting; distributed/RECLUSTER stay unchanged. */
-    private static FileFormat configuredOutputFormat(Table table) {
-        var format = FileFormat.fromString(table.properties().getOrDefault(TableProperties.DEFAULT_FILE_FORMAT,
-                TableProperties.DEFAULT_FILE_FORMAT_DEFAULT));
-        if (format != FileFormat.PARQUET && format != FileFormat.ORC) {
-            throw new UnsupportedOperationException("Unqualified Iceberg compaction output format " + format);
-        }
-        return format;
     }
 
     private record RewriteOutput(long targetBytes, FileFormat format, String stagedPathPrefix,
