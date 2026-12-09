@@ -273,6 +273,42 @@ final class IcebergServingReadFixture {
         }
     }
 
+    /** Reopen the accepted exact metadata independently; this does not acquire a Dataset read owner. */
+    static List<DataSplit> acceptedRetainedSplits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            long snapshot) {
+        var host = authority(db, first);
+        var context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
+            @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
+        };
+        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("reader", "lake",
+                "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "retained-metadata"));
+        var observed = new java.util.ArrayList<List<DataSplit>>();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var connector = new IcebergConnectorFactory().create("lake", first.declaration().properties(), context);
+            try {
+                var metadata = connector.getMetadata(session);
+                var bound = retainedSelection(metadata, session, snapshot);
+                assertThat(bound.handle().capabilities()).isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
+                observed.add(drain(connector.getSplitManager().getBoundSplits(null, session, metadata, bound, null,
+                        Constraint.EMPTY, SplitPlanningBudget.standard()), 2));
+            } finally {
+                connector.shutdown();
+            }
+        }
+        assertThat(observed.get(1)).isEqualTo(observed.get(0));
+        return observed.get(0);
+    }
+
+    private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection retainedSelection(
+            ConnectorMetadata metadata, ConnectorSession session, long snapshot) {
+        var found = metadata.discoverRead(session, new SchemaTableName("db", "docs"));
+        var selector = ((IcebergTableHandle) found.handle()).withSnapshotId(snapshot);
+        var bound = found.binder().bind(session, selector, ignored -> {});
+        metadata.validateReadBinding(session, bound);
+        return bound;
+    }
+
     private static List<DataSplit> drain(org.pangrova.connector.api.metadata.ConnectorSplitSource source,
             int batchSize) {
         var result = new java.util.ArrayList<DataSplit>();

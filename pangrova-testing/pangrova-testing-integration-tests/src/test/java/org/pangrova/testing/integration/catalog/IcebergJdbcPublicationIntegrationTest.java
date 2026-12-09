@@ -23,9 +23,6 @@ import org.apache.iceberg.parquet.Parquet;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.ai.control.feature.DatasetSourceHold;
-import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.iceberg.IcebergWriteCandidate;
@@ -179,9 +176,10 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(reads).isNotEmpty().allSatisfy(r ->
                 assertThat(r.query()).startsWith("versionId=original-version"));
         historicalRows(first, retained.members(), wire::provider, spool, retained.snapshot(), values);
-        System.out.printf("Retained connector reopen: inventory=%d descriptors=%d "
-                        + "originalRevisionRequests=%d verifiedRows=%d jdbcLoadMillis=%d "
-                        + "jdbcLoadThreadAllocatedBytes=%d%n",
+        org.slf4j.LoggerFactory.getLogger(IcebergJdbcPublicationIntegrationTest.class)
+                .info("event=retained_connector_reopen inventory={} descriptors={} "
+                        + "originalRevisionRequests={} verifiedRows={} jdbcLoadMillis={} "
+                        + "jdbcLoadThreadAllocatedBytes={}",
                 retained.members().size(), expected.size(), reads.size(), values.length, loadMillis, loadAllocated);
     }
 
@@ -210,6 +208,87 @@ public class IcebergJdbcPublicationIntegrationTest {
                         && request.query().startsWith("versioning")) return;
                 assertThat(request.query()).startsWith("versionId=v");
             });
+        });
+    }
+
+    /** Actual OSS provider receipts and original Iceberg retained metadata, without serving admission. */
+    static void exerciseOfficialOssRetainedQualification(DataSource db, Path directory) throws Exception {
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "iceberg-retained-oss", fixture -> {
+            var properties = new HashMap<>(Map.of("type", "jdbc", "warehouse", "oss://fixture-bucket/warehouse",
+                    "native.storage.oss.endpoint", fixture.wire().endpoint(),
+                    "native.storage.oss.region", "cn-hangzhou", "native.storage.oss.path-style-access", "true",
+                    "native.storage.oss.tls-enabled", "true", "native.storage.oss.access-key", "fixture",
+                    "native.storage.oss.secret-key", "fixture"));
+            try (var connection = db.getConnection()) {
+                properties.put("uri", connection.getMetaData().getURL().split("\\?", 2)[0]);
+                properties.put("jdbc.user", connection.getMetaData().getUserName());
+                properties.put("jdbc.schema-version", "V1");
+                properties.put("jdbc.currentSchema", connection.getSchema());
+                if (db instanceof org.postgresql.ds.PGSimpleDataSource pg && pg.getPassword() != null) {
+                    properties.put("jdbc.password", pg.getPassword());
+                }
+            }
+            var descriptor = new org.pangrova.metadata.api.catalog.CatalogDescriptor("lake",
+                    org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "iceberg",
+                    org.pangrova.metadata.api.enums.CatalogState.ACTIVE, properties, "", java.util.Set.of("tenant"));
+            new org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository(db)
+                    .saveCatalogDescriptor(descriptor);
+            var declaration = new SourceCatalogDeclaration(
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", descriptor.incarnationId(), 1),
+                    "iceberg", properties, java.util.Set.of("tenant"));
+            verifyOssRetainedQualification(db, declaration, fixture,
+                    Files.createDirectory(directory.resolve("spool")));
+        });
+    }
+
+    private static void verifyOssRetainedQualification(DataSource db, SourceCatalogDeclaration declaration,
+            OssSdkWireFixture.Session fixture, Path spool) throws Exception {
+        var stores = (Supplier<ObjectStoreAccessorProvider>) fixture::provider;
+        String root = declaration.properties().get("warehouse") + "/db/docs";
+        var a = draft(root, spool, 7L);
+        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareRegistered(db, declaration, stores, "gzip")
+                .record(db, List.of(a.fragment()));
+        var base = initialize(db, first, stores, spool);
+        upload(first, a, base.inventory(), stores, spool);
+        var one = write(first, base.metadata().metadataFileLocation(), stores, spool);
+        var original = inventory(first, Map.of());
+        var metadata = readMetadata(first, original, stores, spool);
+        var b = draft(root, spool, 9L);
+        var second = IcebergWriteObjectAuthorityIntegrationTest.nextWrite(db, first, metadata, stores,
+                List.of(b.fragment()));
+        upload(second, b, original, stores, spool);
+        var two = write(second, metadata.metadataFileLocation(), stores, spool);
+        assertThat(two.publishedVersion()).isNotEqualTo(one.publishedVersion());
+
+        IcebergCatalogPublication.Retained retained;
+        try (var connection = db.getConnection()) {
+            connection.setAutoCommit(false);
+            retained = JdbcIcebergRetainedSnapshots.load(connection, first.declaration(),
+                    first.plan().tenant(), first.plan().controlTableId(), first.plan().tableUuid(), one.publishedVersion());
+            connection.commit();
+        }
+        var before = fixture.wire().requests().size();
+        var expected = IcebergRetainedFileScan.plan(retained, first.declaration(), stores);
+        var observed = IcebergServingReadFixture.acceptedRetainedSplits(db, first, retained.snapshot());
+        assertThat(observed).isEqualTo(expected);
+        var exact = observed.get(0);
+        assertThat(exact.getOpaqueLocation()).isEqualTo(a.file().location());
+        assertThat(ExactSourceReadContract.require(exact).versionId())
+                .isEqualTo(original.get(a.file().location()).version());
+        // Reopen the exact selected data file with the historical SDK schema; do not load the advanced JDBC pointer.
+        try (var io = fileIo(first, stores, spool, retained.members());
+             var records = Parquet.read(io.newInputFile(exact.getOpaqueLocation())).project(metadata.schema())
+                     .createReaderFunc(schema -> GenericParquetReaders.buildReader(metadata.schema(), schema))
+                     .<Record>build()) {
+            var values = new ArrayList<Long>();
+            for (var row : records) values.add((Long) row.getField("id"));
+            assertThat(values).containsExactly(7L);
+        }
+        var reads = fixture.wire().requests().subList(before, fixture.wire().requests().size());
+        assertThat(reads).isNotEmpty().allSatisfy(request -> {
+            assertThat(request.method()).isIn("GET", "HEAD");
+            assertThat(request.query()).startsWith("versionId=v");
         });
     }
 
@@ -563,7 +642,7 @@ public class IcebergJdbcPublicationIntegrationTest {
         assertThat(count(db, "iceberg_catalog_publications")).isEqualTo(3);
     }
 
-private record PublicationHistory(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+    private record PublicationHistory(IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
             org.pangrova.connector.api.commit.NativeWriteFinalization firstResult, TableMetadata firstMetadata,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture second,
             org.pangrova.connector.api.commit.NativeWriteFinalization secondResult, TableMetadata secondMetadata,
