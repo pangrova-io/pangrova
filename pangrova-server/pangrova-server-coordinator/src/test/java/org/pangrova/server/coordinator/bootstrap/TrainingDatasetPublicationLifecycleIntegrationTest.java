@@ -10,6 +10,7 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ArtifactReclaim;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.IndexedRange;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetPinState;
@@ -487,6 +488,39 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.BOUNDED);
     }
 
+    private static void verifyOrdinaryBoundedIndexedRanges(TrainingDatasetLifecycleStore lifecycle,
+            Key key, GenerationManifest manifest, Intent intent, List<GenerationOutput> expected, Instant now) {
+        // A single original among 257 must not fetch unrelated future receipts.
+        var single = lifecycle.indexedPage(key, manifest, intent, 128, 129, 257, 256, now);
+        assertThat(single.stop()).isEqualTo(129);
+        assertThat(single.fullObjectBytes()).isOne();
+        assertThat(single.ranges()).containsExactly(new IndexedRange(expected.get(128), 0, 1));
+
+        // Preserve both the original object-count lookahead and byte-budget boundary.
+        var first = lifecycle.indexedPage(key, manifest, intent, 127, 132, 257, 2, now);
+        assertThat(first.stop()).isEqualTo(129);
+        assertThat(first.ranges()).containsExactly(new IndexedRange(expected.get(127), 0, 1),
+                new IndexedRange(expected.get(128), 0, 1));
+        var second = lifecycle.indexedPage(key, manifest, intent, first.stop(), 132, 2, 256, now);
+        assertThat(second.stop()).isEqualTo(131);
+        assertThat(second.fullObjectBytes()).isEqualTo(2);
+        assertThat(second.ranges()).containsExactly(new IndexedRange(expected.get(129), 0, 1),
+                new IndexedRange(expected.get(130), 0, 1));
+        var last = lifecycle.indexedPage(key, manifest, intent, second.stop(), 132, 257, 256, now);
+        assertThat(last.stop()).isEqualTo(132);
+        assertThat(last.ranges()).containsExactly(new IndexedRange(expected.get(131), 0, 1));
+
+        // A complete ordinary range still consumes exactly the same two bounded pages.
+        var full = lifecycle.indexedPage(key, manifest, intent, 0, 257, 257, 256, now);
+        assertThat(full.stop()).isEqualTo(256);
+        assertThat(full.fullObjectBytes()).isEqualTo(256);
+        assertThat(full.ranges().stream().map(IndexedRange::output).toList())
+                .containsExactlyElementsOf(expected.subList(0, 256));
+        var tail = lifecycle.indexedPage(key, manifest, intent, full.stop(), 257, 257, 256, now);
+        assertThat(tail.stop()).isEqualTo(257);
+        assertThat(tail.ranges()).containsExactly(new IndexedRange(expected.get(256), 0, 1));
+    }
+
     @Test
     void publishedZeroRowObjectHasAnExactReclaimReceipt() throws Exception {
         verifyPublicationLifecycle(MigratedPostgres.create(), true, Cohort.ZERO_ROWS);
@@ -724,6 +758,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                         job.sourceSnapshot()).orElseThrow();
                 if (cohort == Cohort.BOUNDED) {
                     lifecycle.markPublished(key, manifest, intent, ignored -> {}, now);
+                    verifyOrdinaryBoundedIndexedRanges(lifecycle, key, manifest, intent, expected, now);
                     executions.ownership("publisher").release(new GenerationJobKey(job.tenantId(), job.jobId()));
                     DatasetRetentionPollOracle.verify(ds, lifecycle, jobs, key, manifest, now);
                     return;
