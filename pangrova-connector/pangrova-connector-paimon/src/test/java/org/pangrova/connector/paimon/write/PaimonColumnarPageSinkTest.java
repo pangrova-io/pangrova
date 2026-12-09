@@ -252,7 +252,8 @@ class PaimonColumnarPageSinkTest {
                 assertThatThrownBy(() -> sink.appendColumnarBatch(invalid))
                         .isInstanceOfSatisfying(ConnectorException.class,
                                 error -> assertThat(error.getErrorCode()).isEqualTo(PangrovaErrorCode.CONNECTOR_WRITE_ERROR))
-                        .hasCauseInstanceOf(ClassCastException.class);
+                        .hasCauseInstanceOf(ConnectorException.class)
+                        .hasMessageContaining("column id");
                 assertThat(batch.value(0, 1)).isEqualTo("café");
                 sink.abort();
                 assertThat(sink.finishWithMetadata()).isEmpty();

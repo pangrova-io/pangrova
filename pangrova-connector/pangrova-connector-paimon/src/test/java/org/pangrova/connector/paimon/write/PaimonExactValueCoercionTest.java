@@ -2,6 +2,7 @@ package org.pangrova.connector.paimon.write;
 
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DateType;
+import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimeType;
@@ -10,6 +11,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.List;
 
@@ -49,5 +51,26 @@ class PaimonExactValueCoercionTest {
                 .putRaw("day", LocalDate.of(1970, 1, 1)).build();
         assertThatThrownBy(() -> converter.convert(subMillis))
                 .isInstanceOf(ArithmeticException.class).hasMessageContaining("sub-millisecond");
+    }
+    @Test
+    void timestampDomainsKeepExactlyRepresentableFractionsAcrossAllSdkPrecisions() {
+        int unit = 1_000_000_000;
+        for (int precision = 0; precision <= 9; precision++) {
+            var value = LocalDateTime.of(1969, 12, 31, 23, 59, 59, precision == 0 ? 0 : 9 * unit);
+            var converter = new PaimonRowConverter(new RowType(List.of(
+                    new DataField(0, "naive", DataTypes.TIMESTAMP(precision)),
+                    new DataField(1, "zoned", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(precision)))));
+            var logical = TypedRow.builder().putRaw("naive", value).putRaw("zoned", value.toString()).build();
+            var converted = converter.convert(logical);
+            assertThat(converted.getTimestamp(0, precision).toLocalDateTime()).isEqualTo(value);
+            assertThat(converted.getTimestamp(1, precision).toLocalDateTime()).isEqualTo(value);
+            if (precision < 9) {
+                var needsConversion = TypedRow.builder().putRaw("naive", value.plusNanos(1L))
+                        .putRaw("zoned", value).build();
+                assertThatThrownBy(() -> converter.convert(needsConversion))
+                        .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit precision conversion");
+            }
+            unit /= 10;
+        }
     }
 }

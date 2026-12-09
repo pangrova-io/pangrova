@@ -12,6 +12,7 @@ import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowKind;
@@ -95,7 +96,7 @@ public final class PaimonRowConverter {
             case DECIMAL -> toDecimal(value, (DecimalType) type, column);
             case VARBINARY, BINARY -> toBytes(value);
             case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                toPaimonTimestamp(value);
+                toPaimonTimestamp(value, DataTypeChecks.getPrecision(type), column);
             case ARRAY -> toArray(value, (ArrayType) type, column);
             case MAP -> toMap(value, (MapType) type, column);
             case ROW -> toRow(value, (RowType) type, column);
@@ -213,13 +214,26 @@ public final class PaimonRowConverter {
         return Math.toIntExact(date.toEpochDay());
     }
 
-    private static Timestamp toPaimonTimestamp(Object value) {
+    private static Timestamp toPaimonTimestamp(Object value, int precision, String column) {
+        Timestamp timestamp;
         if (value instanceof LocalDateTime ldt) {
-            return Timestamp.fromLocalDateTime(ldt);
+            timestamp = Timestamp.fromLocalDateTime(ldt);
+        } else if (value instanceof java.sql.Timestamp ts) {
+            timestamp = Timestamp.fromSQLTimestamp(ts);
+        } else {
+            timestamp = Timestamp.fromLocalDateTime(LocalDateTime.parse(value.toString()));
         }
-        if (value instanceof java.sql.Timestamp ts) {
-            return Timestamp.fromSQLTimestamp(ts);
+        // SDK Parquet millisecond and microsecond writers discard smaller fractions.
+        // Validate the declared precision before staging, not after a changed value is committed.
+        long nanos = Math.floorMod(timestamp.getMillisecond(), 1000L) * NANOS_PER_MILLI
+                + timestamp.getNanoOfMillisecond();
+        int unit = 1;
+        for (int digit = precision; digit < 9; digit++) {
+            unit *= 10;
         }
-        return Timestamp.fromLocalDateTime(LocalDateTime.parse(value.toString()));
+        if (nanos % unit != 0) {
+            throw new ArithmeticException("Paimon TIMESTAMP requires explicit precision conversion in " + column);
+        }
+        return timestamp;
     }
 }
