@@ -29,7 +29,6 @@ import org.apache.iceberg.types.Types;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
@@ -40,7 +39,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 
 /**
  * Schema DDL operations for Iceberg tables: add/drop/rename/change column, partition spec.
@@ -119,20 +117,26 @@ final class IcebergDdlOperations {
 
     static void addDeclaredColumn(Catalog catalog, IcebergTableHandle handle,
             ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
-        // Keep the current default and FILE declaration contracts separate. Only ordinary
-        // typed scalar/nested declarations now share the existing exact CREATE mapping.
+        // FILE retains its separate declaration contract. Ordinary typed declarations,
+        // including scalar defaults, share the exact CREATE mapping.
         String arrayKey = IcebergTypeMapper.ARRAY_ELEMENT_KEY_PREFIX + column.name();
         boolean plain = structuralProperties.isEmpty()
                 || (column.type() == PangrovaType.ARRAY && structuralProperties.size() == 1
                         && structuralProperties.containsKey(arrayKey));
-        if (defaultValue != null || !plain || !hasOrdinaryDeclaredType(column.type())) {
+        if (!plain || !hasOrdinaryDeclaredType(column.type())) {
             addColumn(catalog, handle, column.name(), column.type(), defaultValue);
             return;
         }
         Table table = loadTable(catalog, handle);
         Type type = IcebergSchemaBuilder.declaredColumnType(column, structuralProperties);
-        commitColumnChange(table, update -> update.addColumn(column.name(), type),
-                structuralProperties, List.of());
+        Literal<?> defaultLiteral = defaultValue == null ? null : toIcebergLiteral(defaultValue, type);
+        commitColumnChange(table, update -> {
+            if (defaultLiteral == null) {
+                update.addColumn(column.name(), type);
+            } else {
+                update.addColumn(column.name(), type, defaultLiteral);
+            }
+        }, structuralProperties, List.of());
         LOG.info("Added declared column '{}' ({}) to {}.{}", column.name(), type,
                 handle.schemaName(), handle.tableName());
     }
@@ -144,62 +148,14 @@ final class IcebergDdlOperations {
         };
     }
 
-    /**
-     * Converts a raw Java default value (from the coordinator expression evaluator)
-     * to an Iceberg {@link Literal} for use with {@link UpdateSchema#addColumn}.
-     *
-     * <p>Supported conversions: Long→long, Integer→int, Double→double, Float→double,
-     * String→string, Boolean→boolean, BigDecimal→decimal, UUID→uuid.</p>
-     */
+    /** Converts a raw coordinator literal without selecting a storage type. */
     static Literal<?> toIcebergLiteral(Object value) {
-        if (value instanceof Number n) {
-            return numericToLiteral(n);
-        } else if (value instanceof String s) {
-            return Literal.of(s);
-        } else if (value instanceof Boolean b) {
-            return Literal.of(b);
-        } else if (value instanceof UUID uuid) {
-            return Literal.of(uuid);
-        }
-        throw new IllegalArgumentException(
-                "Unsupported default value type: " + value.getClass().getName());
+        return IcebergDefaultLiterals.raw(value);
     }
 
-    /**
-     * Same as {@link #toIcebergLiteral(Object)} but additionally casts the resulting
-     * literal to the target Iceberg primitive type. Required because SQL literals like
-     * {@code DEFAULT 10} are parsed as INTEGER, while the target column may be BIGINT;
-     * Iceberg requires the literal's logical type to match the column type exactly.
-     */
-    @SuppressWarnings({"unchecked", "rawtypes"})
+    /** Binds the literal to its exact official SDK primitive declaration. */
     static Literal<?> toIcebergLiteral(Object value, Type targetType) {
-        Literal raw = toIcebergLiteral(value);
-        if (targetType instanceof Type.PrimitiveType primitive) {
-            Literal casted = raw.to(primitive);
-            if (casted == null) {
-                throw new IllegalArgumentException(
-                        "Default value " + value + " cannot be cast to " + targetType);
-            }
-            return casted;
-        }
-        throw new IllegalArgumentException(
-                "Default values for non-primitive column type " + targetType + " are unsupported");
-    }
-
-    private static Literal<?> numericToLiteral(Number value) {
-        if (value instanceof Long l) {
-            return Literal.of(l);
-        } else if (value instanceof Integer i) {
-            return Literal.of(i);
-        } else if (value instanceof Double d) {
-            return Literal.of(d);
-        } else if (value instanceof Float f) {
-            return Literal.of((double) f);
-        } else if (value instanceof BigDecimal bd) {
-            return Literal.of(bd);
-        }
-        throw new IllegalArgumentException(
-                "Unsupported numeric default value type: " + value.getClass().getName());
+        return IcebergDefaultLiterals.convert(value, targetType);
     }
 
     static void dropColumn(Catalog catalog, IcebergTableHandle handle, String columnName) {

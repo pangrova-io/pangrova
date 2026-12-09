@@ -29,11 +29,11 @@ import java.util.Set;
  * <ul>
  *   <li><b>Strict (default):</b> extra source columns → fail; missing required
  *       (NOT NULL) target columns → fail; missing nullable target columns →
- *       warn once, fill NULL.</li>
+ *       warn once, fill NULL if no write default is declared.</li>
  *   <li><b>Lenient:</b> extra source columns → warn once and ignore; missing
  *       required target columns → still fail (the writer cannot encode NULL
  *       into a required field); missing nullable target columns → warn once
- *       and fill NULL.</li>
+ *       and fill NULL if no write default is declared.</li>
  * </ul>
  *
  * <p>Field IDs from the target schema are recorded for diagnostics so that
@@ -153,9 +153,9 @@ final class RowToRecordMapper {
      * Converts a single {@link TypedRow} into a {@link GenericRecord}, applying
      * the per-field type coercion in {@link IcebergValueCoercion#coerceValue}.
      *
-     * <p>Per-row safety net: if a row drops a column that was present in the
+     * <p>Per-row mapping: if a row drops a column that was present in the
      * validating page (e.g. a malformed batch from a buggy upstream), that
-     * column is treated as missing — required → fail, nullable → NULL.</p>
+     * column is treated as missing — use its write default, otherwise required → fail, nullable → NULL.</p>
      */
     GenericRecord toRecord(TypedRow row) {
         if (!validated) {
@@ -164,18 +164,16 @@ final class RowToRecordMapper {
         }
         GenericRecord record = GenericRecord.create(parquetSafeSchema);
         for (Types.NestedField field : targetFields) {
-            ColumnValue cv;
+            Object coerced;
             if (row.containsColumn(field.name())) {
-                cv = row.get(field.name());
+                coerced = IcebergValueCoercion.coerceValue(ColumnValue.toRaw(row.get(field.name())), field.type());
             } else if (field.isRequired() && field.writeDefault() == null) {
                 throw new IllegalArgumentException(
                         "Iceberg write rejected for table %s.%s: row missing required column '%s' (field id %d)"
                                 .formatted(schemaName, tableName, field.name(), field.fieldId()));
             } else {
-                cv = new ColumnValue.NullValue();
+                coerced = IcebergValueCoercion.omittedValue(field);
             }
-            Object value = ColumnValue.toRaw(cv);
-            Object coerced = IcebergValueCoercion.coerceValue(value, field.type());
             if (field.type().typeId() != org.apache.iceberg.types.Type.TypeID.UNKNOWN) {
                 record.setField(field.name(), coerced);
             }
