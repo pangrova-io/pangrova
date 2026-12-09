@@ -1,9 +1,12 @@
+#include "engine/columnar/ArrowCData.h"
+#include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/resource/OrderedTabularChunkWriter.h"
 #include "engine/resource/VerifiedTabularRangeReader.h"
 #include "TestTempDirectory.h"
 
 #include <arrow/array.h>
 #include <arrow/builder.h>
+#include <arrow/c/bridge.h>
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/memory_pool.h>
@@ -13,6 +16,7 @@
 #include <array>
 #include <fstream>
 #include <iterator>
+#include <utility>
 
 namespace pangrova::resource {
 namespace {
@@ -144,6 +148,108 @@ TEST(OrderedTabularChunkWriterTest, PacksOrdinaryVariableWidthBatchesIntoExistin
     }
     EXPECT_EQ(expected, rows);
   }
+}
+
+void expectZeroArrowOffsets(const ArrowArray& array) {
+  EXPECT_EQ(array.offset, 0);
+  for (int64_t child = 0; child < array.n_children; ++child) {
+    expectZeroArrowOffsets(*array.children[child]);
+  }
+  if (array.dictionary) expectZeroArrowOffsets(*array.dictionary);
+}
+
+TEST(OrderedTabularChunkWriterTest, ReopensNestedMultimodalRangeThroughNativeArrowBoundary) {
+  pangrova::test::TestTempDirectory directory;
+  auto schema = arrow::schema({arrow::field("id", arrow::int64(), false),
+      arrow::field("media", arrow::binary(), true,
+          arrow::key_value_metadata({"content"}, {"synthetic"})),
+      arrow::field("frames", arrow::list(arrow::float32())), arrow::field("label", arrow::utf8())},
+      arrow::key_value_metadata({"dataset-purpose"}, {"multimodal-qualification"}));
+  arrow::Int64Builder ids;
+  arrow::BinaryBuilder media;
+  auto elements = std::make_shared<arrow::FloatBuilder>();
+  arrow::ListBuilder frames(arrow::default_memory_pool(), elements);
+  arrow::StringBuilder labels;
+  constexpr int64_t rows = 72;
+  for (int64_t i = 0; i < rows; ++i) {
+    ASSERT_TRUE(ids.Append(i).ok());
+    if (i % 9 == 0) ASSERT_TRUE(media.AppendNull().ok());
+    else ASSERT_TRUE(media.Append(std::string(700 + i % 40, static_cast<char>(i))).ok());
+    if (i % 11 == 0) {
+      ASSERT_TRUE(frames.AppendNull().ok());
+    } else {
+      ASSERT_TRUE(frames.Append().ok());
+      if (i % 7 != 0) {
+        ASSERT_TRUE(elements->Append(static_cast<float>(i)).ok());
+        ASSERT_TRUE(elements->AppendNull().ok());
+        ASSERT_TRUE(elements->Append(static_cast<float>(i) / 2).ok());
+      }
+    }
+    if (i % 5 == 0) ASSERT_TRUE(labels.AppendNull().ok());
+    else ASSERT_TRUE(labels.Append("frame-" + std::to_string(i)).ok());
+  }
+  auto source = arrow::RecordBatch::Make(schema, rows, {ids.Finish().ValueOrDie(),
+      media.Finish().ValueOrDie(), frames.Finish().ValueOrDie(), labels.Finish().ValueOrDie()});
+  ASSERT_TRUE(source->ValidateFull().ok());
+  auto writePool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  constexpr uint64_t limit = 8192;
+  constexpr uint64_t total = 16 * limit;
+  std::vector<TabularRangeFile> files;
+  uint64_t stored = 0;
+  {
+    OrderedTabularChunkWriter writer(directory.path(), schema, writePool.get(),
+        limit, total, 16, [] { return false; }, {0});
+    for (int64_t from = 0; from < rows; from += 24) writer.append(source->Slice(from, 24));
+    const auto& chunks = writer.finish();
+    ASSERT_GT(chunks.size(), 4);
+    uint64_t count = 0;
+    for (const auto& chunk : chunks) {
+      EXPECT_EQ(chunk.ordinal, files.size());
+      EXPECT_GT(chunk.row_count, 0);
+      EXPECT_LE(chunk.size_bytes, limit);
+      EXPECT_EQ(std::filesystem::file_size(chunk.path), chunk.size_bytes);
+      files.push_back({chunk.path, chunk.size_bytes, digest(chunk.path),
+          chunk.row_count, 0, chunk.row_count});
+      stored += chunk.size_bytes;
+      count += chunk.row_count;
+    }
+    EXPECT_EQ(count, rows);
+    EXPECT_LE(stored, total);
+  }
+  EXPECT_EQ(writePool->bytes_allocated(), 0);
+  ASSERT_GT(files.front().row_count, 2);
+  ASSERT_GT(files.back().row_count, 1);
+  files.front().start_row = 2;
+  --files.back().stop_row;
+  auto readPool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  auto layoutPool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  auto verified = VerifiedTabularRangeReader::open(std::move(files), schema, {"frames", "media", "id"},
+      rows - 3, stored, limit, readPool.get(), [] { return false; }, {0});
+  ASSERT_TRUE(verified.ok()) << verified.status();
+  auto expected = arrow::schema({schema->field(2), schema->field(1), schema->field(0)}, schema->metadata());
+  EXPECT_TRUE((*verified)->schema()->Equals(*expected, true));
+  int64_t position = 2;
+  while (auto next = (*verified)->next(3).ValueOrDie()) {
+    EXPECT_LE(next->num_rows(), 3);
+    columnar::ColumnarImportUsage usage;
+    auto normalized = columnar::normalizeImportLayout(*next, layoutPool, usage).ValueOrDie();
+    EXPECT_TRUE(normalized->Equals(*next));
+    EXPECT_TRUE(normalized->schema()->Equals(*expected, true));
+    columnar::ArrowCData data;
+    ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &data.array, &data.schema).ok());
+    expectZeroArrowOffsets(data.array);
+    auto reopened = arrow::ImportRecordBatch(&data.array, &data.schema).ValueOrDie();
+    EXPECT_TRUE(reopened->Equals(*next));
+    EXPECT_TRUE(reopened->schema()->Equals(*expected, true));
+    for (const auto& [output, input] : {std::pair{0, 2}, std::pair{1, 1}, std::pair{2, 0}}) {
+      EXPECT_TRUE(reopened->column(output)->Equals(*source->column(input)->Slice(position, next->num_rows())));
+    }
+    position += next->num_rows();
+  }
+  EXPECT_EQ(position, rows - 1);
+  verified->reset();
+  EXPECT_EQ(readPool->bytes_allocated(), 0);
+  EXPECT_EQ(layoutPool->bytes_allocated(), 0);
 }
 
 TEST(OrderedTabularChunkWriterTest, GenuineEmptyInputProducesExactlyOneSchemaBearingObject) {

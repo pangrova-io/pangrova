@@ -95,10 +95,56 @@ arrow::Status normalizeList(const std::shared_ptr<arrow::ArrayData>& source,
   return arrow::Status::OK();
 }
 
+// Variable-width values keep exactly their visible byte window. Offset
+// rebasing allocates only one bounded offset array; the actual payload remains
+// shared with its original Arrow owner, including for nested list children.
+template <typename Offset>
+arrow::Status normalizeVariableWindow(
+    const arrow::ArrayData& source, arrow::ArrayData& output,
+    const std::shared_ptr<arrow::MemoryPool>& pool, ColumnarImportUsage& usage) {
+  constexpr int64_t width = sizeof(Offset);
+  if (source.length > std::numeric_limits<int64_t>::max() / width - 1) {
+    return arrow::Status::CapacityError("Visible variable-width offsets exceed task range");
+  }
+  const auto* original = source.GetValues<Offset>(1);
+  if (!original && source.length == 0) return arrow::Status::OK();
+  const int64_t bytes = (source.length + 1) * width;
+  const int64_t begin = original[0];
+  const int64_t end = original[source.length];
+  if (begin == 0) {
+    if (source.offset != 0 || source.buffers.at(1)->size() != bytes) {
+      output.buffers.at(1) = arrow::SliceBuffer(source.buffers.at(1), source.offset * width, bytes);
+    }
+  } else {
+    ARROW_ASSIGN_OR_RAISE(auto offsets, arrow::AllocateBuffer(bytes, pool.get()));
+    auto* values = reinterpret_cast<Offset*>(offsets->mutable_data());
+    for (int64_t index = 0; index <= source.length; ++index) {
+      values[index] = static_cast<Offset>(original[index] - begin);
+    }
+    usage.allocatedOffsetBytes += offsets->capacity();
+    output.buffers.at(1) = memory::retainArrowBuffer(std::move(offsets), pool);
+  }
+  const auto& payload = source.buffers.at(2);
+  if (payload && (begin != 0 || end != payload->size())) {
+    output.buffers.at(2) = arrow::SliceBuffer(payload, begin, end - begin);
+  }
+  return arrow::Status::OK();
+}
+
 arrow::Status normalizeOffsetBuffers(
     const arrow::ArrayData& source, arrow::ArrayData& output,
     const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
+  switch (source.type->id()) {
+    case arrow::Type::STRING:
+    case arrow::Type::BINARY:
+      return normalizeVariableWindow<int32_t>(source, output, pool, usage);
+    case arrow::Type::LARGE_STRING:
+    case arrow::Type::LARGE_BINARY:
+      return normalizeVariableWindow<int64_t>(source, output, pool, usage);
+    default:
+      break;
+  }
   if (source.offset == 0 || source.type->id() == arrow::Type::NA) return arrow::Status::OK();
   if (source.type->id() == arrow::Type::BOOL) {
     ARROW_ASSIGN_OR_RAISE(output.buffers.at(1),
@@ -106,18 +152,7 @@ arrow::Status normalizeOffsetBuffers(
     return arrow::Status::OK();
   }
   int64_t width = 0;
-  int64_t length = source.length;
   switch (source.type->id()) {
-    case arrow::Type::STRING:
-    case arrow::Type::BINARY:
-      width = sizeof(int32_t);
-      ++length;
-      break;
-    case arrow::Type::LARGE_STRING:
-    case arrow::Type::LARGE_BINARY:
-      width = sizeof(int64_t);
-      ++length;
-      break;
     case arrow::Type::STRUCT:
     case arrow::Type::FIXED_SIZE_LIST:
     case arrow::Type::LARGE_LIST:
@@ -139,8 +174,8 @@ arrow::Status normalizeOffsetBuffers(
       width = fixed->bit_width() / 8;
     }
   }
-  if (!source.buffers.at(1) && length == 0) return arrow::Status::OK();
-  output.buffers.at(1) = arrow::SliceBuffer(source.buffers.at(1), source.offset * width, length * width);
+  if (!source.buffers.at(1) && source.length == 0) return arrow::Status::OK();
+  output.buffers.at(1) = arrow::SliceBuffer(source.buffers.at(1), source.offset * width, source.length * width);
   return arrow::Status::OK();
 }
 
