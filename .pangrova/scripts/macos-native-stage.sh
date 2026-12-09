@@ -55,6 +55,7 @@ cache_identity() (
         pangrova-worker-native/bin/resolve-darwin-libevent.sh \
         pangrova-worker-native/bin/resolve-darwin-openssl.sh \
         pangrova-worker-native/bin/prepare-aws-sdk-source.sh \
+        pangrova-worker-native/bin/prepare-boost-source.sh \
         pangrova-worker-native/cmake/dependency-checks pangrova-worker-native/tools/function-contracts \
         pangrova-protocol/tools/function-contracts \
         pangrova-protocol/src/main/resources/function-contracts/execution-selection.json \

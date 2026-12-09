@@ -211,12 +211,16 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
                 self.assertFalse((self.directory / 'cache' / f'boost-release-{digest}.tar.gz').exists())
                 self.assertEqual(list(self.deps.glob('.boost-release.*')), [])
 
-    def test_linux_boost_pinned_source_is_wired_before_both_linux_build_modes(self):
+    def test_boost_pinned_source_is_wired_for_every_platform(self):
         script = (ROOT / 'pangrova-worker-native/bin/setup-native-build-env.sh').read_text()
         docker = (ROOT / 'deploy/docker/Dockerfile.native-build').read_text()
         start = script.index('local boost_source_patch=')
         self.assertLess(start, script.index('if [[ "$PANGROVA_PRODUCTION_BUILD" == "ON" ]]', start))
         self.assertIn(BOOST_PATCH.name, script[start:])
+        mac = script[script.index('    install_boost() {'):script.index('    install_folly() {')]
+        self.assertIn('bash "$PANGROVA_BOOST_PREPARE_SCRIPT" "$BOOST_VERSION" "$DEPENDENCY_DIR"', mac)
+        self.assertNotIn('boostorg/boost/releases/download/', script)
+        self.assertIn('export VELOX_ARCHIVE_CACHE=', script[:start])
         self.assertIn('bash "${PANGROVA_BOOST_PREPARE_SCRIPT:?}" "${BOOST_VERSION}" '
                       '"${DEPENDENCY_DIR}" || return 1', BOOST_PATCH.read_text())
         for file in [BOOST_SOURCE, BOOST_PATCH, ROOT / 'pangrova-worker-native/dependency-versions.txt']:

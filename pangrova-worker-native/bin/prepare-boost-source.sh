@@ -1,7 +1,17 @@
 #!/usr/bin/env bash
-# Official Boost Unix source distribution used by Velox's Linux bootstrap/b2 recipe.
+# Official Boost Unix source distribution shared by Velox's bootstrap/b2 recipes.
 # A fresh extraction from authenticated bytes is intentional: b2 mutates its source tree.
 set -euo pipefail
+
+boost_archive_digest() {
+  openssl dgst -sha256 "$1" | awk '{print $NF}'
+}
+
+publish_boost_path() {
+  # POSIX rename does not reinterpret an existing directory as a destination
+  # container and works on both BSD/macOS and GNU/Linux filesystems.
+  python3 -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$1" "$2"
+}
 
 stage_boost_source() (
   set -e
@@ -13,13 +23,14 @@ stage_boost_source() (
   # Include only the strictly pinned archive in the cache; never trust an old
   # build tree or a checksum supplied by the cache itself.
   if [[ ! -f "$cache" || -L "$cache" ]] ||
-      ! printf '%s  %s\n' "$digest" "$cache" | sha256sum --check --status; then
+      [[ "$(boost_archive_digest "$cache")" != "$digest" ]]; then
     incoming=$(mktemp "$archive_dir/.boost-archive.XXXXXXXX")
     curl --disable --fail --show-error --silent --location \
       --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 600 \
       --retry 2 --retry-max-time 600 --output "$incoming" "$url"
-    printf '%s  %s\n' "$digest" "$incoming" | sha256sum --check
-    mv -T -- "$incoming" "$cache"
+    [[ "$(boost_archive_digest "$incoming")" == "$digest" ]] ||
+      { echo "Official Boost release checksum differs" >&2; exit 1; }
+    publish_boost_path "$incoming" "$cache"
   fi
   mkdir "$staging/source"
   tar -xzf "$cache" --strip-components=1 --no-same-owner -C "$staging/source"
@@ -29,7 +40,7 @@ stage_boost_source() (
   if [[ -e "$dependency_dir/boost" || -L "$dependency_dir/boost" ]]; then
     ${SUDO:-} rm -rf -- "$dependency_dir/boost"
   fi
-  mv -T -- "$staging/source" "$dependency_dir/boost"
+  publish_boost_path "$staging/source" "$dependency_dir/boost"
 )
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -488,6 +488,8 @@ prepare_velox_dependencies() {
     git apply --check "$atomic_patch"
     git apply "$atomic_patch"
   fi
+  export VELOX_ARCHIVE_CACHE="${VELOX_ARCHIVE_CACHE:-$VELOX_DIR/archive-cache}"
+  export PANGROVA_BOOST_PREPARE_SCRIPT="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/prepare-boost-source.sh"
   if [[ "$OS" == "Darwin" ]]; then
     export PROMPT_ALWAYS_RESPOND="${PROMPT_ALWAYS_RESPOND:-Y}"
     export CURL_OPTIONS="${CURL_OPTIONS:---retry 20 --retry-all-errors --connect-timeout 30}"
@@ -639,8 +641,7 @@ prepare_velox_dependencies() {
       # Velox and Folly do not use Boost.Log, and its ASIO backend fails to link
       # against the SDK libc++ with Homebrew Clang on Intel. Install all other
       # pinned Boost libraries.
-      wget_and_untar \
-        https://github.com/boostorg/boost/releases/download/"${BOOST_VERSION}"/"${BOOST_VERSION}".tar.gz boost
+      SUDO="${SUDO:-}" bash "$PANGROVA_BOOST_PREPARE_SCRIPT" "$BOOST_VERSION" "$DEPENDENCY_DIR" || return 1
       (
         cd "$DEPENDENCY_DIR/boost" || exit 1
         ./bootstrap.sh --prefix="$INSTALL_PREFIX"
@@ -733,8 +734,6 @@ prepare_velox_dependencies() {
       git apply --check "$boost_source_patch"
       git apply "$boost_source_patch"
     fi
-    export VELOX_ARCHIVE_CACHE="${VELOX_ARCHIVE_CACHE:-$VELOX_DIR/archive-cache}"
-    export PANGROVA_BOOST_PREPARE_SCRIPT="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/prepare-boost-source.sh"
     if [[ "$PANGROVA_PRODUCTION_BUILD" == "ON" ]]; then
       local boost_patch="$PANGROVA_BOOTSTRAP_SCRIPT_DIR/../patches/velox-linux-production-pic-boost.patch"
       if ! git apply --reverse --check "$boost_patch" >/dev/null 2>&1; then

@@ -160,14 +160,20 @@ echo "libevent ${TEST_LIBEVENT_VERSION:-2.1.12}"
         dependency = workspace / "pangrova-worker-native/dependency-versions.txt"
         dependency.parent.mkdir(parents=True)
         dependency.write_text("VELox=original\n")
+        boost = workspace / "pangrova-worker-native/bin/prepare-boost-source.sh"
+        boost.parent.mkdir()
+        boost.write_text("original boost recipe\n")
         subprocess.run(["git", "init", "-q", str(workspace)], check=True)
-        subprocess.run(["git", "-C", str(workspace), "add", str(dependency)], check=True)
+        subprocess.run(["git", "-C", str(workspace), "add", str(dependency), str(boost)], check=True)
         command = ["bash", str(STAGE), "cache-key", "sdk"]
         env = dict(self.env, GITHUB_WORKSPACE=str(workspace))
         original = subprocess.check_output(command, env=env)
         self.assertRegex(original.decode().strip(), "^[0-9a-f]{64}$")
         self.assertEqual(original, subprocess.check_output(command, env=dict(env, GITHUB_SHA="b" * 40)))
         dependency.write_text("VELox=changed\n")
+        self.assertNotEqual(original, subprocess.check_output(command, env=env))
+        dependency.write_text("VELox=original\n")
+        boost.write_text("updated boost recipe\n")
         self.assertNotEqual(original, subprocess.check_output(command, env=env))
 
     def test_missing_output_refuses_to_package(self):

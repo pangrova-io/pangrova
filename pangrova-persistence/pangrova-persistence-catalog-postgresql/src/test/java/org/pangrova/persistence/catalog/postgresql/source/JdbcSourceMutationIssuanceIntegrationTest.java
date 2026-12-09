@@ -12,6 +12,7 @@ import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -22,9 +23,13 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
@@ -47,6 +52,7 @@ import org.pangrova.protocol.v2.PrepareRowDeleteResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.protocol.v2.SchemaEvolutionOperation;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
@@ -102,7 +108,12 @@ class JdbcSourceMutationIssuanceIntegrationTest {
 
     @Test
     void observedInlineDeletionPublishesSurvivingOriginalMemberAndReopensIdentically() throws Exception {
-        var setup = prepareRow("row-publication");
+        verifyRowPublication(MigratedPostgres.create());
+    }
+
+    /** Also exercised against a separately owned real PostgreSQL database with the same migrations. */
+    static void verifyRowPublication(DataSource source) throws Exception {
+        var setup = prepareRow("row-publication", source);
         var fixture = setup.fixture();
         var intent = setup.intent();
         var issued = setup.issued();
@@ -139,16 +150,65 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThat(newClosure.manifest()).isEqualTo(manifest);
         assertThat(newClosure.dataMembershipSha256()).isEqualTo(observation.proof().retainedMembershipSha256());
         fixture.moveOwner();
+        // Use a new catalog instance on the same real database, not an in-memory
+        // result or the original writer's cached receipt state.
+        catalog = newCatalog(fixture.source(), fixture.owner());
         var replay = catalog.adoptRowDeletion(intent, catalog.reopenRowDeletion(intent).orElseThrow(), observation);
         assertThat(replay.reference().membershipId()).isEqualTo(published.reference().membershipId());
         assertThat(replay.table().rows()).isOne();
         requireObserved(fixture.source(), intent.executionId(), request.toByteArray(), response.toByteArray());
+
+        // The candidate only references its surviving original physical
+        // member. The manifest and complete closure still belong to this
+        // exact new publication, not to an inferred latest provider version.
+        requireExactRead(catalog, replay.reference(), 1, 1, List.of(kept), newClosure);
+
+        // Empty projection (e.g. partition positions only) retains the exact
+        // manifest and complete closure identity without claiming any files.
+        requireExactRead(catalog, replay.reference(), 1, 1, List.of(), newClosure);
+
+        // A separately retained original version can still read the whole
+        // fragment omitted by the newer version. A single selected member
+        // never claims the original two-file complete closure.
+        requireExactRead(catalog, intent.base().reference(), 0, 1, List.of(baseMembers.get(0)), old);
+        requireExactRead(catalog, intent.base().reference(), 1, 1, List.of(kept), old);
+    }
+
+    private static void requireExactRead(JdbcManagedSourceCatalog catalog, AcceptedSourceSnapshot reference,
+            long partitionId, long physicalRows, List<ExactReceipt> expected,
+            AcceptedSourceClosure complete) {
+        var requirements = new NativeDatasetReadReceiptPort.Requirements(SourceRetentionIdentity.from(reference),
+                partitionId, physicalRows, expected.stream().map(member ->
+                        new NativeDatasetReadReceiptPort.ObjectRequirement(
+                                member.uri().substring(reference.datasetUri().length() + 1),
+                                member.revision().sizeBytes())).toList());
+        var selected = catalog.selectAcceptedExactMembers(reference, requirements.required(reference));
+        assertThat(selected.receipts()).containsExactlyElementsOf(expected);
+        assertThat(selected.closure()).isEqualTo(complete);
+        var wireReference = SourceSnapshotCodec.encode(reference, CATALOG);
+        var partition = ScanPartitionDetail.newBuilder().setPartitionId(partitionId).setPhysicalRows(physicalRows)
+                .setAcceptedSnapshot(wireReference).setManifestSha256(wireReference.getManifestSha256())
+                .setPhysicalSchemaSha256(wireReference.getPhysicalSchemaSha256()).build();
+        var bound = NativeDatasetReadReceiptCodec.bind(partition,
+                new NativeDatasetReadReceiptPort.Hydrated(reference, requirements, selected));
+        assertThat(bound.toBuilder().clearExactReadReceipts().build()).isEqualTo(partition);
+        var decoded = NativeDatasetReadReceiptCodec.decode(bound, requirements);
+        assertThat(decoded.manifest()).isEqualTo(complete.manifest());
+        assertThat(decoded.objects()).containsExactlyElementsOf(expected);
+        assertThat(decoded.selectedMembershipSha256()).isEqualTo(selected.selectedMembershipSha256());
+        assertThat(decoded.completeDataObjects()).isEqualTo(complete.dataObjects());
+        assertThat(decoded.completeMembershipSha256()).isEqualTo(complete.dataMembershipSha256());
+        assertThat(NativeDatasetReadReceiptCodec.decodeOriginalSelection(bound)).isEqualTo(decoded);
     }
 
     private record RowFixture(Fixture fixture, SourceRowDeletionIntent intent, SourceRowDeletionAuthority.Issued issued) {}
 
     private static RowFixture prepareRow(String execution) throws Exception {
-        var fixture = fixture(execution);
+        return prepareRow(execution, MigratedPostgres.create());
+    }
+
+    private static RowFixture prepareRow(String execution, DataSource source) throws Exception {
+        var fixture = fixture(execution, source);
         var base = fixture.catalog().snapshot(fixture.catalog().load(KEY).orElseThrow());
         var target = new SourceTableState(KEY, "table-id", ROOT, 1, 3, 2, 1, SCHEMA, new byte[]{2});
         var intent = new SourceRowDeletionIntent(fixture.owner().get().executionId(), base, target, List.of(15L));
@@ -281,7 +341,10 @@ class JdbcSourceMutationIssuanceIntegrationTest {
     }
 
     private static Fixture fixture(String execution) throws Exception {
-        var source = MigratedPostgres.create();
+        return fixture(execution, MigratedPostgres.create());
+    }
+
+    private static Fixture fixture(String execution, DataSource source) throws Exception {
         try (var connection = source.getConnection()) {
             connection.setAutoCommit(false);
             provision(connection);
@@ -290,7 +353,11 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         }
         var anchors = new JdbcExecutionAnchorStore(source);
         var owner = new AtomicReference<>(anchors.tryAcquire(execution, "coordinator", "process", LEASE).orElseThrow());
-        var catalog = new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner.get(),
+        return new Fixture(source, newCatalog(source, owner), anchors, owner);
+    }
+
+    private static JdbcManagedSourceCatalog newCatalog(DataSource source, AtomicReference<ExecutionAnchor> owner) {
+        return new JdbcManagedSourceCatalog(source, DEPLOYMENT, ignored -> owner.get(),
                 new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
                     @Override public List<ModelSnapshot> observe(Connection c, String principal, Set<String> names) {
                         return List.of();
@@ -304,7 +371,6 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                     assertThat(scope.permissions()).hasSize(2);
                     return Set.of("fixture");
                 });
-        return new Fixture(source, catalog, anchors, owner);
     }
 
     private static void provision(Connection connection) throws Exception {
