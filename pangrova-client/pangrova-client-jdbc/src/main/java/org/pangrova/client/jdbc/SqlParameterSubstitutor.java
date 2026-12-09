@@ -8,6 +8,11 @@ import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.temporal.ChronoField;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -22,6 +27,11 @@ final class SqlParameterSubstitutor {
 
     /** Rough size estimate of one inlined literal, used for buffer sizing. */
     private static final int LITERAL_SIZE_ESTIMATE = 10;
+    private static final int TIME_PRECISION = 6;
+    private static final int NANOS_PER_MICROSECOND = 1_000;
+    private static final DateTimeFormatter TIME_FORMAT = new DateTimeFormatterBuilder()
+            .appendPattern("HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, TIME_PRECISION, true)
+            .toFormatter(Locale.ROOT);
 
     private SqlParameterSubstitutor() {}
 
@@ -134,12 +144,22 @@ final class SqlParameterSubstitutor {
                 return "TIMESTAMP '" + Timestamp.valueOf(ts.toLocalDateTime()) + "'";
             }
             if (value instanceof Time t) {
-                return "TIME '" + Time.valueOf(t.toLocalTime()) + "'";
+                return "TIME '" + TIME_FORMAT.format(t.toLocalTime()) + "'";
+            }
+            if (value instanceof LocalTime time) {
+                return localTimeLiteral(time);
             }
         } catch (RuntimeException failure) {
             throw new SQLException("Invalid temporal parameter", "07006", failure);
         }
         return null;
+    }
+
+    private static String localTimeLiteral(LocalTime time) throws SQLException {
+        if (time.getNano() % NANOS_PER_MICROSECOND != 0) {
+            throw new SQLException("TIME exceeds microsecond parameter precision", "22003");
+        }
+        return "TIME '" + TIME_FORMAT.format(time) + "'";
     }
 
     /**

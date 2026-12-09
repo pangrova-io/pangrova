@@ -323,6 +323,7 @@ public final class DmlExpressionEvaluator {
             LITERAL_DISPATCH = Map.of(
             LiteralValue.DateValue.class,
                     v -> new ColumnValue.DateValue(LocalDate.parse(((LiteralValue.DateValue) v).value())),
+            LiteralValue.TimeValue.class, v -> new ColumnValue.TimeValue(((LiteralValue.TimeValue) v).parsedValue()),
             LiteralValue.TimestampValue.class, v -> new ColumnValue.TimestampValue(
                     LocalDateTime.parse(((LiteralValue.TimestampValue) v).value(), TIMESTAMP_FORMATTER)),
             LiteralValue.IntegerValue.class, v -> new ColumnValue.LongValue(((LiteralValue.IntegerValue) v).value()),

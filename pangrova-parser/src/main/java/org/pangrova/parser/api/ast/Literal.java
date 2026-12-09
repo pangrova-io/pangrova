@@ -4,7 +4,7 @@ import org.pangrova.parser.api.enums.LiteralType;
 import org.pangrova.parser.api.enums.ExpressionType;
 
 /**
- * Represents a literal value (integer, decimal, string, boolean, null, date, timestamp).
+ * Represents a literal value (integer, decimal, string, boolean, null, date, time, timestamp).
  */
 public record Literal(LiteralValue value, LiteralType literalType) implements Expression {
 
@@ -34,6 +34,10 @@ public record Literal(LiteralValue value, LiteralType literalType) implements Ex
 
     public static Literal ofDate(String value) {
         return new Literal(new LiteralValue.DateValue(value), LiteralType.DATE);
+    }
+
+    public static Literal ofTime(String value) {
+        return new Literal(new LiteralValue.TimeValue(value), LiteralType.TIME);
     }
 
     public static Literal ofTimestamp(String value) {

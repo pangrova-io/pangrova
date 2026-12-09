@@ -7,6 +7,7 @@ public enum LiteralType {
     BOOLEAN,
     NULL,
     DATE,
+    TIME,
     TIMESTAMP,
     TIMESTAMP_WITH_TIME_ZONE,
     INTERVAL,

@@ -429,7 +429,7 @@ extractField
     ;
 
 castType
-    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIMESTAMP | STRING_TYPE
+    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIME | TIMESTAMP | STRING_TYPE
     | FLOAT | TINYINT | SMALLINT | VARBINARY | UUID
     | (DECIMAL | NUMERIC) (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?
     | VARCHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
@@ -479,6 +479,7 @@ literal
     | FALSE                             #booleanFalse
     | NULL                              #nullLiteral
     | DATE STRING_LITERAL               #dateLiteral
+    | TIME STRING_LITERAL               #timeLiteral
     | UUID STRING_LITERAL               #uuidLiteral
     | TIMESTAMP WITH TIME ZONE STRING_LITERAL  #timestampWithTimeZoneLiteral
     | TIMESTAMP STRING_LITERAL          #timestampLiteral
@@ -1142,7 +1143,7 @@ autoEmbeddingClause
     ;
 
 columnType
-    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIMESTAMP | STRING_TYPE | UUID
+    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIME | TIMESTAMP | STRING_TYPE | UUID
     | VARCHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
     | VARBINARY
     | DECIMAL (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?

@@ -67,8 +67,11 @@ class LiteralConverterTimestampTest {
     void timeLiteralUsesItsDeclaredUnits(String text, int precision, long expectedValue) {
         RexLiteral literal = rexBuilder.makeTimeLiteral(new TimeString(text), precision);
 
-        assertThat(converter.convert(literal)).isEqualTo(
-                ExpressionCreator.precisionTime(false, expectedValue, precision));
+        var converted = (Expression.PrecisionTimeLiteral) converter.convert(literal);
+        assertThat(converted.getType()).isEqualTo(io.substrait.type.Type.withNullability(false)
+                .precisionTime(precision));
+        assertThat(converted.precision()).isEqualTo(precision);
+        assertThat(converted.value()).isEqualTo(expectedValue);
     }
 
     private RexLiteral timestamp(String text, int precision, boolean withTimezone) {

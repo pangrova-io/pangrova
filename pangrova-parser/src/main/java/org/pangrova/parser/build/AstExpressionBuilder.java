@@ -522,6 +522,20 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
     }
 
     @Override
+    public Literal visitTimeLiteral(PangrovaSqlParser.TimeLiteralContext ctx) {
+        var token = ctx.STRING_LITERAL().getSymbol();
+        String raw = token.getText();
+        try {
+            return Literal.ofTime(raw.substring(1, raw.length() - 1));
+        } catch (IllegalArgumentException invalid) {
+            var location = new SourceLocation(token.getLine(), token.getCharPositionInLine(),
+                    token.getTokenIndex(), token.getTokenIndex());
+            throw new ParseException(org.pangrova.common.enums.PangrovaErrorCode.PARSER_SYNTAX_ERROR,
+                    invalid.getMessage(), location, invalid);
+        }
+    }
+
+    @Override
     public Literal visitUuidLiteral(PangrovaSqlParser.UuidLiteralContext ctx) {
         var token = ctx.STRING_LITERAL().getSymbol();
         String raw = token.getText();

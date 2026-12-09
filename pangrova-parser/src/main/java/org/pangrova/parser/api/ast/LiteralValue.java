@@ -1,6 +1,13 @@
 package org.pangrova.parser.api.ast;
 
 import java.math.BigDecimal;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
+import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
+import java.time.temporal.ChronoField;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
@@ -36,6 +43,33 @@ public sealed interface LiteralValue {
     record DateValue(String value) implements LiteralValue {
         public DateValue {
             Objects.requireNonNull(value, "date literal value must not be null");
+        }
+    }
+
+    /** SQL TIME has a canonical precision of at most six fractional digits. */
+    record TimeValue(String value) implements LiteralValue {
+        private static final int MAX_PRECISION = 6;
+        private static final DateTimeFormatter FORMAT = new DateTimeFormatterBuilder()
+                .appendPattern("HH:mm:ss").appendFraction(ChronoField.NANO_OF_SECOND, 0, MAX_PRECISION, true)
+                .toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+
+        public TimeValue {
+            Objects.requireNonNull(value, "time literal value must not be null");
+            if (value.endsWith(".")) throw new IllegalArgumentException("Invalid TIME literal");
+            try {
+                LocalTime.parse(value, FORMAT);
+            } catch (DateTimeParseException invalid) {
+                throw new IllegalArgumentException("Invalid TIME literal or fractional precision exceeds six", invalid);
+            }
+        }
+
+        public LocalTime parsedValue() {
+            return LocalTime.parse(value, FORMAT);
+        }
+
+        public int precision() {
+            int point = value.indexOf('.');
+            return point < 0 ? 0 : value.length() - point - 1;
         }
     }
 

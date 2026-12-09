@@ -4,6 +4,7 @@ import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.util.DateString;
+import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.pangrova.parser.api.ast.LiteralValue;
 
@@ -17,6 +18,10 @@ final class TemporalLiteralSqlNodes {
         int month = Integer.parseInt(parts[1]);
         int day = Integer.parseInt(parts[2]);
         return SqlLiteral.createDate(new DateString(year, month, day), SqlParserPos.ZERO);
+    }
+
+    static SqlNode time(LiteralValue.TimeValue literal) {
+        return SqlLiteral.createTime(new TimeString(literal.value()), literal.precision(), SqlParserPos.ZERO);
     }
 
     static SqlNode timestamp(LiteralValue.TimestampValue literal) {

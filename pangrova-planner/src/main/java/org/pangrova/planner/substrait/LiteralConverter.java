@@ -192,7 +192,7 @@ final class LiteralConverter {
                 : new BigDecimal("0." + text.substring(9));
         long value = BigDecimal.valueOf(seconds).add(fraction)
                 .scaleByPowerOfTen(precision).longValueExact();
-        return ExpressionCreator.precisionTime(fieldType.isNullable(), value, precision);
+        return new CanonicalPrecisionTimeLiteral(fieldType.isNullable(), value, precision);
     }
 
     private Expression convertTimestampLiteral(RexLiteral literal, RelDataType fieldType) {
