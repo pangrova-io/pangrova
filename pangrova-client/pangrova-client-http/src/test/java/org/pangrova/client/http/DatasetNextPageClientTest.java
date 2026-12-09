@@ -106,6 +106,40 @@ class DatasetNextPageClientTest {
     }
 
     @Test
+    void lazyMetadataIteratorPlansExactlyThreeContiguousPagesWithoutReadLease() throws Exception {
+        var requests = new CopyOnWriteArrayList<JsonNode>();
+        var server = server(exchange -> {
+            var body = read(exchange);
+            requests.add(body);
+            long end = Math.min(body.get("start").longValue() + 2, body.get("stop").longValue());
+            send(exchange, 200, Map.of("range", body, "pageStop", end,
+                    "fullObjectBytes", 256L, "objectCount", 1));
+        });
+        try (var rest = rest(server, Duration.ofSeconds(5))) {
+            var request = request();
+            var pages = rest.trainingDatasets().iteratePages(request, Duration.ofSeconds(5));
+            assertThat(pages.hasNext()).isTrue();
+            assertThat(pages.hasNext()).isTrue();
+            assertThat(requests).isEmpty();
+            long start = START;
+            for (long stop : List.of(START + 2, START + 4, STOP)) {
+                assertThat(pages.hasNext()).isTrue();
+                var page = pages.next();
+                assertThat(page.request()).isEqualTo(new DatasetRangeRequest(
+                        request.versionStatus(), start, stop, PROJECTION));
+                assertThat(page.fullObjectBytes()).isEqualTo(256L);
+                assertThat(page.objectCount()).isEqualTo(1);
+                start = stop;
+            }
+            assertThat(pages.hasNext()).isFalse();
+            assertThat(requests).containsExactly(rangeWire(START, STOP),
+                    rangeWire(START + 2, STOP), rangeWire(START + 4, STOP));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     void validatesProjectionAndExactPublishedMaterializationBeforeAnyExchange() throws Exception {
         var columns = new ArrayList<>(PROJECTION);
         var status = status(DatasetVersionState.PUBLISHED, DatasetReadStrategy.MATERIALIZED, Instant.now().plusSeconds(60));
