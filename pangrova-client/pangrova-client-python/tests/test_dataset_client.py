@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import RawIOBase
 import json
 from pathlib import Path
 import ssl
@@ -270,6 +271,72 @@ class DatasetClientTest(unittest.TestCase):
                          ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE"])
         self.assertEqual(self.rest.range_observations,
                          [("fixture-read-1", "FINISHED"), ("fixture-read-2", "FINISHED")])
+
+    def test_arrow_ipc_exports_complete_short_writes_to_caller_owned_stream(self):
+        class BoundedOutput(RawIOBase):
+            # Ordinary synchronous non-seekable output may commit only a prefix.
+            def __init__(self, target):
+                self.target = target
+                self.short_writes = 0
+
+            def writable(self):
+                return True
+
+            def write(self, data):
+                count = self.target.write(memoryview(data)[:17])
+                if count < len(data):
+                    self.short_writes += 1
+                return count
+
+        self.flight_server.rows = list(range(6))
+        self.rest.manifest["splitRowCounts"]["all"] = 6
+        self.rest.segments = [(0, 2, 40 * 1024 * 1024), (2, 4, 40 * 1024 * 1024),
+                              (4, 6, 40 * 1024 * 1024)]
+        request = self._request()
+        with self.rest.client() as client:
+            page = next_dataset_page(client, request)
+            with TemporaryFile("w+b") as target:
+                output = BoundedOutput(target)
+                rows = export_dataset_range_arrow_ipc(client, page.request, output)
+                self.assertEqual(rows, 2)
+                self.assertFalse(output.closed)
+                self.assertFalse(target.closed)
+                self.assertGreater(output.short_writes, 0)
+                target.seek(0)
+                with pa.ipc.open_stream(target) as reader:
+                    self.assertEqual(reader.read_all().to_pydict(), {"id": [0, 1]})
+
+        with TemporaryFile("w+b") as target:
+            output = BoundedOutput(target)
+            self.assertEqual(export_logical_dataset_range_arrow_ipc(self.rest.client, request, output), 6)
+            self.assertFalse(output.closed)
+            self.assertFalse(target.closed)
+            self.assertGreater(output.short_writes, 0)
+            target.seek(0)
+            with pa.ipc.open_stream(target) as reader:
+                self.assertEqual(reader.read_all().to_pydict(), {"id": list(range(6))})
+
+        with self.rest.client() as client, TemporaryFile("w+b") as target:
+            snapshot = self._snapshot(client)
+            self.flight_server.rows = [0, 1, 2]
+            output = BoundedOutput(target)
+            self.assertEqual(export_snapshot_dataset_arrow_ipc(client, snapshot, output), 3)
+            self.assertFalse(output.closed)
+            self.assertFalse(target.closed)
+            self.assertGreater(output.short_writes, 0)
+            target.seek(0)
+            with pa.ipc.open_stream(target) as reader:
+                self.assertEqual(reader.read_all().to_pydict(), {"id": [0, 1, 2]})
+        self.assertEqual(self.flight_server.calls, 5)
+        self.assertEqual(sum(e[0] == "DELETE" for e in self.rest.events), 5)
+
+    def test_native_arrow_output_remains_caller_owned(self):
+        request = self._request()
+        output = pa.BufferOutputStream()
+        self.assertEqual(export_logical_dataset_range_arrow_ipc(self.rest.client, request, output), 3)
+        self.assertFalse(output.closed)
+        with pa.ipc.open_stream(output.getvalue()) as reader:
+            self.assertEqual(reader.read_all().to_pydict(), {"id": [0, 1, 2]})
 
     def test_framework_neutral_logical_pages_preserve_arrow_types_and_field_metadata(self):
         self.flight_server.rows = list(range(8))

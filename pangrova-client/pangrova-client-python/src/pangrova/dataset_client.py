@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from re import fullmatch
 from datetime import datetime, timezone
+from io import RawIOBase
 from time import monotonic
 from typing import BinaryIO
 from urllib.parse import quote
@@ -451,6 +452,38 @@ def _require_ipc_output(output: BinaryIO) -> None:
         raise ValueError("Arrow IPC output must be an open writable binary stream")
 
 
+class _CompleteIpcOutput(RawIOBase):
+    """Borrow a Python binary sink whose ordinary writes may commit a prefix."""
+
+    def __init__(self, output: BinaryIO):
+        self._output = output
+
+    def writable(self) -> bool:
+        return self._output.writable()
+
+    def write(self, data) -> int:
+        size = len(data)
+        if size == 0:
+            return 0
+        written = self._output.write(data)
+        if type(written) is int and written == size:
+            return size
+        # PyArrow's Python file bridge assumes a synchronous write consumes the
+        # complete buffer. Finish a short write without copying the remainder;
+        # a sink that cannot make progress must fail instead of losing bytes.
+        view = memoryview(data)
+        offset = 0
+        while True:
+            if written is None or written == 0:
+                raise BlockingIOError("Arrow IPC output could not complete a synchronous write")
+            if type(written) is not int or not 0 < written <= size - offset:
+                raise OSError("Arrow IPC output reported an invalid byte count")
+            offset += written
+            if offset == size:
+                return size
+            written = self._output.write(view[offset:])
+
+
 def _write_ipc_batches(ipc, output: BinaryIO, batches: Iterator[RecordBatch], schema=None) -> int:
     # An admitted materialized page is nonempty. Its exact first batch
     # supplies the schema; logical snapshots may be empty and supply it
@@ -459,7 +492,12 @@ def _write_ipc_batches(ipc, output: BinaryIO, batches: Iterator[RecordBatch], sc
     if first is not None:
         schema = first.schema
     rows = 0
-    with ipc.new_stream(output, schema) as writer:
+    # Keep Arrow's actual native output stream path and borrow only Python sinks.
+    # Closing the IPC writer must not close the caller-owned destination.
+    from pyarrow import NativeFile
+
+    sink = output if isinstance(output, NativeFile) else _CompleteIpcOutput(output)
+    with ipc.new_stream(sink, schema) as writer:
         if first is not None:
             writer.write_batch(first)
             rows += first.num_rows
