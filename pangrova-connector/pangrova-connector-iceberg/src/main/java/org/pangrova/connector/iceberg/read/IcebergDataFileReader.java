@@ -2,29 +2,34 @@ package org.pangrova.connector.iceberg.read;
 
 import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.data.orc.GenericOrcReader;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.orc.ORC;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.api.exception.ConnectorException;
 import org.apache.iceberg.types.Types;
 import java.util.List;
 
 /**
- * Opens Iceberg Parquet files with column projection via the Iceberg SDK reader.
- * Acts as anti-corruption layer: Parquet reader internals stay within this class.
+ * Opens selected Iceberg data files through the official SDK's format-specific readers.
+ * Both readers consume one shared immutable field-ID projection and physical interval.
  */
-public final class IcebergParquetReader {
+public final class IcebergDataFileReader {
 
-    private IcebergParquetReader() {}
+    private IcebergDataFileReader() {}
 
     /**
-     * Opens a Parquet file and returns a closeable iterable of records
-     * with only the projected columns.
+     * Opens a supported file interval with the selected schema and optional SDK row positions.
      */
     public static CloseableIterable<Record> open(
             InputFile inputFile,
+            FileFormat format,
             Schema selectedSchema,
             List<IcebergColumnHandle> projectedColumns,
             long offset,
@@ -36,7 +41,12 @@ public final class IcebergParquetReader {
             fields.add(MetadataColumns.ROW_POSITION);
             schema = new Schema(fields);
         }
-        return openParquetFile(inputFile, schema, offset, length);
+        return switch (format) {
+            case PARQUET -> openParquetFile(inputFile, schema, offset, length);
+            case ORC -> openOrcFile(inputFile, schema, offset, length);
+            default -> throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Iceberg JVM data reader is not qualified for format " + format);
+        };
     }
 
     static Schema buildProjectedSchema(
@@ -52,6 +62,18 @@ public final class IcebergParquetReader {
                 })
                 .toList();
         return new Schema(fields);
+    }
+
+    private static CloseableIterable<Record> openOrcFile(
+            InputFile inputFile,
+            Schema projectedSchema,
+            long offset,
+            long length) {
+        return ORC.read(inputFile)
+                .split(offset, length)
+                .project(projectedSchema)
+                .createReaderFunc(fileSchema -> GenericOrcReader.buildReader(projectedSchema, fileSchema))
+                .build();
     }
 
     private static CloseableIterable<Record> openParquetFile(

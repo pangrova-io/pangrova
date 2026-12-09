@@ -133,6 +133,13 @@
             <artifactId>iceberg-orc</artifactId>
         </dependency>
 
+        <!-- Public Iceberg ORC reader API references the runtime-only ORC SDK types. -->
+        <dependency>
+            <groupId>org.apache.orc</groupId>
+            <artifactId>orc-core</artifactId>
+            <classifier>nohive</classifier>
+        </dependency>
+
         <!-- Apache Hadoop (required by HadoopCatalog for local filesystem) -->
         <dependency>
             <groupId>org.apache.hadoop</groupId>

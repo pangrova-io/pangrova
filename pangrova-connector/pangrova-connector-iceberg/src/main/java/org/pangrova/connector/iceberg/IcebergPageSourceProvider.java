@@ -7,7 +7,7 @@ import org.pangrova.connector.iceberg.handle.IcebergSplit;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.read.IcebergPageSource;
-import org.pangrova.connector.iceberg.read.IcebergParquetReader;
+import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -18,6 +18,7 @@ import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -29,8 +30,8 @@ import org.slf4j.LoggerFactory;
 import java.util.List;
 
 /**
- * Creates page sources for reading Iceberg data files via Parquet reader.
- * Delegates file I/O to IcebergParquetReader for anti-corruption isolation.
+ * Creates page sources for reading Iceberg data files through their official SDK format readers.
+ * Delegates file I/O to IcebergDataFileReader for anti-corruption isolation.
  *
  * <p>Requires a Catalog reference to resolve live Table objects from immutable handles.</p>
  */
@@ -81,8 +82,9 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
         // A selected snapshot can retain columns removed from the live schema. Project field
         // IDs and physical types from the immutable handle, while borrowing only catalog FileIO.
         var selectedSchema = IcebergTableHandleFactory.parseSchema(icebergHandle);
-        CloseableIterable<Record> records = IcebergParquetReader.open(
-                sdkTable.io().newInputFile(icebergSplit.filePath()), selectedSchema, projected,
+        CloseableIterable<Record> records = IcebergDataFileReader.open(
+                sdkTable.io().newInputFile(icebergSplit.filePath()), FileFormat.fromString(icebergSplit.fileFormat()),
+                selectedSchema, projected,
                 icebergSplit.fileOffset(), icebergSplit.fileLength(), !deletedPositions.isEmpty());
 
         if (!deletedPositions.isEmpty()) {
@@ -194,7 +196,7 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
 
         @Override
         public boolean test(Record record) {
-            // The official SDK supplies an absolute position for the selected Parquet row group.
+            // The selected format SDK supplies an absolute position for its physical file interval.
             // Starting a local counter at zero would apply deletes to the wrong rows after a split.
             Object observed = record.getField(MetadataColumns.ROW_POSITION.name());
             if (!(observed instanceof Long position)) {

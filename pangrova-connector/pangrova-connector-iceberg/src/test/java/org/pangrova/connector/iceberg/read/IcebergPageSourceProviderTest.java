@@ -244,6 +244,75 @@ class IcebergPageSourceProviderTest {
     }
 
     @Test
+    void selectedOrcReadsHistoricalProjectionAndActualPositionDeletes() throws IOException {
+        createNamespace("db");
+        var table = catalog.createTable(TableIdentifier.of("db", "orc_rows"), TEST_SCHEMA);
+        var output = table.io().newOutputFile(table.location() + "/data/selected.orc");
+        DataWriter<Record> writer = org.apache.iceberg.orc.ORC.writeData(output).schema(TEST_SCHEMA)
+                .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                .withSpec(table.spec()).build();
+        try (writer) {
+            for (long id = 0; id < 4; id++) {
+                var row = GenericRecord.create(TEST_SCHEMA);
+                row.setField("id", id);
+                row.setField("name", "orc-" + id);
+                row.setField("amount", (double) id);
+                writer.write(row);
+            }
+        }
+        var data = writer.toDataFile();
+        table.newAppend().appendFile(data).commit();
+        var delete = IcebergDeleteWriter.buildPositionDeleteFile(table, data.path().toString(), List.of(1L));
+        table.newRowDelta().addDeletes(delete).commit();
+        table.refresh();
+        long snapshot = table.currentSnapshot().snapshotId();
+        var task = table.newScan().planFiles().iterator().next();
+        var actualDelete = task.deletes().get(0);
+        assertThat(task.file().format()).isEqualTo(org.apache.iceberg.FileFormat.ORC);
+        var split = IcebergSplit.builder(task.file().path().toString(), task.start(), task.length(), "ORC")
+                .tableName("db.orc_rows").snapshotId(snapshot)
+                .deleteFiles(List.of(new IcebergDeleteFile(actualDelete.path().toString(), "POSITION", List.of(),
+                        actualDelete.recordCount(), actualDelete.dataSequenceNumber()))).build();
+        table.updateSchema().deleteColumn("name").commit();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var current = metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "orc_rows"));
+        var selected = metadata.bindRead(SESSION, current.withTimeTravelSnapshot(Long.toString(snapshot)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, split, selected.handle(),
+                List.of(columns.get("name"), columns.get("id")), NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!source.isFinished()) {
+                var page = source.getNextNativePage();
+                if (page == null) continue;
+                try (page) {
+                    var decoded = ConnectorBinaryPageCodec.toPage(page);
+                    assertThat(decoded.columns()).containsExactly("name", "id");
+                    rows.addAll(decoded.rows());
+                }
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).extracting(row -> row.getString("name")).containsExactly("orc-0", "orc-2", "orc-3");
+        assertThat(rows).extracting(row -> row.getLong("id")).containsExactly(0L, 2L, 3L);
+
+        var counter = provider.createPageSource(TX, SESSION, split, selected.handle(), List.of(), NO_FILTER);
+        int count = 0;
+        try {
+            assertThat(counter.getNextNativePage()).isNull();
+            while (!counter.isFinished()) {
+                var page = counter.getNextPage();
+                if (page != null) count += page.getPositionCount();
+            }
+        } finally {
+            counter.close();
+        }
+        assertThat(count).isEqualTo(3);
+    }
+
+    @Test
     void singleRowFile() throws IOException {
         Table table = createTableWithData("db", "single", 1);
         IcebergSplit split = firstSplit(table);
