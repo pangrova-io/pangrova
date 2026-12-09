@@ -166,6 +166,92 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void orderedRangeStreamsEveryPollBeforeTheNextReadAndFinishesOnce() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
+                List.of(record("orders", 0, 11))));
+        var writer = new RecordingOrderedWriter();
+        reader.pollObserver = ignored -> {
+            if (reader.nextBatch == 1) {
+                assertThat(writer.values).containsExactly("10");
+                assertThat(writer.finishes).isZero();
+            }
+        };
+        var result = new CdcRangeIngestor(orderedSpec(), reader, CONVERTER, writer, () -> false).ingest();
+
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1});
+        assertThat(writer.values).containsExactly("10", "11");
+        assertThat(writer.opens).isEqualTo(1);
+        assertThat(writer.finishes).isEqualTo(1);
+        assertThat(writer.closes).isEqualTo(1);
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void normalOrderedCancellationClosesPartialWriterWithoutFinishing() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
+                List.of(record("orders", 0, 11))));
+        var writer = new RecordingOrderedWriter();
+        var cancelled = new AtomicBoolean();
+        reader.pollObserver = ignored -> {
+            if (reader.nextBatch == 1) {
+                cancelled.set(true);
+            }
+        };
+        var ingestor = new CdcRangeIngestor(orderedSpec(), reader, CONVERTER, writer, cancelled::get);
+
+        assertThatThrownBy(ingestor::ingest).isInstanceOf(CdcIngestCancelledException.class);
+        assertThat(writer.opens).isEqualTo(1);
+        assertThat(writer.finishes).isZero();
+        assertThat(writer.closes).isEqualTo(1);
+        assertThat(reader.commits).isZero();
+    }
+
+    private static CdcRangeIngestSpec orderedSpec() {
+        return new CdcRangeIngestSpec("stream", "epoch", SOURCE,
+                List.of(new CdcTaskRange("orders", 0, 10, 12)),
+                1, Duration.ofMillis(1), Duration.ofSeconds(1));
+    }
+
+    private static final class RecordingOrderedWriter implements CdcRangeBatchWriter {
+        private final List<String> values = new ArrayList<>();
+        private int opens;
+        private int finishes;
+        private int closes;
+
+        @Override
+        public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
+            throw new AssertionError("Ordered range must reuse its one writer");
+        }
+
+        @Override
+        public boolean requiresSingleRange() {
+            return true;
+        }
+
+        @Override
+        public Optional<OrderedRange> openOrderedRange() {
+            opens++;
+            return Optional.of(new OrderedRange() {
+                @Override
+                public void append(List<CdcEnvelope> envelopes) {
+                    envelopes.forEach(envelope -> values.add(envelope.after().getString("payload")));
+                }
+
+                @Override
+                public List<byte[]> finish() {
+                    finishes++;
+                    return List.of(new byte[]{1});
+                }
+
+                @Override
+                public void close() {
+                    closes++;
+                }
+            });
+        }
+    }
+
+    @Test
     void pollWaitIsBoundedByRemainingIdleTimeAndResetOnlyOnProgress() {
         var clock = new AtomicLong();
         var reader = new BatchReader(List.of(List.of(), List.of(record("orders", 0, 10)),

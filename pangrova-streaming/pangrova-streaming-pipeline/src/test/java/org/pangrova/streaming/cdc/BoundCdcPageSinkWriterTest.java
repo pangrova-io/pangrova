@@ -111,6 +111,43 @@ class BoundCdcPageSinkWriterTest {
     }
 
     @Test
+    void orderedSessionWritesAllPollsIntoOneExactSinkAndFinishesOnlyOnRequest() {
+        var provider = new FakeProvider("MERGE");
+        provider.cdcSink = new RecordingCdcSink();
+        var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
+        List<byte[]> fragments;
+        try (var range = writer.openOrderedRange().orElseThrow()) {
+            range.append(List.of(envelope(CdcOperation.INSERT, null, row(1))));
+            assertThat(provider.cdcSink.rows).containsExactly(new Mutation(CdcRowKind.INSERT, 1));
+            assertThat(provider.cdcSink.finished).isFalse();
+            range.append(List.of(envelope(CdcOperation.UPDATE, row(1), row(2))));
+            fragments = range.finish();
+        }
+        assertThat(provider.cdcHandles).containsExactly(provider.handle);
+        assertThat(provider.cdcSink.rows).containsExactly(new Mutation(CdcRowKind.INSERT, 1),
+                new Mutation(CdcRowKind.UPDATE_BEFORE, 1), new Mutation(CdcRowKind.UPDATE_AFTER, 2));
+        assertThat(fragments).containsExactly(new byte[]{3});
+        assertThat(provider.cdcSink.finished).isTrue();
+        assertThat(provider.cdcSink.aborted).isFalse();
+        assertThat(provider.cdcSink.closed).isTrue();
+    }
+
+    @Test
+    void orderedSessionAbortsAndClosesOnNormalCancellation() {
+        var provider = new FakeProvider("MERGE");
+        provider.cdcSink = new RecordingCdcSink();
+        var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
+        try (var range = writer.openOrderedRange().orElseThrow()) {
+            range.append(List.of(envelope(CdcOperation.INSERT, null, row(1))));
+        }
+        assertThat(provider.cdcHandles).containsExactly(provider.handle);
+        assertThat(provider.cdcSink.finished).isFalse();
+        assertThat(provider.cdcSink.aborted).isTrue();
+        assertThat(provider.cdcSink.closed).isTrue();
+        assertThat(provider.cdcSink.rows).isEmpty();
+    }
+
+    @Test
     void actualBoundModeSelectsTheSinkEvenForZeroRows() {
         var append = new FakeProvider("INSERT");
         append.cdcSink = new RecordingCdcSink();
@@ -253,7 +290,12 @@ class BoundCdcPageSinkWriterTest {
         }
     }
 
-    private record FakeHandle(String writeMode) implements ConnectorOutputTableHandle {}
+    private record FakeHandle(String writeMode) implements ConnectorOutputTableHandle {
+        @Override
+        public boolean requiresSingleCdcRange() {
+            return "MERGE".equals(writeMode);
+        }
+    }
 
     private static final class FakeSink implements ConnectorPageSink {
         private final byte fragment;

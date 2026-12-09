@@ -15,6 +15,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Stages CDC batches through the exact connector output handle bound to the task.
@@ -53,6 +54,19 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
             throw new UnsupportedOperationException(
                     "Unsupported CDC output allocation mode: " + outputHandle.writeMode());
         }
+        try (var range = openMergeRange()) {
+            range.append(envelopes);
+            return range.finish();
+        }
+    }
+
+    @Override
+    public Optional<OrderedRange> openOrderedRange() {
+        return requiresSingleRange() && "MERGE".equals(outputHandle.writeMode())
+                ? Optional.of(openMergeRange()) : Optional.empty();
+    }
+
+    private OrderedRange openMergeRange() {
         ConnectorCdcPageSink sink;
         try {
             sink = sinkProvider.createCdcPageSink(
@@ -61,32 +75,63 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
             throw new UnsupportedOperationException(
                     "Connector does not support atomic CDC MERGE row-kind staging", noRowKindSink);
         }
-        try (sink) {
-            try {
-                for (CdcEnvelope envelope : envelopes) {
-                    switch (envelope.operation()) {
-                        case INSERT -> sink.appendRow(toTypedRow(requireRow(envelope.after(), "after")),
-                                CdcRowKind.INSERT);
-                        case DELETE -> sink.appendRow(toTypedRow(requireRow(envelope.before(), "before")),
-                                CdcRowKind.DELETE);
-                        case UPDATE -> {
-                            sink.appendRow(toTypedRow(requireRow(envelope.before(), "before")),
-                                    CdcRowKind.UPDATE_BEFORE);
-                            sink.appendRow(toTypedRow(requireRow(envelope.after(), "after")),
-                                    CdcRowKind.UPDATE_AFTER);
-                        }
-                        default -> throw new IllegalStateException(
-                                "Unhandled CDC operation: " + envelope.operation());
+        return new MergeRange(sink);
+    }
+
+    private static final class MergeRange implements OrderedRange {
+        private final ConnectorCdcPageSink sink;
+        private boolean finished;
+        private boolean closed;
+
+        private MergeRange(ConnectorCdcPageSink sink) {
+            this.sink = sink;
+        }
+
+        @Override
+        public void append(List<CdcEnvelope> envelopes) {
+            requireOpen();
+            for (CdcEnvelope envelope : envelopes) {
+                switch (envelope.operation()) {
+                    case INSERT -> sink.appendRow(toTypedRow(requireRow(envelope.after(), "after")),
+                            CdcRowKind.INSERT);
+                    case DELETE -> sink.appendRow(toTypedRow(requireRow(envelope.before(), "before")),
+                            CdcRowKind.DELETE);
+                    case UPDATE -> {
+                        sink.appendRow(toTypedRow(requireRow(envelope.before(), "before")),
+                                CdcRowKind.UPDATE_BEFORE);
+                        sink.appendRow(toTypedRow(requireRow(envelope.after(), "after")),
+                                CdcRowKind.UPDATE_AFTER);
                     }
+                    default -> throw new IllegalStateException(
+                            "Unhandled CDC operation: " + envelope.operation());
                 }
-                return List.of(sink.finishWithMetadata());
-            } catch (RuntimeException | Error failure) {
-                try {
+            }
+        }
+
+        @Override
+        public List<byte[]> finish() {
+            requireOpen();
+            var fragments = List.of(sink.finishWithMetadata());
+            finished = true;
+            return fragments;
+        }
+
+        @Override
+        public void close() {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try (sink) {
+                if (!finished) {
                     sink.abort();
-                } catch (RuntimeException cleanupFailure) {
-                    failure.addSuppressed(cleanupFailure);
                 }
-                throw failure;
+            }
+        }
+
+        private void requireOpen() {
+            if (finished || closed) {
+                throw new IllegalStateException("CDC ordered writer has stopped accepting rows");
             }
         }
     }

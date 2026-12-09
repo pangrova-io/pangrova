@@ -86,7 +86,12 @@ public final class CdcRangeIngestor {
         requireNotCancelled();
         requireObservedSource();
         requireNotCancelled();
-        var staging = new Staging(orderedRange);
+        try (var staging = new Staging(orderedRange)) {
+            return ingest(staging);
+        }
+    }
+
+    private CdcRangeIngestResult ingest(Staging staging) {
         Map<TopicPartitionOffset, List<Cursor>> cursors = new HashMap<>();
         Map<TopicPartitionOffset, Long> starts = new HashMap<>();
         List<Cursor> orderedCursors = new ArrayList<>();
@@ -143,15 +148,10 @@ public final class CdcRangeIngestor {
             }
         }
         requireNotCancelled();
-        staging.flush();
         var evidence = orderedCursors.stream().map(Cursor::evidence).toList();
         long consumed = evidence.stream().mapToLong(RangeEvidence::consumedRecords).sum();
         long decoded = evidence.stream().mapToLong(RangeEvidence::decodedEnvelopes).sum();
-        if (decoded == 0) {
-            // A completely traversed range with no rows still requires the owning
-            // connector's real typed no-data fragment, not a synthetic success.
-            staging.stage(List.of());
-        }
+        staging.finish(decoded == 0);
         requireNotCancelled();
         var observed = requireObservedSource();
         requireNotCancelled();
@@ -289,15 +289,19 @@ public final class CdcRangeIngestor {
     }
 
     /** Bounded complete-record staging shared by the independent and ordered connector paths. */
-    private final class Staging {
+    private final class Staging implements AutoCloseable {
         private final boolean ordered;
+        private final Optional<CdcRangeBatchWriter.OrderedRange> orderedWriter;
         private final List<CdcEnvelope> pending = new ArrayList<>();
         private final List<byte[]> fragments = new ArrayList<>();
         private long pendingPayloadBytes;
+        private long orderedPayloadBytes;
+        private int orderedRows;
         private long fragmentBytes;
 
         private Staging(boolean ordered) {
             this.ordered = ordered;
+            this.orderedWriter = ordered ? writer.openOrderedRange() : Optional.empty();
         }
 
         private void accept(SourceRecord record, Cursor cursor) {
@@ -305,7 +309,8 @@ public final class CdcRangeIngestor {
             if (payload > spec.bufferBudget().payloadBytes()) {
                 throw new IllegalArgumentException("CDC record exceeds its admitted staging payload");
             }
-            if (payload > spec.bufferBudget().payloadBytes() - pendingPayloadBytes) {
+            if (payload > spec.bufferBudget().payloadBytes()
+                    - (ordered ? orderedPayloadBytes : pendingPayloadBytes)) {
                 if (ordered) {
                     throw new IllegalArgumentException("CDC ordered range exceeds its payload limit");
                 }
@@ -317,7 +322,7 @@ public final class CdcRangeIngestor {
             if (changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
                 throw new IllegalArgumentException("CDC source record exceeds its decoded row limit");
             }
-            if (pending.size() + changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
+            if ((ordered ? orderedRows : pending.size()) + changes.size() > MAX_DECODED_ROWS_PER_BATCH) {
                 if (ordered) {
                     throw new IllegalArgumentException("CDC ordered range exceeds its decoded row limit");
                 }
@@ -325,11 +330,15 @@ public final class CdcRangeIngestor {
             }
             pending.addAll(changes);
             pendingPayloadBytes += payload;
+            if (ordered) {
+                orderedPayloadBytes += payload;
+                orderedRows += changes.size();
+            }
             cursor.observe(result);
         }
 
         private void finishPoll() {
-            if (!ordered) {
+            if (!ordered || orderedWriter.isPresent()) {
                 flush();
             }
         }
@@ -337,14 +346,34 @@ public final class CdcRangeIngestor {
         private void flush() {
             if (!pending.isEmpty()) {
                 requireNotCancelled();
-                stage(pending);
+                if (orderedWriter.isPresent()) {
+                    orderedWriter.orElseThrow().append(List.copyOf(pending));
+                } else {
+                    retain(writer.writeBatch(List.copyOf(pending)));
+                }
                 pending.clear();
             }
             pendingPayloadBytes = 0;
         }
 
-        private void stage(List<CdcEnvelope> envelopes) {
-            List<byte[]> actual = writer.writeBatch(List.copyOf(envelopes));
+        private void finish(boolean empty) {
+            flush();
+            if (orderedWriter.isPresent()) {
+                requireNotCancelled();
+                retain(orderedWriter.orElseThrow().finish());
+            } else if (empty) {
+                // A fully traversed empty range still needs the owning connector's typed receipt.
+                requireNotCancelled();
+                retain(writer.writeBatch(List.of()));
+            }
+        }
+
+        @Override
+        public void close() {
+            orderedWriter.ifPresent(CdcRangeBatchWriter.OrderedRange::close);
+        }
+
+        private void retain(List<byte[]> actual) {
             if (actual == null || actual.isEmpty()
                     || actual.stream().anyMatch(fragment -> fragment == null || fragment.length == 0)) {
                 throw new IllegalStateException("CDC batch writer returned no typed connector commit fragment");
