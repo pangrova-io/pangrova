@@ -4364,6 +4364,7 @@ artifacts:
       - org.pangrova.server.coordinator.http
       - org.pangrova.server.coordinator.http.endpoint
       - org.pangrova.server.coordinator.http.endpoint.catalog
+      - org.pangrova.server.coordinator.http.endpoint.catalog.response
       - org.pangrova.server.coordinator.http.endpoint.copy
       - org.pangrova.server.coordinator.http.endpoint.file
       - org.pangrova.server.coordinator.http.enums

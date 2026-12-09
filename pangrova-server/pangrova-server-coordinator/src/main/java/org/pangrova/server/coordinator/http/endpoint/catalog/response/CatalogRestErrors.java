@@ -1,4 +1,4 @@
-package org.pangrova.server.coordinator.http.endpoint;
+package org.pangrova.server.coordinator.http.endpoint.catalog.response;
 
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.core.Response;
@@ -12,8 +12,8 @@ import org.pangrova.metadata.api.exception.CatalogNotFoundException;
 import org.pangrova.metadata.api.exception.TableNotFoundException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
-import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.ErrorBody;
-import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse.ErrorResponse;
+import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.ErrorBody;
+import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.ErrorResponse;
 
 /**
  * Single owner of the REST catalog error contract.
