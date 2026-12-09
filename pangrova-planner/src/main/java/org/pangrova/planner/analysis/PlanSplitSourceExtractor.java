@@ -21,9 +21,16 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.util.DateString;
+import org.apache.calcite.util.TimeString;
+import org.apache.calcite.util.TimestampString;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -249,7 +256,7 @@ public final class PlanSplitSourceExtractor {
             }
             ComparisonOperands ops = resolveComparisonOperands(
                     child.getOperands().get(0), child.getOperands().get(1));
-            if (ops == null || ops.literal().getValue() == null) {
+            if (ops == null || ops.literal().isNull()) {
                 return;
             }
             String col = scan.getRowType().getFieldList()
@@ -279,7 +286,7 @@ public final class PlanSplitSourceExtractor {
         }
         ComparisonOperands operands = resolveComparisonOperands(
                 call.getOperands().get(0), call.getOperands().get(1));
-        if (operands == null || operands.literal().getValue() == null) {
+        if (operands == null || operands.literal().isNull()) {
             return;
         }
         applyComparisonDomain(call, scan, domains, operands);
@@ -302,11 +309,31 @@ public final class PlanSplitSourceExtractor {
     }
 
     private static Comparable<?> coerceLiteralValue(ComparisonOperands operands) {
-        Object raw = operands.literal().getValue();
+        Object raw = operands.literal().getValueAs(Comparable.class);
         if (raw == null) {
             return null;
         }
         SqlTypeName columnType = operands.ref().getType().getSqlTypeName();
+        // RexLiteral.getValue() exposes DATE/TIME/TIMESTAMP as Calendar and
+        // loses sub-millisecond precision. Carry their exact neutral values instead.
+        if (raw instanceof DateString date) {
+            return columnType == SqlTypeName.DATE ? LocalDate.parse(date.toString()) : null;
+        }
+        if (raw instanceof TimeString time) {
+            return columnType == SqlTypeName.TIME && operands.literal().getTypeName() == columnType
+                    ? LocalTime.parse(time.toString()) : null;
+        }
+        if (raw instanceof TimestampString timestamp) {
+            if (columnType == SqlTypeName.TIMESTAMP && operands.literal().getTypeName() == columnType) {
+                return LocalDateTime.parse(timestamp.toString().replace(' ', 'T'));
+            }
+            if (columnType == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE
+                    && operands.literal().getTypeName() == columnType) {
+                // Calcite's RexLiteral stores the local-time-zone timestamp on the UTC timeline.
+                return LocalDateTime.parse(timestamp.toString().replace(' ', 'T')).toInstant(ZoneOffset.UTC);
+            }
+            return null;
+        }
         if (raw instanceof java.math.BigDecimal bd) {
             return switch (columnType) {
                 case DOUBLE, FLOAT, REAL -> bd.doubleValue();

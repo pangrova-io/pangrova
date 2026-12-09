@@ -94,8 +94,10 @@ if selection is not None:
             print(start, stop, batch.num_rows)
 ```
 
-This helper delegates to the existing bounded Flight and range readers. It
-does not select a training framework, assign workers, reorder samples,
+This helper delegates to the existing bounded Flight and range readers. A
+logical materialized range pins the original Arrow schema, including field
+and schema metadata, across each nonempty admitted page. It does not select
+a training framework, assign workers, reorder samples,
 automatically retry or advance application checkpoints. An ordered checkpoint
 also stores its canonical source version vector and uses encoding version 2;
 it can be restored only for the exact saved publication and range.
@@ -196,6 +198,14 @@ observed row count, never a stable ordinal or cardinality guarantee, and even
 an empty snapshot exports its exact schema. Neither function closes the
 caller-owned output. If the read, output or final close fails, discard the
 unpublished draft rather than using its potentially incomplete content.
+
+To supply a complete nonempty logical range as a single Arrow IPC stream,
+use `export_logical_dataset_range_arrow_ipc(connect, request, draft)`. It
+automatically visits the exact bounded planned pages in ordinal order,
+closes each admitted read before planning the next, and preserves one exact
+Arrow schema and its metadata across the complete stream. The return count
+confirms the requested range, not application processing or checkpoint
+commit. Publish the caller-owned draft after success and file close.
 
 ## Ordered materialized range
 

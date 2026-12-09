@@ -22,7 +22,8 @@ from pangrova.dataset import (DatasetRangeCheckpoint, DatasetRangeExpired, Datas
 from pangrova.dataset_client import (get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range,
                                      get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status,
                                      get_dataset_manifest, iter_dataset_batches, next_dataset_page,
-                                     export_dataset_range_arrow_ipc, export_snapshot_dataset_arrow_ipc)
+                                     export_dataset_range_arrow_ipc, export_snapshot_dataset_arrow_ipc,
+                                     export_logical_dataset_range_arrow_ipc)
 
 
 class FixtureFlight(flight.FlightServerBase):
@@ -32,6 +33,8 @@ class FixtureFlight(flight.FlightServerBase):
         self.rows = [0, 1, 2]
         self.extra_rows = []
         self.label_bytes = 0
+        self.label_metadata = None
+        self.schema_metadata = None
 
     def do_get(self, context, ticket):
         self.calls += 1
@@ -41,7 +44,9 @@ class FixtureFlight(flight.FlightServerBase):
         values = self.rows[int(start):int(stop)] + self.extra_rows
         if self.label_bytes:
             # Generate one genuinely large variable-width Arrow batch at a time.
-            schema = pa.schema([("id", pa.int64()), ("label", pa.binary())])
+            schema = pa.schema([pa.field("id", pa.int64()),
+                                pa.field("label", pa.binary(), metadata=self.label_metadata)],
+                               metadata=self.schema_metadata)
             def batches():
                 for i in range(0, len(values), 2):
                     ids = values[i:i + 2]
@@ -249,6 +254,65 @@ class DatasetClientTest(unittest.TestCase):
                          ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE"])
         self.assertEqual(self.rest.range_observations,
                          [("fixture-read-1", "FINISHED"), ("fixture-read-2", "FINISHED")])
+
+    def test_framework_neutral_logical_pages_preserve_arrow_types_and_field_metadata(self):
+        self.flight_server.rows = list(range(8))
+        self.flight_server.label_bytes = 17
+        self.flight_server.label_metadata = {b"fixture.media": b"synthetic"}
+        self.flight_server.schema_metadata = {b"fixture.dataset": b"version-7"}
+        self.rest.manifest["splitRowCounts"]["all"] = 8
+        self.rest.segments = [(0, 3, 40 * 1024 * 1024), (3, 6, 35 * 1024 * 1024), (6, 8, 35 * 1024 * 1024)]
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 1, 8, ("id", "label"))
+        expected_schema = pa.schema([pa.field("id", pa.int64()),
+                                     pa.field("label", pa.binary(), metadata=self.flight_server.label_metadata)],
+                                    metadata=self.flight_server.schema_metadata)
+        observed = []
+        with iter_dataset_batches(self.rest.client, request) as stream:
+            for start, stop, batch in stream:
+                self.assertTrue(batch.schema.equals(expected_schema, check_metadata=True))
+                self.assertEqual(batch.column("id").to_pylist(), list(range(start, stop)))
+                self.assertEqual(batch.column("label").to_pylist(), [bytes([i]) * 17 for i in range(start, stop)])
+                observed.extend(range(start, stop))
+        self.assertEqual(observed, list(range(1, 8)))
+        self.assertEqual(self.flight_server.calls, 3)
+        self.assertEqual([event[0] for event in self.rest.events],
+                         ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE",
+                          "POST", "POST", "GET", "DELETE"])
+
+    def test_logical_range_arrow_ipc_export_uses_one_draft_across_verified_pages(self):
+        self.flight_server.rows = list(range(6))
+        self.flight_server.label_bytes = 13
+        self.flight_server.label_metadata = {b"fixture.media": b"synthetic"}
+        self.flight_server.schema_metadata = {b"fixture.dataset": b"version-7"}
+        self.rest.manifest["splitRowCounts"]["all"] = 6
+        self.rest.segments = [(0, 2, 40 * 1024 * 1024), (2, 5, 35 * 1024 * 1024), (5, 6, 35 * 1024 * 1024)]
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 1, 6, ("id", "label"))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        with TemporaryFile("w+b") as output:
+            self.assertEqual(export_logical_dataset_range_arrow_ipc(self.rest.client, request, output), 5)
+            self.assertFalse(output.closed)
+            output.seek(0)
+            with pa.ipc.open_stream(output) as reader:
+                expected_schema = pa.schema([pa.field("id", pa.int64()),
+                                             pa.field("label", pa.binary(),
+                                                      metadata=self.flight_server.label_metadata)],
+                                            metadata=self.flight_server.schema_metadata)
+                self.assertTrue(reader.schema.equals(expected_schema, check_metadata=True))
+                self.assertEqual(reader.read_all().to_pydict(),
+                                 {"id": list(range(1, 6)), "label": [bytes([i]) * 13 for i in range(1, 6)]})
+        self.assertEqual(checkpoint.next_position, request.start)
+        self.assertEqual(self.flight_server.calls, 3)
+        self.assertEqual([event[0] for event in self.rest.events],
+                         ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE",
+                          "POST", "POST", "GET", "DELETE"])
+        plans = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/next-page"]
+        reads = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/open-range"]
+        self.assertEqual([(1, 6), (2, 6), (5, 6)], [(body["start"], body["stop"]) for body in plans])
+        self.assertEqual([(1, 2), (2, 5), (5, 6)], [(body["start"], body["stop"]) for body in reads])
 
     def test_snapshot_arrow_ipc_export_preserves_schema_even_when_empty(self):
         with self.rest.client() as client:

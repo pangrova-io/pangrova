@@ -417,6 +417,8 @@ def _write_ipc_batches(ipc, output: BinaryIO, batches: Iterator[RecordBatch], sc
             rows += first.num_rows
             del first
         for batch in batches:
+            if not batch.schema.equals(schema, check_metadata=True):
+                raise DatasetReadError("Dataset Arrow IPC batches differ from the exact export schema")
             writer.write_batch(batch)
             rows += batch.num_rows
             del batch
@@ -476,19 +478,31 @@ class DatasetClientReader:
 def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRangeRequest):
     """Read a logical range as verified contiguous pages and Arrow batches.
 
-    Each result is (start, stop, batch) in immutable global ordinal order.
-    Consumers persist their own next ordinal after consuming a batch. No
-    training topology, checkpoint or automatic retry is managed here.
+    Each result is (start, stop, batch) in immutable global ordinal order
+    with one exact Arrow schema across all pages. Consumers persist their own
+    next ordinal after consuming a batch. No training topology, checkpoint
+    or automatic retry is managed here.
     """
     reader = DatasetClientReader(client_factory)
 
     def batches():
         position = request.start
+        schema = None
         while position < request.stop:
             with reader(replace(request, start=position)) as session:
+                # Flight fixes the schema within a stream. Compare the first
+                # batch of each new nonempty admitted page, not every row or
+                # batch of the same page. Schema metadata holds no row buffers.
+                page_schema_checked = False
                 for batch in session.batches:
-                    end = position + batch.num_rows
                     try:
+                        if not page_schema_checked:
+                            if schema is None:
+                                schema = batch.schema
+                            elif not batch.schema.equals(schema, check_metadata=True):
+                                raise DatasetReadError("Dataset logical pages differ from the original Arrow schema")
+                            page_schema_checked = True
+                        end = position + batch.num_rows
                         yield position, end, batch
                     finally:
                         del batch
@@ -511,6 +525,30 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
                 raise
             if cleanup is not primary:
                 raise primary from cleanup
+
+
+def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client], request: DatasetRangeRequest,
+                                           output: BinaryIO) -> int:
+    """Stream one complete ordered logical range into a single caller-owned Arrow IPC draft.
+
+    Each immutable page is planned, read and closed before the next is opened.
+    Only a successful return confirms all requested rows and accepted read-close
+    intent; the caller owns draft publication and any application checkpoint.
+    """
+    from pyarrow import ipc
+
+    _require_ipc_output(output)
+    with iter_dataset_range(client_factory, request) as stream:
+        def batches():
+            for _, _, batch in stream:
+                try:
+                    yield batch
+                finally:
+                    del batch
+
+        with closing(batches()) as payload:
+            rows = _write_ipc_batches(ipc, output, payload)
+    return rows
 
 
 @contextmanager

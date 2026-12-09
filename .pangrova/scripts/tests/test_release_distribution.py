@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 
@@ -65,6 +66,42 @@ class ReleaseDistributionTest(unittest.TestCase):
             release.validate_release_version("candidate-1", VERSION, candidate=True)
         with self.assertRaisesRegex(ValueError, "non-SNAPSHOT"):
             release.validate_release_version(TAG, VERSION)
+
+    def test_explicit_candidate_isolated_layout_uses_canonical_stage_flags(self):
+        project = self.root / "project"
+        library = self.root / "lib"
+        selected = release.isolated_connector_selection(True, ("paimon", "iceberg"))
+        self.assertEqual(("iceberg", "paimon"), selected)
+        self.assertEqual([sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"),
+                          str(project), str(library), "--install-isolated-iceberg", "--install-isolated-paimon"],
+                         release.role_stage_command(project, library, selected))
+        self.assertEqual([sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"),
+                          str(project), str(library), "--verify-installed-isolated-connector", "iceberg",
+                          "--verify-installed-isolated-connector", "paimon"],
+                         release.role_replay_command(project, library, selected))
+        self.assertEqual(release.role_stage_command(project, library, ()),
+                         release.role_stage_command(project, library, release.isolated_connector_selection(False, ())))
+        distribution = self.root / "distribution"
+        distribution.mkdir()
+        release.write_isolated_connector_instructions(distribution, selected)
+        instructions = (distribution / "ISOLATED-CONNECTORS.md").read_text()
+        self.assertIn("Selected private connectors: iceberg, paimon.", instructions)
+        for role in release.ROLE_MAINS:
+            self.assertIn(f"<distribution>/lib/{role}/plugins", instructions)
+        default = self.root / "default"
+        default.mkdir()
+        release.write_isolated_connector_instructions(default, ())
+        self.assertEqual([], list(default.iterdir()))
+
+    def test_explicit_isolated_selection_cli_forwards_repeated_connectors(self):
+        args = ["package-release.py", "assemble", "--project", str(self.root), "--classifier", "linux-x86_64",
+                "--native-dir", str(self.root / "native"), "--bundle-dir", str(self.root / "bundle"),
+                "--tag", TAG, "--candidate", "--source", SOURCE, "--run-id", "10", "--run-attempt", "2",
+                "--output", str(self.root / "output"), "--isolated-connector", "paimon",
+                "--isolated-connector", "iceberg"]
+        with patch.object(sys, "argv", args), patch.object(release, "assemble") as assemble:
+            release.main()
+        self.assertEqual(assemble.call_args.args[-2:], (True, ["paimon", "iceberg"]))
 
     def test_collect_rejects_formal_version_mismatch_before_asset_io(self):
         with self.assertRaisesRegex(ValueError, "non-SNAPSHOT"):
@@ -167,7 +204,7 @@ class ReleaseDistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "packaged role closure"):
             release.validate_distribution(distribution, bundle_name, bundle_sha)
 
-    def aggregate_fixture(self):
+    def aggregate_fixture(self, isolated_connectors=()):
         artifacts = self.root / "artifacts"
         for classifier in release.PLATFORMS:
             directory = artifacts / f"release-dist-{classifier}"
@@ -182,6 +219,8 @@ class ReleaseDistributionTest(unittest.TestCase):
                 "native": {"name": raw.name, "sha256": release.sha256(raw)},
                 "bundle": {"name": bundle.name, "sha256": release.sha256(bundle)},
             }
+            if isolated_connectors:
+                metadata["isolatedConnectors"] = list(isolated_connectors)
             stage = self.root / name
             stage.mkdir()
             (stage / "release-provenance.json").write_text(json.dumps(metadata))
@@ -190,8 +229,10 @@ class ReleaseDistributionTest(unittest.TestCase):
             metadata["archive"] = {"name": archive.name, "sha256": release.sha256(archive)}
             # Fixture for already-verified platform receipt; actual platform
             # assembly runs native loading and class probes, never this stub.
-            metadata["verification"] = {"archiveExtracted": True, "roleEntryPointsLoaded": True,
-                                        "workerNativeLoaded": True}
+            metadata["verification"] = {
+                "archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True}
+            if isolated_connectors:
+                metadata["verification"]["isolatedConnectorRolesVerified"] = list(isolated_connectors)
             (directory / (name + ".json")).write_text(json.dumps(metadata))
         return artifacts
 
@@ -207,6 +248,21 @@ class ReleaseDistributionTest(unittest.TestCase):
             self.assertEqual(digest, release.sha256(output / name))
         for classifier in release.PLATFORMS:
             self.assertTrue((output / release.native_name(classifier, True)).is_file())
+
+    def test_complete_candidate_aggregate_preserves_selected_layout(self):
+        artifacts = self.aggregate_fixture(("iceberg", "paimon"))
+        output = self.root / "isolated-output"
+        release.collect(artifacts, output, TAG, SOURCE, 10, 2, VERSION, candidate=True,
+                        isolated_connectors=("paimon", "iceberg"))
+        self.assertEqual(17, len(list(output.iterdir())))
+        for classifier in release.PLATFORMS:
+            name = f"pangrova-{TAG[1:]}-{classifier}"
+            metadata = json.loads((output / (name + ".json")).read_text())
+            self.assertEqual(["iceberg", "paimon"], metadata["isolatedConnectors"])
+            self.assertEqual(["iceberg", "paimon"], metadata["verification"]["isolatedConnectorRolesVerified"])
+            with tarfile.open(output / (name + ".tar.gz")) as archive:
+                with archive.extractfile(name + "/release-provenance.json") as inner:
+                    self.assertEqual(["iceberg", "paimon"], json.load(inner)["isolatedConnectors"])
 
     def test_missing_platform_and_wrong_attempt_fail_collection(self):
         artifacts = self.aggregate_fixture()

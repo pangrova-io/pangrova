@@ -92,6 +92,7 @@ public final class PangrovaCli {
         out.println("Authentication: --token | --token-env | --user with --password");
         out.println("Transport: --ssl --ssl-trust-store --ssl-trust-store-password");
         out.println("Batch: --file --output --execution-receipt");
+        out.println("Dataset: --dataset-action status|export (export requires --dataset-output)");
         out.println("See docs/getting-started/clients/cli.md for the remaining command options.");
     }
 
@@ -116,6 +117,10 @@ public final class PangrovaCli {
         }
         if (parsed.execution instanceof StageRun stage) {
             runStageCommand(parsed, stage.command(), out);
+            return;
+        }
+        if (parsed.execution instanceof DatasetExportRun export) {
+            runDatasetExport(parsed, export.command(), out);
             return;
         }
         if (parsed.execution instanceof DatasetRun dataset) {
@@ -169,6 +174,16 @@ public final class PangrovaCli {
         }
         writeReceipt(receipt, "Query job", out);
         command.requireSuccess(receipt);
+    }
+
+    private static void runDatasetExport(CliArgs parsed, DatasetExportCommand command, java.io.PrintStream out) {
+        Object receipt;
+        try (PangrovaRestClient client = createClient(parsed)) {
+            receipt = command.execute(client.trainingDatasets(), parsed.queryTimeout);
+        } catch (IOException failure) {
+            throw new java.io.UncheckedIOException("Dataset local export failed", failure);
+        }
+        writeReceipt(receipt, "Dataset export", out);
     }
 
     private static void runDatasetCommand(CliArgs parsed, DatasetMetadataCommand command, java.io.PrintStream out) {
@@ -325,6 +340,8 @@ public final class PangrovaCli {
         if (file != null) return new FileRun(file);
         var stage = StageImportCommand.parse(params);
         if (stage != null) return new StageRun(stage);
+        var export = DatasetExportCommand.parse(params);
+        if (export != null) return new DatasetExportRun(export);
         var dataset = DatasetMetadataCommand.parse(params);
         if (dataset != null) return new DatasetRun(dataset);
         var diagnostics = QueryDiagnosticsCommand.parse(params);
@@ -518,6 +535,7 @@ public final class PangrovaCli {
         allowed.addAll(LineageCommand.OPTIONS);
         allowed.addAll(StageImportCommand.OPTIONS);
         allowed.addAll(DatasetMetadataCommand.OPTIONS);
+        allowed.addAll(DatasetExportCommand.OPTIONS);
         allowed.addAll(QueryDiagnosticsCommand.OPTIONS);
         allowed.addAll(FileOperationCommand.OPTIONS);
         allowed.addAll(QueryJobCommand.OPTIONS);
@@ -601,7 +619,7 @@ public final class PangrovaCli {
 
     /** Each invocation owns exactly one execution mode. */
     sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun,
-            DatasetRun, DiagnosticsRun, LineageRun, CatalogRun {}
+            DatasetRun, DatasetExportRun, DiagnosticsRun, LineageRun, CatalogRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -626,6 +644,12 @@ public final class PangrovaCli {
     record FileRun(FileOperationCommand.Invocation invocation) implements CliRun {
         FileRun {
             java.util.Objects.requireNonNull(invocation, "FILE command");
+        }
+    }
+
+    record DatasetExportRun(DatasetExportCommand command) implements CliRun {
+        DatasetExportRun {
+            java.util.Objects.requireNonNull(command, "Dataset export command");
         }
     }
 

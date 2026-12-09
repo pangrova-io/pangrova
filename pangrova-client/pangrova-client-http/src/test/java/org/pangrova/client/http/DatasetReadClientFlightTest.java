@@ -147,7 +147,7 @@ class DatasetReadClientFlightTest {
                 assertThat(fixture.statusCalls).hasValue(1);
                 assertThat(fixture.closeCalls).hasValue(1);
             }
-            assertIpcPayload(bytes.toByteArray());
+            assertIpcPayload(bytes.toByteArray(), 1);
             assertThat(fixture.openRequests).containsExactly(expectedRange(request));
             assertThat(fixture.flightCalls).hasValue(1);
         }
@@ -166,14 +166,14 @@ class DatasetReadClientFlightTest {
                 assertThat(fixture.closeCalls).hasValue(1);
             }
             assertThat(published.rowCount()).isNull();
-            assertIpcPayload(bytes.toByteArray());
+            assertIpcPayload(bytes.toByteArray(), 1);
             assertThat(fixture.openPaths).containsExactly(
                     "/v1/training-datasets/lake/training/samples/versions/7/open-snapshot");
             assertThat(fixture.flightCalls).hasValue(1);
         }
     }
 
-    private static void assertIpcPayload(byte[] bytes) throws IOException {
+    private static void assertIpcPayload(byte[] bytes, int pages) throws IOException {
         try (var allocator = new RootAllocator(16L * 1024 * 1024);
                 var reader = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
             var values = new ArrayList<Long>();
@@ -189,10 +189,13 @@ class DatasetReadClientFlightTest {
             }
             assertThat(reader.getVectorSchemaRoot().getSchema().getFields())
                     .extracting(org.apache.arrow.vector.types.pojo.Field::getName).containsExactlyElementsOf(COLUMNS);
-            assertThat(values).containsExactly(41L, 42L, 43L);
-            assertThat(payloads.get(0)).containsExactly(1);
-            assertThat(payloads.get(1)).isNull();
-            assertThat(payloads.get(2)).containsExactly(3);
+            assertThat(values).hasSize(pages * 3);
+            for (int offset = 0; offset < values.size(); offset += 3) {
+                assertThat(values.subList(offset, offset + 3)).containsExactly(41L, 42L, 43L);
+                assertThat(payloads.get(offset)).containsExactly(1);
+                assertThat(payloads.get(offset + 1)).isNull();
+                assertThat(payloads.get(offset + 2)).containsExactly(3);
+            }
         }
     }
 
@@ -224,6 +227,28 @@ class DatasetReadClientFlightTest {
             assertThat(fixture.closeCalls).hasValue(2);
             assertThat(fixture.overlapCalls).hasValue(0);
             assertThat(fixture.active.get()).isNull();
+        }
+    }
+
+    @Test
+    void logicalRangeExportsOneNativeArrowIpcAcrossExactPageClose() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            var request = logicalRange();
+            var checkpoint = DatasetRangeCheckpoint.begin(request);
+            var bytes = new ByteArrayOutputStream();
+            try (var output = Channels.newChannel(bytes)) {
+                assertThat(rest.trainingDatasets().exportLogicalRangeArrowIpc(request, output, TIMEOUT)).isEqualTo(6);
+                assertThat(output.isOpen()).isTrue();
+            }
+            assertIpcPayload(bytes.toByteArray(), 2);
+            var remainder = new DatasetRangeRequest(request.versionStatus(), STOP, request.stop(), COLUMNS);
+            assertThat(fixture.plannedRequests).containsExactly(expectedRange(request), expectedRange(remainder));
+            assertThat(fixture.flightCalls).hasValue(2);
+            assertThat(fixture.statusCalls).hasValue(2);
+            assertThat(fixture.closeCalls).hasValue(2);
+            assertThat(fixture.overlapCalls).hasValue(0);
+            assertThat(fixture.active.get()).isNull();
+            assertThat(checkpoint.nextPosition()).isEqualTo(START);
         }
     }
 

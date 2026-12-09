@@ -15,9 +15,12 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
+import org.apache.arrow.vector.dictionary.Dictionary;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -36,6 +39,44 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Checks CLI cell rendering and bounded table delivery. */
 class ResultDisplayTest {
+
+    @Test
+    void dictionaryValuesDisplayAsLogicalLabelsAndNestedValues() throws Exception {
+        var encoding = new DictionaryEncoding(20, false, new ArrowType.Int(32, true));
+        var label = new Field("label", new FieldType(true, encoding.getIndexType(), encoding, null), List.of());
+        var items = new Field("items", FieldType.nullable(new ArrowType.List()),
+                List.of(new Field("item", label.getFieldType(), List.of())));
+        var output = new ByteArrayOutputStream();
+        try (var allocator = new RootAllocator();
+                var root = VectorSchemaRoot.create(new Schema(List.of(label, items)), allocator)) {
+            var dictionary = new VarCharVector("labels", allocator);
+            try (var provider = new DictionaryProvider.MapDictionaryProvider(new Dictionary(dictionary, encoding));
+                    var writer = new ArrowStreamWriter(root, provider, output)) {
+                dictionary.allocateNew();
+                dictionary.setSafe(0, "湖".getBytes(StandardCharsets.UTF_8));
+                dictionary.setSafe(1, "river".getBytes(StandardCharsets.UTF_8));
+                dictionary.setValueCount(2);
+                root.allocateNew();
+                var labels = (IntVector) root.getVector("label");
+                labels.setSafe(0, 0);
+                labels.setNull(1);
+                var lists = (ListVector) root.getVector("items");
+                var indexes = (IntVector) lists.getDataVector();
+                int start = lists.startNewValue(0);
+                indexes.setSafe(start, 1);
+                indexes.setNull(start + 1);
+                indexes.setSafe(start + 2, 0);
+                lists.endValue(0, 3);
+                lists.setNull(1);
+                root.setRowCount(2);
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            }
+        }
+        assertThat(render(output.toByteArray())).contains("label", "items", "湖", "[river, null, 湖]", "NULL",
+                "2 rows");
+    }
 
     @Test
     void canonicalUuidWireValuesRenderAsUuidStringsAndSqlNull() throws Exception {

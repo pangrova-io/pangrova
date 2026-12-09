@@ -293,6 +293,12 @@ class RuntimeClasspathTest(unittest.TestCase):
                                  [("COORDINATOR",), ("WORKER",), ("COORDINATOR", "WORKER")])
                 self.assertEqual(len({args[0] for _, args in evidence}), 1)
                 self.assertFalse(Path(evidence[0][1][0]).exists())
+                if installed:
+                    evidence.clear()
+                    with patch.object(stage, "probe_isolated_connector", side_effect=probe):
+                        stage.verify_installed_isolated_roles(self.home, library, selected)
+                    self.assertEqual([role for role, _ in evidence], ["coordinator", "worker", "standalone"])
+                    self.assertFalse(Path(evidence[0][1][0]).exists())
                 for role, manifest in manifests.items():
                     role_dir = library / role
                     self.assertEqual((role_dir / "classpath.list").read_text(),
@@ -310,6 +316,24 @@ class RuntimeClasspathTest(unittest.TestCase):
                         result = self.resolve(role, library.parent)
                         self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout.strip(), str(role_dir / f"{role}.jar"))
+
+    def test_selected_catalog_and_lance_install_replays_final_co_resident_roles(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        library = self.home / "lib"
+        closure = [self.home / "lance.jar"]
+        selected = ("iceberg", "paimon", "lance")
+        evidence = []
+        with patch.object(stage, "qualify_catalog_roles", side_effect=lambda *args, **kwargs: evidence.append(
+                ("catalogs", args[2], kwargs["install"]))), \
+                patch.object(stage, "lance_runtime_closure", return_value=closure), \
+                patch.object(stage, "install_isolated_lance_role", side_effect=lambda role, *_: evidence.append(role)), \
+                patch.object(stage, "verify_installed_isolated_roles", side_effect=lambda *args: evidence.append(
+                    ("final", args[2]))):
+            stage.install_selected_connector_roles(self.home, library, selected)
+        self.assertEqual([("catalogs", [(stage.ICEBERG_MODULE, "iceberg"), (stage.PAIMON_MODULE, "paimon")], True),
+                          *stage.ROLES, ("final", selected)], evidence)
 
     def test_installed_lance_roles_are_consumed_by_the_ordered_launcher(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
@@ -345,6 +369,9 @@ class RuntimeClasspathTest(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), str(directory / "host.jar"))
         self.assertEqual(flat.read_bytes(), application.read_bytes())
         self.assertEqual(shared_manifest.read_text(), bundled_names)
+        with patch.object(stage, "probe_isolated_lance") as replay:
+            stage.verify_installed_isolated_roles(self.home, self.home / "lib", ("lance",))
+        self.assertEqual([call.args[0] for call in replay.call_args_list], list(stage.CONNECTOR_ROLES))
 
     def test_stager_checks_binary_contents_even_under_unrelated_artifact_names(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")

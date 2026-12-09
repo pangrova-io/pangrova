@@ -41,8 +41,12 @@ record DatasetMetadataCommand(DatasetVersionId id) {
                 throw new IllegalArgumentException("Dataset observation does not accept " + option);
             }
         }
-        return new DatasetMetadataCommand(new DatasetVersionId(required(params, CATALOG), required(params, SCHEMA),
-                required(params, NAME), version(required(params, VERSION))));
+        return new DatasetMetadataCommand(parseId(params));
+    }
+
+    static DatasetVersionId parseId(Map<String, String> params) {
+        return new DatasetVersionId(required(params, CATALOG), required(params, SCHEMA),
+                required(params, NAME), version(required(params, VERSION)));
     }
 
     private static String required(Map<String, String> params, String option) {

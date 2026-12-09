@@ -28,6 +28,7 @@ ROLE_MAINS = {
     "worker": "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain",
     "standalone": "org.pangrova.standalone.PangrovaStandaloneMain",
 }
+ISOLATABLE_CONNECTORS = ("iceberg", "lance", "paimon")
 CLI_MAIN = "org.pangrova.client.cli.PangrovaCli"
 SHUFFLE_MAIN = "org.pangrova.shuffle.deployment.PangrovaShuffleServer"
 NATIVE_LOADER = "org.pangrova.worker.jni.NativeLibraryLoader"
@@ -251,7 +252,7 @@ def create_archive(distribution, archive, epoch):
             tar.add(distribution, arcname=distribution.name, filter=normalize)
 
 
-def verify_archive(archive, root_name, metadata, run_probes=True):
+def verify_archive(archive, root_name, metadata, run_probes=True, project=None):
     with tempfile.TemporaryDirectory(prefix="pangrova-release-extract-") as work:
         directory = Path(work)
         with tarfile.open(archive, mode="r:gz") as tar:
@@ -272,6 +273,11 @@ def verify_archive(archive, root_name, metadata, run_probes=True):
         validate_distribution(distribution, metadata["bundle"]["name"], metadata["bundle"]["sha256"])
         if run_probes:
             verify_runtime(distribution)
+            selected = metadata.get("isolatedConnectors", [])
+            if selected:
+                if project is None:
+                    fail("Isolated connector candidate replay requires its same-source project")
+                subprocess.run(role_replay_command(project, distribution / "lib", selected), check=True)
 
 
 def empty_output(directory):
@@ -280,7 +286,61 @@ def empty_output(directory):
         fail(f"Release output directory must be empty: {directory}")
 
 
-def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, run_id, run_attempt, candidate=False):
+def isolated_connector_selection(candidate, connectors):
+    selected = tuple(sorted(connectors))
+    if len(set(selected)) != len(selected) or any(name not in ISOLATABLE_CONNECTORS for name in selected):
+        fail("Choose each supported isolated connector once")
+    if selected and not candidate:
+        fail("Explicit isolated connector layout requires candidate packaging")
+    return selected
+
+
+def role_stage_command(project, library, isolated_connectors):
+    return [sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"),
+            str(project), str(library),
+            *(f"--install-isolated-{name}" for name in isolated_connectors)]
+
+
+def role_replay_command(project, library, isolated_connectors):
+    command = [sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"), str(project), str(library)]
+    for name in isolated_connectors:
+        command.extend(["--verify-installed-isolated-connector", name])
+    return command
+
+
+def runtime_verification(isolated_connectors):
+    proof = {"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True}
+    if isolated_connectors:
+        proof["isolatedConnectorRolesVerified"] = list(isolated_connectors)
+    return proof
+
+
+def write_isolated_connector_instructions(distribution, connectors):
+    if not connectors:
+        return
+    lines = [
+        "# Isolated connector qualification candidate",
+        "",
+        "Selected private connectors: " + ", ".join(connectors) + ".",
+        "",
+        "This candidate retains the flat regression inventory, but each role uses its own",
+        "private provider installation. Before starting a role, set the existing YAML",
+        "configuration option connector.plugin-directory to the absolute extracted path:",
+        "",
+    ]
+    for role in ROLE_MAINS:
+        lines.append(f"- {role}: <distribution>/lib/{role}/plugins")
+    lines.extend([
+        "",
+        "Do not put the selected provider JARs back on the role classpath. Other bundled",
+        "connectors are unchanged. The candidate does not switch the default release layout.",
+    ])
+    (distribution / "ISOLATED-CONNECTORS.md").write_text("\n".join(lines) + "\n")
+
+
+def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, run_id, run_attempt,
+             candidate=False, isolated_connectors=()):
+    isolated_connectors = isolated_connector_selection(candidate, isolated_connectors)
     epoch = source_identity(project, source)
     maven_version = version(project)
     release_version = validate_release_version(tag, maven_version, candidate)
@@ -298,15 +358,17 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
         "native": {"name": native_name(classifier, qualified=True), "sha256": raw_sha},
         "bundle": {"name": bundle.name, "sha256": bundle_sha},
     }
+    if isolated_connectors:
+        metadata["isolatedConnectors"] = list(isolated_connectors)
     with tempfile.TemporaryDirectory(prefix="pangrova-release-stage-") as work:
         distribution = Path(work) / root_name
         distribution.mkdir()
-        subprocess.run([sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"),
-                        str(project), str(distribution / "lib")], check=True)
+        subprocess.run(role_stage_command(project, distribution / "lib", isolated_connectors), check=True)
         for name in ("bin", "etc"):
             copy_source_tree(project, name, distribution)
         for name in ("LICENSE", "NOTICE"):
             shutil.copyfile(check_file(project / name), distribution / name)
+        write_isolated_connector_instructions(distribution, isolated_connectors)
         (distribution / "cli").mkdir()
         (distribution / "lib/shuffle").mkdir()
         for module, artifact, location in (
@@ -319,15 +381,17 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
         (distribution / "SHA256SUMS").write_text(files_manifest(distribution))
         archive = output / (root_name + ".tar.gz")
         create_archive(distribution, archive, epoch)
-        verify_archive(archive, root_name, metadata)
+        verify_archive(archive, root_name, metadata, project=project)
     shutil.copyfile(raw, output / metadata["native"]["name"])
     shutil.copyfile(bundle, output / bundle.name)
     metadata["archive"] = {"name": archive.name, "sha256": sha256(archive)}
-    metadata["verification"] = {"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True}
+    metadata["verification"] = runtime_verification(isolated_connectors)
     (output / (root_name + ".json")).write_text(json.dumps(metadata, sort_keys=True, indent=2) + "\n")
 
 
-def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_version, candidate=False):
+def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_version,
+            candidate=False, isolated_connectors=()):
+    isolated_connectors = isolated_connector_selection(candidate, isolated_connectors)
     release_version = validate_release_version(tag, maven_version, candidate)
     empty_output(output)
     expected_dirs = {f"release-dist-{platform}" for platform in PLATFORMS}
@@ -348,8 +412,9 @@ def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_versi
         }
         if any(metadata.get(key) != value for key, value in expected.items()):
             fail(f"Release artifact identity mismatch: {classifier}")
-        if metadata.get("verification") != {
-                "archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True}:
+        if metadata.get("isolatedConnectors", []) != list(isolated_connectors):
+            fail(f"Release artifact isolated connector selection differs: {classifier}")
+        if metadata.get("verification") != runtime_verification(isolated_connectors):
             fail(f"Release archive missing packaging verification: {classifier}")
         filenames = {
             "native": native_name(classifier, qualified=True),
@@ -402,6 +467,9 @@ def main():
     for subparser in (assembly, aggregate):
         subparser.add_argument("--tag", required=True)
         subparser.add_argument("--candidate", action="store_true")
+        subparser.add_argument("--isolated-connector", action="append", default=[], choices=ISOLATABLE_CONNECTORS,
+                               help="Install a private connector in the explicit qualification candidate; "
+                                    "repeat for co-resident connectors, use the same selection on collect")
         subparser.add_argument("--source", required=True)
         subparser.add_argument("--run-id", type=int, required=True)
         subparser.add_argument("--run-attempt", type=int, required=True)
@@ -415,11 +483,12 @@ def main():
         parser.error("Run ID and attempt must be positive")
     if args.command == "assemble":
         assemble(project, args.tag, args.source, args.classifier, args.native_dir,
-                 args.bundle_dir, args.output, args.run_id, args.run_attempt, args.candidate)
+                 args.bundle_dir, args.output, args.run_id, args.run_attempt, args.candidate,
+                 args.isolated_connector)
     else:
         source_identity(project, args.source)
         collect(args.artifact_root, args.output, args.tag, args.source,
-                args.run_id, args.run_attempt, version(project), args.candidate)
+                args.run_id, args.run_attempt, version(project), args.candidate, args.isolated_connector)
 
 
 if __name__ == "__main__":

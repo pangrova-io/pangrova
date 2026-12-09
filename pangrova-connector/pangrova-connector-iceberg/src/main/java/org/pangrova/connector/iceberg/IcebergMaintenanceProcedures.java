@@ -5,7 +5,6 @@ import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.api.cache.CacheEvictionListener;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.types.value.TypedRow;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -256,35 +255,25 @@ public final class IcebergMaintenanceProcedures {
         long startMs = System.currentTimeMillis();
         LOG.info("event=procedure_rewrite_manifests_start table={}", tableName);
 
-        Snapshot before = table.currentSnapshot();
-        int manifestsBefore = before == null
-                ? 0
-                : before.allManifests(table.io()).size();
-
+        IcebergManifestRewrite.Result result;
         try {
-            table.rewriteManifests().commit();
+            result = IcebergManifestRewrite.execute(table);
         } catch (Exception e) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "rewrite_manifests failed for table: " + tableName
                             + " — " + e.getMessage(), e);
         }
-
-        table.refresh();
-        Snapshot after = table.currentSnapshot();
-        int manifestsAfter = after == null
-                ? 0
-                : after.allManifests(table.io()).size();
         long durationMs = System.currentTimeMillis() - startMs;
-        LOG.info("event=procedure_rewrite_manifests_done table={} manifestsBefore={} "
-                        + "manifestsAfter={} durationMs={}",
-                tableName, manifestsBefore, manifestsAfter, durationMs);
-        return List.of(TypedRow.builder()
-                .putString("result", "rewrite_manifests succeeded")
-                .putString("table", tableName)
-                .putLong("manifests_before", manifestsBefore)
-                .putLong("manifests_after", manifestsAfter)
-                .putLong("duration_ms", durationMs)
-                .build());
+        LOG.info("event=procedure_rewrite_manifests_done table={} observation={} counts={} durationMs={}",
+                tableName, result.observation(), result.counts(), durationMs);
+        var row = TypedRow.builder().putString("result", "rewrite_manifests succeeded")
+                .putString("table", tableName).putString("rewrite_observation", result.observation())
+                .putLong("duration_ms", durationMs);
+        result.snapshotId().ifPresent(id -> row.putLong("committed_snapshot_id", id));
+        result.counts().ifPresent(counts -> row.putLong("manifests_before", counts.before())
+                .putLong("manifests_after", counts.after()).putLong("manifests_replaced", counts.replaced())
+                .putLong("manifests_created", counts.created()));
+        return List.of(row.build());
     }
 
     // -- rollback_to_snapshot --------------------------------------------------

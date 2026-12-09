@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.GenericDataUtil;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
@@ -24,6 +25,11 @@ import java.util.Map;
 final class IcebergValueCoercion {
 
     private IcebergValueCoercion() {
+    }
+
+    /** A missing input column uses the SDK write default; an explicit null never does. */
+    static Object omittedValue(Types.NestedField field) {
+        return GenericDataUtil.internalToGeneric(field.type(), field.writeDefault());
     }
 
     /**

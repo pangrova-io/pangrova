@@ -985,6 +985,32 @@ close intent and the independently observed drain flag, not an inferred
 physical drain. Application consumption and checkpoint advancement remain
 the caller's responsibility.
 
+For a complete nonempty logical materialized range, an application can also
+stream all its pages into one native Arrow IPC draft without decoding Java
+rows or collecting an Arrow Table:
+
+```java
+try (var draft = java.nio.channels.FileChannel.open(
+        java.nio.file.Path.of("dataset.arrow.draft"),
+        java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+    long rows = client.trainingDatasets().exportLogicalRangeArrowIpc(
+            request, draft, java.time.Duration.ofMinutes(5));
+    draft.force(true);
+    System.out.println(rows);
+}
+// Publish the caller-owned draft only after successful export and file close.
+```
+
+The SDK keeps one reusable Arrow writer/schema and bounded native result
+buffers. Each exact admitted page reaches terminal FINISHED and accepted
+close before the next plan. Dictionary values, nulls, and field/schema
+metadata are preserved across pages. To export only the planned page, use
+`exportRangeArrowIpc(page.request(), draft, timeout)`; a logical snapshot uses
+`exportSnapshotArrowIpc(status, draft, timeout)` and reports only observed rows.
+These methods do not close the output or commit an application checkpoint.
+Discard an unpublished draft whenever reading, writing or completing its
+read lifecycle fails.
+
 | Strategy | Capability | Published manifest | Physical fields |
 | --- | --- | --- | --- |
 | `SNAPSHOT` | `SNAPSHOT_SQL` | Logical source, selection, schema, policy and retention identity | `generation`, `splitRowCounts`, `orderVersion`, `epoch`, `jobId` have no value |
