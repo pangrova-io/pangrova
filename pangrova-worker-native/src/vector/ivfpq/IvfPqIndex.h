@@ -60,7 +60,9 @@ class IvfPqIndex final {
   resource::OwnerVector<IvfPqCandidate> search(
       const float* query, int64_t limit, int64_t probes,
       resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) const;
-  bool save(const std::string& path) const;
+  /** Write the immutable format in bounded chunks under the executing task. */
+  bool save(const std::string& path,
+      const std::function<void()>& checkpoint = [] {}) const;
   bool load(const std::string& path, uint64_t max_resident_bytes);
 
   static std::optional<uint64_t> residentBytesFromDisk(

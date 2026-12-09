@@ -758,7 +758,7 @@ void ArtifactBuildOperator::buildAndPublish() {
           if (taskStopped()) throw std::runtime_error("IVF-PQ build cancelled or deadline expired");
         }, config_.task.max_input_bytes, input_memory_.liveBytes(), config_.task.max_threads};
     index.build(vectors_.data(), static_cast<int64_t>(row_positions_.size()), dimension_, context);
-    VELOX_USER_CHECK(index.save(graph_path),
+    VELOX_USER_CHECK(index.save(graph_path, artifact_output_checkpoint),
                      "Failed to save Native IVF-PQ index");
     vector::ann::writeRawVectorSidecar(vectors_path, vectors_, artifact_output_checkpoint);
   }

@@ -476,7 +476,8 @@ resource::OwnerVector<IvfPqCandidate> IvfPqIndex::search(
   return result;
 }
 
-bool IvfPqIndex::save(const std::string& path) const {
+bool IvfPqIndex::save(const std::string& path, const std::function<void()>& checkpoint) const {
+  checkpoint();
   std::ofstream output(path, std::ios::binary | std::ios::trunc);
   if (!output || node_ids_.empty()) {
     return false;
@@ -491,14 +492,15 @@ bool IvfPqIndex::save(const std::string& path) const {
            static_cast<uint64_t>(config_.metric)}) {
     ann::writeUint64(output, value);
   }
-  if (!ann::writeLittleEndianArray<float>(output, coarse_centroids_) ||
-      !ann::writeLittleEndianArray<float>(output, pq_codebooks_) ||
-      !ann::writeLittleEndianArray<uint64_t>(output, list_offsets_) ||
-      !ann::writeLittleEndianArray<int64_t>(output, node_ids_) ||
-      !ann::writeLittleEndianArray<uint8_t>(output, codes_)) {
+  if (!ann::writeLittleEndianArray<float>(output, coarse_centroids_, checkpoint) ||
+      !ann::writeLittleEndianArray<float>(output, pq_codebooks_, checkpoint) ||
+      !ann::writeLittleEndianArray<uint64_t>(output, list_offsets_, checkpoint) ||
+      !ann::writeLittleEndianArray<int64_t>(output, node_ids_, checkpoint) ||
+      !ann::writeLittleEndianArray<uint8_t>(output, codes_, checkpoint)) {
     return false;
   }
-  output.flush();
+  checkpoint();
+  output.close();
   return output.good();
 }
 
