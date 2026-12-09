@@ -60,6 +60,9 @@ public record ColumnDescriptor(String name, int sqlType, String typeName, int pr
 
     /** JDBC name of a declared element, including nested ARRAY or provider-neutral UUID. */
     public String jdbcTypeName() {
+        if (sqlType == Types.DECIMAL && precision > 0) {
+            return "DECIMAL(" + precision + "," + scale + ")";
+        }
         return sqlType == Types.ARRAY || sqlType == Types.OTHER
                 ? typeName : JDBCType.valueOf(sqlType).getName();
     }
