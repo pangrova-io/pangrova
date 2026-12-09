@@ -137,17 +137,18 @@ class PaimonCompactionManifestClosureTest {
             assertThat(result.input()).isEqualTo(observeLocalObjects(staged.removed()));
             assertThat(result.output()).isEqualTo(observeLocalObjects(staged.produced()));
             var restored = PaimonCompactionStageMessage.decode(table, parent, originalGroup, staged.wire());
-            assertThat(restored.wire()).isEqualTo(staged.wire());
+            assertCanonicalMessage(restored, staged.wire());
+            assertThat(restored.effect()).isEqualTo(staged.effect());
             assertThat(restored.digest()).isEqualTo(staged.digest());
-            assertThat(restored.removed()).hasSize(3);
-            assertThat(restored.produced()).hasSize(1);
-            assertThat(restored.produced().get(0).alignedObjects())
+            assertThat(restored.effect().removed()).hasSize(3);
+            assertThat(restored.effect().produced()).hasSize(1);
+            assertThat(restored.effect().produced().get(0).alignedObjects())
                     .extracting(CatalogObjectMembership.Required::uri).anyMatch(path -> path.endsWith(".index"));
             // The official message must remain sufficient after the independent
             // staging writer, executor and spill owner are all closed.
             try (var commit = table.newCommit(owner)) {
                 commit.withOperation(Snapshot.Operation.WRITE);
-                commit.commit(List.of(PaimonCommitMessageCodec.decode(restored.wire())));
+                commit.commit(List.of(restored.message()));
             }
             table.snapshotManager().invalidateCache();
             var current = table.snapshotManager().latestSnapshot();
@@ -155,7 +156,7 @@ class PaimonCompactionManifestClosureTest {
             assertThat(current.id()).isNotEqualTo(parent.id());
 
             var selected = PaimonManifestClosure.inspectCompactionSelection(table, current, io, budget, () -> {});
-            var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, List.of(restored), () -> {});
+            var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, List.of(restored.effect()), () -> {});
             assertThat(delta.removed()).hasSize(3);
             assertThat(delta.produced()).hasSize(1);
             assertThat(delta.rows()).isEqualTo(3);
@@ -376,7 +377,7 @@ class PaimonCompactionManifestClosureTest {
             table.snapshotManager().invalidateCache();
             var current = table.snapshotManager().latestSnapshot();
             var selected = PaimonManifestClosure.inspectCompactionSelection(table, current, io, budget, () -> {});
-            var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, List.of(staged), () -> {});
+            var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, List.of(staged.effect()), () -> {});
             assertThat(delta.removed()).hasSize(2).allMatch(file -> file.partition().equals(partition));
             assertThat(delta.produced()).hasSize(1).allMatch(file -> file.partition().equals(partition));
             assertThat(delta.rows()).isEqualTo(2);
@@ -439,7 +440,7 @@ class PaimonCompactionManifestClosureTest {
                 assertThat(current.id()).isEqualTo(parent.id() + 1);
                 var selected = PaimonManifestClosure.inspectCompactionSelection(table, current, io, budget, () -> {});
                 var restored = PaimonCompactionStageMessage.decode(table, parent, group, encoded.wire());
-                var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, List.of(restored), () -> {});
+                var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, List.of(restored.effect()), () -> {});
                 assertThat(delta.removed()).hasSize(2).allMatch(f -> f.partition().getString(0).toString().equals(region));
                 assertThat(delta.produced()).hasSize(1);
                 assertThat(delta.rows()).isEqualTo(2);
@@ -504,7 +505,8 @@ class PaimonCompactionManifestClosureTest {
                 var selected = PaimonManifestClosure.inspectCompactionSelection(fresh, current, io, budget, () -> {});
                 var recovered = List.of(PaimonCompactionStageMessage.decode(fresh, parent, groups.get(1), wires.get(1)),
                         PaimonCompactionStageMessage.decode(fresh, parent, groups.get(0), wires.get(0)));
-                var delta = PaimonCompactionDelta.inspect(parent, original, current, selected, recovered, () -> {});
+                var delta = PaimonCompactionDelta.inspect(parent, original, current, selected,
+                        recovered.stream().map(PaimonCompactionStageMessage.Verified::effect).toList(), () -> {});
                 assertThat(current.id()).isEqualTo(parent.id() + 1);
                 assertThat(delta.removed()).hasSize(4);
                 assertThat(delta.produced()).hasSize(2);
@@ -581,23 +583,31 @@ class PaimonCompactionManifestClosureTest {
                             List.of(receipts.get(i)), () -> {});
                     assertThat(restored).hasSize(1);
                     var message = restored.get(0);
-                    assertThat(message.removed()).hasSize(2);
-                    assertThat(message.produced()).hasSize(1);
-                    var input = observeLocalObjects(message.removed());
+                    byte[] wire = java.util.Base64.getDecoder().decode(receipts.get(i).receiptReference());
+                    assertCanonicalMessage(message, wire);
+                    assertThat(message.effect().removed()).hasSize(2);
+                    assertThat(message.effect().produced()).hasSize(1);
+                    var input = observeLocalObjects(message.effect().removed());
                     assertThat(input.physicalObjects()).isEqualTo(4);
-                    assertThat(input.bytes()).isGreaterThan(message.removed().stream()
+                    assertThat(input.bytes()).isGreaterThan(message.effect().removed().stream()
                             .mapToLong(PaimonManifestClosure.DataFile::bytes).sum());
                     assertThat(pages.get(i).groups().get(0).inputBytes()).isEqualTo(input.bytes());
-                    regions.add(message.produced().get(0).partition().getString(0).toString());
-                    assertThat(observeLocalObjects(message.produced()).bytes())
+                    regions.add(message.effect().produced().get(0).partition().getString(0).toString());
+                    assertThat(observeLocalObjects(message.effect().produced()).bytes())
                             .isEqualTo(receipts.get(i).outputBytes());
-                    assertThat(message.produced().get(0).alignedObjects()).hasSizeGreaterThan(1);
+                    assertThat(message.effect().produced().get(0).alignedObjects()).hasSizeGreaterThan(1);
                 }
                 assertThat(regions).containsExactlyInAnyOrder("east", "west");
                 assertThat(fresh.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
                 assertThat(Files.exists(directory.resolve("no-recovery-spill"))).isFalse();
             }
         }
+    }
+
+    private static void assertCanonicalMessage(PaimonCompactionStageMessage.Verified message, byte[] wire)
+            throws IOException {
+        assertThat(message.wireBytes()).isEqualTo(wire.length);
+        assertThat(PaimonCommitMessageCodec.encode(message.message())).isEqualTo(wire);
     }
 
     private static PaimonCompactionGroupBudget.Inventory observeLocalObjects(

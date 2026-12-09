@@ -310,6 +310,68 @@ class PaimonMaterializationSourceProviderTest {
     }
 
     @Test
+    void exactTagBackedBaseCanReproveTheRemainingOrdinaryAppendDelta() throws Exception {
+        verifyAppendDeltaAfterBaseSnapshotExpiry(this::catalog);
+    }
+
+    static void verifyAppendDeltaAfterBaseSnapshotExpiry(Supplier<Catalog> catalogs) throws Exception {
+        PinnedSource from;
+        PinnedSource to;
+        ChangeSetPlan planned;
+        try (Catalog catalog = catalogs.get()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            from = provider.pin(SOURCE, "t1",
+                    provider.describeExactSelected(SOURCE, "t1", exactSelection(catalog), POLICY), "tag-append-base");
+            commit(catalog, 2);
+            commit(catalog, 3);
+            to = provider.pin(SOURCE, "t1",
+                    provider.describeExactSelected(SOURCE, "t1", exactSelection(catalog), POLICY), "tag-append-target");
+            planned = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(provider.verify(from, to, planned).complete()).isTrue();
+            var table = (FileStoreTable) catalog.getTable(Identifier.create("db", "items"));
+            assertThat(table.newExpireSnapshots().config(ExpireConfig.builder()
+                    .snapshotRetainMin(2).snapshotRetainMax(2).snapshotMaxDeletes(100).build()).expire())
+                    .isOne();
+            table.snapshotManager().invalidateCache();
+            assertThat(table.snapshotManager().snapshotExists(1)).isFalse();
+        }
+        try (Catalog catalog = catalogs.get()) {
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            assertThat(provider.verify(from, to, planned).complete()).isTrue();
+            assertThat(provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY).planFingerprint())
+                    .isEqualTo(planned.planFingerprint());
+            var table = (FileStoreTable) catalog.getTable(Identifier.create("db", "items"));
+            var baseline = new java.util.ArrayList<>(
+                    readThroughConnector(catalog, provider.resolveExactSnapshot(from)));
+            var target = table.snapshotManager().snapshot(3);
+            var incremental = table.copyWithoutTimeTravel(Map.of(
+                    "scan.mode", "incremental", "incremental-between", "1,3"));
+            var session = new ReadSession();
+            var planner = new PaimonScanBudget(SplitPlanningBudget.standard(), session::isClosed,
+                    session::enterOperation, PaimonScanBudget.MAX_METADATA_CANDIDATES);
+            var splits = planner.plan(incremental, null, target);
+            session.requireDrained();
+            assertThat(splits).isNotEmpty();
+            var delta = new java.util.ArrayList<Row>();
+            var builder = incremental.newReadBuilder();
+            try (var iterator = builder.newRead().createReader(splits).toCloseableIterator()) {
+                while (iterator.hasNext()) {
+                    var row = iterator.next();
+                    delta.add(new Row(row.getLong(0), row.getString(1).toString()));
+                }
+            }
+            assertThat(delta).containsExactlyInAnyOrder(new Row(2, "val-2"), new Row(3, "val-3"));
+            baseline.addAll(delta);
+            assertThat(baseline).containsExactlyInAnyOrderElementsOf(rows(table.copy(Map.of("scan.snapshot-id", "3"))));
+            provider.unpin(from);
+            provider.unpin(to);
+            assertThat(holds(catalog)).isEmpty();
+        }
+    }
+
+    @Test
     void expiredSnapshotTagCanBeReleasedAfterCatalogRestart() throws Exception {
         verifyReleaseAfterSnapshotExpiry(this::catalog);
     }

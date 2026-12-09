@@ -8,7 +8,6 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.CloseableIterable;
 import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
-import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -16,6 +15,7 @@ import java.util.List;
 import java.util.function.Consumer;
 import java.util.function.LongPredicate;
 import java.util.function.ObjLongConsumer;
+import java.util.function.Predicate;
 
 /**
  * Exact row accounting shared by the local SDK rewrite and independently
@@ -33,26 +33,41 @@ final class IcebergCompactionRows {
     /** Stream one already selected whole file and the caller's exact delete mask. */
     static Transfer transfer(Table table, FileScanTask task, LongPredicate deletedPositions,
             IcebergRollingDataFiles output, Runnable checkpoint) {
-        return transferTo(table, task, deletedPositions, output::write, checkpoint);
+        return transferTo(table, task, deletedPositions, row -> true, output::write, checkpoint);
     }
 
     /**
-     * Read the existing SDK-selected position-delete/DV union for this physical file exactly once.
-     * Duplicate position deletes contribute one logical removed row, not one row per delete record.
+     * Reads the ordinary SDK-selected position/DV union and qualified equality-key membership.
+     * A row deleted by both contributes one logical removal, while physical position coverage
+     * is still measured independently.
      */
     static Transfer readExactDeleteEffect(Table table, FileScanTask task, Consumer<Record> survivor,
             Runnable checkpoint) {
-        var index = IcebergPositionDeletes.load(table, task);
-        long deleted = index.isEmpty() ? 0 : index.cardinality();
-        var result = transferTo(table, task, index::isDeleted, survivor, checkpoint);
-        if (result.physicalRows() - result.survivingRows() != deleted) {
+        checkpoint.run();
+        var selection = IcebergCompactionDeleteSelection.load(table, task);
+        var index = selection.positions();
+        long expectedPositions = index.isEmpty() ? 0 : index.cardinality();
+        long[] observedPositions = {0};
+        long[] equalityOnly = {0};
+        var result = transferTo(table, task, position -> {
+            boolean deleted = index.isDeleted(position);
+            if (deleted) observedPositions[0]++;
+            return deleted;
+        }, row -> {
+            boolean keep = selection.keep().test(row);
+            if (!keep) equalityOnly[0]++;
+            return keep;
+        }, survivor, checkpoint);
+        if (observedPositions[0] != expectedPositions
+                || result.physicalRows() - result.survivingRows()
+                        != Math.addExact(expectedPositions, equalityOnly[0])) {
             throw new IllegalStateException("Iceberg compaction rows differ from the SDK position-delete coverage");
         }
         return result;
     }
 
     private static Transfer transferTo(Table table, FileScanTask task, LongPredicate deletedPositions,
-            Consumer<Record> survivor, Runnable checkpoint) {
+            Predicate<Record> keep, Consumer<Record> survivor, Runnable checkpoint) {
         if (!IcebergDataFileReader.supports(task.file().format()) || task.start() != 0
                 || task.length() != task.file().fileSizeInBytes() || task.file().recordCount() < 0) {
             throw new IllegalArgumentException("Iceberg row transfer requires an original whole supported data file");
@@ -62,8 +77,10 @@ final class IcebergCompactionRows {
         var reader = IcebergDataFileReader.openProjected(table.io().newInputFile(task.file().location()),
                 task.file().format(), table.schema(), task.start(), task.length());
         long physical = visitRows(reader, task, deletedPositions, (row, position) -> {
-            survivor.accept(row);
-            surviving[0] = Math.incrementExact(surviving[0]);
+            if (keep.test(row)) {
+                survivor.accept(row);
+                surviving[0] = Math.incrementExact(surviving[0]);
+            }
         }, true, checkpoint);
         if (physical != task.file().recordCount()) {
             throw new IllegalStateException("Iceberg compaction scan differs from original row count");

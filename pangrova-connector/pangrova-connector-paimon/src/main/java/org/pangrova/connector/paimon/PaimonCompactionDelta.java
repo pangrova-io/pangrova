@@ -37,7 +37,7 @@ final class PaimonCompactionDelta {
 
     static Delta inspect(Snapshot originalSnapshot, PaimonManifestClosure.Selection original,
             Snapshot candidateSnapshot, PaimonManifestClosure.Selection candidate,
-            Iterable<PaimonCompactionStageMessage.Encoded> stages, Runnable checkpoint) {
+            Iterable<PaimonCompactionStageMessage.FileEffect> stages, Runnable checkpoint) {
         checkpoint.run();
         requireSuccessor(originalSnapshot, candidateSnapshot);
         var removed = new ArrayList<PaimonManifestClosure.DataFile>();
@@ -103,7 +103,7 @@ final class PaimonCompactionDelta {
 
     /** The manifests and the restored SDK messages are independent observations of the same rewrite. */
     private static void reconcileStages(List<PaimonManifestClosure.DataFile> removed,
-            List<PaimonManifestClosure.DataFile> produced, Iterable<PaimonCompactionStageMessage.Encoded> stages,
+            List<PaimonManifestClosure.DataFile> produced, Iterable<PaimonCompactionStageMessage.FileEffect> stages,
             Runnable checkpoint) {
         // Index the bounded manifest difference, not unbounded Worker input. Matching a stage consumes
         // each exact descriptor once, including original physical layout, file fingerprint and sidecars.

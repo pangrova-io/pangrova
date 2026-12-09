@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.catalog;
 
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -74,6 +75,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -100,13 +102,24 @@ class IcebergIndependentCompactionWireTest {
         exercise(MigratedPostgres.create(), directory);
     }
 
+    @Test
+    @Timeout(180)
+    void independentOfficialIcebergWorkerUsesTheOriginalOrcOutputPolicy() throws Exception {
+        exercise(MigratedPostgres.create(), directory, FileFormat.ORC);
+    }
+
     static void exercise(DataSource db, Path directory) throws Exception {
+        exercise(db, directory, FileFormat.PARQUET);
+    }
+
+    static void exercise(DataSource db, Path directory, FileFormat outputFormat) throws Exception {
         var warehouse = Files.createDirectory(directory.resolve("warehouse"));
         var catalog = declareCatalog(db, warehouse);
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             sdk.createNamespace(Namespace.of("compact_db"));
             var table = sdk.createTable(ID, SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("name").build(),
-                    Map.of("format-version", "2", TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                    Map.of("format-version", "2", TableProperties.DEFAULT_FILE_FORMAT,
+                            outputFormat.name().toLowerCase(Locale.ROOT), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
                             Long.toString(IcebergIndependentCompactionWorker.TARGET_BYTES)));
             writeFile(table, "blue", 1);
             writeFile(table, "blue", 2);
@@ -135,7 +148,7 @@ class IcebergIndependentCompactionWireTest {
             store.createRun(original);
 
             var plan = maintenance(sdk, run).plan(run, identity, BUDGET, () -> {});
-            assertConfiguredPlanIdentity(sdk, table, plan);
+            assertConfiguredPlanIdentity(sdk, table, plan, outputFormat);
             prepare(db, sdk, plan);
             var completed = new ArrayList<CompactionPageAuthority.State>();
             try (var worker = IcebergIndependentCompactionWorker.start(directory.resolve("worker"),
@@ -175,20 +188,14 @@ class IcebergIndependentCompactionWireTest {
                         Long.toString(8 * MIB)).commit();
                 assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
                         .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
+                reopened.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT,
+                        alternate(outputFormat).name().toLowerCase(Locale.ROOT)).commit();
+                assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
+                        .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
                 reopened.updateSpec().addField("id").commit();
                 assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
                         .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
-                reopened.refresh();
-                assertThat(reopened.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
-                try (var rows = IcebergGenerics.read(reopened).build()) {
-                    assertThat(rows).extracting(row -> row.getField("id"))
-                            .containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
-                }
-                try (var old = reopened.newScan().useSnapshot(originalSnapshot).planFiles();
-                     var current = reopened.newScan().planFiles()) {
-                    assertThat(old).hasSize(4);
-                    assertThat(current).hasSize(2);
-                }
+                assertPublishedOutput(reopened, originalSnapshot, outputFormat);
                 var after = IcebergTableIdentity.currentVersion(((HasTableOperations) reopened)
                         .operations().current()).token();
                 var history = new TableControlMaintenanceService(store);
@@ -202,7 +209,23 @@ class IcebergIndependentCompactionWireTest {
         }
     }
 
-    private static void assertConfiguredPlanIdentity(Catalog sdk, Table table, CompactionPlan plan) {
+    private static void assertPublishedOutput(Table table, long originalSnapshot, FileFormat outputFormat)
+            throws IOException {
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
+        try (var rows = IcebergGenerics.read(table).build()) {
+            assertThat(rows).extracting(row -> row.getField("id"))
+                    .containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
+        }
+        try (var old = table.newScan().useSnapshot(originalSnapshot).planFiles();
+             var current = table.newScan().planFiles()) {
+            assertThat(old).hasSize(4).allMatch(task -> task.file().format() == FileFormat.PARQUET);
+            assertThat(current).hasSize(2).allMatch(task -> task.file().format() == outputFormat);
+        }
+    }
+
+    private static void assertConfiguredPlanIdentity(Catalog sdk, Table table, CompactionPlan plan,
+            FileFormat outputFormat) {
         // A new ordinary plan with another target has a different policy identity
         // even if its data snapshot has not changed.
         table.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, Long.toString(MIB)).commit();
@@ -212,6 +235,32 @@ class IcebergIndependentCompactionWireTest {
         table.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
                 Long.toString(IcebergIndependentCompactionWorker.TARGET_BYTES)).commit();
         assertThat(maintenance(sdk, plan.run()).plan(plan.run(), plan.table(), BUDGET, () -> {})).isEqualTo(plan);
+        // Metadata-only writer policy changes cannot reinterpret original pages.
+        table.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT,
+                alternate(outputFormat).name().toLowerCase(Locale.ROOT)).commit();
+        var changed = maintenance(sdk, plan.run()).plan(plan.run(), plan.table(), BUDGET, () -> {});
+        assertThat(changed.source()).isEqualTo(plan.source());
+        assertThat(changed.fingerprint()).isNotEqualTo(plan.fingerprint());
+        table.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT,
+                outputFormat.name().toLowerCase(Locale.ROOT)).commit();
+        assertThat(maintenance(sdk, plan.run()).plan(plan.run(), plan.table(), BUDGET, () -> {})).isEqualTo(plan);
+        if (outputFormat == FileFormat.ORC) {
+            String prior = table.properties().get(TableProperties.ORC_COMPRESSION);
+            String alternateCodec = "snappy".equals(prior) ? "zlib" : "snappy";
+            table.updateProperties().set(TableProperties.ORC_COMPRESSION, alternateCodec).commit();
+            var codecPolicy = maintenance(sdk, plan.run()).plan(plan.run(), plan.table(), BUDGET, () -> {});
+            assertThat(codecPolicy.source()).isEqualTo(plan.source());
+            assertThat(codecPolicy.fingerprint()).isNotEqualTo(plan.fingerprint());
+            var restore = table.updateProperties();
+            if (prior == null) restore.remove(TableProperties.ORC_COMPRESSION);
+            else restore.set(TableProperties.ORC_COMPRESSION, prior);
+            restore.commit();
+            assertThat(maintenance(sdk, plan.run()).plan(plan.run(), plan.table(), BUDGET, () -> {})).isEqualTo(plan);
+        }
+    }
+
+    private static FileFormat alternate(FileFormat outputFormat) {
+        return outputFormat == FileFormat.PARQUET ? FileFormat.ORC : FileFormat.PARQUET;
     }
 
     private static void prepare(DataSource db, Catalog sdk, CompactionPlan plan) {

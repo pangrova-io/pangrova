@@ -176,7 +176,7 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
             throw unsupported(source, mode);
         }
         FileStoreTable table = load(source);
-        Snapshot before = heldSnapshot(from, table);
+        Snapshot before = heldIntervalBase(from, table);
         Snapshot target = heldSnapshot(to, table);
         if (!sameCurrentShape(table, from.snapshot(), to.snapshot())) {
             throw new MaterializationSourceException(MaterializationSourceFailureReason.SHAPE_MISMATCH,
@@ -197,11 +197,11 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
             throw unsupported(source, plan.mode());
         }
         FileStoreTable table = load(source);
-        Snapshot before = heldSnapshot(from, table);
+        Snapshot before = heldIntervalBase(from, table);
         Snapshot target = heldSnapshot(to, table);
         boolean intervalComplete = appendOnly(table, before, target, source);
         FileStoreTable current = load(source);
-        snapshotId(from, current);
+        heldIntervalBase(from, current);
         snapshotId(to, current);
         boolean complete = intervalComplete && sameCurrentShape(current, plan.fromSnapshot(), plan.toSnapshot())
                 && Sha256Digests.equalSha256(plan.planFingerprint(),
@@ -237,14 +237,38 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     }
 
     private static Snapshot heldSnapshot(PinnedSource pinned, FileStoreTable table) {
+        return heldSnapshot(pinned, table, false);
+    }
+
+    /** The SDK delta scan starts after this original base, whose exact tag retains its metadata. */
+    private static Snapshot heldIntervalBase(PinnedSource pinned, FileStoreTable table) {
+        return heldSnapshot(pinned, table, true);
+    }
+
+    private static Snapshot heldSnapshot(PinnedSource pinned, FileStoreTable table, boolean intervalBase) {
         String token = pinned.snapshot().snapshotToken();
         long id = tokenSnapshotId(token, pinned.source());
-        Snapshot snapshot = requireSnapshot(table, id, pinned.source());
+        Snapshot snapshot;
+        try {
+            snapshot = PaimonReadSchema.readSnapshot(table, id);
+        } catch (java.io.FileNotFoundException missing) {
+            if (!intervalBase || !exactToken(token)) {
+                throw unavailableSnapshot(id, pinned.source(), missing);
+            }
+            // A tag is sufficient for the lower exclusive endpoint only. Every later
+            // snapshot, including the target, must still be available to the SDK delta scan.
+            return originalTag(pinned, table, id).trimToSnapshot();
+        }
         if (exactToken(token)) requirePhysicalToken(table, snapshot, token);
+        originalTag(pinned, table, id);
+        return snapshot;
+    }
+
+    private static Tag originalTag(PinnedSource pinned, FileStoreTable table, long id) {
         String tag = tagName(pinned.pinOwner(), id);
         Tag observed = table.tagManager().get(tag).orElseThrow(() -> missingHold(tag));
         requireHeldTag(table, pinned, id, tag, observed);
-        return snapshot;
+        return observed;
     }
 
     private static boolean sameCurrentShape(FileStoreTable table, SourceSnapshotRef from, SourceSnapshotRef to) {
@@ -306,9 +330,14 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         try {
             return PaimonReadSchema.readSnapshot(table, id);
         } catch (java.io.FileNotFoundException missing) {
-            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                    "Paimon snapshot " + id + " of " + source.canonicalName() + " is no longer available", missing);
+            throw unavailableSnapshot(id, source, missing);
         }
+    }
+
+    private static MaterializationSourceException unavailableSnapshot(long id, SourceRef source,
+            java.io.FileNotFoundException missing) {
+        return new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                "Paimon snapshot " + id + " of " + source.canonicalName() + " is no longer available", missing);
     }
 
     private static boolean exactToken(String token) {

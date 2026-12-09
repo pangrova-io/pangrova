@@ -107,7 +107,7 @@ public final class IcebergCompactionExecutor {
                 arrange.accept(rows);
                 FileScanTask sample = group.get(0);
                 var output = new RewriteOutput(DEFAULT_TARGET_FILE_SIZE_BYTES, FileFormat.PARQUET,
-                        table.location() + "/data/recluster-" + attemptId + "-");
+                        table.location() + "/data/recluster-" + attemptId + "-", false);
                 writeDataFiles(table, table.schema(), sample.spec(), sample.file().partition(), rows, order, output)
                         .forEach(file -> fragments.add(ContentFileParser.toJson(file, table.spec())));
             }
@@ -273,7 +273,8 @@ public final class IcebergCompactionExecutor {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
         requireWithinCommitCeiling(countSourceFiles(table, baseSnapshot.snapshotId()));
-        var output = new RewriteOutput(targetFileSizeBytes, configuredOutputFormat(table), stagedPathPrefix);
+        var output = new RewriteOutput(targetFileSizeBytes,
+                IcebergCompactionOutputPolicy.configuredFormat(table), stagedPathPrefix, stagedPathPrefix == null);
 
         Set<DataFile> oldDataFiles = new HashSet<>();
         Set<DeleteFile> oldDeleteFiles = new HashSet<>();
@@ -306,6 +307,7 @@ public final class IcebergCompactionExecutor {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
 
+        oldDeleteFiles = IcebergCompactionDeleteCoverage.covered(table, baseSnapshot, oldDataFiles, oldDeleteFiles);
         commitRewrite(table, baseSnapshot, oldDataFiles, oldDeleteFiles, newDataFiles, runId);
 
         long totalBytesProduced = newDataFiles.stream()
@@ -369,17 +371,8 @@ public final class IcebergCompactionExecutor {
                 TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, DEFAULT_TARGET_FILE_SIZE_BYTES);
     }
 
-    /** Ordinary SDK COMPACT respects the table's official output setting; distributed/RECLUSTER stay unchanged. */
-    private static FileFormat configuredOutputFormat(Table table) {
-        var format = FileFormat.fromString(table.properties().getOrDefault(TableProperties.DEFAULT_FILE_FORMAT,
-                TableProperties.DEFAULT_FILE_FORMAT_DEFAULT));
-        if (format != FileFormat.PARQUET && format != FileFormat.ORC) {
-            throw new UnsupportedOperationException("Unqualified Iceberg compaction output format " + format);
-        }
-        return format;
-    }
-
-    private record RewriteOutput(long targetBytes, FileFormat format, String stagedPathPrefix) {}
+    private record RewriteOutput(long targetBytes, FileFormat format, String stagedPathPrefix,
+            boolean ordinaryEquality) {}
 
     private static CloseableIterable<RewriteFileGroup> rewriteGroups(Table table, long snapshot, long targetBytes) {
         var planner = new BinPackRewriteFilePlanner(table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
@@ -418,7 +411,7 @@ public final class IcebergCompactionExecutor {
         List<Record> rows = new ArrayList<>();
         long surviving = 0;
         for (FileScanTask task : tasks) {
-            rejectEqualityDeletes(task);
+            requireOrdinaryEquality(task, output);
             var transfer = IcebergCompactionRows.readExactDeleteEffect(table, task, rows::add, () -> {});
             surviving = Math.addExact(surviving, transfer.survivingRows());
             oldDataFiles.add(task.file());
@@ -452,7 +445,7 @@ public final class IcebergCompactionExecutor {
                 policy.targetBytes(), SortOrder.unsorted(), policy.stagedPathPrefix(), policy.format())) {
             long surviving = 0;
             for (var task : tasks) {
-                rejectEqualityDeletes(task);
+                requireOrdinaryEquality(task, policy);
                 var transfer = IcebergCompactionRows.readExactDeleteEffect(table, task, output::write, () -> {});
                 surviving = Math.addExact(surviving, transfer.survivingRows());
                 oldDataFiles.add(task.file());
@@ -466,13 +459,11 @@ public final class IcebergCompactionExecutor {
         }
     }
 
-    private static void rejectEqualityDeletes(FileScanTask task) {
-        for (DeleteFile deleteFile : task.deletes()) {
-            if (deleteFile.content() == FileContent.EQUALITY_DELETES) {
-                throw new UnsupportedOperationException(
-                        "Compaction cannot materialize equality deletes without a "
-                                + "row-level key match: " + deleteFile.path());
-            }
+    private static void requireOrdinaryEquality(FileScanTask task, RewriteOutput policy) {
+        if (!policy.ordinaryEquality() && task.deletes().stream()
+                .anyMatch(file -> file.content() == FileContent.EQUALITY_DELETES)) {
+            throw new UnsupportedOperationException(
+                    "Retained Iceberg compaction has no qualified equality-delete stage");
         }
     }
 

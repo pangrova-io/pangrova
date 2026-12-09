@@ -1,6 +1,7 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
 #include "engine/resource/oss/OssSdkSigner.h"
 #include "engine/resource/oss/OssProviderSession.h"
+#include "engine/resource/oss/OssSdkMultipartClient.h"
 #include "engine/resource/oss/OssPutReceipt.h"
 #include "engine/resource/oss/WorkerOssTrust.h"
 
@@ -437,6 +438,19 @@ std::shared_ptr<const OssProviderSession> openScopedOssProviderSession(
     default: invalidScope();
   }
   return std::make_shared<OssProviderSession>(std::move(route), storage, workerCaBundle);
+}
+
+std::unique_ptr<OssSdkMultipartClient> openScopedOssMultipartClient(
+    const pb::ObjectStoreExecutionBinding& storage, std::string_view uri, const std::string& workerCaBundle) {
+  // Reuse the existing canonical provider scope and explicit Worker trust,
+  // without changing the ordinary single-PUT or reader admission.
+  auto session = openScopedOssProviderSession(storage, workerCaBundle);
+  auto key = session->requireObjectKey(uri);
+  const auto& route = session->route_;
+  const auto& settings = storage.oss();
+  OssSdkMultipartClient::Settings configuration{route.endpoint, route.region, settings.access_key(),
+      settings.secret_key(), settings.security_token(), session->workerCaBundle_, route.pathStyle(), route.cname()};
+  return std::make_unique<OssSdkMultipartClient>(std::move(configuration), route.bucket, std::move(key), std::string(uri));
 }
 
 std::string OssProviderSession::putVersioned(std::string_view uri, std::span<const char> body) const {

@@ -117,7 +117,8 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
         var sample = input.get(0);
         output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), sample.file().partition(),
                 limits.targetFileBytes(), SortOrder.unsorted(), table.location() + "/data/compact-" + attempt + "-",
-                limits.maxOutputFiles(), limits.maxOutputBytes(), active);
+                IcebergCompactionOutputPolicy.configuredFormat(table),
+                IcebergRollingDataFiles.OutputBudget.limited(limits.maxOutputFiles(), limits.maxOutputBytes(), active));
         try {
             long surviving = 0;
             for (var task : input) {

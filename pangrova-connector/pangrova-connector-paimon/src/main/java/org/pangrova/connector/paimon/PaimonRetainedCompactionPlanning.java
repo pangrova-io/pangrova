@@ -4,6 +4,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.CommitMessage;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
@@ -333,7 +334,8 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         try (var io = openStage(stagedPlan, prior, preparation, drafts, fileBytes, spoolBytes)) {
             var stagedTable = FileStoreTableFactory.create(io, new Path(publication.root().scope().tableRoot()), schema,
                     PaimonCatalogAppendSession.environment(input.loader(), null));
-            var messages = new ArrayList<PaimonCompactionStageMessage.Encoded>();
+            var messages = new ArrayList<CommitMessage>();
+            var effects = new ArrayList<PaimonCompactionStageMessage.FileEffect>();
             long messageBytes = 0;
             var cursor = CompactionPlanPage.Cursor.start(plan);
             while (true) {
@@ -351,18 +353,19 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 }
                 for (var message : maintenance.verifyStagedPage(stagedTable, page, settled.attempts(),
                         settled.receipts(), active)) {
-                    messageBytes = Math.addExact(messageBytes, message.wire().length);
+                    messageBytes = Math.addExact(messageBytes, message.wireBytes());
                     if (messages.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
                             || messageBytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES) {
                         throw new IOException("Paimon completed SDK effects exceed the retained preparation budget");
                     }
-                    messages.add(message);
+                    messages.add(message.message());
+                    effects.add(message.effect());
                 }
                 if (page.next().isEmpty()) break;
                 cursor = page.next().orElseThrow();
             }
             var callback = new PaimonPreparedCompactionCommit(stagedPlan, input.loader().snapshotUuid(), parent,
-                    original, messages, preparation, snapshot -> openCandidate(io, publication.root().scope()), active);
+                    original, effects, preparation, snapshot -> openCandidate(io, publication.root().scope()), active);
             try (callback; var commit = FileStoreTableFactory.create(io,
                     new Path(publication.root().scope().tableRoot()),
                     schema, PaimonCatalogAppendSession.environmentWithCommit(input.loader(), () -> callback))
@@ -370,9 +373,9 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                             org.apache.paimon.CoreOptions.COMMIT_MAX_RETRIES.key(), "0"))
                     .newCommit(stagedPlan.fingerprint())) {
                 commit.withOperation(Snapshot.Operation.WRITE);
-                var restored = new ArrayList<org.apache.paimon.table.sink.CommitMessage>(messages.size());
-                for (var message : messages) restored.add(PaimonCommitMessageCodec.decode(message.wire()));
-                commit.commit(restored);
+                // The verified original SDK messages are already decoded. The callback
+                // independently owns only the immutable before/after file effects.
+                commit.commit(messages);
                 return callback.result();
             }
         }

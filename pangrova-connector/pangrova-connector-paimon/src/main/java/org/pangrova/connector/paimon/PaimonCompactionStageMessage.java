@@ -45,7 +45,21 @@ final class PaimonCompactionStageMessage {
         }
 
         @Override public byte[] wire() { return wire.clone(); }
+
+        FileEffect effect() { return new FileEffect(removed, produced); }
     }
+
+    /** Detached original descriptors remain independent of subsequent mutable SDK commit state. */
+    record FileEffect(List<PaimonManifestClosure.DataFile> removed,
+            List<PaimonManifestClosure.DataFile> produced) {
+        FileEffect {
+            removed = List.copyOf(removed);
+            produced = List.copyOf(produced);
+        }
+    }
+
+    /** The original canonical wire is checked once; only its measured length and SDK message remain. */
+    record Verified(CommitMessage message, int wireBytes, String digest, FileEffect effect) {}
 
     static Encoded encode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
             CommitMessage message) throws IOException {
@@ -54,19 +68,16 @@ final class PaimonCompactionStageMessage {
         return new Encoded(wire, Sha256Digests.sha256Hex(wire), verified.removed(), verified.produced());
     }
 
-    /** Revalidate the same original SDK wire and layout when reading an admitted Worker receipt. */
-    static Encoded decode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+    /** Revalidates the original Worker receipt and returns the same verified SDK message to its owner. */
+    static Verified decode(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
             byte[] wire) throws IOException {
         var decoded = PaimonCommitMessageCodec.decode(wire);
-        var verified = encode(table, parent, expected, decoded);
-        if (!Arrays.equals(wire, verified.wire())) {
+        var verified = inspect(table, parent, expected, decoded);
+        if (!Arrays.equals(wire, PaimonCommitMessageCodec.encode(decoded))) {
             throw new IOException("Paimon compact message differs from its canonical SDK wire");
         }
-        return verified;
+        return new Verified(decoded, wire.length, Sha256Digests.sha256Hex(wire), verified);
     }
-
-    private record Delta(List<PaimonManifestClosure.DataFile> removed,
-            List<PaimonManifestClosure.DataFile> produced) {}
 
     /** Verifies the planned SDK input descriptors before opening any compaction writer. */
     static void requireOriginalInputs(FileStoreTable table, Snapshot parent,
@@ -148,8 +159,8 @@ final class PaimonCompactionStageMessage {
                 && totalBuckets == table.coreOptions().bucket() && bucket >= 0 && bucket < totalBuckets;
     }
 
-    private static Delta inspect(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
-            CommitMessage message) throws IOException {
+    private static FileEffect inspect(FileStoreTable table, Snapshot parent,
+            List<PaimonManifestClosure.DataFile> expected, CommitMessage message) throws IOException {
         if (!(message instanceof CommitMessageImpl compact) || !compact.newFilesIncrement().isEmpty()
                 || (compact.checkFromSnapshot() != null && compact.checkFromSnapshot() != parent.id())) {
             throw new IOException("Unsupported original Paimon compact message");
@@ -176,7 +187,7 @@ final class PaimonCompactionStageMessage {
         if (original.rows() != outputRows || !Collections.disjoint(original.objects(), outputObjects)) {
             throw new IOException("Paimon compact message does not conserve its exact original group");
         }
-        return new Delta(original.files(), produced);
+        return new FileEffect(original.files(), produced);
     }
 
     private static long addObjects(PaimonManifestClosure.DataFile file, Set<String> objects, long pathBytes)

@@ -216,7 +216,7 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
     }
 
     static void verifyScale(DataSource db) {
-        int partitions = 128;
+        int partitions = 513;
         var stream = new StreamState("scale-" + UUID.randomUUID(), "tenant", "checkpoint-" + UUID.randomUUID(),
                 StreamLifecycleState.RUNNING, "fixture.schema.table", PROVIDER, Map.of(), "debezium-json", Map.of(),
                 "creator", "owner", 1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
@@ -235,9 +235,13 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var timestamp = Instant.ofEpochSecond(-1, 123456789);
         var observedExtents = java.util.stream.IntStream.range(0, partitions)
                 .mapToObj(part -> new CdcSourceInventory.PartitionExtent("orders", part, 0, 1)).toList();
-        var evidence = java.util.stream.IntStream.range(0, partitions).mapToObj(part -> new RangeEvidence(
-                new OffsetRange("orders", part, 0, 1), 1, 0, 1, 0,
-                Optional.of(timestamp.plusSeconds(part)), Optional.of(timestamp.plusSeconds(part)))).toList();
+        var evidence = java.util.stream.IntStream.range(0, partitions).mapToObj(part ->
+                part == partitions - 1
+                        ? new RangeEvidence(new OffsetRange("orders", part, 0, 1), 1, 1, 0, 0,
+                                Optional.empty(), Optional.empty())
+                        : new RangeEvidence(new OffsetRange("orders", part, 0, 1), 1, 0, 1, 0,
+                                Optional.of(timestamp.plusSeconds(part)),
+                                Optional.of(timestamp.plusSeconds(part)))).toList();
         var observed = new CdcWatermarkPolicy(policy.policyId(), policy.allowedLateness(),
                 new CdcSourceInventory(PROVIDER, INCARNATION, observedExtents));
         var source = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(),
@@ -250,8 +254,35 @@ class CdcWatermarkPolicyIntegrationTest extends ContainerTestBase {
         var offsets = store.acknowledgeCommitted(stream, intent.commitFingerprint());
         assertThat(offsets).hasSize(partitions);
         assertThat(offsets.values()).containsOnly(1L);
-        assertThat(store.watermarkSnapshot(stream).orElseThrow().currentFrontier())
-                .contains(timestamp.minus(policy.allowedLateness()));
+        assertThat(store.watermarkSnapshot(stream).orElseThrow().state())
+                .isEqualTo(CdcWatermarkState.INITIALIZING);
+        assertThat(store.watermarkSnapshot(stream).orElseThrow().currentFrontier()).isEmpty();
+
+        var last = partitions - 1;
+        var laterExtents = java.util.stream.IntStream.range(0, partitions)
+                .mapToObj(part -> new CdcSourceInventory.PartitionExtent("orders", part, 0, part == last ? 2 : 1))
+                .toList();
+        var laterPolicy = new CdcWatermarkPolicy(policy.policyId(), policy.allowedLateness(),
+                new CdcSourceInventory(PROVIDER, INCARNATION, laterExtents));
+        var lastRange = new OffsetRange("orders", last, 1, 2);
+        var lastTime = timestamp.plusSeconds(last);
+        var lastEvent = new RangeEvidence(lastRange, 1, 0, 1, 0, Optional.of(lastTime), Optional.of(lastTime));
+        var laterSource = new CdcSourceCommitIdentity(stream.streamName(), stream.checkpointId(), List.of(lastRange),
+                Optional.of(new CdcCommitEventTimeEvidence(stream.sourceFormat(), List.of(lastEvent))),
+                Optional.of(laterPolicy), Optional.of(laterPolicy.inventory().physicalSource()));
+        var later = CoordinatorWriteReceiptFixtures.cdcIntent(stream, laterSource);
+        journal.recordIntent(later);
+        journal.markCommitted(later.queryId());
+        var replacement = stream.withReacquisition("scale-new-owner");
+        new JdbcStreamStateStore(db).saveStateIfEpoch(replacement, stream.epoch());
+        var reopened = new JdbcStreamOffsetStore(db);
+        var advanced = reopened.acknowledgeCommitted(replacement, later.commitFingerprint());
+        assertThat(advanced).hasSize(partitions).containsEntry(new TopicPartitionOffset("orders", last), 2L);
+        assertThat(advanced.entrySet().stream().filter(entry -> entry.getValue() == 1L)).hasSize(partitions - 1);
+        var frontier = timestamp.minus(policy.allowedLateness());
+        assertThat(reopened.watermarkSnapshot(replacement).orElseThrow().currentFrontier()).contains(frontier);
+        assertThat(reopened.acknowledgeCommitted(replacement, intent.commitFingerprint())).isEqualTo(advanced);
+        assertThat(reopened.watermarkSnapshot(replacement).orElseThrow().currentFrontier()).contains(frontier);
     }
 
     private static void concurrentAcknowledge(DataSource db, Fixture f, WriteCommitEntry accepted,

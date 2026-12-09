@@ -191,13 +191,13 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
      * These are structural format effects and current physical lengths, not immutable
      * provider receipts, a durable Worker drain, or a publication decision.
      */
-    List<PaimonCompactionStageMessage.Encoded> verifyStagedPage(CompactionPlanPage page,
+    List<PaimonCompactionStageMessage.Verified> verifyStagedPage(CompactionPlanPage page,
             List<CompactionStage.Attempt> issued, List<CompactionStage.Receipt> receipts,
             Runnable requireAuthority) throws IOException {
         return verifyStagedPage(readTable(), page, issued, receipts, requireAuthority);
     }
 
-    List<PaimonCompactionStageMessage.Encoded> verifyStagedPage(FileStoreTable table, CompactionPlanPage page,
+    List<PaimonCompactionStageMessage.Verified> verifyStagedPage(FileStoreTable table, CompactionPlanPage page,
             List<CompactionStage.Attempt> issued, List<CompactionStage.Receipt> receipts,
             Runnable requireAuthority) throws IOException {
         requireAuthority.run();
@@ -212,7 +212,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             throw new IOException("Paimon settled page differs from its original SDK plan");
         }
         var ordered = page.verifyStaged(issued, receipts);
-        var verified = new ArrayList<PaimonCompactionStageMessage.Encoded>(ordered.size());
+        var verified = new ArrayList<PaimonCompactionStageMessage.Verified>(ordered.size());
         var objects = new HashSet<String>();
         for (int i = 0; i < ordered.size(); i++) {
             requireAuthority.run();
@@ -224,8 +224,8 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                     .map(file -> buildDataFile(table, inputs.partition(), inputs.bucket(), inputs.totalBuckets(), file))
                 .toList();
             var message = verifyStageReceipt(table, parent, expected, group, receipt, requireAuthority);
-            requireDisjointObjects(message.removed(), objects);
-            requireDisjointObjects(message.produced(), objects);
+            requireDisjointObjects(message.effect().removed(), objects);
+            requireDisjointObjects(message.effect().produced(), objects);
             verified.add(message);
         }
         requireAuthority.run();
@@ -233,7 +233,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         return List.copyOf(verified);
     }
 
-    private PaimonCompactionStageMessage.Encoded verifyStageReceipt(FileStoreTable table, Snapshot parent,
+    private PaimonCompactionStageMessage.Verified verifyStageReceipt(FileStoreTable table, Snapshot parent,
             List<PaimonManifestClosure.DataFile> expected, CompactionPlan.Group group,
             CompactionStage.Receipt receipt, Runnable requireAuthority) throws IOException {
         String reference = receipt.receiptReference();
@@ -245,12 +245,12 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             throw new IOException("Paimon compact receipt is not canonical Base64");
         }
         var message = PaimonCompactionStageMessage.decode(table, parent, expected, wire);
-        var input = budget.measureInput(table.fileIO(), message.removed(), requireAuthority);
+        var input = budget.measureInput(table.fileIO(), message.effect().removed(), requireAuthority);
         if (input.bytes() != group.inputBytes()) {
             throw new IOException("Paimon compact input differs from the original planned physical bytes");
         }
-        var output = budget.measureOutput(table.fileIO(), message.produced(), requireAuthority);
-        if (receipt.outputFiles() != message.produced().size() || receipt.outputBytes() != output.bytes()) {
+        var output = budget.measureOutput(table.fileIO(), message.effect().produced(), requireAuthority);
+        if (receipt.outputFiles() != message.effect().produced().size() || receipt.outputBytes() != output.bytes()) {
             throw new IOException("Paimon compact receipt differs from its actual output inventory");
         }
         return message;
