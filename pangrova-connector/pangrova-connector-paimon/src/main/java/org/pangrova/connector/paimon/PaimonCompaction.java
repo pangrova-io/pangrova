@@ -215,23 +215,36 @@ final class PaimonCompaction {
         boolean noDataChange;
         // Each layout has its own official SDK fixed-bucket view, but all
         // descriptors are published by one original postpone table commit.
-        try (var io = new IOManagerImpl(tempDir);
-             var commit = openCompactionCommit(commitTable, commitUser, ignoreEmpty)) {
+        int writerWindow = Math.max(1, table.coreOptions().writeMaxWritersToSpill());
+        try (var commit = openCompactionCommit(commitTable, commitUser, ignoreEmpty)) {
             for (var layout : layouts.entrySet()) {
                 var rewrite = PostponeUtils.tableForPostponeRewrite(table, layout.getKey(), before.id());
-                try (var writer = rewrite.newWrite(commitUser).withIgnorePreviousFiles(false)) {
-                    writer.withIOManager(io);
-                    for (var bucket : layout.getValue()) {
-                        writer.compact(bucket.partition(), bucket.bucket(), true);
-                    }
-                    messages.addAll(writer.prepareCommit());
-                }
+                preparePostponedLayout(rewrite, layout.getValue(), commitUser, tempDir, writerWindow, messages);
             }
             noDataChange = messages.stream().allMatch(
                     message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
             publish(commit, messages, before, buckets.size(), noDataChange, controlled);
         }
         return observeAcknowledged(table, before, commitUser, buckets.size(), noDataChange, controlled);
+    }
+
+    /** Release the SDK writer and spill context between independent windows of one resolved layout. */
+    private static void preparePostponedLayout(FileStoreTable rewrite, List<PostponeUtils.CompactBucket> buckets,
+            String commitUser, String tempDir, int writerWindow, List<CommitMessage> messages) throws Exception {
+        int first = 0;
+        while (first < buckets.size()) {
+            int end = first + Math.min(writerWindow, buckets.size() - first);
+            try (var io = new IOManagerImpl(tempDir);
+                 var writer = rewrite.newWrite(commitUser).withIgnorePreviousFiles(false)) {
+                writer.withIOManager(io);
+                for (int index = first; index < end; index++) {
+                    var bucket = buckets.get(index);
+                    writer.compact(bucket.partition(), bucket.bucket(), true);
+                }
+                messages.addAll(writer.prepareCommit());
+            }
+            first = end;
+        }
     }
 
     private static Result compactPostponedRaw(FileStoreTable table, Snapshot before,

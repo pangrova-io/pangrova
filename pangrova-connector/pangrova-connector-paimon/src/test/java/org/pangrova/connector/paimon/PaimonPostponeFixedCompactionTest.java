@@ -46,6 +46,67 @@ class PaimonPostponeFixedCompactionTest {
         }
     }
 
+    @Test
+    void closesWriterWindowsInsideEachResolvedLayoutBeforeOneOriginalCommit() throws Exception {
+        Options options = new Options();
+        options.set("warehouse", warehouse.toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            catalog.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("value", DataTypes.STRING()).column("region", DataTypes.STRING())
+                    .partitionKeys("region").primaryKey("region", "id").option("bucket", "-2")
+                    .option(CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET.key(), "true")
+                    .option(CoreOptions.WRITE_MAX_WRITERS_TO_SPILL.key(), "1")
+                    .option("compaction.min.file-num", "2").build(), false);
+            exerciseWriterWindows(catalog);
+        }
+    }
+
+    private static void exerciseWriterWindows(Catalog catalog) throws Exception {
+        Map<Long, String> expected = new HashMap<>();
+        for (long id = 1; id <= 6; id++) {
+            String region = "region-" + id;
+            int total = id <= 3 ? 2 : 3;
+            append(reload(catalog), id, "before-" + id, region, total);
+            append(reload(catalog), id, "current-" + id, region, total);
+            expected.put(id, "current-" + id);
+        }
+        var current = reload(catalog);
+        var parent = current.latestSnapshot().orElseThrow();
+        assertThat(current.coreOptions().writeMaxWritersToSpill()).isEqualTo(1);
+        assertThat(PostponeUtils.getLevel0Buckets(current, parent.id()))
+                .extracting(PostponeUtils.CompactBucket::totalBuckets)
+                .containsExactlyInAnyOrder(2, 2, 2, 3, 3, 3);
+        assertThat(PostponeUtils.getPostponeRowCounts(current, parent.id())).isEmpty();
+        assertThat(rows(current)).isEqualTo(expected);
+
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(current, parent).token());
+        var metadata = new PaimonMetadata(catalog, "postpone_fixture", new PaimonSplitRegistry());
+        var result = metadata.executeCompaction(null, Map.of("arg0", "db.postpone_fixed"), run).get(0);
+        var after = reload(catalog);
+        var compacted = after.latestSnapshot().orElseThrow();
+        assertThat(result.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(result.getLong("planned_buckets")).isEqualTo(6);
+        assertThat(result.getLong("committed_snapshot_id")).isEqualTo(compacted.id());
+        assertThat(result.getLong("files_compacted")).isGreaterThanOrEqualTo(12L);
+        assertThat(result.getLong("files_produced")).isEqualTo(6);
+        assertThat(rows(after.copy(Map.of("scan.snapshot-id", Long.toString(parent.id()))))).isEqualTo(expected);
+        assertThat(rows(after)).isEqualTo(expected);
+        assertThat(PostponeUtils.getKnownNumBuckets(after, compacted.id()).values())
+                .containsExactlyInAnyOrder(2, 2, 2, 3, 3, 3);
+
+        append(after, 7, "later", "later", 3);
+        var later = reload(catalog).latestSnapshot().orElseThrow();
+        var replay = new PaimonMetadata(catalog, "postpone_fixture", new PaimonSplitRegistry())
+                .executeCompaction(null, Map.of("arg0", "db.postpone_fixed"), run).get(0);
+        assertThat(replay.getLong("committed_snapshot_id")).isEqualTo(compacted.id());
+        assertThat(replay.getLong("planned_buckets")).isEqualTo(result.getLong("planned_buckets"));
+        assertThat(replay.getLong("files_compacted")).isEqualTo(result.getLong("files_compacted"));
+        assertThat(replay.getLong("files_produced")).isEqualTo(result.getLong("files_produced"));
+        assertThat(reload(catalog).latestSnapshot().orElseThrow().uuid()).isEqualTo(later.uuid());
+    }
+
     private static void exercise(Catalog catalog) throws Exception {
         assertThat(reload(catalog).bucketMode()).isEqualTo(BucketMode.POSTPONE_MODE);
         append(reload(catalog), 1, "east-before", "east", 2);
