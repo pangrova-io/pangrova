@@ -7,7 +7,8 @@
 
 namespace pangrova::columnar {
 // New offsets are layout allocations, not copied value payloads. Bitmap copies
-// are counted only when a sliced input requires bit alignment.
+// are counted only when a sliced input requires bit alignment; recoded
+// Dictionary index/validity buffers count as copied physical bytes.
 struct ColumnarImportUsage {
   uint64_t allocatedOffsetBytes = 0;
   uint64_t copiedBytes = 0;

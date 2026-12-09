@@ -1,5 +1,7 @@
 #include "engine/columnar/ColumnarImportLayout.h"
 
+#include "engine/columnar/ArrowDictionaryIndices.h"
+
 #include <arrow/array.h>
 #include <arrow/buffer.h>
 #include <arrow/type.h>
@@ -29,7 +31,7 @@ arrow::Result<std::shared_ptr<arrow::DataType>> normalizeType(
     case arrow::Type::DICTIONARY: {
       const auto& dictionary = static_cast<const arrow::DictionaryType&>(*type);
       ARROW_ASSIGN_OR_RAISE(auto values, normalizeType(dictionary.value_type()));
-      return arrow::dictionary(dictionary.index_type(), std::move(values), dictionary.ordered());
+      return arrow::dictionary(arrow::int32(), std::move(values), dictionary.ordered());
     }
     default:
       return type;
@@ -128,11 +130,27 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     ColumnarImportUsage& usage) {
   auto output = source->Copy();
   ARROW_ASSIGN_OR_RAISE(output->type, normalizeType(source->type));
-  if (!output->buffers.empty()) {
-    ARROW_ASSIGN_OR_RAISE(output->buffers.at(0),
-        alignedBitmap(source->buffers.at(0), source->offset, source->length, pool, usage));
+  const bool recodeDictionary = source->type->id() == arrow::Type::DICTIONARY &&
+      static_cast<const arrow::DictionaryType&>(*source->type).index_type()->id() != arrow::Type::INT32;
+  if (recodeDictionary) {
+    auto dictionary = std::static_pointer_cast<arrow::DictionaryArray>(arrow::MakeArray(source));
+    ARROW_ASSIGN_OR_RAISE(auto indices, dictionaryIndices32(*dictionary->indices(), pool.get()));
+    // The Arrow builder owns exactly the visible indices and validity. Retain
+    // the task pool for these new buffers; dictionary values are still shared.
+    output->buffers = indices->data()->buffers;
+    output->SetNullCount(indices->null_count());
+    for (auto& buffer : output->buffers) {
+      if (!buffer) continue;
+      usage.copiedBytes += buffer->size();
+      buffer = memory::retainColumnarBuffer(std::move(buffer), pool);
+    }
+  } else {
+    if (!output->buffers.empty()) {
+      ARROW_ASSIGN_OR_RAISE(output->buffers.at(0),
+          alignedBitmap(source->buffers.at(0), source->offset, source->length, pool, usage));
+    }
+    ARROW_RETURN_NOT_OK(normalizeOffsetBuffers(*source, *output, pool, usage));
   }
-  ARROW_RETURN_NOT_OK(normalizeOffsetBuffers(*source, *output, pool, usage));
   if (source->type->id() == arrow::Type::FIXED_SIZE_LIST) {
     ARROW_RETURN_NOT_OK(normalizeFixedList(source, *output, pool, usage));
   } else {

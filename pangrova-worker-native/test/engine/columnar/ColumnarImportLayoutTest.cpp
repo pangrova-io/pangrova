@@ -2,6 +2,7 @@
 
 #include "TestMemoryHelper.h"
 #include <arrow/api.h>
+#include <arrow/c/bridge.h>
 #include <arrow/extension/uuid.h>
 #include <arrow/extension_type.h>
 #include <arrow/util/key_value_metadata.h>
@@ -10,6 +11,10 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+
+#include "velox/vector/arrow/Bridge.h"
+#include "velox/vector/ComplexVector.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace pangrova::columnar {
 namespace {
@@ -35,6 +40,61 @@ TEST(ColumnarImportLayoutTest, SlicedCanonicalUuidPreservesTypeAndSharesBigEndia
   EXPECT_EQ(actual->data()->buffers[1]->data(), storage->data()->buffers[1]->data() + 16);
   EXPECT_EQ(usage.allocatedOffsetBytes, 0);
   EXPECT_EQ(usage.copiedBytes, 1); // Only the sliced validity bitmap is copied.
+}
+
+template <typename IndexBuilder>
+void expectDictionaryImport(const std::shared_ptr<arrow::DataType>& indexType) {
+  SCOPED_TRACE(indexType->ToString());
+  IndexBuilder indices;
+  ASSERT_TRUE(indices.Append(0).ok());
+  ASSERT_TRUE(indices.Append(2).ok());
+  ASSERT_TRUE(indices.AppendNull().ok());
+  ASSERT_TRUE(indices.Append(1).ok());
+  arrow::StringBuilder labels;
+  for (const std::string label : {"lake", "warehouse", "river"}) {
+    ASSERT_TRUE(labels.Append(label).ok());
+  }
+  auto values = labels.Finish().ValueOrDie();
+  auto type = arrow::dictionary(indexType, arrow::utf8(), true);
+  auto dictionary = arrow::DictionaryArray::FromArrays(type, indices.Finish().ValueOrDie(), values).ValueOrDie();
+  auto input = arrow::RecordBatch::Make(
+      arrow::schema({arrow::field("label", type, true,
+          arrow::key_value_metadata({"source"}, {"dictionary-fixture"}))}), 3, {dictionary->Slice(1, 3)});
+  auto task = pangrova::test::testLeafPool("dictionary-import-" + indexType->ToString());
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(task);
+  ColumnarImportUsage usage;
+  auto normalized = normalizeImportLayout(*input, pool, usage).ValueOrDie();
+  ASSERT_TRUE(normalized->ValidateFull().ok());
+  auto actual = std::static_pointer_cast<arrow::DictionaryArray>(normalized->column(0));
+  EXPECT_EQ(actual->indices()->type_id(), arrow::Type::INT32);
+  EXPECT_EQ(actual->dictionary()->data()->buffers.at(2), values->data()->buffers.at(2));
+  EXPECT_TRUE(static_cast<const arrow::DictionaryType&>(*actual->type()).ordered());
+  EXPECT_EQ(normalized->schema()->field(0)->metadata()->Get("source").ValueOrDie(), "dictionary-fixture");
+  EXPECT_EQ(usage.allocatedOffsetBytes, 0);
+  EXPECT_GE(usage.copiedBytes, 3 * sizeof(int32_t));
+
+  // This is the actual Velox bridge used by LanceBatchReader, after the
+  // shared physical import layout has normalized the Arrow index width.
+  ArrowArray exportedArray{};
+  ArrowSchema exportedSchema{};
+  ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exportedArray, &exportedSchema).ok());
+  auto row = std::dynamic_pointer_cast<facebook::velox::RowVector>(
+      facebook::velox::importFromArrowAsOwner(exportedSchema, exportedArray, task.get()));
+  ASSERT_NE(row, nullptr);
+  facebook::velox::DecodedVector decoded(*row->childAt(0));
+  EXPECT_EQ(decoded.valueAt<facebook::velox::StringView>(0).str(), "river");
+  EXPECT_TRUE(decoded.isNullAt(1));
+  EXPECT_EQ(decoded.valueAt<facebook::velox::StringView>(2).str(), "warehouse");
+}
+
+TEST(ColumnarImportLayoutTest, NarrowDictionaryIndicesImportAsOrdinaryNativeLabels) {
+  expectDictionaryImport<arrow::Int8Builder>(arrow::int8());
+  expectDictionaryImport<arrow::UInt8Builder>(arrow::uint8());
+  expectDictionaryImport<arrow::Int16Builder>(arrow::int16());
+  expectDictionaryImport<arrow::UInt16Builder>(arrow::uint16());
+  expectDictionaryImport<arrow::UInt32Builder>(arrow::uint32());
+  expectDictionaryImport<arrow::Int64Builder>(arrow::int64());
+  expectDictionaryImport<arrow::UInt64Builder>(arrow::uint64());
 }
 
 std::shared_ptr<arrow::Array> fixedVectors() {
