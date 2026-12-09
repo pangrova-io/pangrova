@@ -215,8 +215,10 @@ class PaimonStagedFileIOTest {
                     assertThat(plan.table().formatTableUuid()).isEqualTo(root.tableUuid().toString());
                     var cursor = CompactionPlanPage.Cursor.start(plan);
                     var page = planning.nextPage(cursor, () -> {});
-                    assertThat(page.groups()).hasSize(1);
-                    assertThat(page.groups().get(0).inputFiles()).isEqualTo(2);
+                    int plannedRanges = fixture.store.ranges.size();
+                    assertThat(planning.nextPage(cursor, () -> {})).isEqualTo(page);
+                    assertThat(fixture.store.ranges).hasSize(plannedRanges);
+                    assertThat(page.groups()).singleElement().extracting(CompactionPlan.Group::inputFiles).isEqualTo(2);
                     assertThat(page.next()).isEmpty();
                     var exactInputs = planning.retainedInputs(page, page.groups().get(0), () -> {});
                     assertThat(exactInputs).hasSize(4);
@@ -249,8 +251,7 @@ class PaimonStagedFileIOTest {
                             scratch.resolve("compact-spill"), 16_000_000, 128_000_000, () -> {}))
                             .hasMessageContaining("already started");
                     assertThat(fixture.store.reservedPuts).isEqualTo(actualPuts);
-                    // This fixture supplies the independently qualified preparation authority,
-                    // while the actual SDK builds and commits the exact new manifests.
+                    // The fixture owns preparation; the real SDK builds and commits exact manifests.
                     var prepared = new OriginalPreparation(authority, recorded, page, attempt, stageOwner);
                     var acceptedCompact = planning.publish(plan, prepared, scratch, 16_000_000, 128_000_000, () -> {});
                     assertThat(acceptedCompact.snapshot()).isEqualTo(published.snapshot() + 1);
@@ -262,8 +263,7 @@ class PaimonStagedFileIOTest {
                     new PaimonSdkCatalogFormat().verifyCompactionProposal(recorded, prepared.proposal);
                     var compactRequest = new PaimonAcceptedRequest(acceptedCompact, prepared.proposal,
                             PaimonAcceptedRequestKind.COMPACT);
-                    // The real SDK reads the selected COMPACT generation from exact immutable
-                    // receipts, even when every mutable provider key has an unrelated version.
+                    // The SDK reads the accepted COMPACT generation despite later provider-key revisions.
                     for (var entry : fixture.store.current.entrySet()) {
                         fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(),
                                 new byte[(int) entry.getValue().size()]);

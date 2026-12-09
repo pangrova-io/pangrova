@@ -56,6 +56,9 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     private final Supplier<Path> spillDirectory;
     private final Runnable discardUnsubmitted;
     private final PaimonCompactionAuthority.Admission retained;
+    // Only the serialized, invocation-owned retained planning session uses
+    // this bounded metadata cohort. Ordinary current SDK views never cache it.
+    private List<PaimonCompactionInputGroup> retainedGroups;
 
     /** Creates maintenance operations using the supplied table view and group budget. */
     public PaimonCompactionMaintenance(Supplier<FileStoreTable> table, PaimonCompactionGroupBudget budget,
@@ -113,7 +116,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
                 continuationToken(plan.fingerprint(), cursor.ordinal()))) {
             throw new IllegalArgumentException("Paimon cursor differs from its original plan position");
         }
-        var tasks = planSdkGroups(table, snapshot, requireAuthority);
+        var tasks = originalGroups(table, snapshot, requireAuthority);
         requireAuthority.run();
         var collected = new ArrayList<CompactionPlan.Group>();
         var hasMore = planGroups(table, snapshot, tasks, cursor, collected, requireAuthority);
@@ -383,6 +386,32 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
             throw new IllegalStateException("Paimon table version differs from the admitted plan");
         }
         return snapshot;
+    }
+
+    /**
+     * Reuses one completely reconciled SDK inventory within its original retained
+     * session. The enclosing session serializes visits and owns the immutable
+     * snapshot plus FileIO. Each caller still checks that snapshot and its live
+     * fence before and after using any page. Never share this across session reopen.
+     */
+    private List<PaimonCompactionInputGroup> originalGroups(
+            FileStoreTable table, Snapshot snapshot, Runnable checkpoint) {
+        if (retained == null) {
+            return planSdkGroups(table, snapshot, checkpoint);
+        }
+        if (retainedGroups == null) {
+            // The existing SDK planner enforces its finite metadata, manifest
+            // and file-count budgets before returning the immutable cohort.
+            var complete = planSdkGroups(table, snapshot, checkpoint);
+            checkpoint.run();
+            retainedGroups = complete;
+        }
+        return retainedGroups;
+    }
+
+    /** Releases only invocation-local metadata when its retained session closes. */
+    void releaseOriginalGroups() {
+        retainedGroups = null;
     }
 
     private static List<PaimonCompactionInputGroup> planSdkGroups(

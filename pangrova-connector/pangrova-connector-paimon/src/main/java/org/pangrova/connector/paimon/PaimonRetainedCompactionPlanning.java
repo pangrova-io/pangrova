@@ -485,6 +485,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
     @Override
     public synchronized void close() throws IOException {
         closed = true;
+        maintenance.releaseOriginalGroups();
         closePhysicalStage();
         input.close();
     }
