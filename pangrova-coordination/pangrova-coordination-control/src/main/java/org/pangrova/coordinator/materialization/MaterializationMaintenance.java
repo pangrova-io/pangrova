@@ -226,6 +226,9 @@ public final class MaterializationMaintenance implements AutoCloseable {
         } else if (run.deferred()) {
             LOG.debug("event=materialization_schedule_deferred object={}",
                     run.claimed().object().canonicalName());
+        } else if (run.succeeded() && run.failure() != null) {
+            LOG.warn("event=materialization_schedule_publication_recovered object={} callbackError={}",
+                    run.claimed().object().canonicalName(), run.failure().getMessage());
         } else if (!run.succeeded()) {
             LOG.warn("event=materialization_schedule_failed object={} error={}",
                     run.claimed().object().canonicalName(),

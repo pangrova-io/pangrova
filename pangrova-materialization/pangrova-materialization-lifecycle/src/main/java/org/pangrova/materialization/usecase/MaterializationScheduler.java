@@ -6,6 +6,8 @@ import java.util.Optional;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import org.pangrova.materialization.api.exception.MaterializationException;
+import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
+import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.ScheduleSettlement;
@@ -77,6 +79,19 @@ public final class MaterializationScheduler {
         try {
             refresher.refresh(claim);
         } catch (RuntimeException failure) {
+            try {
+                // A refresh may have physically published before a callback or its
+                // terminal cleanup loses acknowledgement. Settle only the original
+                // durable success, never infer success from the callback exception.
+                if (hasPublishedOriginal(claim)) {
+                    return Optional.of(settle(claim, new ScheduleSettlement.Success(), failure));
+                }
+            } catch (RuntimeException observationFailure) {
+                // An unreadable or inconsistent receipt is not a failed refresh.
+                // Keep the original due command/lease for normal recovery.
+                if (observationFailure != failure) failure.addSuppressed(observationFailure);
+                throw failure;
+            }
             if (isConcurrentPublication(failure)) {
                 return Optional.of(settle(claim, new ScheduleSettlement.Deferred(settings.baseBackoff()), failure));
             }
@@ -85,6 +100,21 @@ public final class MaterializationScheduler {
                     backoff(claim.object(), failures), settings.maxConsecutiveFailures()), failure));
         }
         return Optional.of(settle(claim, new ScheduleSettlement.Success(), null));
+    }
+
+    private boolean hasPublishedOriginal(ScheduleClaim claim) {
+        var original = repository.findAttemptCommand(claim.object().tenant(), claim.commandId());
+        if (original.isEmpty()) return false;
+        var receipt = original.orElseThrow();
+        if (receipt.publication().isEmpty()) return false;
+        receipt.requireIntent(MaterializationAttemptAdmission.RESERVED, TriggerKind.SCHEDULED);
+        if (!receipt.commandId().equals(claim.commandId()) || !receipt.object().equals(claim.object())
+                || !receipt.incarnation().equals(claim.incarnation())) {
+            throw MaterializationException.evidenceMismatch("Scheduled publication does not match the original claim");
+        }
+        // Success settlement independently revalidates its exact durable publication
+        // and live claim in the same database transaction.
+        return true;
     }
 
     private Run settle(ScheduleClaim claim, ScheduleSettlement settlement, RuntimeException failure) {
@@ -164,10 +194,10 @@ public final class MaterializationScheduler {
      * that the original claim was still current when the schedule was settled.
      *
      * @param claimed claimed schedule
-     * @param succeeded whether the refresh callback completed
+     * @param succeeded whether the refresh completed or its original publication was positively recovered
      * @param deferred whether the refresh was skipped because another refresh
      *                 of the same object already held the execution slot
-     * @param failure callback failure when unsuccessful
+     * @param failure callback failure, including a lost acknowledgement after durable publication
      * @param settlementStatus whether the requested schedule transition was durably applied
      */
     public record Run(ScheduleClaim claimed, boolean succeeded, boolean deferred,

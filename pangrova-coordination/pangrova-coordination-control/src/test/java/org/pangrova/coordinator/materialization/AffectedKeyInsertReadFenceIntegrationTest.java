@@ -396,8 +396,14 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             return;
         }
         if (runtime.scheduledClaim()) {
-            ScheduleClaimFixture.verify(fixture, repository, provider, definition, published.generation(),
-                    destination, epoch, access, runtime == MaterializationRuntimeQualification.SCHEDULE_CLAIM_RECOVERY);
+            if (runtime == MaterializationRuntimeQualification.SCHEDULE_CALLBACK_FAILURE) {
+                ScheduleClaimFixture.verifyPublishedCallbackFailure(fixture, repository, provider, definition,
+                        published.generation(), destination, epoch, access);
+            } else {
+                ScheduleClaimFixture.verify(fixture, repository, provider, definition, published.generation(),
+                        destination, epoch, access,
+                        runtime == MaterializationRuntimeQualification.SCHEDULE_CLAIM_RECOVERY);
+            }
             return;
         }
         if (runtime.pausedReplacement()) {
