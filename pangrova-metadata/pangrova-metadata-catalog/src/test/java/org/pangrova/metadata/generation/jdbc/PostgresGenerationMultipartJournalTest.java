@@ -12,8 +12,8 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationLease;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
-import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.State;
-import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.Verification;
+import org.pangrova.generation.api.execution.GenerationMultipart.State;
+import org.pangrova.generation.api.execution.GenerationMultipart.Verification;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.ArtifactObject;
 import org.pangrova.protocol.v2.ArtifactObjectScope;
@@ -39,11 +39,10 @@ import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
 import org.pangrova.metadata.testinfra.GenerationExecutionFixtures;
-import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal;
-import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.Completion;
-import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.Draft;
-import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.Part;
-import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.Phase;
+import org.pangrova.generation.api.execution.GenerationMultipart.Completion;
+import org.pangrova.generation.api.execution.GenerationMultipart.Draft;
+import org.pangrova.generation.api.execution.GenerationMultipart.Part;
+import org.pangrova.generation.api.execution.GenerationMultipart.Phase;
 import org.pangrova.protocol.v2.ArtifactDependency;
 import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
 import org.pangrova.protocol.v2.ArtifactExecutionKind;
@@ -71,7 +70,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Positive ordered receipt persistence; the metadata fixture is not a Native provider qualification. */
 class PostgresGenerationMultipartJournalTest {
-    private static final long PART = GenerationMultipartJournal.PART_BYTES;
+    private static final long PART = org.pangrova.generation.api.execution.GenerationMultipart.PART_BYTES;
     private static final long SIZE = PART + 137;
     private static final long BUDGET = 64L * 1024 * 1024;
     private static final GenerationJobKey KEY = new GenerationJobKey("multipart-tenant", "multipart-job");

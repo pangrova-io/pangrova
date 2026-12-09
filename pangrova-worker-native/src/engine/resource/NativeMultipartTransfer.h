@@ -73,6 +73,14 @@ class NativeMultipartJournal {
   virtual void recordAbort(const NativeMultipartUploadReceipt& receipt) = 0;
 };
 
+// Task-owned source of independent ordinal journals. It is not a provider,
+// transport or process-global authority.
+class NativeMultipartJournalFactory {
+ public:
+  virtual ~NativeMultipartJournalFactory() = default;
+  virtual std::unique_ptr<NativeMultipartJournal> create(uint32_t ordinal) const = 0;
+};
+
 // Drives the current explicitly bounded ordered tabular object contract using
 // one reusable task-owned part. The resulting ACK is not readback or publication.
 class NativeMultipartTransfer final {

@@ -30,6 +30,7 @@ class OrderedTabularChunkWriter;
 }
 
 namespace pangrova::memory { class ColumnarMemoryPool; }
+namespace pangrova::resource { class NativeMultipartJournalFactory; }
 
 namespace pangrova::velox {
 
@@ -47,6 +48,7 @@ struct ArtifactBuildTaskContext {
   std::string storage_binding{};
   int64_t deadline_epoch_ms{0};
   uint32_t max_threads{1};
+  std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
 };
 
 enum class ArtifactBuildKind : uint8_t {

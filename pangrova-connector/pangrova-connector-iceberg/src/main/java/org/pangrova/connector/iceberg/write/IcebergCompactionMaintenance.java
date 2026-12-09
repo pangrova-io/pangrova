@@ -549,26 +549,21 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 var group = page.groups().get(i);
                 var receipt = receipts.get(i);
 
-                // Decode input files from the group's input reference
+                // Reopen the original SDK input and exact Worker output once.
+                // Plain groups must conserve their own physical row count,
+                // not merely the total number of files in the publication.
                 byte[] inputWire = decodeReference(group.inputReference());
                 try {
                     var tasks = IcebergCompactionGroupCodec.decode(table, snapshot, inputWire,
                             group.inputInventorySha256(), lenientLimits());
+                    var outputs = IcebergCompactionSettlementAccounting.verify(
+                            table.spec(), tasks, group, receipt, outputFormat, requireAuthority);
                     for (var task : tasks) {
                         oldDataFilesByPath.putIfAbsent(task.file().location(), task.file());
                     }
+                    newDataFiles.addAll(outputs);
                 } catch (IOException failure) {
                     throw new UncheckedIOException("Iceberg input decode for publication failed", failure);
-                }
-
-                // Decode output files from the receipt reference (newline-delimited JSON)
-                for (String line : receipt.receiptReference().split("\n")) {
-                    if (line.isBlank()) continue;
-                    var parsedFile = ContentFileParser.fromJson(parseJsonNode(line), table.spec());
-                    if (!(parsedFile instanceof DataFile dataFile) || dataFile.format() != outputFormat) {
-                        throw new IllegalStateException("Iceberg compaction receipt differs from its output format");
-                    }
-                    newDataFiles.add(dataFile);
                 }
             }
         });
@@ -623,14 +618,6 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 "Original Iceberg compaction publication is not retained in the current history");
     }
 
-    private static com.fasterxml.jackson.databind.JsonNode parseJsonNode(String json) {
-        try {
-            return com.fasterxml.jackson.databind.json.JsonMapper.builder().build().readTree(json);
-        } catch (Exception failure) {
-            throw new IllegalArgumentException("Failed to parse compaction receipt JSON", failure);
-        }
-    }
-
     private IcebergCompactionDataStage.Limits lenientLimits() {
         return new IcebergCompactionDataStage.Limits(
                 Integer.MAX_VALUE, Long.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE,
@@ -651,7 +638,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     private static CompactionStage.Receipt receiptFor(CompactionStage.Attempt attempt,
             IcebergCompactionDataStage.Result result, PartitionSpec spec) {
         var files = result.files();
-        var receiptReference = receiptReference(files, spec);
+        var receiptReference = IcebergCompactionSettlementAccounting.reference(files, spec);
         byte[] receiptBytes = receiptReference.getBytes(StandardCharsets.UTF_8);
         String outputInventorySha256 = Sha256Digests.sha256Hex(receiptBytes);
         long outputBytes = 0L;
@@ -660,13 +647,5 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 receiptReference, files.size(), outputBytes);
     }
 
-    private static String receiptReference(List<DataFile> files, PartitionSpec spec) {
-        var out = new StringBuilder();
-        for (int i = 0; i < files.size(); i++) {
-            if (i > 0) out.append('\n');
-            out.append(ContentFileParser.toJson(files.get(i), spec));
-        }
-        return out.toString();
-    }
 
 }

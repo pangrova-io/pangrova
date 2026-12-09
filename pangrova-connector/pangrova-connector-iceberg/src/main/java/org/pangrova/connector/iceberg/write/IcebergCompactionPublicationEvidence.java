@@ -83,15 +83,19 @@ final class IcebergCompactionPublicationEvidence {
             if (!sha256.equals(summary.get(PROPERTY))) {
                 throw new IllegalStateException("Iceberg SDK publication differs from its original settlements");
             }
-            long replaced = count(summary, SnapshotSummary.DELETED_FILES_PROP);
-            long added = count(summary, SnapshotSummary.ADDED_FILES_PROP);
+            long replaced = count(summary, SnapshotSummary.DELETED_FILES_PROP, inputs);
+            long added = count(summary, SnapshotSummary.ADDED_FILES_PROP, outputs);
             requireInventory(replaced, added);
             return new CompactionMaintenance.Publication(replaced, added, true);
         }
 
-        private static long count(Map<String, String> summary, String key) {
+        private static long count(Map<String, String> summary, String key, long expected) {
+            String value = summary.get(key);
+            // The official SDK omits an unchanged zero counter. Only the
+            // exact original zero-output settlement permits that omission.
+            if (value == null && expected == 0) return 0;
             try {
-                return Long.parseLong(summary.get(key));
+                return Long.parseLong(value);
             } catch (NumberFormatException unavailable) {
                 throw new IllegalStateException("Original Iceberg REPLACE file count is unavailable", unavailable);
             }

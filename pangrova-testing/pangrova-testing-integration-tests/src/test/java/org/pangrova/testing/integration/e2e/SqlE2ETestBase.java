@@ -2500,6 +2500,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                                     ModelAuthorityFixtures.artifacts().stages(
                                             stateStoreDataSource),
                                     ModelAuthorityFixtures.artifacts().exchanges(stateStoreDataSource),
+                                    ModelAuthorityFixtures.artifacts().multipart(stateStoreDataSource),
                                     java.util.Objects.requireNonNull(sharedQueryDispatcher,
                                             "shared QueryDispatcher must be initialized").dagEngine(),
                                     SqlE2ETestBase::validateArtifactSnapshot),
