@@ -166,37 +166,9 @@ public final class AstToSqlNodeConverter {
         SqlNode fetch = query.limit().map(this::convertExpression).orElse(null);
         SqlNode offset = query.offset().map(this::convertExpression).orElse(null);
 
-        if (query.qualify().isEmpty()) {
-            return new SqlSelect(POS, keywords, selectList, from, where,
-                    groupBy, having, windows, orderBy, offset, fetch, null);
-        }
-
-        // QUALIFY rewrite: wrap query in a subquery that computes the qualify
-        // predicate as a hidden column, then filter on it in an outer query.
-        // Original:  SELECT <cols> FROM t WHERE ... QUALIFY <pred>
-        // Rewrite:   SELECT <cols> FROM (
-        //              SELECT *, <pred> AS __qualify__ FROM t WHERE ...
-        //            ) __qsub WHERE __qualify__
-        String qualifyAlias = "__qualify__";
-        SqlNode qualifyExpr = convertExpression(query.qualify().get());
-        SqlNode qualifyAliased = SqlStdOperatorTable.AS.createCall(POS, qualifyExpr,
-                new SqlIdentifier(qualifyAlias, POS));
-
-        // Inner select: *, <qualify_pred> AS __qualify__
-        List<SqlNode> innerItems = new ArrayList<>();
-        innerItems.add(SqlIdentifier.star(POS));
-        innerItems.add(qualifyAliased);
-        SqlNodeList innerSelectList = new SqlNodeList(innerItems, POS);
-
-        SqlSelect inner = new SqlSelect(POS, keywords, innerSelectList, from, where,
-                groupBy, having, windows, null, null, null, null);
-
-        // Outer: SELECT <original_cols> FROM (inner) __qsub WHERE __qualify__
-        SqlNode outerFrom = SqlStdOperatorTable.AS.createCall(POS, inner,
-                new SqlIdentifier("__qsub", POS));
-        SqlNode outerWhere = new SqlIdentifier(qualifyAlias, POS);
-        return new SqlSelect(POS, null, selectList, outerFrom, outerWhere,
-                null, null, null, orderBy, offset, fetch, null);
+        SqlNode qualify = query.qualify().map(this::convertExpression).orElse(null);
+        return new SqlSelect(POS, keywords, selectList, from, where,
+                groupBy, having, windows, qualify, orderBy, offset, fetch, null);
     }
 
     // ── Select items ──

@@ -629,11 +629,17 @@ struct RetractNumericOp {
       }
       result->set(0, result->valueAt(0) / input);
     } else {
-      const T previous = result->isNullAt(0) ? 0 : result->valueAt(0);
+      const bool first = result->isNullAt(0);
+      const T previous = first ? 0 : result->valueAt(0);
       T value;
       if constexpr (std::is_integral_v<T> || std::is_same_v<T, facebook::velox::int128_t>) {
         if (__builtin_sub_overflow(previous, input, &value)) throw std::overflow_error("Paimon SUM retract overflow");
-      } else value = previous - input;
+      } else {
+        // The ordinary SDK SUM retract initializes a NULL accumulator by
+        // negating the input; an existing accumulator uses subtraction.
+        // +0 - +0 is not the first result of -input (negative zero).
+        value = first ? -input : previous - input;
+      }
       result->setNull(0, false);
       result->set(0, value);
     }

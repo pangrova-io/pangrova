@@ -213,10 +213,15 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
     }
 
     void preflight(TaskRequest request) throws Exception {
+        var previousTasks = reports.stream().map(TaskStatusReport::taskId)
+                .collect(java.util.stream.Collectors.toSet());
+        assertThat(previousTasks).doesNotContain(request.getAttempt().getTaskId());
         var probe = send("POST", "/compaction-preflight", request.toByteArray());
         assertThat(probe.statusCode()).withFailMessage(() -> diagnostic(directory))
                 .isEqualTo(HttpURLConnection.HTTP_NO_CONTENT);
-        assertThat(reports).isEmpty();
+        // Earlier independently drained pages remain in this collector.
+        // Preflight must never produce a task report for a new task.
+        assertThat(reports).allSatisfy(report -> assertThat(previousTasks).contains(report.taskId()));
     }
 
     TaskReport stage(TaskRequest request) throws Exception {
@@ -225,7 +230,10 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
                 .isEqualTo(HttpURLConnection.HTTP_OK);
         await().atMost(STAGE_TIMEOUT).untilAsserted(() -> assertThat(reports)
                 .withFailMessage(() -> diagnostic(directory))
-                .anySatisfy(report -> assertThat(report.terminalEvidence()).isNotNull()));
+                .anySatisfy(report -> {
+                    assertThat(report.taskId()).isEqualTo(request.getAttempt().getTaskId());
+                    assertThat(report.terminalEvidence()).isNotNull();
+                }));
         var actual = reports.stream().filter(report -> report.taskId().equals(request.getAttempt().getTaskId())
                 && report.terminalEvidence() != null && report.terminalEvidence().report().hasCompactionStageReceipt())
                 .findFirst().orElseThrow(() -> new AssertionError(diagnostic(directory)));

@@ -903,6 +903,38 @@ TEST_F(AggregationMergeReaderTest, PersistedSumRetractionAndDeleteResetAreChrono
   EXPECT_EQ(result->childAt(2)->asFlatVector<int64_t>()->valueAt(1), 7);
 }
 
+TEST_F(AggregationMergeReaderTest, FloatingSumFirstRetractionUsesExactSdkNegation) {
+  auto type = ROW({"key", "seq", "float_sum", "double_sum", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), REAL(), DOUBLE(), TINYINT()});
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 7, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 2, 3, 3, 4, 4, 5}),
+      makeFlatVector<int64_t>({1, 1, 1, 2, 1, 2, 1}),
+      makeFlatVectorNullable<float>({0.0F, -0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 12.5F},
+          {false, false, false, false, true, false, false}),
+      makeFlatVectorNullable<double>({0.0, -0.0, 0.0, 0.0, 0.0, 0.0, 12.5},
+          {false, false, false, false, true, false, false}),
+      makeFlatVector<int8_t>({1, 1, 0, 1, 1, 1, 1})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::SUM}, {3, AggFunction::SUM}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 5);
+  // Paimon 2.1.1 uses unary negation only while the accumulator is NULL.
+  // Its existing +0 - +0 stays positive zero, across both floating widths.
+  const std::vector<float> expectedF{-0.0F, 0.0F, 0.0F, -0.0F, -12.5F};
+  const std::vector<double> expectedD{-0.0, 0.0, 0.0, -0.0, -12.5};
+  for (vector_size_t row = 0; row < result->size(); ++row) {
+    EXPECT_EQ(result->childAt(0)->asFlatVector<int64_t>()->valueAt(row), row + 1);
+    EXPECT_EQ(std::bit_cast<uint32_t>(result->childAt(2)->asFlatVector<float>()->valueAt(row)),
+        std::bit_cast<uint32_t>(expectedF[row]));
+    EXPECT_EQ(std::bit_cast<uint64_t>(result->childAt(3)->asFlatVector<double>()->valueAt(row)),
+        std::bit_cast<uint64_t>(expectedD[row]));
+  }
+}
+
 TEST_F(AggregationMergeReaderTest, FirstValueStatesSurviveRawDeleteResetAndResetPerKey) {
   auto type = ROW({"key", "seq", "a", "b", "_VALUE_KIND"},
       {BIGINT(), BIGINT(), BIGINT(), BIGINT(), TINYINT()});

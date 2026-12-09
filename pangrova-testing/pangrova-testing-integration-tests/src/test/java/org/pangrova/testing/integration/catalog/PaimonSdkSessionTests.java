@@ -242,7 +242,7 @@ final class PaimonSdkSessionTests {
                 afterFirstPublication, false);
     }
 
-    private static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
+    static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
             String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication,
             boolean multiplePartitions) throws Exception {
         var provider = objects.storageType();
@@ -500,12 +500,13 @@ final class PaimonSdkSessionTests {
             try (var worker = workerTrustMaterial == null ? null
                     : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
                             objects.storageType(), workingSet)) {
+                if (worker != null) registerCompactionWorker(db, worker.endpoint());
                 publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
                     location, objects::provider, drafts, worker, budget, anchor, stageLease, (page, endpoint) -> {
                         var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
                         var work = new CompactionStageCodec.Work(binding,
                                 root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
-                        registerCompactionWorker(db, endpoint);
+                        if (worker == null) registerCompactionWorker(db, endpoint);
                         var grant = StageResourceGrant.newBuilder().setCpuSlots(1)
                                 .setJvmHeapBytes(storedAdmission.budget().maxWorkingSetBytesPerGroup())
                                 .setSpillBytes(128_000_000).setObjectStoreReadBytes(16_000_000)

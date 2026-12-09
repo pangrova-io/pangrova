@@ -1,10 +1,11 @@
 package org.pangrova.testing.integration.catalog;
 
 import org.flywaydb.core.Flyway;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
@@ -16,16 +17,18 @@ import java.nio.file.Path;
 class PaimonIndependentCompactionWireTest {
     @TempDir Path directory;
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @Timeout(240)
-    void s3WorkerUsesExactOriginalAuthority() throws Exception {
-        exerciseS3(createWorkerRecoveryDatabase(), directory);
+    void s3WorkerUsesExactOriginalAuthority(boolean multiplePartitions) throws Exception {
+        exerciseS3(createWorkerRecoveryDatabase(), directory, multiplePartitions);
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     @Timeout(240)
-    void ossWorkerUsesExactOriginalAuthority() throws Exception {
-        exerciseOss(createWorkerRecoveryDatabase(), directory);
+    void ossWorkerUsesExactOriginalAuthority(boolean multiplePartitions) throws Exception {
+        exerciseOss(createWorkerRecoveryDatabase(), directory, multiplePartitions);
     }
 
     private static DataSource createWorkerRecoveryDatabase() throws Exception {
@@ -37,7 +40,7 @@ class PaimonIndependentCompactionWireTest {
         return source;
     }
 
-    static void exerciseS3(DataSource db, Path directory) throws Exception {
+    static void exerciseS3(DataSource db, Path directory, boolean multiplePartitions) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         S3SdkWireFixture.exercise(directory, "session-test", fixture -> {
             var storage = new S3FormatSdkWireIntegrationTest.OfficialS3(fixture);
@@ -45,17 +48,17 @@ class PaimonIndependentCompactionWireTest {
             Path workerTrust = directory.resolve("s3-wire-trust.jks");
             fixture.wire().writeTrustStore(workerTrust, "test-fixture".toCharArray());
             PaimonSdkSessionTests.exerciseCompactionAdmission(db, coordinator, storage, fixture.wire().endpoint(),
-                    "us-west-1", workerTrust, () -> {});
+                    "us-west-1", workerTrust, () -> {}, multiplePartitions);
         });
     }
 
-    static void exerciseOss(DataSource db, Path directory) throws Exception {
+    static void exerciseOss(DataSource db, Path directory, boolean multiplePartitions) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         OssSdkWireFixture.exercise(directory, "paimon-compact-wire", fixture -> {
             var storage = new PaimonOssSdkWireTest.OfficialOss(fixture);
             var coordinator = Files.createDirectory(directory.resolve("coordinator"));
             PaimonSdkSessionTests.exerciseCompactionAdmission(db, coordinator, storage, fixture.wire().endpoint(),
-                    "cn-hangzhou", fixture.root(), () -> {});
+                    "cn-hangzhou", fixture.root(), () -> {}, multiplePartitions);
         });
     }
 }

@@ -75,7 +75,7 @@ class NamedWindowAstPlanningTest {
     }
 
     @Test
-    void existingQualifyPredicateUsesTheNamedDeclarationInsideItsOriginalRewrite() throws Exception {
+    void qualifyPredicateUsesTheNamedDeclarationInItsOriginalScope() throws Exception {
         assertEquivalent(planner(),
                 "SELECT ID FROM T QUALIFY ROW_NUMBER() OVER W = 1 "
                         + "WINDOW W AS (PARTITION BY REGION ORDER BY ID)",

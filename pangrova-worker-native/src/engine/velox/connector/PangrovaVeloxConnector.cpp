@@ -1276,6 +1276,13 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
     }
     rowVector = applyLancePostProcessing(std::move(rowVector));
     rowVector = applyLanceIdentity(std::move(rowVector), std::move(datasetPositions));
+    // A successful physical read may have no visible rows after ordinary
+    // snapshot deletes or candidate selection. As for the DWIO path, only
+    // the actual source EOF may finish the split.
+    if (!rowVector || rowVector->size() == 0) {
+      return std::static_pointer_cast<facebook::velox::RowVector>(
+          facebook::velox::BaseVector::create(output_type_, 0, pool_));
+    }
     return applyDynamicFilters(std::move(rowVector));
   }
 
