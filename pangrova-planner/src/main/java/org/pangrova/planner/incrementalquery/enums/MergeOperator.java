@@ -1,4 +1,4 @@
-package org.pangrova.planner.enums;
+package org.pangrova.planner.incrementalquery.enums;
 
 /**
  * Defines how to merge old and delta aggregation values during incremental refresh.

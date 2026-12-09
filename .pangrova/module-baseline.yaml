@@ -3649,6 +3649,7 @@ artifacts:
       - org.pangrova.planner.generation
       - org.pangrova.planner.generation.exception
       - org.pangrova.planner.incrementalquery
+      - org.pangrova.planner.incrementalquery.enums
       - org.pangrova.planner.lineage
       - org.pangrova.planner.metadata
       - org.pangrova.planner.metadata.catalog

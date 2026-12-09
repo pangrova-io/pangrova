@@ -1,7 +1,10 @@
 package org.pangrova.planner.incrementalquery;
 
-import org.pangrova.planner.enums.MergeOperator;
+import org.pangrova.planner.incrementalquery.enums.MergeOperator;
 
+import org.apache.calcite.sql.fun.SqlStdOperatorTable;
+import org.apache.calcite.tools.Frameworks;
+import org.apache.calcite.tools.RelBuilder;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -14,7 +17,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IncrementalAnalyzerTest {
 
     @Test
-    void sumQuery_isIncrementalizable() {
+    void sumQueryIsIncrementalizable() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT category, SUM(amount) FROM orders GROUP BY category");
 
@@ -24,7 +27,7 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void countQuery_mergesViaSUM() {
+    void countQueryMergesViaSum() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT region, COUNT(*) FROM sales GROUP BY region");
 
@@ -34,7 +37,7 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void minMaxQuery_isIncrementalizable() {
+    void minMaxQueryIsIncrementalizable() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT category, MIN(price), MAX(price) FROM products GROUP BY category");
 
@@ -45,7 +48,7 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void avgQuery_decomposesToSumCount() {
+    void avgQueryDecomposesToSumCount() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT category, AVG(price) FROM products GROUP BY category");
 
@@ -56,7 +59,7 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void medianQuery_isNotIncrementalizable() {
+    void medianQueryIsNotIncrementalizable() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT category, MEDIAN(price) FROM products GROUP BY category");
 
@@ -65,7 +68,7 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void percentileQuery_isNotIncrementalizable() {
+    void percentileQueryIsNotIncrementalizable() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT category, PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY price) "
                         + "FROM products GROUP BY category");
@@ -75,7 +78,7 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void noAggregation_isTriviallyIncrementalizable() {
+    void noAggregationIsTriviallyIncrementalizable() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT * FROM orders WHERE status = 'ACTIVE'");
 
@@ -84,7 +87,7 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void multipleAggregations_allIncrementalizable() {
+    void multipleAggregationsAllIncrementalizable() {
         IncrementalAnalysis result = IncrementalAnalyzer.analyze(
                 "SELECT category, SUM(amount), COUNT(*), MIN(price), MAX(price) "
                         + "FROM orders GROUP BY category");
@@ -94,7 +97,28 @@ class IncrementalAnalyzerTest {
     }
 
     @Test
-    void nullQuery_throwsNPE() {
+    void calciteLogicalAggregateKeepsTheOwningMergeOperators() {
+        var schema = Frameworks.createRootSchema(true);
+        var builder = RelBuilder.create(Frameworks.newConfigBuilder().defaultSchema(schema).build());
+        builder.values(new String[]{"category", "amount"}, "a", 10, "a", 20, "b", 5);
+        var amount = builder.field("amount");
+        var plan = builder.aggregate(builder.groupKey(builder.field("category")),
+                builder.sum(false, "total", amount),
+                builder.countStar("rows"),
+                builder.min("minimum", amount),
+                builder.max("maximum", amount),
+                builder.aggregateCall(SqlStdOperatorTable.AVG, amount).as("mean")).build();
+
+        var analysis = IncrementalAnalyzer.analyzeRelNode(plan);
+        assertThat(analysis.isIncrementalizable()).isTrue();
+        assertThat(analysis.mergeStrategies())
+                .extracting(ColumnMergeStrategy::mergeOperator)
+                .containsExactly(MergeOperator.SUM, MergeOperator.SUM, MergeOperator.MIN,
+                        MergeOperator.MAX, MergeOperator.AVG_DECOMPOSE);
+    }
+
+    @Test
+    void nullQueryThrowsNpe() {
         assertThatThrownBy(() -> IncrementalAnalyzer.analyze(null))
                 .isInstanceOf(NullPointerException.class);
     }
