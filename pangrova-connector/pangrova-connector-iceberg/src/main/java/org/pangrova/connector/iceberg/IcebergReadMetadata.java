@@ -494,7 +494,10 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
             ConnectorSession session, ConnectorTableHandle table, String systemTableName) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
         acceptedReads.requireOrdinarySystemTable(session, new SchemaTableName(handle.schemaName(), handle.tableName()));
-        return IcebergSystemTables.resolve(catalogTables.resolveTable(handle), systemTableName);
+        if (IcebergSystemTables.snapshotInventory(systemTableName) && handle.incrementalRange().isPresent()) {
+            throw new UnsupportedOperationException("Iceberg metadata reads require a single snapshot");
+        }
+        return IcebergSystemTables.resolve(catalogTables.resolveTable(handle), systemTableName, handle.snapshotId());
     }
 
     @Override

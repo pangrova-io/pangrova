@@ -4,6 +4,9 @@ import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.ManifestContent;
+import org.apache.iceberg.MetadataTableType;
+import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
@@ -26,6 +29,7 @@ import org.pangrova.connector.iceberg.write.IcebergDeleteWriter;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -87,6 +91,7 @@ class IcebergLiveFilesSystemTableTest {
                     });
         }
         assertThat(table.currentSnapshot().snapshotId()).isEqualTo(snapshot);
+        verifyManifestCounts(catalog, table, true);
         var compacted = new IcebergMaintenanceProcedures(catalog)
                 .execute("compact", Map.of("arg0", "db.items")).get(0);
         assertThat(compacted.getLong("delete_files_removed")).isEqualTo(2L);
@@ -103,6 +108,55 @@ class IcebergLiveFilesSystemTableTest {
                     .containsExactlyInAnyOrderElementsOf(java.util.stream.StreamSupport
                             .stream(tasks.spliterator(), false).map(task -> task.file().location()).toList());
         }
+        verifyManifestCounts(catalog, current, false);
+    }
+
+    private static void verifyManifestCounts(Catalog catalog, Table table, boolean expectAddedDeletes)
+            throws IOException {
+        var metadata = new IcebergMetadata(catalog, "files");
+        var handle = metadata.getTableHandle(SESSION, NAME);
+        var system = metadata.getSystemTable(SESSION, handle, "manifests").orElseThrow();
+        assertThat(system.columns()).containsExactly(
+                "path", "length", "partition_spec_id", "added_snapshot_id", "added_data_files_count");
+        var rows = system.rows();
+        var official = officialAddedDataCounts(table);
+        var manifests = table.currentSnapshot().allManifests(table.io());
+        assertThat(rows).hasSize(manifests.size()).hasSize(official.size());
+        if (expectAddedDeletes) {
+            assertThat(manifests).anyMatch(manifest -> manifest.content() == ManifestContent.DELETES
+                    && manifest.addedFilesCount() > 0);
+        }
+        for (var manifest : manifests) {
+            assertThat(rows.stream().filter(row -> manifest.path().equals(row.getString("path"))))
+                    .singleElement().satisfies(row -> {
+                        assertThat(row.getLong("length")).isEqualTo(manifest.length());
+                        assertThat(row.getInt("partition_spec_id")).isEqualTo(manifest.partitionSpecId());
+                        assertThat(row.getLong("added_snapshot_id")).isEqualTo(manifest.snapshotId());
+                        assertThat(row.getInt("added_data_files_count")).isEqualTo(official.get(manifest.path()));
+                        if (manifest.content() == ManifestContent.DELETES) {
+                            assertThat(row.getInt("added_data_files_count")).isZero();
+                        }
+                    });
+        }
+    }
+
+    private static Map<String, Integer> officialAddedDataCounts(Table table) throws IOException {
+        var scan = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.MANIFESTS).newScan()
+                .useSnapshot(table.currentSnapshot().snapshotId()).select("path", "added_data_files_count");
+        var schema = scan.schema();
+        var path = schema.accessorForField(schema.findField("path").fieldId());
+        var count = schema.accessorForField(schema.findField("added_data_files_count").fieldId());
+        var expected = new HashMap<String, Integer>();
+        try (var tasks = scan.planFiles()) {
+            for (var task : tasks) {
+                try (var rows = task.asDataTask().rows()) {
+                    for (var row : rows) {
+                        assertThat(expected.put(path.get(row).toString(), (Integer) count.get(row))).isNull();
+                    }
+                }
+            }
+        }
+        return expected;
     }
 
     private static DataFile append(Table table, long... ids) throws IOException {

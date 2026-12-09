@@ -163,8 +163,8 @@ ImmutableArtifactObject ImmutableArtifactWriter::putMultipartFile(
     const std::string& local_path, const std::string& staging_uri, const std::string& object_role,
     const std::string& storage_binding, uint32_t ordinal, facebook::velox::memory::MemoryPool* task_pool,
     const resource::NativeMultipartJournalFactory& journals, resource::TaskObjectReadBudget& read_budget,
-    const std::string& encryption, const std::string& kms_key, const std::function<void()>& checkpoint) {
-  if (!task_pool || !checkpoint || storage_binding.empty() || encryption.empty()) {
+    const resource::NativeMultipartWritePolicy& policy, const std::function<void()>& checkpoint) {
+  if (!task_pool || !checkpoint || storage_binding.empty() || policy.encryption.empty()) {
     throw std::invalid_argument("Original multipart publication requires its scoped task resources and encryption");
   }
   checkpoint();
@@ -176,10 +176,11 @@ ImmutableArtifactObject ImmutableArtifactWriter::putMultipartFile(
   const auto draft = resource::ArtifactObjectDraft::inspect(input, staging_uri, object_role, buffer, checkpoint);
   const auto provider = resource::artifactObjectProviderForUri(draft.uri());
   if (!provider) throw std::invalid_argument("Multipart artifact requires its version-aware provider");
-  auto transport = resource::openScopedMultipartTransport(*provider, storage_binding, draft.uri());
+  auto transport = resource::openScopedMultipartTransport(*provider, storage_binding, draft.uri(), policy);
   auto independent = resource::openScopedArtifactStorage(*provider, storage_binding);
   return ImmutableArtifactObject(resource::NativeMultipartTransfer::publishVerified(
-      input, draft, ordinal, buffer, *transport, *independent, read_budget, journals, encryption, kms_key, checkpoint));
+      input, draft, ordinal, buffer, *transport, *independent, read_budget, journals,
+      policy.encryption, policy.kmsKey, checkpoint));
 }
 
 }  // namespace pangrova::artifact

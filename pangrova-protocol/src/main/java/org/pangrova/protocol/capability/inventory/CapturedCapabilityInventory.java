@@ -30,9 +30,9 @@ import java.util.Objects;
  * fail-closed rejection of a mismatched Worker.</p>
  */
 @Internal
-public final class CapturedInventoryBinding {
+public final class CapturedCapabilityInventory {
 
-    private CapturedInventoryBinding() {}
+    private CapturedCapabilityInventory() {}
 
     /** Returns the capture with its protocol identity fields bound to the current descriptor set. */
     public static CapabilityInventory bind(CapabilityInventory capture) {

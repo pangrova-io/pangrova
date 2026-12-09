@@ -117,9 +117,9 @@ public final class PaimonRowExtractor {
             }
             // Paimon uses the declared precision to choose compact versus extended binary row layout.
             case TIMESTAMP_WITHOUT_TIME_ZONE ->
-                    row.getTimestamp(ordinal, ((TimestampType) type).getPrecision()).toLocalDateTime();
+                row.getTimestamp(ordinal, ((TimestampType) type).getPrecision()).toLocalDateTime();
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                    row.getTimestamp(ordinal, ((LocalZonedTimestampType) type).getPrecision()).toLocalDateTime();
+                row.getTimestamp(ordinal, ((LocalZonedTimestampType) type).getPrecision()).toLocalDateTime();
             case BINARY, VARBINARY -> row.getBinary(ordinal);
             case TIME_WITHOUT_TIME_ZONE -> row.getInt(ordinal);
             default -> throw new IllegalArgumentException("Unsupported Paimon type: " + type.getTypeRoot());

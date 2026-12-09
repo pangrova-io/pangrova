@@ -11,12 +11,12 @@ import com.google.protobuf.ByteString;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class CapturedInventoryBindingTest {
+class CapturedCapabilityInventoryTest {
 
     @Test
     void bindsProtocolIdentitiesWithoutTouchingNativeEvidence() {
         CapabilityInventory capture = CanonicalCapabilityInventoryTestFixture.captured();
-        CapabilityInventory bound = CapturedInventoryBinding.bind(capture);
+        CapabilityInventory bound = CapturedCapabilityInventory.bind(capture);
 
         assertThat(bound.getProtocol().getDescriptorSetSha256().toByteArray())
                 .isEqualTo(CanonicalProtocolDescriptors.sha256());
@@ -38,7 +38,7 @@ class CapturedInventoryBindingTest {
         assertThatThrownBy(() -> CapabilityInventoryCodec.encode(drifted))
                 .isInstanceOf(IllegalArgumentException.class);
 
-        CapabilityInventory repaired = CapturedInventoryBinding.bind(drifted);
+        CapabilityInventory repaired = CapturedCapabilityInventory.bind(drifted);
 
         assertThat(repaired).isEqualTo(CanonicalCapabilityInventoryTestFixture.inventory());
         FunctionCatalogContracts.validate(repaired);
@@ -48,9 +48,9 @@ class CapturedInventoryBindingTest {
 
     @Test
     void bindingAnAlreadyCurrentCaptureChangesNothing() {
-        CapabilityInventory bound = CapturedInventoryBinding.bind(
+        CapabilityInventory bound = CapturedCapabilityInventory.bind(
                 CanonicalCapabilityInventoryTestFixture.captured());
-        assertThat(CapturedInventoryBinding.bind(bound)).isEqualTo(bound);
+        assertThat(CapturedCapabilityInventory.bind(bound)).isEqualTo(bound);
     }
 
     @Test

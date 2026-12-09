@@ -803,6 +803,26 @@ if(PANGROVA_BUILD_TESTS)
   # its unit tests belong in the same `ctest` invocation as everything else.
   find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PANGROVA_PRODUCTION_BUILD)
+    # Exercise the exact AWS SDK closure already selected for Native. The
+    # standalone client fixture starts no Worker and requires no cloud account.
+    add_executable(pangrova_s3_multipart_sdk_test
+      "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_client.cc"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/s3/S3SdkMultipartClient.cpp")
+    target_include_directories(pangrova_s3_multipart_sdk_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(pangrova_s3_multipart_sdk_test PRIVATE
+      velox_imported OpenSSL::SSL OpenSSL::Crypto)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+      target_compile_options(pangrova_s3_multipart_sdk_test PRIVATE -Wall -Wextra -fstack-protector-strong)
+      if(PANGROVA_WERROR)
+        target_compile_options(pangrova_s3_multipart_sdk_test PRIVATE -Werror)
+      endif()
+    endif()
+    add_test(NAME S3MultipartSdkQualification
+      COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_fixture.py"
+        "$<TARGET_FILE:pangrova_s3_multipart_sdk_test>")
+    set_tests_properties(S3MultipartSdkQualification PROPERTIES TIMEOUT 60)
     include(PangrovaOssQualification)
     if(PANGROVA_LINK_OSS_READER)
       include(PangrovaOssDwioQualification)
