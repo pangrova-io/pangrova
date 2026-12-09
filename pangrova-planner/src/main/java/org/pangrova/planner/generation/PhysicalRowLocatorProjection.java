@@ -15,6 +15,7 @@ import java.util.Optional;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.function.IntUnaryOperator;
+import org.pangrova.planner.generation.exception.UnsupportedProjection;
 
 /** Conservative source column pruning of an already protected linear physical locator plan. */
 @Internal
@@ -241,7 +242,4 @@ public final class PhysicalRowLocatorProjection {
         if (!message.getUnknownFields().asMap().isEmpty()) throw new UnsupportedProjection();
     }
 
-    private static final class UnsupportedProjection extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-    }
 }
