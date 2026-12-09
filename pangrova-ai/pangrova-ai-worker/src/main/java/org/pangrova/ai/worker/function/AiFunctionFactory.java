@@ -222,14 +222,16 @@ public final class AiFunctionFactory implements FunctionFactory, AutoCloseable {
         Function<String, InferenceProvider> inference = configured::resolveInference;
         Function<String, EmbeddingProvider> embedding = configured::resolveEmbedding;
         Function<String, RerankingProvider> reranking = configured::resolveReranking;
-        return governedLookups(config, inference, embedding, reranking);
+        return governedLookups(
+                config, inference, embedding, reranking, configured::bindingContract);
     }
 
     private GovernedLookups governedLookups(
             Map<String, String> config,
             Function<String, InferenceProvider> inferenceLookup,
             Function<String, EmbeddingProvider> configuredEmbeddingLookup,
-            Function<String, RerankingProvider> configuredRerankingLookup) {
+            Function<String, RerankingProvider> configuredRerankingLookup,
+            org.pangrova.ai.worker.provider.ModelBindingAuthority bindingAuthority) {
         AiInvocationAuthorizer authorizer = ConfigurableAiInvocationAuthorizer.discover(config);
         AiInvocationObserver observer = CompositeAiInvocationObserver.discover();
         AiInvocationService service = new AiInvocationService(
@@ -237,7 +239,8 @@ public final class AiFunctionFactory implements FunctionFactory, AutoCloseable {
                 configuredEmbeddingLookup,
                 configuredRerankingLookup,
                 authorizer,
-                observer);
+                observer,
+                bindingAuthority);
         return new GovernedLookups(
                 modelName -> new GovernedInferenceProvider(
                         requireExactModel(modelName, inferenceLookup.apply(modelName)), service),

@@ -348,6 +348,7 @@ class AiFunctionFactoryTest {
                 .setModel(ModelBinding.newBuilder().setModel(VersionedRef.newBuilder()
                         .setId("test-model").setVersion("v1")
                         .setSignatureSha256(com.google.protobuf.ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(com.google.protobuf.ByteString.copyFromUtf8("b".repeat(32)))
                         .setOutputType(LogicalType.newBuilder().setCanonicalSql("VARCHAR")
                                 .setSubstraitType(io.substrait.proto.Type.newBuilder().setString(
                                         io.substrait.proto.Type.String.newBuilder().setNullability(

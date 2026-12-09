@@ -292,7 +292,7 @@ class DefaultWorkerSelectorModelResolutionTest {
                 .addCapabilityContracts(ModelCapabilityContract.newBuilder()
                         .setCapability(capability)
                         .setOutputType(varcharOutput())
-                        .setBindingContractSha256(ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32))))
                 .setLimits(limits)
                 .build();
     }

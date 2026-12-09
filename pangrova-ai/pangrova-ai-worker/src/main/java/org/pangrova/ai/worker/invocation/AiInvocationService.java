@@ -47,6 +47,8 @@ import org.pangrova.protocol.v2.ResourceUsage;
 import org.pangrova.ai.api.invocation.RerankingBatchResult;
 import org.pangrova.ai.api.reranking.RerankingProvider;
 import org.pangrova.ai.worker.context.AiExecutionContext;
+import org.pangrova.ai.worker.context.BoundAiInvocation;
+import org.pangrova.ai.worker.provider.ModelBindingAuthority;
 import org.pangrova.ai.api.invocation.AiProviderCallContext;
 
 import java.security.MessageDigest;
@@ -68,6 +70,7 @@ public final class AiInvocationService {
     private final Function<String, EmbeddingProvider> embeddingLookup;
     private final Function<String, RerankingProvider> rerankingLookup;
     private final AiInvocationAuthorizer authorizer;
+    private final ModelBindingAuthority bindingAuthority;
     private final AiInvocationTerminalReporter terminalReporter;
     private static final AiInvocationBudgetManager BUDGET_MANAGER =
             new AiInvocationBudgetManager();
@@ -91,11 +94,13 @@ public final class AiInvocationService {
             Function<String, EmbeddingProvider> embeddingLookup,
             Function<String, RerankingProvider> rerankingLookup,
             AiInvocationAuthorizer authorizer,
-            AiInvocationObserver observer) {
+            AiInvocationObserver observer,
+            ModelBindingAuthority bindingAuthority) {
         this.inferenceLookup = Objects.requireNonNull(inferenceLookup, "inferenceLookup required");
         this.embeddingLookup = Objects.requireNonNull(embeddingLookup, "embeddingLookup required");
         this.rerankingLookup = Objects.requireNonNull(rerankingLookup, "rerankingLookup required");
         this.authorizer = Objects.requireNonNull(authorizer, "authorizer required");
+        this.bindingAuthority = Objects.requireNonNull(bindingAuthority, "bindingAuthority required");
         this.terminalReporter = new AiInvocationTerminalReporter(observer);
     }
 
@@ -316,6 +321,7 @@ public final class AiInvocationService {
         requireExactModel(
                 request, provider.modelName(), provider.modelVersion(),
                 provider.modelSignatureSha256());
+        requireExactDeployment(request);
         return provider;
     }
 
@@ -327,6 +333,7 @@ public final class AiInvocationService {
         requireExactModel(
                 request, provider.modelName(), provider.modelVersion(),
                 provider.modelSignatureSha256());
+        requireExactDeployment(request);
         return provider;
     }
 
@@ -339,6 +346,7 @@ public final class AiInvocationService {
         requireExactModel(
                 request, provider.modelName(), provider.modelVersion(),
                 provider.modelSignatureSha256());
+        requireExactDeployment(request);
         return provider;
     }
 
@@ -359,6 +367,28 @@ public final class AiInvocationService {
                             + " with its bound signature, but provider resolved "
                             + actualName + "@" + actualVersion
                             + " with a different public identity");
+        }
+    }
+
+    /**
+     * Refuses a governed invocation whose plan-time deployment binding no longer
+     * matches the configuration this Worker currently serves, so a durable plan
+     * cannot silently follow a rotated credential reference or moved route.
+     */
+    private void requireExactDeployment(AiInvocationRequest request) {
+        BoundAiInvocation bound = AiExecutionContext.boundInvocation().orElseThrow(() ->
+                new AiInvocationException(
+                        AiFailureCategory.AUTHORIZATION,
+                        false,
+                        "AI expression has no exact Native OperatorBinding"));
+        byte[] live = bindingAuthority.bindingContract(request.modelName(), request.operation());
+        if (live == null || !MessageDigest.isEqual(
+                bound.modelBindingContractSha256(), live)) {
+            throw new AiInvocationException(
+                    AiFailureCategory.CAPABILITY_MISMATCH,
+                    false,
+                    "Model " + request.modelName() + "@" + request.modelVersion()
+                            + " no longer serves the deployment binding its plan was dispatched with");
         }
     }
 

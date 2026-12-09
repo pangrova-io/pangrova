@@ -14,7 +14,7 @@ import org.pangrova.protocol.v2.VersionedRef;
 import org.pangrova.protocol.type.VectorLogicalType;
 import org.pangrova.ai.api.model.AiModelDescriptor;
 import org.pangrova.ai.api.model.AiModelIdentity;
-import org.pangrova.ai.api.embedding.EmbeddingModelBindingIdentity;
+import org.pangrova.ai.api.model.AiModelBindingIdentity;
 import org.pangrova.ai.api.model.AiModelCatalog;
 import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.function.NativeFunctionConfig;
@@ -115,15 +115,9 @@ public final class NativeCapabilityAdvertisement {
                             ModelCapabilityContract.newBuilder()
                             .setCapability(resolveNativeCapability(
                                     model.name(), required, nativeCapabilities))
-                            .setOutputType(outputType(model, capability.operation()));
-                    if (capability.operation()
-                            == AiOperation.EMBEDDING) {
-                        contract.setBindingContractSha256(ByteString.copyFrom(
-                                EmbeddingModelBindingIdentity.sha256(model)));
-                    } else {
-                        contract.setBindingContractSha256(ByteString.copyFrom(
-                                AiModelIdentity.signatureSha256(model)));
-                    }
+                            .setOutputType(outputType(model, capability.operation()))
+                            .setBindingContractSha256(ByteString.copyFrom(
+                                    AiModelBindingIdentity.sha256(model, capability)));
                     return contract.build();
                 })
                 .distinct()

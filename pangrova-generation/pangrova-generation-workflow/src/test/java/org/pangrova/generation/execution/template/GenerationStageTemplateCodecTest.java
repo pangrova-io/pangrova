@@ -69,10 +69,15 @@ class GenerationStageTemplateCodecTest {
     }
 
     @Test
-    void rejectsCredentialsUnknownNestedFieldsAndRepeatedOperatorIdentity() {
-        var credential = model().toBuilder().setModel(model().getModel().toBuilder().setCredentialRef("provider-secret"));
-        assertThatThrownBy(() -> freeze(credential.build())).isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("credentials");
+    void rejectsMissingDeploymentDigestUnknownNestedFieldsAndRepeatedOperatorIdentity() {
+        var missing = model().toBuilder().setModel(
+                model().getModel().toBuilder().clearBindingContractSha256());
+        assertThatThrownBy(() -> freeze(missing.build())).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("deployment digest");
+        var repeated = model().toBuilder().setModel(model().getModel().toBuilder()
+                .setBindingContractSha256(model().getModel().getModel().getSignatureSha256()));
+        assertThatThrownBy(() -> freeze(repeated.build())).isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("deployment digest");
         var unknown = UnknownFieldSet.newBuilder().addField(123,
                 UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
         var extended = model().toBuilder().setModel(model().getModel().toBuilder().setUnknownFields(unknown));
@@ -108,6 +113,7 @@ class GenerationStageTemplateCodecTest {
                 .setCapability(BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
                 .setModel(ModelBinding.newBuilder().setModel(VersionedRef.newBuilder().setId(MODEL.logicalName())
                         .setVersion(MODEL.deploymentVersion()).setSignatureSha256(ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("1".repeat(32)))
                         .setOutputType(VectorLogicalType.create(768))).build();
     }
 

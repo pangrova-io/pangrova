@@ -25,6 +25,8 @@ class RerankPlanBinderTest {
         NamedStruct schema = schema();
         byte[] signature = MessageDigest.getInstance("SHA-256")
                 .digest("reranker@v7".getBytes(StandardCharsets.UTF_8));
+        byte[] deployment = MessageDigest.getInstance("SHA-256")
+                .digest("reranker@v7#credential-ref-a".getBytes(StandardCharsets.UTF_8));
 
         BoundExecutionPlan bound = RerankPlanBinder.bindExecution(
                 plan(schema),
@@ -37,6 +39,7 @@ class RerankPlanBinderTest {
                         "reranker",
                         "v7",
                         signature,
+                        deployment,
                         doubleOutput(),
                         limits(),
                         "distributed database",
@@ -59,6 +62,10 @@ class RerankPlanBinderTest {
         assertThat(bound.operatorBindings()).singleElement().satisfies(operator -> {
             assertThat(operator.getModel().getModel().getId())
                     .isEqualTo("reranker");
+            assertThat(operator.getModel().getBindingContractSha256().toByteArray())
+                    .isEqualTo(deployment);
+            assertThat(operator.getModel().getModel().getSignatureSha256().toByteArray())
+                    .isEqualTo(signature);
             assertThat(operator.getExecutionPolicy().getCoveragePolicy())
                     .isEqualTo(CoveragePolicy.COVERAGE_POLICY_REQUIRE_COMPLETE);
             assertThat(operator.getExecutionPolicy().getRetryClass())
@@ -79,9 +86,11 @@ class RerankPlanBinderTest {
         NamedStruct schema = schema();
         byte[] signature = MessageDigest.getInstance("SHA-256")
                 .digest("reranker@v7".getBytes(StandardCharsets.UTF_8));
+        byte[] deployment = MessageDigest.getInstance("SHA-256")
+                .digest("reranker@v7#credential-ref-a".getBytes(StandardCharsets.UTF_8));
         RerankSpec binding = new RerankSpec(
                 2, 1, List.of(0), 80, 10,
-                "reranker", "v7", signature,
+                "reranker", "v7", signature, deployment,
                 doubleOutput(),
                 limits(),
                 "distributed database", schema.toByteArray());

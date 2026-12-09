@@ -107,7 +107,7 @@ class RetrievalRerankModelSelectionTest {
         var model = ModelAvailability.newBuilder().setModel(VersionedRef.newBuilder()
                         .setId("ranker").setVersion(version).setSignatureSha256(ByteString.copyFrom(new byte[32])))
                 .addCapabilityContracts(ModelCapabilityContract.newBuilder().setCapability(capability)
-                        .setOutputType(output).setBindingContractSha256(ByteString.copyFrom(new byte[32])))
+                        .setOutputType(output).setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32))))
                 .setLimits(CapabilityLimits.newBuilder().setMaxBatchItems(16).setMaxInputTokens(8192)
                         .setMaxOutputTokens(1024).setMaxConcurrency(4).setMaxProviderItemsPerTask(100)
                         .setMaxProviderAttemptsPerTask(100).setMaxRequestBytes(1048576).setMaxResponseBytes(2097152))

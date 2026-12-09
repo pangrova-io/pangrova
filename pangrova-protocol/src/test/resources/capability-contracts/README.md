@@ -481,7 +481,7 @@ claim belongs; rebinding must never be applied to an inventory received from a
 live Worker registration, whose identity must match the artifact that produced
 it.
 
-The tracked files are currently, after the identity rewrite of `7a699e352`:
+The tracked files were, after the identity rewrite of `7a699e352`:
 
 | Fixture | Bytes | SHA-256 | Content |
 | --- | ---: | --- | --- |
@@ -524,3 +524,80 @@ required by `AGENTS.md` for that reason.
 
 Other modules now receive this capture through the `native-capture` test jar of
 `pangrova-protocol` instead of reading it from this source tree by path.
+
+## Worker-binding capture (2026-12-09, checkout-side)
+
+The model-binding contract changed in the same commit as this entry: `ModelBinding`
+now carries the public model `signature_sha256` and an independent
+`binding_contract_sha256`, and no longer transports `service_id`,
+`credential_ref` or `route_policy_version`. Those are content changes inside the
+`models` entries, which `CapturedCapabilityInventory` deliberately never rewrites,
+so the Worker inventory needed a real capture rather than a rebinding.
+
+This capture is checkout-side and **not** backed by a GitHub artifact. The CI
+recorder refuses it by design: `record-native-capability-capture.py` requires
+`linux-x86_64`, a clean tracked checkout and the CI run identity. Everything below
+is therefore stated as what was actually run on this machine, not as a production
+image qualification.
+
+| Element | Value |
+| --- | --- |
+| Source revision | `21b17fa2f41bee8eac1f0c11de0eca4a54f7930f` plus the uncommitted model-binding contract change shipped in this commit |
+| Platform | Darwin 22.6.0, arm64; clang from the pinned local LLVM toolchain |
+| Native build order | `build-lance-ffi.sh`, then `cmake --build pangrova-worker-native/build --parallel` (clean exit) |
+| `libpangrova_native.dylib` | 431782981 bytes, `9800f7a4399a9d8784c26ee9fb966ab8d045c4c18ed643eaa60650a14ea24d9e` (build output identical to the staged `pangrova-worker` test resource; both untracked) |
+| AI fixture | local image `sha256:ccbba01809d99ce1a7684cbecc4d776e7eb218fc0e43b18b9630130903d2a276`, real Flyway migrations |
+| Handshake | `NativeCapabilityHandshakeE2ETest` — 1 test, 0 failures, 0 errors, 0 skips, 18.82 s |
+| Worker inventory (new) | 796919 bytes, `4915e429e1cd84f9c746dd6fa198b82454e61fd4ca08c634c7b75687b389c7f2` |
+| Worker inventory (replaced) | 796114 bytes, `a8ac7fed7581175bf75ebb0692c306d04bc757feb843e71b472f50981f92ca6a` |
+| Raw descriptor set in the capture | `bb2fa608207c378ca21f33880beaee357e9389d8d852ae2849c1532a6d7891de` (was `01c40df8c3a554f6fdb5cbb9c26a6640ff3c23e7dd3164c0791e886c4aa79ee5`) |
+| Normalized canonical descriptor | `271fe1342832b5df0ea442a890ab726f2f36c68ae7f98c0d69b02bab879f7306` |
+| Protocol regression | 843 tests, 0 failures, 0 errors, 0 skips |
+
+Decoded against the canonical descriptor set, the catalogue content moved only
+where the sources changed:
+
+| Field | Replaced capture | This capture |
+| --- | ---: | ---: |
+| `capabilities` | 19 | 19 |
+| `functions` | 106 | 108 |
+| `models` | 2 | 2 |
+| `function_catalog.registered_functions` | 992 | 994 |
+| `function_catalog.definitions` | 111 | 111 |
+| `function_catalog.physical_type_projections` | 24 | 24 |
+| `function_catalog.vector_companions` | 1 | 1 |
+
+The two added functions are `file_from_url` and `file_from_bytes` under
+`extension:org.pangrova:functions_file`, which the current Native build advertises
+and the December 2 capture could not.
+
+The defect this contract change removes is visible directly in the replaced bytes:
+for `local-tinyllama` the stored `binding_contract_sha256`
+(`38440939112cc3ec6076bd0682f0f3b1687c1d93f00371f3e2f8f60087adf33a`) was *equal* to
+that model's `signature_sha256`, i.e. the deployment fence was a copy of the public
+identity and committed to nothing extra. After the change the two digests are
+independent (`signature_sha256 7983be061b8418b36fb5def223373080abf0a48a0fa793d25676a6cafec7bb2f`,
+`binding_contract_sha256 c2fb6dba3fb8edcf13b972106e22b52cbd6d73f267cfa7eb03f01ca961427ff8`),
+and the same holds for `local-all-minilm`
+(`8a8cacc58eecb95e2e2174444a69a8a5400d711fa5af138d8b79d5009681ea51` versus
+`71cccbe26120a7fbd8459ab555479f6e6efd82a05672282388b90315429b141b`).
+
+### Producer confirmation for the exporter catalogue
+
+The same rebuild also re-ran the cache-disabled exporter so the *other* tracked
+fixture could be revalidated rather than assumed:
+
+```bash
+./pangrova-worker-native/build/pangrova_function_export --catalogue > /tmp/raw.bin
+cmp /tmp/raw.bin pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin
+```
+
+Same length (784269 bytes) and, decoded, exactly three differing fields:
+`protocol.descriptor_set_sha256`,
+`function_catalog.canonical_descriptor_sha256` and
+`function_catalog.manifest_sha256`. Those are precisely the fields
+`CapturedCapabilityInventory` refreshes at read time, so
+`function-contracts/actual-native-catalogue.bin`
+(`ad2c1e34b81358dba42b41e9fd8c668084e558b08283abbdd351a3de897021fa`) was left
+untouched, as the rebinding rule intends. The Worker inventory differed in real
+content and so was replaced.

@@ -151,6 +151,30 @@ the canonical plan. Per-invocation results and audit records retain actual
 provider usage and request identity; generic Native task reports carry physical
 resource usage, not a separate LLM token/fee ledger or sensitive content.
 
+### Model signature versus deployment binding
+
+Two digests guard an AI invocation, and they are deliberately different values:
+
+| Digest | Commits to | Purpose |
+|---|---|---|
+| Model signature | provider model ID, routing and execution semantics, capability envelope | Which model a plan is allowed to call |
+| Deployment binding | signature inputs plus endpoint, the digest of the opaque credential reference, and the operation's advertised capability contract | Which serving deployment the Worker actually calls |
+
+Because the signature excludes credential material, two deployments of the same
+model behind different credentials share a signature but advertise different
+bindings. The Coordinator copies the selected deployment binding into the
+durable `ModelBinding`, and the Worker recomputes it from its live serving
+configuration at invocation time. A governed call is refused when the two
+differ, so a plan cannot execute against a deployment whose provider route,
+endpoint, or credential reference moved after dispatch. Inventory validation,
+generation-stage templates, rerank intents, and the Native binding projector all
+reject a deployment binding that merely repeats the public model signature, and
+batch grouping key includes it so rows never batch across serving deployments.
+
+Credential references are never transported or persisted in a plan; only their
+irreversible digest is. A deployment that explicitly requires no authentication
+still produces a stable binding.
+
 ## Generated values and embeddings
 
 Generated embedding columns use a durable artifact workflow. `ASYNC` is the only

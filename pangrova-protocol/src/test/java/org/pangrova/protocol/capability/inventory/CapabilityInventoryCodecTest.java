@@ -269,6 +269,38 @@ class CapabilityInventoryCodecTest {
                 .hasMessageContaining("duplicate capability");
     }
 
+    @Test
+    void modelCapabilityBindingMustBeAnIndependentDeploymentDigest() {
+        CapabilityDescriptor capability = validCapability();
+        ByteString modelSignature = ByteString.copyFrom(new byte[32]);
+        ModelAvailability model = ModelAvailability.newBuilder()
+                .setModel(VersionedRef.newBuilder()
+                        .setId("reranker")
+                        .setVersion("v1")
+                        .setSignatureSha256(modelSignature))
+                .setLimits(org.pangrova.protocol.v2.CapabilityLimits.newBuilder()
+                        .setMaxBatchItems(16)
+                        .setMaxInputTokens(8_192)
+                        .setMaxConcurrency(4)
+                        .setMaxProviderItemsPerTask(1_024)
+                        .setMaxProviderAttemptsPerTask(1_024)
+                        .setMaxRequestBytes(1_048_576)
+                        .setMaxResponseBytes(2_097_152))
+                .addCapabilityContracts(modelContract(capability.getRef()))
+                .build();
+
+        // A binding that repeats the public model signature proves nothing about
+        // the serving deployment, so the inventory must refuse to schedule it.
+        ModelAvailability echoed = model.toBuilder()
+                .setCapabilityContracts(0, model.getCapabilityContracts(0).toBuilder()
+                        .setBindingContractSha256(modelSignature))
+                .build();
+        assertThatThrownBy(() -> CapabilityInventoryCodec.encode(
+                baseInventory().addCapabilities(capability).addModels(echoed).build()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("binding contract repeats the model signature");
+    }
+
     private static CapabilityInventory.Builder baseInventory() {
         return CanonicalCapabilityInventoryTestFixture.inventory().toBuilder()
                 .setProtocol(protocol())
@@ -284,7 +316,7 @@ class CapabilityInventoryCodecTest {
                                 .setI64(io.substrait.proto.Type.I64.newBuilder()
                                         .setNullability(io.substrait.proto.Type.Nullability
                                                 .NULLABILITY_NULLABLE))))
-                .setBindingContractSha256(ByteString.copyFrom(new byte[32]))
+                .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32)))
                 .build();
     }
 

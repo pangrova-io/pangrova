@@ -160,14 +160,18 @@ message ArtifactWriteBinding {
 
 message ModelBinding {
   VersionedRef model = 1;
-  string service_id = 2;
-  string credential_ref = 3;
-  string route_policy_version = 4;
+  reserved 2, 3, 4;
+  reserved "service_id", "credential_ref", "route_policy_version";
   // Exact result contract copied from the selected ModelAvailability. Native
   // validates it before executing a governed callback and validates every
   // returned value against it.
   LogicalType output_type = 5;
   ModelRequestLimits request_limits = 6;
+  // Deployment binding digest copied from the selected ModelCapabilityContract.
+  // The Worker recomputes it from its live serving configuration and refuses a
+  // governed invocation when they differ, so a durable plan cannot execute
+  // against a deployment whose provider route or credential reference moved.
+  bytes binding_contract_sha256 = 7;
 }
 
 // Per physical provider request constraints, not token usage or a task ledger.

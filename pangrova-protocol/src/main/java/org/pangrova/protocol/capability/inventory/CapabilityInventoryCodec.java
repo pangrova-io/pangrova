@@ -248,6 +248,13 @@ public final class CapabilityInventoryCodec {
                 throw new IllegalArgumentException(
                         "Model availability has an incomplete capability output contract");
             }
+            if (contract.getBindingContractSha256().equals(
+                    availability.getModel().getSignatureSha256())) {
+                throw new IllegalArgumentException(
+                        "Model capability binding contract repeats the model signature instead of "
+                                + "committing to an exact serving deployment: "
+                                + contract.getCapability().getCapabilityId());
+            }
             var capability = contract.getCapability();
             String capabilityIdentity = refIdentity(capability);
             if (!modelCapabilities.add(capabilityIdentity)) {

@@ -118,12 +118,12 @@ class DAGDispatchModelResourcesTest {
                         .setCapability(org.pangrova.protocol.capability.BuiltInCapabilityCatalog
                                 .aiTextGenerationPlanRef())
                         .setOutputType(varcharOutput())
-                        .setBindingContractSha256(ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32))))
                 .addCapabilityContracts(ModelCapabilityContract.newBuilder()
                         .setCapability(org.pangrova.protocol.capability.BuiltInCapabilityCatalog
                                 .aiMultimodalGenerationPlanRef())
                         .setOutputType(varcharOutput())
-                        .setBindingContractSha256(ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32))))
                 .setLimits(limits)
                 .build();
     }

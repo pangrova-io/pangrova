@@ -71,7 +71,7 @@ public final class AiModelIdentity {
         update(digest, model.endpoint().normalize().toASCIIString());
     }
 
-    private static void updateCapability(
+    static void updateCapability(
             MessageDigest digest, AiCapabilityDescriptor capability) {
         update(digest, capability.capabilityId());
         update(digest, capability.version());
@@ -120,7 +120,7 @@ public final class AiModelIdentity {
         update(digest, Integer.toString(duration.getNano()));
     }
 
-    private static void updateProperties(MessageDigest digest, Map<String, String> properties) {
+    static void updateProperties(MessageDigest digest, Map<String, String> properties) {
         properties.entrySet().stream()
                 .filter(entry -> !DECLARATIVE_OR_SECRET_PROPERTIES.contains(
                         entry.getKey()))
@@ -131,7 +131,7 @@ public final class AiModelIdentity {
                 });
     }
 
-    private static void update(MessageDigest digest, String value) {
+    static void update(MessageDigest digest, String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);
         digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array());
         digest.update(bytes);

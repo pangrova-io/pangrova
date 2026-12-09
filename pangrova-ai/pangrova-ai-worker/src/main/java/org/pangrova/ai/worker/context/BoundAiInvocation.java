@@ -14,6 +14,7 @@ public record BoundAiInvocation(
         String modelId,
         String modelVersion,
         byte[] modelSignatureSha256,
+        byte[] modelBindingContractSha256,
         AiOperation operation,
         String idempotencyBase,
         AiRequestConstraints requestConstraints,
@@ -31,8 +32,15 @@ public record BoundAiInvocation(
         invocationId = requireText(invocationId, "invocationId");
         modelId = requireText(modelId, "modelId");
         modelVersion = requireText(modelVersion, "modelVersion");
-        requireSignature(modelSignatureSha256);
+        requireSignature(modelSignatureSha256, "modelSignatureSha256");
+        requireSignature(modelBindingContractSha256, "modelBindingContractSha256");
+        if (Arrays.equals(modelSignatureSha256, modelBindingContractSha256)) {
+            throw new IllegalArgumentException(
+                    "modelBindingContractSha256 must commit to a serving deployment"
+                            + " instead of repeating the public model signature");
+        }
         modelSignatureSha256 = modelSignatureSha256.clone();
+        modelBindingContractSha256 = modelBindingContractSha256.clone();
         if (operation == null) {
             throw new IllegalArgumentException("operation must not be null");
         }
@@ -52,10 +60,10 @@ public record BoundAiInvocation(
         }
     }
 
-    private static void requireSignature(byte[] modelSignatureSha256) {
-        if (modelSignatureSha256 == null || modelSignatureSha256.length != 32) {
+    private static void requireSignature(byte[] value, String name) {
+        if (value == null || value.length != 32) {
             throw new IllegalArgumentException(
-                    "modelSignatureSha256 must contain exactly 32 bytes");
+                    name + " must contain exactly 32 bytes");
         }
     }
 
@@ -78,6 +86,11 @@ public record BoundAiInvocation(
     }
 
     @Override
+    public byte[] modelBindingContractSha256() {
+        return modelBindingContractSha256.clone();
+    }
+
+    @Override
     public boolean equals(Object value) {
         return value instanceof BoundAiInvocation other
                 && sameProviderIdentity(other)
@@ -90,6 +103,8 @@ public record BoundAiInvocation(
                 && modelVersion.equals(other.modelVersion)
                 && Arrays.equals(
                         modelSignatureSha256, other.modelSignatureSha256)
+                && Arrays.equals(
+                        modelBindingContractSha256, other.modelBindingContractSha256)
                 && operation == other.operation
                 && requestConstraints.equals(other.requestConstraints)
                 && idempotencyBase.equals(other.idempotencyBase);
@@ -112,7 +127,8 @@ public record BoundAiInvocation(
                 idempotencyBase, requestConstraints, maxProviderConcurrency,
                 maxProviderItems, maxProviderAttempts, maxProviderRequestBytes,
                 maxProviderResponseBytes, maxMediaBytes, outputVectorDimension);
-        return 31 * result + Arrays.hashCode(modelSignatureSha256);
+        return 31 * (31 * result + Arrays.hashCode(modelSignatureSha256))
+                + Arrays.hashCode(modelBindingContractSha256);
     }
 
     /** Rejects a provider whose immutable execution identity differs from the binding. */

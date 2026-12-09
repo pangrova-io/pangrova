@@ -2594,11 +2594,15 @@ file {
   message_type {
     name: "ModelBinding"
     field { name: "model" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.VersionedRef" json_name: "model" }
-    field { name: "service_id" number: 2 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "serviceId" }
-    field { name: "credential_ref" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "credentialRef" }
-    field { name: "route_policy_version" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "routePolicyVersion" }
     field { name: "output_type" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LogicalType" json_name: "outputType" }
     field { name: "request_limits" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ModelRequestLimits" json_name: "requestLimits" }
+    field { name: "binding_contract_sha256" number: 7 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "bindingContractSha256" }
+    reserved_range { start: 2 end: 3 }
+    reserved_range { start: 3 end: 4 }
+    reserved_range { start: 4 end: 5 }
+    reserved_name: "service_id"
+    reserved_name: "credential_ref"
+    reserved_name: "route_policy_version"
   }
   message_type {
     name: "ModelRequestLimits"

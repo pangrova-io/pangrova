@@ -120,8 +120,14 @@ public final class GenerationStageTemplateCodec {
 
     private static void requireModel(OperatorBinding binding, List<ModelSnapshot> models) {
         var model = binding.getModel();
-        if (!model.getCredentialRef().isEmpty()) {
-            throw new IllegalArgumentException("Frozen model binding must not retain provider credentials");
+        // The wire carries no credential field by construction; what a frozen
+        // stage must retain is the exact deployment digest the Worker fences on.
+        if (model.getBindingContractSha256().size() != 32) {
+            throw new IllegalArgumentException("Frozen model binding has no exact deployment digest");
+        }
+        if (model.getBindingContractSha256().equals(model.getModel().getSignatureSha256())) {
+            throw new IllegalArgumentException(
+                    "Frozen model binding repeats the model signature instead of its deployment digest");
         }
         requireLogicalType(model.getOutputType());
         var ref = model.getModel();

@@ -238,11 +238,11 @@ public final class RetrievalIntentCollector {
                 cross.orElseThrow().modelName(), user);
         org.pangrova.protocol.v2.VersionedRef model = availability.getModel();
         org.pangrova.protocol.v2.CapabilityLimits limits = availability.getLimits();
-        LogicalType outputType = availability.getCapabilityContractsList().stream()
-                .filter(contract -> org.pangrova.protocol.capability.CapabilityIdentities.matches(
-                        contract.getCapability(),
+        org.pangrova.protocol.v2.ModelCapabilityContract contract =
+                availability.getCapabilityContractsList().stream()
+                .filter(value -> org.pangrova.protocol.capability.CapabilityIdentities.matches(
+                        value.getCapability(),
                         BuiltInCapabilityCatalog.crossEncoderRerankPlanRef()))
-                .map(org.pangrova.protocol.v2.ModelCapabilityContract::getOutputType)
                 .findFirst()
                 .orElseThrow(() -> new PangrovaException(
                         PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
@@ -253,7 +253,8 @@ public final class RetrievalIntentCollector {
                 model.getId(),
                 model.getVersion(),
                 model.getSignatureSha256().toByteArray(),
-                outputType,
+                contract.getBindingContractSha256().toByteArray(),
+                contract.getOutputType(),
                 limits,
                 plan.queryText(),
                 textSources.get(0).scoringNode().column()));

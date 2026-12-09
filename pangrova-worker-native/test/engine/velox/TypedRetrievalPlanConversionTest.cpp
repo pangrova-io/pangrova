@@ -265,8 +265,7 @@ operatorBindings(const substrait::Rel& rel) {
     model->set_id(detail.model().model_id());
     model->set_version(detail.model().version());
     model->set_signature_sha256(detail.model().signature_sha256());
-    binding.mutable_model()->set_service_id("worker-local-governed-provider");
-    binding.mutable_model()->set_route_policy_version("exact-worker-inventory");
+    binding.mutable_model()->set_binding_contract_sha256(std::string(32, 'b'));
     auto* request_limits = binding.mutable_model()->mutable_request_limits();
     request_limits->set_max_input_tokens(4096);
     request_limits->set_max_request_bytes(4096);
