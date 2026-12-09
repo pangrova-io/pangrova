@@ -32,7 +32,9 @@ finally:
 
 class TypedFlight(flight.FlightServerBase):
     def __init__(self):
-        super().__init__(location="grpc://127.0.0.1:0")
+        self.endpoint_host = "127.0.0.1"
+        self.endpoint_protocol = "grpc"
+        super().__init__(location=f"{self.endpoint_protocol}://{self.endpoint_host}:0")
         self.calls = 0
         schema = pa.schema([
             pa.field("id", pa.int64(), nullable=False),

@@ -177,7 +177,9 @@ def consume_locator_page(
             raise ProtocolError("Invalid physical Dataset read deadline") from exc
         if expires > manifest.retention_until:
             raise ProtocolError("Physical Dataset read exceeds immutable retention")
-        with _open_dataset_query_stream(client, read_id, opened.get("resultEndpoint"), expires) as stream:
+        # No extra caller deadline: the shared read remains bounded by query_timeout and admission expiry.
+        with _open_dataset_query_stream(client, read_id, opened.get("resultEndpoint"), expires,
+                                        operation_deadline=None) as stream:
             page = verify_locator_page(stream, checkpoint, expected_schema, max_rows, max_bytes, read_id=read_id)
     except BaseException as exc:
         primary = exc

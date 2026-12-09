@@ -15,6 +15,7 @@
 #include "engine/merge/DeduplicateMergeReader.h"
 #include "engine/merge/FirstValueAccumulator.h"
 #include "engine/merge/PaimonListaggText.h"
+#include "engine/merge/OrderedArrayAccumulator.h"
 #include "engine/merge/MergeReader.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -40,6 +41,13 @@ enum class AggFunction {
 
 // Parse a string function name (case-insensitive) to AggFunction enum.
 AggFunction parseAggFunction(const std::string& name);
+
+// An immutable element in an admitted Vector batch, owned until the key
+// has been materialized. No per-version intermediate array is necessary.
+struct AggregateElementReference {
+  facebook::velox::VectorPtr values;
+  facebook::velox::vector_size_t row;
+};
 
 // AGGREGATION merge reader: applies configured aggregation functions to
 // merge rows with the same primary key across K sorted input streams.
@@ -67,6 +75,7 @@ class AggregationMergeReader final : public MergeReader {
   struct ColumnState {
     FirstValueAccumulator first;
     std::optional<ListaggAccumulator> listagg;
+    std::optional<OrderedArrayAccumulator<AggregateElementReference>> array;
   };
   using ColumnStates = resource::OwnerVector<ColumnState>;
 
@@ -78,18 +87,19 @@ class AggregationMergeReader final : public MergeReader {
   facebook::velox::RowVectorPtr copyRow(
       const HeapEntry& entry,
       facebook::velox::memory::MemoryPool* pool,
-      ColumnStates& states, bool initializeAggregates = false) const;
+      ColumnStates& states, const MergeCheckpoint& checkpoint, bool initializeAggregates = false) const;
   void aggregateRow(
       const facebook::velox::RowVectorPtr& target,
       const HeapEntry& source, bool retract,
-      ColumnStates& states) const;
+      ColumnStates& states, const MergeCheckpoint& checkpoint) const;
   void applyRetractFunction(AggFunction func, const facebook::velox::VectorPtr& target,
-      const facebook::velox::VectorPtr& source, facebook::velox::vector_size_t row) const;
+      const facebook::velox::VectorPtr& source, facebook::velox::vector_size_t row,
+      ColumnState& state, const MergeCheckpoint& checkpoint) const;
   void applyAggFunction(
       AggFunction func,
       const facebook::velox::VectorPtr& target,
       const facebook::velox::VectorPtr& source,
-      facebook::velox::vector_size_t source_row, ColumnState& state) const;
+      facebook::velox::vector_size_t source_row, ColumnState& state, const MergeCheckpoint& checkpoint) const;
   facebook::velox::RowVectorPtr assembleOutput(
       std::vector<facebook::velox::RowVectorPtr>& rows,
       facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const;

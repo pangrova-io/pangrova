@@ -33,24 +33,33 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
 
     // Transfer the potentially large page document exactly once, followed by its ordered bounded
     // group rows. A flat join would repeat the complete page document for every attempt.
-    private static final String LOAD_STATE = """
-            WITH target_page AS MATERIALIZED (
-                SELECT run_id,page_ordinal,page_content,settled_at
-                FROM compaction_pages WHERE run_id=? AND page_ordinal=?
-            )
-            SELECT 0 AS row_kind, p.page_content::text AS page_content,
+    private static final String STATE_ROWS = """
+            SELECT p.page_ordinal, 0 AS row_kind, p.page_content::text AS page_content,
                 p.settled_at IS NOT NULL AS page_settled, NULL::bigint AS group_ordinal,
                 NULL::uuid AS attempt_id, NULL::text AS receipt_reference,
                 NULL::text AS output_inventory_sha256, NULL::int AS output_file_count,
                 NULL::bigint AS output_bytes
-            FROM target_page p
+            FROM target_pages p
             UNION ALL
-            SELECT 1, NULL::text, NULL::boolean, g.group_ordinal, g.attempt_id,
+            SELECT p.page_ordinal, 1, NULL::text, NULL::boolean, g.group_ordinal, g.attempt_id,
                 g.receipt_reference, g.output_inventory_sha256::text, g.output_file_count, g.output_bytes
-            FROM target_page p JOIN compaction_group_attempts g
+            FROM target_pages p JOIN compaction_group_attempts g
                 ON (g.run_id,g.page_ordinal)=(p.run_id,p.page_ordinal)
-            ORDER BY row_kind, group_ordinal
+            ORDER BY page_ordinal, row_kind, group_ordinal
             """;
+    private static final String LOAD_STATE = """
+            WITH target_pages AS MATERIALIZED (
+                SELECT run_id,page_ordinal,page_content,settled_at
+                FROM compaction_pages WHERE run_id=? AND page_ordinal=?
+            )
+            """ + STATE_ROWS;
+    private static final String LOAD_WINDOW = """
+            WITH target_pages AS MATERIALIZED (
+                SELECT run_id,page_ordinal,page_content,settled_at
+                FROM compaction_pages WHERE run_id=? AND page_ordinal>=?
+                ORDER BY page_ordinal LIMIT ?
+            )
+            """ + STATE_ROWS;
 
     // The run row is locked before issuing or settling, so this bounded
     // index-backed tail observation cannot race a different page admission.
@@ -117,6 +126,38 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         } catch (SQLException failure) {
             throw new TableControlException("Failed to load compaction page run=" + runId
                     + " page=" + pageOrdinal, failure);
+        }
+    }
+
+    /** The connection and its consistent read snapshot are closed before any SDK publication callback. */
+    @Override
+    public List<State> loadWindow(CompactionPlanPage.Cursor first, int maxPages) {
+        int limit = CompactionPageAuthority.windowPageLimit(first, maxPages);
+        if (limit == 1) return load(first).map(List::of).orElseGet(List::of);
+        UUID runId = first.plan().run().runId();
+        try (Connection conn = dataSource.getConnection()) {
+            conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            conn.setAutoCommit(false);
+            try {
+                var states = loadWindow(conn, runId, first.ordinal(), limit);
+                var expected = Optional.of(first);
+                for (var state : states) {
+                    var page = state.issued().page();
+                    if (!expected.equals(Optional.of(page.cursor()))) {
+                        throw TableControlException.staleWrite(
+                                "Persisted compaction page cursor differs from the requested cursor");
+                    }
+                    expected = page.next();
+                }
+                conn.commit();
+                return states;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to load compaction page window run=" + runId
+                    + " page=" + first.ordinal(), failure);
         }
     }
 
@@ -250,29 +291,80 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
             ps.setObject(1, runId);
             ps.setLong(2, pageOrdinal);
             try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) return Optional.empty();
-                var page = CompactionPlanPageCodec.fromJson(rs.getString("page_content"));
-                boolean settled = rs.getBoolean("page_settled");
-                var groups = page.groups();
-                var attempts = new ArrayList<CompactionStage.Attempt>(groups.size());
-                var receipts = new ArrayList<CompactionStage.Receipt>(settled ? groups.size() : 0);
-                while (rs.next()) {
-                    long ordinal = rs.getLong("group_ordinal");
-                    // The persisted page and SQL rows both use canonical group order. No per-group
-                    // linear search or duplicate receipt/attempt query is needed on replay.
-                    int index = attempts.size();
-                    if (index >= groups.size() || groups.get(index).ordinal() != ordinal) {
-                        throw new IllegalStateException("Persisted compaction group ordinal differs from page: "
-                                + ordinal);
-                    }
-                    var attempt = CompactionPlanPageCodec.reconstructAttempt(page.cursor().plan(),
-                            groups.get(index), rs.getObject("attempt_id", UUID.class));
-                    attempts.add(attempt);
-                    if (settled) receipts.add(readReceipt(rs, attempt));
-                }
-                return Optional.of(new State(new Issued(page, attempts),
-                        settled ? Optional.of(receipts) : Optional.empty()));
+                var states = readStates(rs, 1);
+                return states.isEmpty() ? Optional.empty() : Optional.of(states.get(0));
             }
+        }
+    }
+
+    private static List<State> loadWindow(Connection conn, UUID runId, long pageOrdinal, int limit)
+            throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(LOAD_WINDOW)) {
+            ps.setObject(1, runId);
+            ps.setLong(2, pageOrdinal);
+            ps.setInt(3, limit);
+            try (ResultSet rs = ps.executeQuery()) {
+                return readStates(rs, limit);
+            }
+        }
+    }
+
+    /** Both point and window queries share the same ordered attempt/receipt reconstruction. */
+    private static List<State> readStates(ResultSet rows, int limit) throws SQLException {
+        var states = new ArrayList<State>(limit);
+        LoadedPage current = null;
+        while (rows.next()) {
+            long ordinal = rows.getLong("page_ordinal");
+            if (rows.getInt("row_kind") == 0) {
+                if (current != null) states.add(current.state());
+                if (states.size() >= limit) {
+                    throw new IllegalStateException("Persisted compaction page count exceeds its read window");
+                }
+                current = new LoadedPage(CompactionPlanPageCodec.fromJson(rows.getString("page_content")),
+                        rows.getBoolean("page_settled"));
+                if (current.page.cursor().ordinal() != ordinal) {
+                    throw new IllegalStateException("Persisted compaction page ordinal differs from its row");
+                }
+            } else {
+                if (current == null || current.page.cursor().ordinal() != ordinal) {
+                    throw new IllegalStateException("Persisted compaction group has no original page");
+                }
+                current.add(rows);
+            }
+        }
+        if (current != null) states.add(current.state());
+        return List.copyOf(states);
+    }
+
+    private static final class LoadedPage {
+        private final CompactionPlanPage page;
+        private final boolean settled;
+        private final List<CompactionStage.Attempt> attempts;
+        private final List<CompactionStage.Receipt> receipts;
+
+        LoadedPage(CompactionPlanPage page, boolean settled) {
+            this.page = page;
+            this.settled = settled;
+            attempts = new ArrayList<>(page.groups().size());
+            receipts = new ArrayList<>(settled ? page.groups().size() : 0);
+        }
+
+        void add(ResultSet row) throws SQLException {
+            long ordinal = row.getLong("group_ordinal");
+            int index = attempts.size();
+            var groups = page.groups();
+            // The persisted page and SQL rows both use canonical group order.
+            if (index >= groups.size() || groups.get(index).ordinal() != ordinal) {
+                throw new IllegalStateException("Persisted compaction group ordinal differs from page: " + ordinal);
+            }
+            var attempt = CompactionPlanPageCodec.reconstructAttempt(page.cursor().plan(),
+                    groups.get(index), row.getObject("attempt_id", UUID.class));
+            attempts.add(attempt);
+            if (settled) receipts.add(readReceipt(row, attempt));
+        }
+
+        State state() {
+            return new State(new Issued(page, attempts), settled ? Optional.of(receipts) : Optional.empty());
         }
     }
 

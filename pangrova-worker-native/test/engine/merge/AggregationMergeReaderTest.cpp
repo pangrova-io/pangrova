@@ -983,6 +983,61 @@ TEST_F(AggregationMergeReaderTest, MergeMapOverridesKeysAndRetractsExactKeys) {
   EXPECT_EQ(map->mapValues()->asFlatVector<int64_t>()->valueAt(map->offsetAt(0)), 200);
 }
 
+TEST_F(AggregationMergeReaderTest, OrderedArrayStatePreservesRawResetNullAndInitialRetract) {
+  auto elementType = ROW({"value"}, {BIGINT()});
+  auto type = ROW({"key", "seq", "collected", "nested", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), ARRAY(BIGINT()), ARRAY(elementType), TINYINT()});
+  auto offsets = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  auto sizes = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  const std::vector<vector_size_t> sourceOffsets{0, 4, 6, 9, 11, 11, 11, 12};
+  const std::vector<vector_size_t> sourceSizes{4, 2, 3, 2, 0, 0, 1, 2};
+  for (vector_size_t row = 0; row < 8; ++row) {
+    offsets->asMutable<vector_size_t>()[row] = sourceOffsets[row];
+    sizes->asMutable<vector_size_t>()[row] = sourceSizes[row];
+  }
+  const std::vector<int64_t> values{1, 0, 1, 2, 1, 0, 0, 3, 1, 4, 0, 9, 8, 0};
+  const std::vector<bool> nulls{false, true, false, false, false, true, true, false,
+      false, false, true, false, false, true};
+  auto collected = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 8,
+      offsets, sizes, makeFlatVectorNullable<int64_t>(values, nulls));
+  auto nestedRows = std::make_shared<RowVector>(pool_.get(), elementType, nullptr, values.size(),
+      std::vector<VectorPtr>{makeFlatVector<int64_t>(values)});
+  for (vector_size_t row = 0; row < static_cast<vector_size_t>(values.size()); ++row) {
+    if (nulls[row]) nestedRows->setNull(row, true);
+  }
+  auto nested = std::make_shared<ArrayVector>(pool_.get(), type->childAt(3), nullptr, 8,
+      offsets, sizes, nestedRows);
+  collected->setNull(4, true);
+  nested->setNull(4, true);
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 8, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 1, 1, 1, 1, 2, 2}),
+      makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 1, 2}), collected, nested,
+      makeFlatVector<int8_t>({0, 1, 0, 3, 0, 0, 1, 0})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::COLLECT}, {3, AggFunction::NESTED_UPDATE}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 2);
+  auto* outputCollect = result->childAt(2)->as<ArrayVector>();
+  auto* outputNested = result->childAt(3)->as<ArrayVector>();
+  for (vector_size_t row = 0; row < 2; ++row) {
+    ASSERT_EQ(outputCollect->sizeAt(row), 2);
+    const auto start = outputCollect->offsetAt(row);
+    EXPECT_EQ(outputCollect->elements()->asFlatVector<int64_t>()->valueAt(start), row == 0 ? 4 : 8);
+    EXPECT_TRUE(outputCollect->elements()->isNullAt(start + 1));
+    ASSERT_EQ(outputNested->sizeAt(row), 1);
+    const auto nestedStart = outputNested->offsetAt(row);
+    auto* rows = outputNested->elements()->as<RowVector>();
+    EXPECT_FALSE(rows->isNullAt(nestedStart));
+    EXPECT_EQ(rows->childAt(0)->asFlatVector<int64_t>()->valueAt(nestedStart), row == 0 ? 4 : 8);
+  }
+  EXPECT_EQ(merger.getStats().input_rows, 8);
+  EXPECT_EQ(merger.getStats().output_rows, 2);
+}
+
 TEST_F(AggregationMergeReaderTest, NestedUpdateFirstArrayFiltersNullRowsLikeSdk) {
   auto elementType = ROW({"value"}, {BIGINT()});
   auto type = ROW({"key", "seq", "value"}, {BIGINT(), BIGINT(), ARRAY(elementType)});

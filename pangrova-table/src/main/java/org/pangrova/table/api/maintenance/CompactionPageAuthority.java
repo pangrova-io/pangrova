@@ -21,6 +21,29 @@ public interface CompactionPageAuthority {
     Optional<State> load(CompactionPlanPage.Cursor cursor);
 
     /**
+     * Reads a bounded exact cursor window from the original durable run. The
+     * default keeps the existing point-load behavior; a store may coalesce
+     * consecutive observations, without skipping a missing or unsettled page.
+     */
+    default List<State> loadWindow(CompactionPlanPage.Cursor first, int maxPages) {
+        windowPageLimit(first, maxPages);
+        return load(first).map(List::of).orElseGet(List::of);
+    }
+
+    /**
+     * Bounds the coalesced read using the existing admitted input and receipt
+     * reference bytes per page. Largest existing pages still use one point
+     * observation; the limit does not modify their original admission budget.
+     */
+    static int windowPageLimit(CompactionPlanPage.Cursor first, int requestedPages) {
+        if (requestedPages <= 0 || requestedPages > 16) {
+            throw new IllegalArgumentException("Compaction read window must contain 1..16 pages");
+        }
+        long admittedReferenceBytes = 2L * first.plan().budget().maxReferenceBytesPerPage();
+        return (int) Math.max(1, Math.min(requestedPages, (16L * 1024 * 1024) / admittedReferenceBytes));
+    }
+
+    /**
      * Optional metadata-only preparation under the original run. No physical
      * attempt may be created until the complete provider plan is sealed.
      */

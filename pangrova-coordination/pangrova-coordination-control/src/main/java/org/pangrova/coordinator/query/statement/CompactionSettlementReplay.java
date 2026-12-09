@@ -14,8 +14,8 @@ import java.util.Optional;
 
 /**
  * Commits to the exact ordered settlements returned during execution, then replays them
- * from the existing durable authority for publication. Memory is one page plus a digest
- * and count, regardless of the number of settled pages. This is not a second store,
+ * from the existing durable authority for publication. Memory is a bounded admitted metadata window plus a digest
+ * and count, regardless of the total number of settled pages. This is not a second store,
  * Worker drain proof or a claim about the format SDK's own commit working set.
  */
 @Internal
@@ -85,15 +85,26 @@ public final class CompactionSettlementReplay {
             Runnable requireLease, java.util.function.Consumer<CompactionMaintenance.Settlement> visitor) {
         Objects.requireNonNull(visitor, "settlement visitor");
         var replay = new CompactionSettlementReplay(plan);
-        for (long index = 0; index < expectedCount; index++) {
+        while (replay.count < expectedCount) {
             requireLease.run();
             var cursor = replay.next.orElseThrow(() ->
                     new IllegalStateException("Compaction settlement sequence ended early"));
-            var state = authority.load(cursor).orElseThrow(() ->
-                    new IllegalStateException("Compaction settlement missing during publication replay"));
-            replay.append(state);
-            visitor.accept(new CompactionMaintenance.Settlement(
-                    state.issued().page(), state.settled().orElseThrow()));
+            int requested = CompactionPageAuthority.windowPageLimit(cursor,
+                    (int) Math.min(16, expectedCount - replay.count));
+            var states = authority.loadWindow(cursor, requested);
+            if (states.isEmpty() || states.size() > requested) {
+                throw new IllegalStateException("Compaction settlement missing during publication replay");
+            }
+            boolean first = true;
+            for (var state : states) {
+                // The read window owns no active transaction during a format
+                // callback. Recheck the original live fence before each use.
+                if (!first) requireLease.run();
+                first = false;
+                replay.append(state);
+                visitor.accept(new CompactionMaintenance.Settlement(
+                        state.issued().page(), state.settled().orElseThrow()));
+            }
         }
         if (!expected.equals(replay.finish())) {
             throw new IllegalStateException("Compaction settlement sequence changed during publication replay");

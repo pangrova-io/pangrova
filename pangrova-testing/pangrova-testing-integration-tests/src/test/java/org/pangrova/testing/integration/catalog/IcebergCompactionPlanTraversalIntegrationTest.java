@@ -40,6 +40,9 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -145,7 +148,8 @@ class IcebergCompactionPlanTraversalIntegrationTest {
                 assertThat(staged).hasValue(3);
                 assertThat(preparedRows(db, plan)).isZero();
                 assertClean(spool);
-                var publication = next.publish(plan, replay.seal(authority).open(() -> {}), () -> {});
+                var settlements = verifiedWindowSource(db, authority, expected, replay);
+                var publication = next.publish(plan, settlements, () -> {});
                 assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(6, 3, false));
                 reopened.refresh();
                 assertThat(reopened.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
@@ -159,6 +163,75 @@ class IcebergCompactionPlanTraversalIntegrationTest {
                     assertThat(current).hasSize(3);
                 }
             }
+        }
+    }
+
+    private static CompactionMaintenance.SettlementSource verifiedWindowSource(DataSource db,
+            JdbcCompactionPageAuthority authority, List<CompactionPlanPage> expected,
+            CompactionSettlementReplay replay) {
+        var readQueries = new AtomicInteger();
+        var openedConnections = new AtomicInteger();
+        var activeConnections = new AtomicInteger();
+        var observedAuthority = new JdbcCompactionPageAuthority(
+                observedReads(db, readQueries, openedConnections, activeConnections));
+        var observedStates = observedAuthority.loadWindow(expected.get(0).cursor(), expected.size());
+        assertThat(observedStates).containsExactlyElementsOf(expected.stream()
+                .map(page -> authority.load(page.cursor()).orElseThrow()).toList());
+        assertThat(readQueries).hasValue(1);
+        assertThat(openedConnections).hasValue(1);
+        assertThat(activeConnections).hasValue(0);
+        readQueries.set(0);
+        openedConnections.set(0);
+        var prefix = observedAuthority.loadWindow(expected.get(0).cursor(), 2);
+        assertThat(prefix).containsExactlyElementsOf(observedStates.subList(0, 2));
+        assertThat(observedAuthority.loadWindow(expected.get(2).cursor(), 2))
+                .containsExactly(observedStates.get(2));
+        assertThat(readQueries).hasValue(2);
+        assertThat(openedConnections).hasValue(2);
+        assertThat(activeConnections).hasValue(0);
+        readQueries.set(0);
+        openedConnections.set(0);
+        var fenceChecks = new AtomicInteger();
+        var original = replay.seal(observedAuthority).open(fenceChecks::incrementAndGet);
+        CompactionMaintenance.SettlementSource settlements = visitor -> original.visit(settlement -> {
+            assertThat(activeConnections).hasValue(0);
+            visitor.accept(settlement);
+        });
+        var visited = new ArrayList<CompactionPlanPage>();
+        settlements.visit(settlement -> {
+            assertThat(activeConnections).hasValue(0);
+            visited.add(settlement.page());
+        });
+        assertThat(visited).containsExactlyElementsOf(expected);
+        assertThat(readQueries).hasValue(1);
+        assertThat(openedConnections).hasValue(1);
+        assertThat(fenceChecks).hasValue(expected.size() + 1);
+        return settlements;
+    }
+
+    private static DataSource observedReads(DataSource source, AtomicInteger queries,
+            AtomicInteger openedConnections, AtomicInteger activeConnections) {
+        return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
+                new Class<?>[] {DataSource.class}, (proxy, method, args) -> {
+                    var result = invoke(source, method, args);
+                    if (!(result instanceof Connection connection)) return result;
+                    openedConnections.incrementAndGet();
+                    activeConnections.incrementAndGet();
+                    return Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                            new Class<?>[] {Connection.class}, (jdbc, operation, values) -> {
+                                if ("prepareStatement".equals(operation.getName())) queries.incrementAndGet();
+                                if ("close".equals(operation.getName())) activeConnections.decrementAndGet();
+                                return invoke(connection, operation, values);
+                            });
+                });
+    }
+
+    private static Object invoke(Object target, java.lang.reflect.Method method, Object[] arguments)
+            throws Throwable {
+        try {
+            return method.invoke(target, arguments);
+        } catch (InvocationTargetException failure) {
+            throw failure.getCause();
         }
     }
 
