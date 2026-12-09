@@ -293,6 +293,97 @@ class PaimonPhysicalSchemaIntegrationTest {
         }
     }
 
+    @Test
+    void lanceTimePartitionsRetainExactPhysicalTypesForNullableAppendAndMergeFiles() throws Exception {
+        Options options = new Options();
+        options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            for (boolean primary : new boolean[] {false, true}) {
+                String tableName = primary ? "partition_pk" : "partition_append";
+                var id = Identifier.create("db", tableName);
+                var schema = Schema.newBuilder().column("id", DataTypes.BIGINT())
+                        .column("capture_time", DataTypes.TIME(3)).column("amount", DataTypes.BIGINT())
+                        .partitionKeys("capture_time").option("bucket", "1").option("bucket-key", "id")
+                        .option("file.format", "lance");
+                if (primary) schema.primaryKey("capture_time", "id");
+                catalog.createTable(id, schema.build(), false);
+                var table = (FileStoreTable) catalog.getTable(id);
+                if (primary) {
+                    writeLancePartitionRows(table, GenericRow.of(1L, 45_296_789, 10L),
+                            GenericRow.of(2L, 45_296_789, 20L));
+                    writeLancePartitionRows(table, GenericRow.of(1L, 45_296_789, 30L),
+                            GenericRow.of(3L, 45_296_789, 40L));
+                } else {
+                    writeLancePartitionRows(table, GenericRow.of(1L, 45_296_789, 10L),
+                            GenericRow.of(2L, null, 20L), GenericRow.of(3L, 0, 30L));
+                    writeLancePartitionRows(table, GenericRow.of(4L, null, 40L),
+                            GenericRow.of(5L, 86_399_999, 50L));
+                }
+                var reopened = (FileStoreTable) catalog.getTable(id);
+                try (var registry = new PaimonSplitRegistry()) {
+                    var metadata = new PaimonMetadata(catalog, "metadata", registry);
+                    var session = new ReadSession();
+                    metadata.beginQuery(session);
+                    var handle = metadata.getTableHandle(session, new SchemaTableName("db", tableName));
+                    var binding = metadata.bindRead(session, handle);
+                    var splits = new PaimonSplitManager(catalog, registry)
+                            .getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
+                                    Constraint.EMPTY, SplitPlanningBudget.standard())
+                            .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
+                    assertThat(splits).hasSize(primary ? 1 : 5);
+                    assertThat(splits).allSatisfy(split -> {
+                        assertThat(split.needsMerge()).isEqualTo(primary);
+                        var wire = DataSplitProtoCodec.fileDetail(split.toDataSplit());
+                        assertThat(wire.getSchemaEvolution().getTypePromotionsList())
+                                .singleElement().satisfies(promotion -> {
+                                    assertThat(promotion.getColumnName()).isEqualTo("capture_time");
+                                    assertThat(promotion.getSourceType()).isEqualTo("TIME(3)");
+                                    assertThat(promotion.getTargetType()).isEqualTo("TIME(6)");
+                                });
+                        assertThat(wire.getPhysicalFileScan().getSchemaEvolution())
+                                .isEqualTo(wire.getSchemaEvolution());
+                        assertThat(wire.getPaimon().getLsmLevelsList().stream()
+                                .flatMap(level -> level.getFilesList().stream()))
+                                .hasSize(primary ? 2 : 1).allSatisfy(file ->
+                                        assertThat(file.getScan().getSchemaEvolution()).isEqualTo(wire.getSchemaEvolution()));
+                    });
+                    if (primary) {
+                        assertThat(splits.get(0).partitionValues())
+                                .containsExactlyEntriesOf(Map.of("capture_time", "45296789000"));
+                    } else {
+                        assertThat(splits.stream().filter(split -> split.partitionValues().isEmpty())).hasSize(2);
+                        assertThat(splits.stream().filter(split -> !split.partitionValues().isEmpty())
+                                .map(split -> split.partitionValues().get("capture_time")))
+                                .containsExactlyInAnyOrder("0", "45296789000", "86399999000");
+                    }
+                    metadata.validateReadBinding(session, binding);
+                }
+                var reader = reopened.newReadBuilder();
+                var expected = primary ? Map.of(1L, "45296789:30", 2L, "45296789:20", 3L, "45296789:40")
+                        : Map.of(1L, "45296789:10", 2L, "NULL:20", 3L, "0:30", 4L, "NULL:40", 5L, "86399999:50");
+                try (var rows = reader.newRead().createReader(reader.newScan().plan()).toCloseableIterator()) {
+                    var actual = new HashMap<Long, String>();
+                    while (rows.hasNext()) {
+                        var row = rows.next();
+                        String millis = row.isNullAt(1) ? "NULL" : Integer.toString(row.getInt(1));
+                        actual.put(row.getLong(0), millis + ":" + row.getLong(2));
+                    }
+                    assertThat(actual).containsExactlyInAnyOrderEntriesOf(expected);
+                }
+            }
+        }
+    }
+
+    private void writeLancePartitionRows(FileStoreTable table, GenericRow... rows) throws Exception {
+        var write = table.newBatchWriteBuilder();
+        try (var io = new IOManagerImpl(directory.resolve("spill").toString());
+                var writer = write.newWrite().withIOManager(io); var commit = write.newCommit()) {
+            for (var row : rows) writer.write(row);
+            commit.commit(writer.prepareCommit());
+        }
+    }
+
     private static final class ReadSession implements ConnectorSession, ConnectorQueryAuthority {
         @Override public String queryId() { return "lance-time-read"; }
         @Override public boolean isClosed() { return false; }

@@ -1,4 +1,4 @@
-package org.pangrova.indexing.api.data.spatial;
+package org.pangrova.indexing.api.data.sparse;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.enums.IndexType;

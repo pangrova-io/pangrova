@@ -1764,6 +1764,7 @@ artifacts:
       - org.pangrova.indexing.api.constants
       - org.pangrova.indexing.api.data
       - org.pangrova.indexing.api.data.bitmap
+      - org.pangrova.indexing.api.data.sparse
       - org.pangrova.indexing.api.data.spatial
       - org.pangrova.indexing.api.data.text
       - org.pangrova.indexing.api.descriptor
@@ -1796,6 +1797,7 @@ artifacts:
       - org.pangrova.indexing.api.constants
       - org.pangrova.indexing.api.data
       - org.pangrova.indexing.api.data.bitmap
+      - org.pangrova.indexing.api.data.sparse
       - org.pangrova.indexing.api.data.spatial
       - org.pangrova.indexing.api.data.text
       - org.pangrova.indexing.api.descriptor

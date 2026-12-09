@@ -22,7 +22,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * Extracts partition values and schema evolution metadata from Paimon splits.
@@ -123,17 +122,15 @@ public final class PaimonPartitionExtractor {
         private final SchemaManager schemas;
         private final RowType targetType;
         private final Map<String, String> targetOptions;
-        private final Set<String> partitionKeys;
         private final Map<SourceFileSchema, SchemaEvolutionResult> bySource = new HashMap<>();
 
         private record SourceFileSchema(long schemaId, boolean lanceTimeMillis) { }
 
-        /** Binds the selected SDK schema and partition declaration for this scan. */
+        /** Binds the selected SDK schema declaration for this scan. */
         public SchemaEvolution(FileStoreTable target) {
             this.schemas = target.schemaManager();
             this.targetType = target.rowType();
             this.targetOptions = target.options();
-            this.partitionKeys = Set.copyOf(target.partitionKeys());
         }
 
         // The exact selected physical file format, not the table's latest
@@ -160,8 +157,7 @@ public final class PaimonPartitionExtractor {
                 requireRepresentedMissingColumn(physical, field, targetOptions);
                 mappings.add(new ColumnMapping(physical == null ? -1 : physical.id(), field.id(),
                         physical == null ? field.name() : physical.name(), field.name()));
-                addTypePromotion(physical, field, promotions, sourceFile.lanceTimeMillis()
-                        && !partitionKeys.contains(field.name()));
+                addTypePromotion(physical, field, promotions, sourceFile.lanceTimeMillis());
             }
             return new SchemaEvolutionResult(mappings, promotions);
         }
@@ -183,9 +179,10 @@ public final class PaimonPartitionExtractor {
         }
         if (physical.type().copy(true).equals(target.type().copy(true))) {
             // SQL's existing TIME declaration uses the canonical microsecond
-            // representation. For ordinary non-partition Lance fields the
-            // SDK stores the original time value as milliseconds. Request the
-            // exact physical type and widen only after a successful read.
+            // representation. The official physical Lance writer retains
+            // TIME32(ms) even for a partition field. Keep its physical type
+            // for ordinary reads (including NULL partitions and MOR files);
+            // the existing non-null partition constant remains canonical.
             if (lanceTimeMillis && physical.type() instanceof TimeType) {
                 promotions.add(new TypePromotion(target.id(), "TIME(3)", "TIME(6)", target.name()));
             }

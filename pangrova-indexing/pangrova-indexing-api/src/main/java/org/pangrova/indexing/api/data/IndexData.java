@@ -11,7 +11,8 @@ import org.pangrova.indexing.api.enums.IndexType;
  * <ul>
  *   <li>{@code data} — BTree, BloomFilter, Hash (general-purpose)</li>
  *   <li>{@code data.text} — NGramBloom, Gin, Prefix (text pruning)</li>
- *   <li>{@code data.spatial} — RTree, Sparse, BoundingBox (spatial/range)</li>
+ *   <li>{@code data.spatial} — RTree, BoundingBox (spatial geometry)</li>
+ *   <li>{@code data.sparse} — sampled scalar keys and row offsets (range narrowing)</li>
  *   <li>{@code data.bitmap} — Bitmap (low-cardinality)</li>
  * </ul>
  *
@@ -27,7 +28,7 @@ import org.pangrova.indexing.api.enums.IndexType;
  * {@link org.pangrova.indexing.api.data.text.PrefixIndexData PrefixIndexData},
  * {@link org.pangrova.indexing.api.data.bitmap.BitmapIndexData BitmapIndexData},
  * {@link org.pangrova.indexing.api.data.spatial.RTreeIndexData RTreeIndexData},
- * {@link org.pangrova.indexing.api.data.spatial.SparseIndexData SparseIndexData}.</p>
+ * {@link org.pangrova.indexing.api.data.sparse.SparseIndexData SparseIndexData}.</p>
  */
 @Experimental
 public interface IndexData {

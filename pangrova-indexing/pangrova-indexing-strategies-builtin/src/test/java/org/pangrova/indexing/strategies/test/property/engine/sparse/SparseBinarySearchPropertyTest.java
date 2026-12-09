@@ -13,8 +13,8 @@ import org.pangrova.indexing.strategies.sparse.provider.SparseStrategyProvider;
 import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.api.data.CompositeIndexKey;
 import org.pangrova.indexing.api.data.IndexData;
-import org.pangrova.indexing.api.data.spatial.SparseEntry;
-import org.pangrova.indexing.api.data.spatial.SparseIndexData;
+import org.pangrova.indexing.api.data.sparse.SparseEntry;
+import org.pangrova.indexing.api.data.sparse.SparseIndexData;
 import org.pangrova.indexing.strategies.sparse.serializer.SparseSerializer;
 import org.pangrova.connector.api.index.predicate.RangeQuery;
 

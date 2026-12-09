@@ -1,7 +1,7 @@
 package org.pangrova.indexing.strategies.sparse.serializer;
 
-import org.pangrova.indexing.api.data.spatial.SparseEntry;
-import org.pangrova.indexing.api.data.spatial.SparseIndexData;
+import org.pangrova.indexing.api.data.sparse.SparseEntry;
+import org.pangrova.indexing.api.data.sparse.SparseIndexData;
 
 import java.util.ArrayList;
 import org.pangrova.indexing.codec.data.SerdeCodec;
