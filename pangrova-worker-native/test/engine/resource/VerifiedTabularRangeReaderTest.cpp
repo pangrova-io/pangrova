@@ -14,9 +14,9 @@
 #include <vector>
 
 #include "TestTempDirectory.h"
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 
-namespace pangrova::artifact::test {
+namespace pangrova::resource::test {
 namespace {
 
 std::shared_ptr<arrow::Schema> sourceSchema() {
@@ -205,4 +205,4 @@ TEST(VerifiedTabularRangeReaderTest, EmptyRangeKeepsVerifiedSchemaAndCancellatio
   EXPECT_TRUE((*result)->next(2).status().IsCancelled());
 }
 
-} // namespace pangrova::artifact::test
+} // namespace pangrova::resource::test

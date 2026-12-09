@@ -7,7 +7,6 @@
 #include "jni/RuntimeInitializer.h"
 #include "command/resource/HandleRegistry.h"
 #include "command/flight/FlightServerRegistry.h"
-#include "lance/LanceBlobStageOwner.h"
 
 #include <stdexcept>
 
@@ -230,7 +229,6 @@ std::unordered_map<std::string, std::string> buildFileSystemConfigMap(
 
 namespace {
 void drainExecutorHandles() {
-  lance::LanceBlobStageOwner::instance().drain();
   HandleRegistry::instance().destroyAll();
 }
 }  // namespace
@@ -240,14 +238,12 @@ void initializeVeloxRuntime(const NativeRuntimeConfig& config,
   FlightServerRegistry::instance().shutdownAll();
   NativeEngineLifecycle::instance().initialize(config, env, allocationListener, drainExecutorHandles);
   FlightServerRegistry::instance().activateShuffleRuntime();
-  lance::LanceBlobStageOwner::instance().activate();
 }
 
 void initializeVeloxRuntime(const NativeRuntimeConfig& config) {
   FlightServerRegistry::instance().shutdownAll();
   NativeEngineLifecycle::instance().initialize(config, drainExecutorHandles);
   FlightServerRegistry::instance().activateShuffleRuntime();
-  lance::LanceBlobStageOwner::instance().activate();
 }
 
 void shutdownVeloxRuntime() {

@@ -5,7 +5,7 @@
 #include "lance/LanceBlobInputLimits.h"
 #include "lance/LanceBlobInputSchema.h"
 #include "lance/LanceBlobInputRetention.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include <arrow/c/bridge.h>
@@ -353,8 +353,8 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   options.input_bytes = request.allocation().maximum_total_bytes();
   options.stage_bytes = request.stage_bytes();
   options.metadata_bytes = request.metadata_bytes();
-  std::vector<artifact::MaterializedArtifact> leases;
-  std::vector<artifact::TabularRangeFile> files;
+  std::vector<resource::MaterializedArtifact> leases;
+  std::vector<resource::TabularRangeFile> files;
   leases.reserve(request.allocation().maximum_objects());
   files.reserve(request.allocation().maximum_objects());
   uint64_t remaining = request.input_object_bytes();
@@ -363,7 +363,7 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
     const auto& winner = request.winners(group);
     const auto authority = winner.issued_task().storage_authority().SerializeAsString();
     for (const auto& input : winner.objects()) {
-      auto lease = artifact::ImmutableArtifactCache::instance().materialize(input, remaining, readBudget,
+      auto lease = resource::ImmutableArtifactCache::instance().materialize(input, remaining, readBudget,
           storage, authority, cancelled);
       files.push_back({lease.local_path, lease.size_bytes, input.checksum().digest(),
           input.row_count(), 0, input.row_count()});

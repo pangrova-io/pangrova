@@ -1,6 +1,6 @@
-#include "capabilities/artifact/OrderedTabularChunkWriter.h"
+#include "engine/resource/OrderedTabularChunkWriter.h"
 
-#include "capabilities/artifact/BoundedTabularOutputStream.h"
+#include "engine/resource/BoundedTabularOutputStream.h"
 
 #include <arrow/io/file.h>
 #include <arrow/array.h>
@@ -12,7 +12,7 @@
 #include <limits>
 #include <stdexcept>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 namespace {
 constexpr std::array<uint8_t, 8> kEnd{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0};
 
@@ -217,4 +217,4 @@ const std::vector<TabularChunk>& OrderedTabularChunkWriter::finish() {
   }
 }
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

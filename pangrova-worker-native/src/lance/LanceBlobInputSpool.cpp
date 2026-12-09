@@ -34,7 +34,7 @@ LanceBlobInputSpool::LanceBlobInputSpool(const std::filesystem::path& privateDir
   for (int index = 0; index < logicalSchema->num_fields(); ++index) {
     if (!logicalSchema->field(index)->nullable()) required.push_back(index);
   }
-  writer_ = std::make_unique<artifact::OrderedTabularChunkWriter>(privateDirectory,
+  writer_ = std::make_unique<resource::OrderedTabularChunkWriter>(privateDirectory,
       std::move(logicalSchema), pool, maximumObjectBytes, maximumTotalBytes, maximumObjects,
       stopped_, std::move(required));
 }
@@ -75,13 +75,13 @@ void LanceBlobInputSpool::appendPhysical(const std::shared_ptr<arrow::RecordBatc
   }
 }
 
-std::vector<artifact::TabularRangeFile> LanceBlobInputSpool::finish() {
+std::vector<resource::TabularRangeFile> LanceBlobInputSpool::finish() {
   if (closed_) throw std::runtime_error("Original Blob input is already closed");
   closed_ = true;
   if (stopped_()) throw std::runtime_error("Original Blob input cancelled");
   if (rows_ == 0) throw std::runtime_error("Original Blob input has no rows");
   const auto& chunks = writer_->finish();
-  std::vector<artifact::TabularRangeFile> results;
+  std::vector<resource::TabularRangeFile> results;
   results.reserve(chunks.size());
   std::array<char, 64 * 1024> window{};
   const auto checkpoint = [&] {

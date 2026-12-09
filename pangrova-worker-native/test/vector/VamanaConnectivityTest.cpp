@@ -77,14 +77,14 @@ TEST(VamanaConnectivityTest, HistoricalReachableGraphRemainsReadableDisconnected
   VamanaIndex rejected(config, disconnected.string());
   EXPECT_FALSE(rejected.loadFromDisk(disconnected.string(), *rejectedReserve));
 
-  if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+  if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+    pangrova::resource::ParsedArtifactCache::instance().shutdown();
   }
-  pangrova::artifact::ParsedArtifactCache::instance().configure(*rejectedReserve);
+  pangrova::resource::ParsedArtifactCache::instance().configure(*rejectedReserve);
   EXPECT_EQ(DiskAnnIndexCache::instance().getOrLoad(disconnected.string(), 2), nullptr);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().reservedBytes(), 0);
-  EXPECT_EQ(pangrova::artifact::ParsedArtifactCache::instance().usedBytes(), 0);
-  pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().reservedBytes(), 0);
+  EXPECT_EQ(pangrova::resource::ParsedArtifactCache::instance().usedBytes(), 0);
+  pangrova::resource::ParsedArtifactCache::instance().shutdown();
 }
 
 TEST(VamanaConnectivityTest, FullBudgetCanReachEverySourceRowEvenAtDegreeOne) {

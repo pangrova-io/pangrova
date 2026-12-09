@@ -11,11 +11,11 @@ constexpr int64_t kRowsPerBatch = 64;
 }
 
 LanceBlobInputReader::LanceBlobInputReader(std::shared_ptr<arrow::MemoryPool> pool,
-    std::unique_ptr<artifact::VerifiedTabularRangeReader> reader)
+    std::unique_ptr<resource::VerifiedTabularRangeReader> reader)
     : pool_(std::move(pool)), reader_(std::move(reader)) {}
 
 arrow::Result<std::shared_ptr<LanceBlobInputReader>> LanceBlobInputReader::open(
-    std::vector<artifact::TabularRangeFile> inputs,
+    std::vector<resource::TabularRangeFile> inputs,
     std::shared_ptr<arrow::Schema> logicalSchema,
     uint64_t expectedRows,
     uint64_t maximumObjectBytes,
@@ -39,7 +39,7 @@ arrow::Result<std::shared_ptr<LanceBlobInputReader>> LanceBlobInputReader::open(
   for (int index = 0; index < logicalSchema->num_fields(); ++index) {
     if (!logicalSchema->field(index)->nullable()) required.push_back(index);
   }
-  ARROW_ASSIGN_OR_RAISE(auto reader, artifact::VerifiedTabularRangeReader::open(
+  ARROW_ASSIGN_OR_RAISE(auto reader, resource::VerifiedTabularRangeReader::open(
       std::move(inputs), std::move(logicalSchema), std::move(columns), expectedRows,
       maximumObjectBytes, blob_input::kMaxBatchBytes, pool.get(), std::move(stopped), std::move(required)));
   return std::shared_ptr<LanceBlobInputReader>(new LanceBlobInputReader(std::move(pool), std::move(reader)));

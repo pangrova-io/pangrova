@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <memory>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 // A hard serialized-byte fence: the writer never submits a write crossing its
 // spill or object-store limit (including Arrow framing/schema/footer bytes).
@@ -27,4 +27,4 @@ class BoundedTabularOutputStream final : public arrow::io::OutputStream {
   bool failed_{false};
 };
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

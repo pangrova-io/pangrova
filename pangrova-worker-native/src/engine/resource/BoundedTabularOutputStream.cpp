@@ -1,10 +1,10 @@
-#include "capabilities/artifact/BoundedTabularOutputStream.h"
+#include "engine/resource/BoundedTabularOutputStream.h"
 
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 BoundedTabularOutputStream::BoundedTabularOutputStream(
     std::shared_ptr<arrow::io::OutputStream> sink, uint64_t maximum_bytes)
@@ -41,4 +41,4 @@ arrow::Status BoundedTabularOutputStream::Write(const void* data, int64_t bytes)
   return arrow::Status::OK();
 }
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

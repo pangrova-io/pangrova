@@ -22,7 +22,7 @@ DiskAnnIndexCache& DiskAnnIndexCache::instance() {
 std::shared_ptr<VamanaIndex> DiskAnnIndexCache::getOrLoad(
     const std::string& path,
     int64_t dimension) {
-  auto index = artifact::ParsedArtifactCache::instance().getOrLoad<VamanaIndex>(
+  auto index = resource::ParsedArtifactCache::instance().getOrLoad<VamanaIndex>(
       cacheKey(path),
       [path, dimension] {
         return VamanaIndex::residentBytesFromDisk(path, dimension).value_or(0);
@@ -34,14 +34,14 @@ std::shared_ptr<VamanaIndex> DiskAnnIndexCache::getOrLoad(
         if (!value->loadFromDisk(path, reservation)) {
           value.reset();
         }
-        return artifact::ParsedArtifactCache::LoadedArtifact<VamanaIndex>{
+        return resource::ParsedArtifactCache::LoadedArtifact<VamanaIndex>{
             value, value ? value->memoryBytes() : 0};
       });
   return index && index->dimension() == dimension ? index : nullptr;
 }
 
 void DiskAnnIndexCache::evict(const std::string& path) {
-  artifact::ParsedArtifactCache::instance().evict(cacheKey(path));
+  resource::ParsedArtifactCache::instance().evict(cacheKey(path));
 }
 
 }  // namespace pangrova::vector::diskann

@@ -3,7 +3,7 @@
 #include <memory>
 #include <optional>
 #include <vector>
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 #include <string>
 #include "engine/executor/driver/WriteOutputDrain.h"
 #include "engine/executor/queue/OutputQueue.h"
@@ -37,7 +37,7 @@ void drainOutputToLance(OutputQueue* queue, const WriteConfigInfo& config,
 // Private producer sink, not a public write route or a provider receipt.
 // The allocation owner retains the local files, chooses a winner and persists
 // its actual object receipts before any independent Blob stage publication.
-std::optional<std::vector<artifact::TabularRangeFile>> drainOutputToOriginalLanceInput(
+std::optional<std::vector<resource::TabularRangeFile>> drainOutputToOriginalLanceInput(
     OutputQueue* queue, const WriteProducerOutcomeRef& outcome,
     lance::LanceBlobInputWriter& writer);
 // The private host has already issued every immutable object slot in the

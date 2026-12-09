@@ -1,12 +1,12 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-#include "capabilities/artifact/ArtifactCacheBookkeeping.h"
+#include "engine/resource/ArtifactCacheBookkeeping.h"
 
 #include <iterator>
 #include <stdexcept>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 namespace {
 std::pmr::memory_resource* requireMetadata(std::pmr::memory_resource* metadata) {
   if (!metadata) throw std::invalid_argument("Artifact cache requires a metadata allocator");
@@ -159,4 +159,4 @@ void ArtifactCacheBookkeeping::fail(const LoadPtr& load, std::exception_ptr fail
   complete(position, load);
 }
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

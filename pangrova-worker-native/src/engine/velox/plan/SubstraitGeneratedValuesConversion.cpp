@@ -16,7 +16,7 @@
 #include "engine/compat/NativeFeatureDetection.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/velox/connector/PangrovaTableHandle.h"
@@ -327,10 +327,10 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   for (const auto& source_id : ordered_sources) {
     checkpoint();
     const auto& bundle = bundles.at(source_id);
-    auto values_object = artifact::ImmutableArtifactCache::instance().materialize(
+    auto values_object = resource::ImmutableArtifactCache::instance().materialize(
         *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget);
     remaining_read_bytes -= bundle.values->size_bytes();
-    auto locator_object = artifact::ImmutableArtifactCache::instance().materialize(
+    auto locator_object = resource::ImmutableArtifactCache::instance().materialize(
         *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget);
     remaining_read_bytes -= bundle.locators->size_bytes();
     // Preserve the original complete canonical payload validation, but

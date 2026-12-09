@@ -43,7 +43,7 @@
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
 // Velox AsyncDataCache for cache operations.
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionCatalogAssembler.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"

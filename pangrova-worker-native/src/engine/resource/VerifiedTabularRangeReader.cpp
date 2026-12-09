@@ -1,6 +1,6 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 
 #include <arrow/buffer.h>
 #include <arrow/array.h>
@@ -16,7 +16,7 @@
 #include <unordered_set>
 #include <utility>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 namespace {
 constexpr uint64_t kMaximumObjects = 4096;
 // Retain the fast path for small cohorts without one open handle per
@@ -277,4 +277,4 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> VerifiedTabularRangeReader::n
   return std::shared_ptr<arrow::RecordBatch>{};
 }
 
-} // namespace pangrova::artifact
+} // namespace pangrova::resource

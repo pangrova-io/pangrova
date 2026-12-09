@@ -442,11 +442,11 @@ void drainOutputToLance(
   closeSinkAfterOperation(*writer, operation_failure, "Dataset sink");
 }
 
-std::optional<std::vector<artifact::TabularRangeFile>> drainOutputToOriginalLanceInput(
+std::optional<std::vector<resource::TabularRangeFile>> drainOutputToOriginalLanceInput(
     OutputQueue* queue, const WriteProducerOutcomeRef& outcome,
     lance::LanceBlobInputWriter& writer) {
   if (!queue || !outcome) throw std::invalid_argument("Original input requires its actual producer");
-  std::optional<std::vector<artifact::TabularRangeFile>> result;
+  std::optional<std::vector<resource::TabularRangeFile>> result;
   const auto finished = drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
       [&](const facebook::velox::RowVectorPtr& batch) { writer.writeBatch(batch); },
       [&] { result.emplace(writer.finish()); });

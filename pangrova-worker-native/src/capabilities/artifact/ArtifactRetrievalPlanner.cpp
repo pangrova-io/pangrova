@@ -526,7 +526,7 @@ ArtifactRetrievalPlanner::prepare(
       auto bm25_artifacts = buildBm25Artifacts(artifact);
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto corpus_file = ImmutableArtifactCache::instance().materialize(
+      auto corpus_file = resource::ImmutableArtifactCache::instance().materialize(
           *bm25_artifacts.corpus_stats, remaining, task_budget);
       preparation->downloaded_bytes += corpus_file.downloaded_bytes;
       auto corpus_stats = text::bm25::Bm25CorpusStatsCache::instance().getOrLoad(
@@ -552,12 +552,12 @@ ArtifactRetrievalPlanner::prepare(
         const auto& bundle = bundle_it->second;
         remaining = max_object_store_read_bytes -
             std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-        auto postings = ImmutableArtifactCache::instance().materialize(
+        auto postings = resource::ImmutableArtifactCache::instance().materialize(
             *bundle.postings, remaining, task_budget);
         preparation->downloaded_bytes += postings.downloaded_bytes;
         remaining = max_object_store_read_bytes -
             std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-        auto locators = ImmutableArtifactCache::instance().materialize(
+        auto locators = resource::ImmutableArtifactCache::instance().materialize(
             *bundle.locators, remaining, task_budget);
         preparation->downloaded_bytes += locators.downloaded_bytes;
 
@@ -667,17 +667,17 @@ ArtifactRetrievalPlanner::prepare(
       checkpoint();
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto graph = ImmutableArtifactCache::instance().materialize(
+      auto graph = resource::ImmutableArtifactCache::instance().materialize(
           *bundle.graph, remaining, task_budget);
       preparation->downloaded_bytes += graph.downloaded_bytes;
       remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto vectors = ImmutableArtifactCache::instance().materialize(
+      auto vectors = resource::ImmutableArtifactCache::instance().materialize(
           *bundle.vectors, remaining, task_budget);
       preparation->downloaded_bytes += vectors.downloaded_bytes;
       remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto locators = ImmutableArtifactCache::instance().materialize(
+      auto locators = resource::ImmutableArtifactCache::instance().materialize(
           *bundle.locators, remaining, task_budget);
       preparation->downloaded_bytes += locators.downloaded_bytes;
 

@@ -1,9 +1,9 @@
 // Copyright (c) Pangrova contributors. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
-#include "capabilities/artifact/ImmutableArtifactCache.h"
-#include "capabilities/artifact/ArtifactCacheCompletionWait.h"
-#include "capabilities/artifact/ArtifactCacheBookkeeping.h"
+#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/ArtifactCacheCompletionWait.h"
+#include "engine/resource/ArtifactCacheBookkeeping.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/TaskBudgetReadFile.h"
@@ -31,7 +31,7 @@
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/file/File.h"
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 namespace {
 
 constexpr size_t kIoChunkBytes = 8U * 1024U * 1024U;
@@ -545,4 +545,4 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
   std::rethrow_exception(failure);
 }
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

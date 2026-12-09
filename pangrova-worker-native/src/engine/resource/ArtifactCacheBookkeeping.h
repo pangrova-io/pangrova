@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <utility>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 // Metadata and byte accounting share the enclosing cache's state lock.
 // A new load registers every potentially allocating index node before it
@@ -84,4 +84,4 @@ class ArtifactCacheBookkeeping final {
   Lru lru_;
 };
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

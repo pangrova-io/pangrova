@@ -10,7 +10,7 @@
 
 #include "engine/resource/ParsedArtifactCache.h"
 
-namespace pangrova::artifact::test {
+namespace pangrova::resource::test {
 namespace {
 
 struct ParsedValue final {
@@ -293,4 +293,4 @@ TEST_F(ParsedArtifactCacheTest, RejectsUnderstatedLoadedFootprint) {
 }
 
 }  // namespace
-}  // namespace pangrova::artifact::test
+}  // namespace pangrova::resource::test

@@ -10,7 +10,7 @@
 #include <vector>
 
 namespace arrow { class MemoryPool; }
-namespace pangrova::artifact {
+namespace pangrova::resource {
 class BoundedTabularOutputStream;
 
 inline constexpr uint64_t kTabularChunkMaximumBytes = 64ULL * 1024 * 1024 - 64ULL * 1024; // outer TaskReport headroom
@@ -68,4 +68,4 @@ class OrderedTabularChunkWriter final {
   bool failed_{false};
 };
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

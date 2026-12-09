@@ -1,8 +1,8 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #pragma once
 
-#include "capabilities/artifact/OrderedTabularChunkWriter.h"
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/OrderedTabularChunkWriter.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 #include "lance/LanceBlobInputProjection.h"
 
 namespace pangrova::lance {
@@ -22,7 +22,7 @@ class LanceBlobInputSpool final {
       std::shared_ptr<arrow::Schema> physicalSchema = {});
   void appendPhysical(const std::shared_ptr<arrow::RecordBatch>& physicalBatch);
   void append(const std::shared_ptr<arrow::RecordBatch>& logicalBatch);
-  std::vector<artifact::TabularRangeFile> finish();
+  std::vector<resource::TabularRangeFile> finish();
 
  private:
   void requireLive() const;
@@ -30,7 +30,7 @@ class LanceBlobInputSpool final {
   const std::function<bool()> stopped_;
   arrow::MemoryPool* const pool_;
   std::unique_ptr<LanceBlobInputProjection> projection_;
-  std::unique_ptr<artifact::OrderedTabularChunkWriter> writer_;
+  std::unique_ptr<resource::OrderedTabularChunkWriter> writer_;
   uint64_t rows_ = 0;
   bool closed_ = false;
 };

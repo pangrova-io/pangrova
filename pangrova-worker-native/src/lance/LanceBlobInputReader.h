@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 
 namespace pangrova::lance {
 
@@ -17,7 +17,7 @@ namespace pangrova::lance {
 class LanceBlobInputReader final : public arrow::RecordBatchReader {
  public:
   static arrow::Result<std::shared_ptr<LanceBlobInputReader>> open(
-      std::vector<artifact::TabularRangeFile> inputs,
+      std::vector<resource::TabularRangeFile> inputs,
       std::shared_ptr<arrow::Schema> logicalSchema,
       uint64_t expectedRows,
       uint64_t maximumObjectBytes,
@@ -29,11 +29,11 @@ class LanceBlobInputReader final : public arrow::RecordBatchReader {
 
  private:
   LanceBlobInputReader(std::shared_ptr<arrow::MemoryPool> pool,
-      std::unique_ptr<artifact::VerifiedTabularRangeReader> reader);
+      std::unique_ptr<resource::VerifiedTabularRangeReader> reader);
 
   // Reader allocations borrow the Arrow memory pool.
   const std::shared_ptr<arrow::MemoryPool> pool_;
-  const std::unique_ptr<artifact::VerifiedTabularRangeReader> reader_;
+  const std::unique_ptr<resource::VerifiedTabularRangeReader> reader_;
 };
 
 }  // namespace pangrova::lance

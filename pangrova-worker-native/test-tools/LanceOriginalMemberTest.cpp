@@ -209,7 +209,7 @@ void sdkInventoryAndTransfer() {
   elected.set_metadata_bytes(8ULL << 20);
   *elected.mutable_allocation() = inputAllocation;
   pangrova::test::TestTempDirectory restored;
-  std::vector<pangrova::artifact::TabularRangeFile> files;
+  std::vector<pangrova::resource::TabularRangeFile> files;
   std::array<char, 4096> retainedScratch{};
   for (int partition = 0; partition < 2; ++partition) {
     pangrova::test::TestTempDirectory producer;

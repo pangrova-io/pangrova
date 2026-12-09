@@ -4,7 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 /**
  * Wait for the shared leader result without making a waiting task depend on
@@ -26,4 +26,4 @@ bool waitForArtifactCacheCompletion(std::condition_variable& ready,
   }
 }
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

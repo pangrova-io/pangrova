@@ -8,9 +8,9 @@
 #include <unordered_map>
 #include <unordered_set>
 
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/TabularExportWriter.h"
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "engine/memory/ColumnarMemoryPool.h"
@@ -173,9 +173,9 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
   void prepare() {
     const auto& detail = node_->detail();
     const auto& context = node_->context();
-    auto& cache = ImmutableArtifactCache::instance();
+    auto& cache = resource::ImmutableArtifactCache::instance();
     uint64_t remaining = context.max_object_bytes;
-    std::vector<TabularRangeFile> objects;
+    std::vector<resource::TabularRangeFile> objects;
     for (const auto& range : detail.object_ranges()) {
       if (stopped()) throw std::runtime_error("Training range stopped");
       const auto& object = range.object();
@@ -197,7 +197,7 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
         required.push_back(static_cast<int>(column));
       }
     }
-    auto result = VerifiedTabularRangeReader::open(std::move(objects),
+    auto result = resource::VerifiedTabularRangeReader::open(std::move(objects),
         tabularExportPhysicalSchema(node_->sourceType(), operatorCtx_->pool()),
         {detail.projection().begin(), detail.projection().end()},
         detail.range_stop() - detail.range_start(), context.max_object_bytes,
@@ -213,9 +213,9 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
   }
 
   const std::shared_ptr<const TrainingReadNode> node_;
-  std::vector<MaterializedArtifact> leases_;
+  std::vector<resource::MaterializedArtifact> leases_;
   std::shared_ptr<memory::ColumnarMemoryPool> pool_;
-  std::unique_ptr<VerifiedTabularRangeReader> reader_;
+  std::unique_ptr<resource::VerifiedTabularRangeReader> reader_;
   bool finished_{false};
 };
 

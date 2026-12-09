@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "velox/core/PlanNode.h"
@@ -26,8 +26,8 @@ struct GeneratedValuesForSource final {
   std::unordered_map<uint64_t, uint64_t> row_ordinals;
   // Cache leases keep both checksum-verified objects pinned for the task.
   // Drivers reopen only the selected local segment, not the provider object.
-  artifact::MaterializedArtifact values;
-  artifact::MaterializedArtifact locators;
+  resource::MaterializedArtifact values;
+  resource::MaterializedArtifact locators;
 };
 
 struct GeneratedValuesOverlayConfig final {

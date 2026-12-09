@@ -15,7 +15,7 @@ namespace arrow { class MemoryPool; }
 namespace arrow::io { class ReadableFile; }
 namespace arrow::ipc { class RecordBatchStreamReader; }
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 // Worker-local pinned immutable object. The caller retains the object cache
 // lease until this reader and its file handles have been destroyed.
@@ -91,4 +91,4 @@ class VerifiedTabularRangeReader final {
   int64_t pending_end_{0};
 };
 
-} // namespace pangrova::artifact
+} // namespace pangrova::resource

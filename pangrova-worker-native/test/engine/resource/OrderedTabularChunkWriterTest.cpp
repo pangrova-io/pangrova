@@ -1,5 +1,5 @@
-#include "capabilities/artifact/OrderedTabularChunkWriter.h"
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/OrderedTabularChunkWriter.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 #include "TestTempDirectory.h"
 
 #include <arrow/array.h>
@@ -14,7 +14,7 @@
 #include <fstream>
 #include <iterator>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 namespace {
 auto sourceSchema() {
   return arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", arrow::utf8())});
@@ -211,4 +211,4 @@ TEST(OrderedTabularChunkWriterTest, CountTotalBudgetAndCancellationCannotPublish
 }
 
 }  // namespace
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

@@ -42,12 +42,12 @@ class ArtifactVectorSearchTest : public ::testing::Test {
                       "pangrova-filtered-artifact-XXXXXX").string();
     ASSERT_NE(::mkdtemp(directory.data()), nullptr);
     directory_ = directory;
-    if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-      pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+    if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+      pangrova::resource::ParsedArtifactCache::instance().shutdown();
     }
-    ImmutableArtifactCache::instance().shutdown();
-    ImmutableArtifactCache::instance().configure((directory_ / "cache").string(), 4 * 1024 * 1024);
-    pangrova::artifact::ParsedArtifactCache::instance().configure(4 * 1024 * 1024);
+    resource::ImmutableArtifactCache::instance().shutdown();
+    resource::ImmutableArtifactCache::instance().configure((directory_ / "cache").string(), 4 * 1024 * 1024);
+    pangrova::resource::ParsedArtifactCache::instance().configure(4 * 1024 * 1024);
     root_ = pangrova::test::testRootPool("FilteredArtifactSearchRoot");
     pool_ = root_->addLeafChild("FilteredArtifactSearch");
     resource_ = std::make_unique<velox::OperatorMemoryResource>(pool_.get());
@@ -57,8 +57,8 @@ class ArtifactVectorSearchTest : public ::testing::Test {
     resource_.reset();
     pool_.reset();
     root_.reset();
-    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
-    ImmutableArtifactCache::instance().shutdown();
+    pangrova::resource::ParsedArtifactCache::instance().shutdown();
+    resource::ImmutableArtifactCache::instance().shutdown();
     if (!directory_.empty()) {
       std::filesystem::remove_all(directory_);
     }

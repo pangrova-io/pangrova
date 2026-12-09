@@ -15,7 +15,8 @@
 #include "pangrova_fs_ffi.h"
 
 #include "jni/RuntimeInitializer.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "lance/LanceBlobStageOwner.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/BuiltinFunctionRegistration.h"
 #include "capabilities/capability/FunctionCatalogPublication.h"
 #include "engine/memory/PangrovaArbitrator.h"
@@ -172,6 +173,7 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config,
     throw;
   }
   initialized_.store(true, std::memory_order_release);
+  lance::LanceBlobStageOwner::instance().activate();
   lock.unlock();
   retirement.retire();
 
@@ -201,6 +203,7 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config, Execut
     throw;
   }
   initialized_.store(true, std::memory_order_release);
+  lance::LanceBlobStageOwner::instance().activate();
   lock.unlock();
   retirement.retire();
 
@@ -571,10 +574,10 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
 
   if (config.cache_enabled) {
     initAsyncDataCache(config);
-    pangrova::artifact::ImmutableArtifactCache::instance().configure(
+    pangrova::resource::ImmutableArtifactCache::instance().configure(
         config.artifact_cache_path,
         static_cast<uint64_t>(config.artifact_cache_bytes));
-    pangrova::artifact::ParsedArtifactCache::instance().configure(
+    pangrova::resource::ParsedArtifactCache::instance().configure(
         static_cast<uint64_t>(config.artifact_index_memory_bytes));
   }
 
@@ -582,6 +585,9 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
 }
 
 void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, ExecutorDrain drain) {
+  // The stage owner must stop admitting local transfers before its executor
+  // handles and the memory bridge that backs them disappear.
+  lance::LanceBlobStageOwner::instance().drain();
   drain();
 
   // Handle destruction closes exchange sources and cancels their Flight RPCs.
@@ -629,9 +635,9 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
 #endif
 
   // A previous shutdown may have fenced admissions without yet draining loads.
-  pangrova::artifact::ParsedArtifactCache::instance().shutdown();
-  if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
-    pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
+  pangrova::resource::ParsedArtifactCache::instance().shutdown();
+  if (pangrova::resource::ImmutableArtifactCache::instance().enabled()) {
+    pangrova::resource::ImmutableArtifactCache::instance().shutdown();
   }
 
   if (velox_memory_governor_ && velox_memory_governor_->veloxMemoryManager()) {

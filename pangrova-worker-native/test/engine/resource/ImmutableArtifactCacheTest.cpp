@@ -8,10 +8,10 @@
 #include <string>
 
 #include "TestTempDirectory.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 
-namespace pangrova::artifact::test {
+namespace pangrova::resource::test {
 namespace {
 
 namespace proto = pangrova::protocol::v2;
@@ -256,4 +256,4 @@ TEST(ImmutableArtifactCacheTest, StoppedLeaderDoesNotAdmitAnotherRangeOrPublishI
   EXPECT_EQ(countCachedObjects(cache_path), 1u);
 }
 
-}  // namespace pangrova::artifact::test
+}  // namespace pangrova::resource::test

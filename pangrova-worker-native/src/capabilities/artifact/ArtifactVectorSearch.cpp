@@ -143,7 +143,7 @@ struct ArtifactVectorSearch::State {
       const std::shared_ptr<pangrova::resource::TaskObjectReadBudget>& task_budget) {
     auto materialize = [&](size_t ordinal) {
       checkpoint();
-      auto lease = ImmutableArtifactCache::instance().materialize(
+      auto lease = resource::ImmutableArtifactCache::instance().materialize(
           *roles[ordinal], remaining_read_bytes - downloaded, task_budget);
       if (lease.downloaded_bytes > remaining_read_bytes - downloaded) {
         throw std::runtime_error("ANN immutable read grant exceeded");
@@ -189,9 +189,9 @@ struct ArtifactVectorSearch::State {
   const LocatorMode locator_mode;
   std::string object_id;
   int64_t dimension = 0;
-  MaterializedArtifact graph;
-  MaterializedArtifact raw;
-  MaterializedArtifact locators;
+  resource::MaterializedArtifact graph;
+  resource::MaterializedArtifact raw;
+  resource::MaterializedArtifact locators;
   std::shared_ptr<vector::diskann::VamanaIndex> index;
   RowLocatorIndex row_locators;
   pangrova::resource::OwnerVector<uint8_t> eligible;
@@ -234,7 +234,7 @@ uint64_t ArtifactVectorSearch::eligibleCount() const { return state_->eligible_c
 uint64_t ArtifactVectorSearch::rowCount() const { return state_->row_locators.size(); }
 const std::string& ArtifactVectorSearch::sourceObjectId() const { return state_->object_id; }
 uint64_t ArtifactVectorSearch::downloadedBytes() const { return state_->downloaded; }
-std::array<MaterializedArtifact, 3> ArtifactVectorSearch::materializedObjects() const {
+std::array<resource::MaterializedArtifact, 3> ArtifactVectorSearch::materializedObjects() const {
   return {state_->graph, state_->raw, state_->locators};
 }
 

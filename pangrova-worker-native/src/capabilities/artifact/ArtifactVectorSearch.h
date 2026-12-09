@@ -10,7 +10,7 @@
 
 #include "engine/resource/OwnerMemoryResource.h"
 
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "pangrova/protocol/v2/plan_extension.pb.h"
 #include "vector/diskann/VamanaGraph.h"
 
@@ -57,7 +57,7 @@ class ArtifactVectorSearch final {
   uint64_t rowCount() const;
   const std::string& sourceObjectId() const;
   uint64_t downloadedBytes() const;
-  std::array<MaterializedArtifact, 3> materializedObjects() const;
+  std::array<resource::MaterializedArtifact, 3> materializedObjects() const;
 
   // The existing unfiltered route uses this same materialization/locator/raw
   // rescore owner. Its admitted PQ candidate count remains unchanged.

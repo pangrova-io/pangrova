@@ -10,7 +10,7 @@
 namespace pangrova::lance {
 
 std::vector<RetainedBlobInputMember> retainOriginalBlobInput(
-    const std::vector<artifact::TabularRangeFile>& original,
+    const std::vector<resource::TabularRangeFile>& original,
     const std::vector<OriginalBlobInputTarget>& targets,
     resource::ScopedArtifactStorage& storage,
     facebook::velox::memory::MemoryPool* pool,

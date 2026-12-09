@@ -153,6 +153,14 @@ reads readiness directly from that owner. Algorithm-specific caches retain only
 artifact access and eviction, not global quota, readiness or accounting.
 `capabilities/`, `indexing/` and `vector/` may consume that resource without
 the indexing or vector implementations depending on capability-owned headers.
+The same ownership rule covers the bounded tabular chunk stream, the ordered
+cohort writer, the verified range reader, the immutable materialized-artifact
+cache and its completion wait: they are `pangrova::resource` byte-budget and
+file-identity infrastructure with no artifact planning dependency, so Lance,
+`indexing/` and `engine/` consume them from `engine/resource/` instead of
+reaching into `capabilities/artifact/`.
+Engine runtime, not JNI, activates and drains the Lance blob-stage owner so
+local transfer admission stops before its executor handles disappear.
 
 The BM25 equation and its sparse/dense numerical specializations belong to
 `indexing/text/bm25/`. The JNI dense scoring entry marshals arrays and delegates;

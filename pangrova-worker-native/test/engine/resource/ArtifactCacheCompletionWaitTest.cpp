@@ -3,9 +3,9 @@
 #include <atomic>
 #include <future>
 
-#include "capabilities/artifact/ArtifactCacheCompletionWait.h"
+#include "engine/resource/ArtifactCacheCompletionWait.h"
 
-namespace pangrova::artifact::test {
+namespace pangrova::resource::test {
 
 TEST(ArtifactCacheCompletionWaitTest, CancelledFollowerLeavesLeaderAndOtherFollowerIntact) {
   using namespace std::chrono_literals;
@@ -71,4 +71,4 @@ TEST(ArtifactCacheCompletionWaitTest, WaitingTasksOwnSeparateDeadline) {
   EXPECT_LT(std::chrono::steady_clock::now() - deadline, 1s);
 }
 
-}  // namespace pangrova::artifact::test
+}  // namespace pangrova::resource::test

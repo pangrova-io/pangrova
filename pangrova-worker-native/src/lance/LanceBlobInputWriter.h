@@ -44,7 +44,7 @@ class LanceBlobInputWriter final {
   const LanceBlobInputSchema& allocation() const { return allocation_; }
 
   void writeBatch(const facebook::velox::RowVectorPtr& batch);
-  std::vector<artifact::TabularRangeFile> finish();
+  std::vector<resource::TabularRangeFile> finish();
 
  private:
   const std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;

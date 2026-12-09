@@ -101,7 +101,7 @@ void LanceBlobInputWriter::writeBatch(const facebook::velox::RowVectorPtr& batch
   }
 }
 
-std::vector<artifact::TabularRangeFile> LanceBlobInputWriter::finish() {
+std::vector<resource::TabularRangeFile> LanceBlobInputWriter::finish() {
   if (closed_) throw std::logic_error("Original Blob input writer is closed");
   closed_ = true;
   return spool_->finish();

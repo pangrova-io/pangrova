@@ -26,11 +26,10 @@
 namespace pangrova::artifact {
 class ImmutableArtifactObject;
 class TabularExportWriter;
-class OrderedTabularChunkWriter;
 }
 
 namespace pangrova::memory { class ColumnarMemoryPool; }
-namespace pangrova::resource { class NativeMultipartJournalFactory; }
+namespace pangrova::resource { class NativeMultipartJournalFactory; class OrderedTabularChunkWriter; }
 
 namespace pangrova::velox {
 
@@ -156,7 +155,7 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   std::filesystem::path export_scratch_path_;
   std::unique_ptr<pangrova::artifact::TabularExportWriter> export_writer_;
   std::shared_ptr<memory::ColumnarMemoryPool> export_cohort_pool_;
-  std::unique_ptr<pangrova::artifact::OrderedTabularChunkWriter> export_cohort_writer_;
+  std::unique_ptr<pangrova::resource::OrderedTabularChunkWriter> export_cohort_writer_;
   bool published_{false};
 };
 

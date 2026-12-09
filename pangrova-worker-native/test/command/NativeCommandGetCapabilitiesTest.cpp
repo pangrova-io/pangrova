@@ -13,7 +13,7 @@
 #include <openssl/evp.h>
 
 #include "TestTempDirectory.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "TestMemoryHelper.h"
 #include "capabilities/capability/PlanFunctionDeclarations.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
@@ -252,9 +252,9 @@ TEST_F(NativeCommandGetCapabilitiesTest, BindsInventoryToCanonicalDescriptor) {
 
 TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract) {
   pangrova::test::TestTempDirectory directory;
-  pangrova::artifact::ImmutableArtifactCache::instance().configure(
+  pangrova::resource::ImmutableArtifactCache::instance().configure(
       directory.path().string(), 1024 * 1024);
-  pangrova::artifact::ParsedArtifactCache::instance().configure(
+  pangrova::resource::ParsedArtifactCache::instance().configure(
       1024 * 1024);
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
@@ -385,16 +385,16 @@ TEST_F(NativeCommandGetCapabilitiesTest, AdvertisesTypedBoundedRetrievalContract
   EXPECT_EQ(
       toHex(overlay.ref().signature_sha256()),
       "0233b81f55d5f548c0d483b4da2bc8c7557ae742c16df19ef3ba73684a198ff5");
-  pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
-  pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+  pangrova::resource::ImmutableArtifactCache::instance().shutdown();
+  pangrova::resource::ParsedArtifactCache::instance().shutdown();
 }
 
 TEST_F(NativeCommandGetCapabilitiesTest, OmitsParsedArtifactRetrievalWhenCachesAreNotReady) {
-  if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
-    pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
+  if (pangrova::resource::ImmutableArtifactCache::instance().enabled()) {
+    pangrova::resource::ImmutableArtifactCache::instance().shutdown();
   }
-  if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+  if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+    pangrova::resource::ParsedArtifactCache::instance().shutdown();
   }
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
@@ -412,10 +412,10 @@ TEST_F(NativeCommandGetCapabilitiesTest, OmitsParsedArtifactRetrievalWhenCachesA
 TEST_F(NativeCommandGetCapabilitiesTest,
      AdvertisesOverlayWithoutParsedArtifactCache) {
   pangrova::test::TestTempDirectory directory;
-  pangrova::artifact::ImmutableArtifactCache::instance().configure(
+  pangrova::resource::ImmutableArtifactCache::instance().configure(
       directory.path().string(), 1024 * 1024);
-  if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+  if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+    pangrova::resource::ParsedArtifactCache::instance().shutdown();
   }
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
@@ -430,12 +430,12 @@ TEST_F(NativeCommandGetCapabilitiesTest,
       inventory.capabilities().begin(), inventory.capabilities().end(),
       isParsedArtifactRetrieval));
 
-  pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
+  pangrova::resource::ImmutableArtifactCache::instance().shutdown();
 }
 
 TEST_F(NativeCommandGetCapabilitiesTest,
      OmitsArtifactRetrievalWithoutImmutableCache) {
-  pangrova::artifact::ParsedArtifactCache::instance().configure(1024 * 1024);
+  pangrova::resource::ParsedArtifactCache::instance().configure(1024 * 1024);
   finalizeCatalogue();
   auto inventory = parseInventory(parseResponse(
       dispatchCommand(buildGetCapabilitiesCommand())));

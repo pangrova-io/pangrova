@@ -504,7 +504,7 @@ HnswIndexCache& HnswIndexCache::instance() {
 
 std::shared_ptr<HnswIndex> HnswIndexCache::getOrLoad(
     const std::string& path, int64_t dimension) {
-  return artifact::ParsedArtifactCache::instance().getOrLoad<HnswIndex>(
+  return resource::ParsedArtifactCache::instance().getOrLoad<HnswIndex>(
       "hnsw:" + path,
       [path, dimension] {
         return HnswIndex::residentBytesFromDisk(path, dimension).value_or(0);
@@ -514,7 +514,7 @@ std::shared_ptr<HnswIndex> HnswIndexCache::getOrLoad(
         if (!value->load(path, reservation)) {
           value.reset();
         }
-        return artifact::ParsedArtifactCache::LoadedArtifact<HnswIndex>{
+        return resource::ParsedArtifactCache::LoadedArtifact<HnswIndex>{
             value, value ? value->memoryBytes() : 0};
       });
 }

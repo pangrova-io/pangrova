@@ -1,7 +1,7 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #pragma once
 
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 #include "engine/resource/ScopedArtifactStorage.h"
 
 namespace pangrova::lance {
@@ -27,7 +27,7 @@ struct RetainedBlobInputMember {
 // the task stops before the cohort is complete. Never infer provider
 // versions or return a partly complete winner cohort.
 std::vector<RetainedBlobInputMember> retainOriginalBlobInput(
-    const std::vector<artifact::TabularRangeFile>& original,
+    const std::vector<resource::TabularRangeFile>& original,
     const std::vector<OriginalBlobInputTarget>& targets,
     resource::ScopedArtifactStorage& storage,
     facebook::velox::memory::MemoryPool* pool,

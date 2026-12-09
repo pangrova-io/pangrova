@@ -15,11 +15,11 @@
 #include <stdexcept>
 
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/TabularExportWriter.h"
-#include "capabilities/artifact/OrderedTabularChunkWriter.h"
+#include "engine/resource/OrderedTabularChunkWriter.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -404,11 +404,11 @@ void ArtifactBuildOperator::openExportWriter() {
     for (size_t column = 0; column < fields.size(); ++column) {
       if (!schema::nullable(fields[column].type)) required.push_back(static_cast<int>(column));
     }
-    export_cohort_writer_ = std::make_unique<artifact::OrderedTabularChunkWriter>(
+    export_cohort_writer_ = std::make_unique<resource::OrderedTabularChunkWriter>(
         export_scratch_path_, frozen,
         export_cohort_pool_.get(),
-        std::min(artifact::kTabularChunkMaximumBytes, config_.task.max_input_bytes / 2),
-        max_bytes, artifact::kTabularCohortMaximumObjects, [this] { return taskStopped(); },
+        std::min(resource::kTabularChunkMaximumBytes, config_.task.max_input_bytes / 2),
+        max_bytes, resource::kTabularCohortMaximumObjects, [this] { return taskStopped(); },
         std::move(required));
     return;
   }
@@ -455,7 +455,7 @@ void ArtifactBuildOperator::buildAndPublish() {
             !config_.output.has_row_locator(),
         "Tabular export requires an exact relational work-unit scope");
     openExportWriter();
-    std::vector<artifact::TabularChunk> chunks;
+    std::vector<resource::TabularChunk> chunks;
     if (orderedCohort()) {
       chunks = export_cohort_writer_->finish();
     } else {
@@ -507,9 +507,9 @@ void ArtifactBuildOperator::buildAndPublish() {
       // Conservatively budget the maximum possible version strings and all
       // object identity/path metadata before any backend create is attempted.
       const auto fixed = report.ByteSizeLong() + 1024;
-      VELOX_USER_CHECK_LT(fixed, artifact::kTabularCohortMaximumReportBytes,
+      VELOX_USER_CHECK_LT(fixed, resource::kTabularCohortMaximumReportBytes,
                           "Tabular export cohort metadata exceeds its bound");
-      const auto per_object = (artifact::kTabularCohortMaximumReportBytes - fixed) / chunks.size();
+      const auto per_object = (resource::kTabularCohortMaximumReportBytes - fixed) / chunks.size();
       // A typed receipt repeats the original bounded version and canonical key,
       // plus scope and protobuf framing. Include this before any backend create.
       constexpr size_t kOriginalMetadataAllowance = 2048;
@@ -540,7 +540,7 @@ void ArtifactBuildOperator::buildAndPublish() {
                      protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT, chunk.ordinal,
                      chunk.row_count);
       if (orderedCohort()) {
-        VELOX_USER_CHECK_LE(report.ByteSizeLong(), artifact::kTabularCohortMaximumReportBytes,
+        VELOX_USER_CHECK_LE(report.ByteSizeLong(), resource::kTabularCohortMaximumReportBytes,
                             "Tabular export cohort report exceeds its metadata bound");
       }
     }
@@ -561,7 +561,7 @@ void ArtifactBuildOperator::buildAndPublish() {
         protocol::v2::Checksum::ALGORITHM_SHA256);
     report.mutable_report_checksum()->set_digest(sha256(checksum_input));
     if (orderedCohort()) {
-      VELOX_USER_CHECK_LE(report.ByteSizeLong(), artifact::kTabularCohortMaximumReportBytes,
+      VELOX_USER_CHECK_LE(report.ByteSizeLong(), resource::kTabularCohortMaximumReportBytes,
                           "Tabular export cohort report exceeds its metadata bound");
     }
     VELOX_USER_CHECK(!taskStopped(), "Tabular export cancelled before terminal receipt");
@@ -827,7 +827,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
       "artifact-" + toHex(sha256(config_.output.idempotency_key()));
   ScratchDirectory scratch(
       std::filesystem::path(config_.task.scratch_directory) / scratch_name);
-  std::vector<artifact::MaterializedArtifact> leases;
+  std::vector<resource::MaterializedArtifact> leases;
   std::vector<std::string> input_paths;
   leases.reserve(config_.input_objects.size());
   input_paths.reserve(config_.input_objects.size());
@@ -841,7 +841,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
         config_.task.max_object_store_read_bytes -
         std::min(config_.task.max_object_store_read_bytes, downloaded_bytes);
     auto materialized =
-        artifact::ImmutableArtifactCache::instance().materialize(input,
+        resource::ImmutableArtifactCache::instance().materialize(input,
             remaining, config_.task.read_budget, {}, {}, [this] { return taskStopped(); });
     downloaded_bytes += materialized.downloaded_bytes;
     input_paths.push_back(materialized.local_path);

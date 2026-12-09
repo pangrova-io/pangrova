@@ -17,7 +17,7 @@
 
 #include "TestMemoryHelper.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -69,15 +69,15 @@ class TestDirectory final {
 class ArtifactCacheGuard final {
  public:
   explicit ArtifactCacheGuard(const std::filesystem::path& root) {
-    if (!artifact::ImmutableArtifactCache::instance().enabled()) {
-      artifact::ImmutableArtifactCache::instance().configure(root.string(),
+    if (!resource::ImmutableArtifactCache::instance().enabled()) {
+      resource::ImmutableArtifactCache::instance().configure(root.string(),
                                                              8 * 1024 * 1024);
       owns_cache_ = true;
     }
   }
   ~ArtifactCacheGuard() {
     if (owns_cache_) {
-      artifact::ImmutableArtifactCache::instance().shutdown();
+      resource::ImmutableArtifactCache::instance().shutdown();
     }
   }
 
@@ -503,7 +503,7 @@ TEST_F(GeneratedValuesOverlayExecutionTest, MissingOrOversizedReadOwnerRejectsBe
                                  {{binding.plan_node_id(), binding}}, context), std::runtime_error);
   EXPECT_EQ(context->read_budget->requestedBytes(), 0u);
   EXPECT_EQ(context->read_budget->activeReads(), 0u);
-  EXPECT_EQ(artifact::ImmutableArtifactCache::instance().usedBytes(), 0u);
+  EXPECT_EQ(resource::ImmutableArtifactCache::instance().usedBytes(), 0u);
   context->read_budget->stopAndDrain();
 }
 

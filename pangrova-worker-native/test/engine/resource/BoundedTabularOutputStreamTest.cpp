@@ -1,4 +1,4 @@
-#include "capabilities/artifact/BoundedTabularOutputStream.h"
+#include "engine/resource/BoundedTabularOutputStream.h"
 
 #include <arrow/array/builder_primitive.h>
 #include <arrow/io/memory.h>
@@ -6,7 +6,7 @@
 #include <arrow/record_batch.h>
 #include <gtest/gtest.h>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 namespace {
 
 TEST(BoundedTabularOutputStreamTest, ExactGrantDoesNotWriteBeyondBoundary) {
@@ -40,4 +40,4 @@ TEST(BoundedTabularOutputStreamTest, ArrowIpcFramingIsIncludedAndOversizedBatchF
 }
 
 }  // namespace
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

@@ -608,7 +608,7 @@ IvfPqIndexCache& IvfPqIndexCache::instance() {
 
 std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
     const std::string& path, int64_t dimension) {
-  return artifact::ParsedArtifactCache::instance().getOrLoad<IvfPqIndex>(
+  return resource::ParsedArtifactCache::instance().getOrLoad<IvfPqIndex>(
       "ivfpq:" + path,
       [path, dimension] {
         return IvfPqIndex::residentBytesFromDisk(path, dimension).value_or(0);
@@ -619,7 +619,7 @@ std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
         if (!value->load(path, reservation)) {
           value.reset();
         }
-        return artifact::ParsedArtifactCache::LoadedArtifact<IvfPqIndex>{
+        return resource::ParsedArtifactCache::LoadedArtifact<IvfPqIndex>{
             value, value ? value->memoryBytes() : 0};
       });
 }

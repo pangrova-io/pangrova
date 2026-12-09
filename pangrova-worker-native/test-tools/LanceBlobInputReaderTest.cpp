@@ -129,8 +129,8 @@ class LocalOriginalStorage final : public pangrova::resource::ScopedArtifactStor
   int writes_ = 0;
 };
 
-std::vector<pangrova::artifact::TabularRangeFile> retainAndRestore(
-    const std::vector<pangrova::artifact::TabularRangeFile>& originals,
+std::vector<pangrova::resource::TabularRangeFile> retainAndRestore(
+    const std::vector<pangrova::resource::TabularRangeFile>& originals,
     const std::filesystem::path& reopened, const std::string& owner) {
   using namespace pangrova::lance;
   LocalOriginalStorage storage;
@@ -150,7 +150,7 @@ std::vector<pangrova::artifact::TabularRangeFile> retainAndRestore(
       });
   require(members.size() == originals.size() && starts == acks && storage.writes() == static_cast<int>(acks),
       "actual retained output cohort complete");
-  std::vector<pangrova::artifact::TabularRangeFile> files;
+  std::vector<pangrova::resource::TabularRangeFile> files;
   for (const auto& member : members) {
     auto path = reopened / (member.objectId + ".arrow");
     std::ofstream output(path, std::ios::binary);

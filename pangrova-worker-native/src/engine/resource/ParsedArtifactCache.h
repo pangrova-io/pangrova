@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 /** Process-wide weighted LRU for all parsed immutable artifact structures.
  * Evicted entries with outstanding leases remain resident and charged until
@@ -234,4 +234,4 @@ class ParsedArtifactCache final {
   uint64_t reserved_bytes_{0};
 };
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

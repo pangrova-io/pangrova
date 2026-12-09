@@ -13,7 +13,7 @@ namespace pangrova::resource { class TaskObjectReadBudget; }
 
 #include "pangrova/protocol/v2/execution_binding.pb.h"
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 /** A pinned, checksum-verified immutable object in Worker-local storage. */
 struct MaterializedArtifact final {
@@ -74,4 +74,4 @@ class ImmutableArtifactCache final {
   std::unique_ptr<State> state_;
 };
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

@@ -675,9 +675,9 @@ if(PANGROVA_BUILD_TESTS)
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputRetention.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ArtifactObjectDraft.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/FileContentIdentity.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/capabilities/artifact/BoundedTabularOutputStream.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/capabilities/artifact/OrderedTabularChunkWriter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/capabilities/artifact/VerifiedTabularRangeReader.cpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/BoundedTabularOutputStream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/OrderedTabularChunkWriter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/VerifiedTabularRangeReader.cpp")
   target_include_directories(pangrova_lance_blob_input_reader_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/test")
   target_link_libraries(pangrova_lance_blob_input_reader_test PRIVATE
