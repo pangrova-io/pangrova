@@ -3,6 +3,7 @@ package org.pangrova.persistence.table.postgresql.maintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 
@@ -178,7 +179,10 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
                 """)) {
             statement.setObject(1, runId);
             try (var rows = statement.executeQuery()) {
-                if (!rows.next() || !"RUNNING".equals(rows.getString(1))) {
+                if (!rows.next()) {
+                    throw TableControlException.staleWrite("Compaction preparation requires its original run");
+                }
+                if (!MaintenanceRunState.RUNNING.name().equals(rows.getString(1))) {
                     throw TableControlException.staleWrite("Compaction preparation requires its original running run");
                 }
             }

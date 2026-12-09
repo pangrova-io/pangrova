@@ -237,7 +237,7 @@ class PaimonReadSelectionIntegrationTest {
                         narrowedHandle.snapshotId(), ((org.pangrova.connector.paimon.handle.PaimonTableHandle)
                                 currentSelector).rowTypeJson(), narrowedHandle.primaryKeys(),
                         narrowedHandle.partitionKeys(), narrowedHandle.properties(), narrowedHandle.pushedLimit(),
-                        narrowedHandle.incrementalRange());
+                        narrowedHandle.incrementalRange(), narrowedHandle.retainedTag());
                 assertThatThrownBy(() -> metadata.bindRead(actor, forged)).hasMessageContaining("first-access binding");
             } finally {
                 query.seal();
