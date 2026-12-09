@@ -50,7 +50,9 @@ import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.pangrova.streaming.worker.CdcWorkerTaskBackend;
 import org.pangrova.streaming.worker.CdcWorkerTaskOptions;
 import org.pangrova.streaming.worker.ConfiguredCdcWorkerTaskResourcesProvider;
+import org.pangrova.testfixtures.iceberg.IcebergCdcSdkTestTable;
 import org.pangrova.testfixtures.tableformat.PaimonCdcSdkTestTable;
+import org.pangrova.testing.testkit.tableformat.CdcSdkTestTable;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.postgresql.ds.PGSimpleDataSource;
 
@@ -94,22 +96,32 @@ final class CdcMultiPartitionSdkPublicationFixture {
     private CdcMultiPartitionSdkPublicationFixture() { }
 
     static void verify(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
-        verify(db, directory, kafka, new BatchProfile(1, 5, false));
+        verify(db, kafka, paimon(db, directory), new BatchProfile(1, 5, false));
     }
 
     static void verifyShortPolls(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
-        verify(db, directory, kafka, new BatchProfile(10, 4, true));
+        verify(db, kafka, paimon(db, directory), new BatchProfile(10, 4, true));
+    }
+
+    static void verifyIcebergShortPolls(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
+        var table = new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword());
+        verify(db, kafka, table, new BatchProfile(10, 4, true));
+    }
+
+    private static CdcSdkTestTable paimon(PGSimpleDataSource db, Path directory) {
+        return new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword());
     }
 
     private record BatchProfile(int workerRecords, int expectedFragments, boolean shortSourcePolls) { }
 
-    private static void verify(PGSimpleDataSource db, Path directory, String kafka, BatchProfile profile)
+    private static void verify(PGSimpleDataSource db, String kafka, CdcSdkTestTable table, BatchProfile profile)
             throws Exception {
         var properties = produce(kafka, profile.shortSourcePolls());
-        var table = new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
-                db.getPassword() == null ? "" : db.getPassword());
         long base = table.initialize();
-        var descriptor = new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+        var descriptor = new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR, table.storageContract().provider(),
+                CatalogState.ACTIVE,
                 table.configuration(), "", Set.of(TENANT)).withStorageContract(table.storageContract());
         var coordinator = openCatalog(table, descriptor);
         ConnectorCatalogHandle first = null;
@@ -133,11 +145,11 @@ final class CdcMultiPartitionSdkPublicationFixture {
         }
     }
 
-    private static ConnectorCatalogHandle openCatalog(PaimonCdcSdkTestTable table, CatalogDescriptor descriptor) {
+    private static ConnectorCatalogHandle openCatalog(CdcSdkTestTable table, CatalogDescriptor descriptor) {
         return new ConnectorCatalogHandle(descriptor, table.openConnector(CATALOG), table.storageContract());
     }
 
-    private record Context(PGSimpleDataSource db, PaimonCdcSdkTestTable table, long base,
+    private record Context(PGSimpleDataSource db, CdcSdkTestTable table, long base,
             ConnectorCatalogHandle coordinator, List<ConnectorCatalogHandle> workers,
             StreamState stream, CdcSourceRegistry sources, CdcSourceReader observer, BatchProfile profile) { }
 

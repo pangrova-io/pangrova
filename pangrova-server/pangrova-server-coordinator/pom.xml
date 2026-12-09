@@ -517,6 +517,14 @@
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-connector-iceberg</artifactId>
+            <type>test-jar</type>
+            <version>${project.version}</version>
+            <classifier>tests</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-connector-paimon</artifactId>
             <type>test-jar</type>
             <version>${project.version}</version>

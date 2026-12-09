@@ -60,7 +60,9 @@ import org.pangrova.streaming.worker.CdcWorkerTaskResourcesProvider;
 import org.pangrova.streaming.worker.ConfiguredCdcWorkerTaskResourcesProvider;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
+import org.pangrova.testfixtures.iceberg.IcebergCdcSdkTestTable;
 import org.pangrova.testfixtures.tableformat.PaimonCdcSdkTestTable;
+import org.pangrova.testing.testkit.tableformat.CdcSdkTestTable;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.postgresql.ds.PGSimpleDataSource;
@@ -84,7 +86,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
- * Actual JDBC Paimon publication, original Worker-JVM join, and PostgreSQL successor recovery.
+ * Actual JDBC format SDK publication, original Worker-JVM join, and PostgreSQL successor recovery.
  * Transport is a local component fixture; source records can use an independently configured live Kafka broker.
  * This does not qualify remote or Native placement.
  */
@@ -112,10 +114,21 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     static void verify(PGSimpleDataSource db, Path directory, boolean published,
             Map<String, String> kafkaProperties) throws Exception {
-        var table = new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
-                db.getPassword() == null ? "" : db.getPassword());
+        verify(db, new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword()), published, kafkaProperties);
+    }
+
+    static void verifyIceberg(PGSimpleDataSource db, Path directory, boolean published,
+            Map<String, String> kafkaProperties) throws Exception {
+        verify(db, new IcebergCdcSdkTestTable(CATALOG, directory, db.getURL(), db.getUser(),
+                db.getPassword() == null ? "" : db.getPassword()), published, kafkaProperties);
+    }
+
+    private static void verify(PGSimpleDataSource db, CdcSdkTestTable table, boolean published,
+            Map<String, String> kafkaProperties) throws Exception {
         long base = table.initialize();
-        var descriptor = new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+        var descriptor = new CatalogDescriptor(CATALOG, CatalogType.CONNECTOR, table.storageContract().provider(),
+                CatalogState.ACTIVE,
                 table.configuration(), "", Set.of(TENANT)).withStorageContract(table.storageContract());
         var coordinator = openCatalog(table, descriptor);
         try {
@@ -130,11 +143,11 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static ConnectorCatalogHandle openCatalog(PaimonCdcSdkTestTable table, CatalogDescriptor descriptor) {
+    private static ConnectorCatalogHandle openCatalog(CdcSdkTestTable table, CatalogDescriptor descriptor) {
         return new ConnectorCatalogHandle(descriptor, table.openConnector(CATALOG), table.storageContract());
     }
 
-    private static void recoverSdkPublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
+    private static void recoverSdkPublication(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
             Map<String, String> kafkaProperties) throws Exception {
         boolean kafka = !kafkaProperties.isEmpty();
@@ -156,7 +169,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     private record SourceObservation(StreamState stream, CdcSourceInventory inventory,
             Map<TopicPartitionOffset, CdcInitialPosition> initial, Supplier<CdcSourceInventory> current) { }
 
-    private static void recoverObservedPublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
+    private static void recoverObservedPublication(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
             SourceObservation observation, CdcSourceRegistry sources) throws Exception {
         var stream = observation.stream();
@@ -252,7 +265,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static void assertRecoveredPublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
+    private static void assertRecoveredPublication(PGSimpleDataSource db, CdcSdkTestTable table,
             long base, OptionalLong originallyPublished, ExecutionAnchor anchor, WriteCommitEntry intent,
             StreamState stream, Map<TopicPartitionOffset, Long> ends) throws Exception {
         assertThat(new JdbcExecutionAnchorStore(db).isQueryRetired(anchor.executionId())).isTrue();
@@ -291,7 +304,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         return writePlan;
     }
 
-    private static void reconcilePublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
+    private static void reconcilePublication(PGSimpleDataSource db, CdcSdkTestTable table,
             ConnectorCatalogHandle catalog, JdbcStreamOffsetStore offsets, StreamState stream, WriteCommitEntry intent,
             Map<TopicPartitionOffset, Long> starts, HighAvailabilityCoordinationService ha, ExecutionAnchor claim) {
         var successor = openCatalog(table, catalog.getDescriptor());
