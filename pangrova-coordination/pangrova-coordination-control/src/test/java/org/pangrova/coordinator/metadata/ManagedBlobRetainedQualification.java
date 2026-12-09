@@ -72,6 +72,7 @@ public final class ManagedBlobRetainedQualification {
         var tail = digestRange(cell, session, tailOffset, WINDOW_BYTES + 17);
         long middleOffset = WINDOW_BYTES - 13;
         var middle = readResumedRange(cell, session, middleOffset, 2L * WINDOW_BYTES + 31, 4099);
+        var seek = readAfterSkip(cell, session, 2L * WINDOW_BYTES + 11, WINDOW_BYTES / 2 + 7);
 
         var digest = Sha256Digests.sha256();
         long prefixSize = Math.min(cell.size(), WINDOW_BYTES);
@@ -90,7 +91,7 @@ public final class ManagedBlobRetainedQualification {
             copied = stream.transferTo(sink);
             if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
         }
-        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle));
+        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle, seek));
     }
 
     private static RangeRead digestRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
@@ -121,6 +122,21 @@ public final class ManagedBlobRetainedQualification {
             }
         }
         if (copied != bytes) throw new IllegalStateException("Retained seek resumed extent differs");
+        return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static RangeRead readAfterSkip(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+            long offset, long bytes) throws IOException {
+        var digest = Sha256Digests.sha256();
+        long copied;
+        try (var stream = cell.openStream(session, 0, offset + bytes, WINDOW_BYTES);
+                var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            // A normal media decoder advances its local cursor. Only the
+            // subsequent exact range contributes bytes to this digest.
+            stream.skipNBytes(offset);
+            copied = stream.transferTo(sink);
+        }
+        if (copied != bytes) throw new IllegalStateException("Retained seek-after-skip extent differs");
         return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
     }
 

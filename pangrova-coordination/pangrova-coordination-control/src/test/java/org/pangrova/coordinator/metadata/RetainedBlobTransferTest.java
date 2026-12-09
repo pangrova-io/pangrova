@@ -232,6 +232,60 @@ class RetainedBlobTransferTest {
     }
 
     @Test
+    void standardSkipDiscardsLargeMediaSpansAndTransfersOnlyTheExactRemainingBytes() throws Exception {
+        long size = 128L * 1024 * 1024 + 137;
+        long start = 123;
+        int window = 64 * 1024;
+        long jumped = start + 18 + 96L * 1024 * 1024;
+        long tail = size - 31;
+        var reads = new ArrayList<String>();
+        var releases = new AtomicInteger();
+        var reader = (RetainedBlobTransfer.RangeReader) (offset, count) -> {
+            reads.add(offset + ":" + count);
+            byte[] actual = new byte[count];
+            for (int i = 0; i < count; ++i) actual[i] = (byte) ((offset + i) % 251);
+            return LanceBlobReadResult.newBuilder().setSdkJoined(true).setBlobSize(size)
+                    .setRangeOffset(offset).setData(ByteString.copyFrom(actual)).setEof(offset + count == size)
+                    .build();
+        };
+        try (var stream = RetainedBlobTransfer.open(size, start, size - start, window, reader,
+                () -> {}, releases::incrementAndGet)) {
+            assertThat(stream.read()).isEqualTo((int) (start % 251));
+            assertThat(stream.skip(17)).isEqualTo(17);
+            assertThat(stream.available()).isEqualTo(window - 18);
+            stream.skipNBytes(96L * 1024 * 1024);
+            assertThat(stream.available()).isZero();
+            assertThat(reads).containsExactly(start + ":" + window);
+            assertThat(stream.read()).isEqualTo((int) (jumped % 251));
+            assertThat(reads).containsExactly(start + ":" + window, jumped + ":" + window);
+            stream.skipNBytes(tail - jumped - 1);
+            assertThat(stream.available()).isZero();
+
+            var output = new ByteArrayOutputStream();
+            assertThat(stream.transferTo(output)).isEqualTo(31);
+            byte[] expected = new byte[31];
+            for (int i = 0; i < expected.length; ++i) expected[i] = (byte) ((tail + i) % 251);
+            assertThat(output.toByteArray()).isEqualTo(expected);
+            assertThat(reads).containsExactly(start + ":" + window, jumped + ":" + window, tail + ":31");
+            assertThat(stream.skip(10)).isZero();
+            assertThat(stream.read()).isEqualTo(-1);
+            assertThat(releases).hasValue(1);
+        }
+        assertThat(releases).hasValue(1);
+
+        reads.clear();
+        try (var stream = RetainedBlobTransfer.open(size, start, size - start, window, reader,
+                () -> {}, releases::incrementAndGet)) {
+            // Logical EOF after an intentional discard is not an actual SDK
+            // read. It releases the original operation without fetching media.
+            assertThat(stream.skip(size)).isEqualTo(size - start);
+            assertThat(stream.read()).isEqualTo(-1);
+            assertThat(reads).isEmpty();
+            assertThat(releases).hasValue(2);
+        }
+    }
+
+    @Test
     void cancellationAndRangeFailureReleaseThePermitWithoutAutomaticReplay() throws Exception {
         var cancelled = new AtomicBoolean();
         var releases = new AtomicInteger();
@@ -271,6 +325,7 @@ class RetainedBlobTransferTest {
             assertThat(length).isZero();
             return page(offset, length);
         }, () -> {}, releases::incrementAndGet)) {
+            assertThat(stream.skip(1)).isZero();
             assertThat(requests).hasValue(0);
             assertThat(stream.read()).isEqualTo(-1);
             assertThat(stream.read()).isEqualTo(-1);

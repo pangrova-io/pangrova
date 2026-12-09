@@ -112,7 +112,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         final int window = 32 * 1024;
         assertThat(receipt.ranges()).containsExactly(
                 range(expected, expected.length - window - 17, window + 17),
-                range(expected, window - 13, 2 * window + 31));
+                range(expected, window - 13, 2 * window + 31),
+                range(expected, 2 * window + 11, window / 2 + 7));
         verifyReleasedRead(db, receipt);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT h.visible_version,h.row_count,p.state,b.member_count,b.candidate_observation_bytes,

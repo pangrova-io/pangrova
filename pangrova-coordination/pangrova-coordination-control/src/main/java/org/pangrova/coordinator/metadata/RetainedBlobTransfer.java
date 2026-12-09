@@ -67,7 +67,9 @@ final class RetainedBlobTransfer {
         private final Runnable release;
         private ByteString page = ByteString.EMPTY;
         private int pageOffset;
-        private long delivered;
+        // Logical advancement includes bytes deliberately discarded by skip;
+        // only read/transferTo expose joined Native bytes to a consumer.
+        private long position;
         private boolean finished;
         private boolean closed;
         private boolean released;
@@ -101,6 +103,40 @@ final class RetainedBlobTransfer {
             page.substring(pageOffset, pageOffset + copied).copyTo(target, targetOffset);
             consumed(copied);
             return copied;
+        }
+
+        /**
+         * Discard a logical span without fetching it. Skipped bytes produce no
+         * Native read receipt or application output; the next actual read
+         * resumes through the original admitted range owner at its exact offset.
+         */
+        @Override
+        public synchronized long skip(long count) throws IOException {
+            requireOpen();
+            if (count <= 0 || finished) return 0;
+            try {
+                checkpoint.run();
+                long skipped = Math.min(count, length - position);
+                int buffered = (int) Math.min(skipped, page.size() - pageOffset);
+                if (buffered > 0) consumed(buffered);
+                long unbuffered = skipped - buffered;
+                if (unbuffered > 0) {
+                    // Any retained page has been consumed or discarded above.
+                    // Advance only inside the originally admitted extent.
+                    position += unbuffered;
+                    if (position == length) finish();
+                }
+                // For an initially empty EOF range, retain the original
+                // actual-SDK-EOF verification on the first real read.
+                return skipped;
+            } catch (RuntimeException | Error failure) {
+                try {
+                    close();
+                } catch (RuntimeException | Error closing) {
+                    failure.addSuppressed(closing);
+                }
+                throw failure;
+            }
         }
 
         /**
@@ -143,8 +179,8 @@ final class RetainedBlobTransfer {
             try {
                 checkpoint.run();
                 if (pageOffset < page.size()) return true;
-                int next = (int) Math.min(windowBytes, length - delivered);
-                page = readPage(size, offset + delivered, next, read);
+                int next = (int) Math.min(windowBytes, length - position);
+                page = readPage(size, offset + position, next, read);
                 pageOffset = 0;
                 // A zero extent at the exact end still verifies the SDK EOF once.
                 if (next == 0) {
@@ -165,8 +201,8 @@ final class RetainedBlobTransfer {
 
         private void consumed(int count) {
             pageOffset += count;
-            delivered += count;
-            if (delivered == length) {
+            position += count;
+            if (position == length) {
                 finish();
             } else if (pageOffset == page.size()) {
                 page = ByteString.EMPTY;
