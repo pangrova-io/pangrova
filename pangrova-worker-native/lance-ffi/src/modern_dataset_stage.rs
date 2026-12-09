@@ -475,6 +475,106 @@ mod tests {
             }
         });
     }
+    #[test]
+    fn ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values() {
+        use arrow_array::{
+            builder::{LargeListBuilder, StringBuilder},
+            types::Int8Type, Array, DictionaryArray, Int8Array, Int64Array, LargeListArray,
+        };
+        use std::collections::HashMap;
+
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap().block_on(async {
+            let element = Arc::new(Field::new("token", DataType::Utf8, true)
+                .with_metadata(HashMap::from([("logical".into(), "token-sequence".into())])));
+            let mut lists = LargeListBuilder::new(StringBuilder::new()).with_field(element.clone());
+            lists.values().append_value("lake");
+            lists.values().append_null();
+            lists.values().append_value("river");
+            lists.append(true);
+            lists.append(false);
+            lists.append(true);
+            lists.values().append_value("harbor");
+            lists.append(true);
+            let dictionary = DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![Some(1), None, Some(0), Some(2)]),
+                Arc::new(StringArray::from(vec!["lake", "warehouse", "river"])),
+            ).unwrap();
+            let schema = Arc::new(ArrowSchema::new_with_metadata(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("sequence", DataType::LargeList(element), true),
+                Field::new("label", dictionary.data_type().clone(), true)
+                    .with_metadata(HashMap::from([("logical".into(), "label".into())])),
+            ], HashMap::from([("dataset".into(), "ordinary-sequence".into())])));
+            let batch = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(Int64Array::from(vec![11, 12, 13, 14])),
+                Arc::new(lists.finish()),
+                Arc::new(dictionary),
+            ]).unwrap();
+
+            // The actual ordinary stage uses the pinned SDK file writer, not
+            // an Arrow-only substitute or an externally constructed receipt.
+            let root = Path::from("ordinary-sequence");
+            let mut stage = DatasetOverwriteStage::open_initial(root.clone(), &std::env::temp_dir(),
+                1_048_576, 65_536, schema.clone()).unwrap();
+            stage.write(&batch).await.unwrap();
+            let summary = stage.finish().await.unwrap().unwrap();
+            let mut bytes = Vec::new(); // This fixture contains only four rows.
+            stage.transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+            assert_eq!(bytes.len() as u64, summary.size_bytes);
+
+            let allocated_name = "ordinary-sequence.lance";
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = root.join("data").join(allocated_name);
+            store.put(&path, bytes.into()).await.unwrap();
+            let receipt = observe(store.as_ref(), &path, None).await.unwrap();
+            let output = ExactObject::new(store, receipt, 1_048_576).unwrap();
+            let prepared = stage.prepare_initial(Some((allocated_name, &output)), &"c".repeat(64),
+                Uuid::new_v4(), 1_765_000_000_000_000_000, METADATA_BUDGET).await.unwrap();
+            assert_eq!(prepared.manifest.version, 1);
+            assert_eq!(prepared.manifest.next_row_id, 4);
+            assert!(prepared.manifest.uses_stable_row_ids());
+            assert_eq!(prepared.files[0].receipt(), output.original_metadata());
+            assert_eq!(ArrowSchema::from(&prepared.manifest.schema), *schema);
+
+            // An independent official SDK reader reopens the original staged
+            // bytes and returns the real selected user values in bounded batches.
+            let reader = physical_file::open_exact_file(output,
+                ConcreteFileVersion::V2_2, 4, None, METADATA_BUDGET).await.unwrap();
+            let batches = physical_file::read_projected(&reader, &["id", "sequence", "label"], 0..4, 2)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let mut actual = Vec::new();
+            for decoded in batches {
+                assert!(decoded.num_rows() <= 2);
+                assert_eq!(decoded.schema().field(1).data_type(), schema.field(1).data_type());
+                assert_eq!(decoded.schema().field(2).data_type(), schema.field(2).data_type());
+                let ids = decoded.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let lists = decoded.column(1).as_any().downcast_ref::<LargeListArray>().unwrap();
+                let labels = decoded.column(2).as_any().downcast_ref::<DictionaryArray<Int8Type>>().unwrap();
+                let dictionary = labels.values().as_any().downcast_ref::<StringArray>().unwrap();
+                for row in 0..decoded.num_rows() {
+                    let sequence = if lists.is_null(row) {
+                        None
+                    } else {
+                        let values = lists.value(row);
+                        Some(values.as_any().downcast_ref::<StringArray>().unwrap().iter()
+                            .map(|value| value.map(str::to_owned)).collect::<Vec<_>>())
+                    };
+                    let label = if labels.is_null(row) { None } else {
+                        Some(dictionary.value(labels.keys().value(row) as usize).to_owned())
+                    };
+                    actual.push((ids.value(row), sequence, label));
+                }
+            }
+            assert_eq!(actual, vec![
+                (11, Some(vec![Some("lake".into()), None, Some("river".into())]), Some("warehouse".into())),
+                (12, None, None),
+                (13, Some(vec![]), Some("lake".into())),
+                (14, Some(vec![Some("harbor".into())]), Some("river".into())),
+            ]);
+        });
+    }
+
     async fn qualify_nullable_field_add(
         sdk: &LanceStore, initial_path: &Path, initial: &Manifest, root: &Path, data: &ExactObject,
     ) {
