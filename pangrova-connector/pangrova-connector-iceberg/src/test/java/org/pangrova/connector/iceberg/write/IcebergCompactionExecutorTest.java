@@ -17,6 +17,7 @@ import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
@@ -42,6 +43,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -398,6 +401,52 @@ class IcebergCompactionExecutorTest {
                 .sorted()
                 .toList();
         assertThat(ids).containsExactly(0L, 1L, 3L, 5L, 7L, 8L, 9L);
+    }
+
+    @Test
+    void sparsePositionDeletesTransferChecksPhysicalBlocksAndExactSurvivingRows() throws IOException {
+        Table table = createTable("sparse_position_delete_transfer", "2");
+        int physicalRows = 8_193;
+        writeDataFile(table, physicalRows);
+        String originalFile = findDataFilePath(table);
+        var positions = LongStream.range(0, physicalRows).filter(position -> position != 1 && position != 8_191)
+                .boxed().toList();
+        commitDeletes(table, List.of(IcebergDeleteWriter.buildPositionDeleteFile(table, originalFile, positions)));
+        table.refresh();
+        long originalSnapshot = table.currentSnapshot().snapshotId();
+
+        var checkpoints = new AtomicInteger();
+        try (var tasks = table.newScan().useSnapshot(originalSnapshot).planFiles()) {
+            var iterator = tasks.iterator();
+            var task = iterator.next();
+            assertThat(iterator.hasNext()).isFalse();
+            try (var output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), task.file().partition(),
+                    1024L * 1024, SortOrder.unsorted(), table.location() + "/data/row-transfer-")) {
+                var transfer = IcebergCompactionRows.transfer(table, task,
+                        IcebergCompactionExecutor.deletedPositions(table, task), output, checkpoints::incrementAndGet);
+                assertThat(transfer).isEqualTo(new IcebergCompactionRows.Transfer(physicalRows, 2));
+                var files = output.finish();
+                IcebergCompactionRows.requireFinalizedRows(files, transfer.survivingRows());
+                assertThat(files).singleElement().satisfies(file -> {
+                    assertThat(file.recordCount()).isEqualTo(2);
+                    assertThat(table.io().newInputFile(file.path().toString()).getLength())
+                            .isEqualTo(file.fileSizeInBytes());
+                });
+            }
+        }
+        // Checkpoint cadence follows physical rows. This sparse delete has
+        // long stretches without any survivor.
+        assertThat(checkpoints).hasValue(5);
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(originalSnapshot);
+
+        var summary = IcebergCompactionExecutor.compact(table);
+        assertThat(summary.filesCompacted()).isEqualTo(1);
+        assertThat(summary.filesProduced()).isEqualTo(1);
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
+        assertThat(countDeleteFiles(table)).isZero();
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id"))
+                .containsExactly(1L, 8_191L);
     }
 
     @Test

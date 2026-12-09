@@ -21,8 +21,6 @@ import java.util.concurrent.CancellationException;
 /** Streams one host-verified original compaction group, without publishing a snapshot. */
 @Internal
 public final class IcebergCompactionDataStage implements AutoCloseable {
-    private static final int CHECK_ROWS = 4_096;
-
     private final Table table;
     private final long sourceSnapshot;
     private final List<FileScanTask> input;
@@ -121,13 +119,14 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
                 limits.targetFileBytes(), SortOrder.unsorted(), table.location() + "/data/compact-" + attempt + "-",
                 limits.maxOutputFiles(), limits.maxOutputBytes(), active);
         try {
+            long surviving = 0;
             for (var task : input) {
-                scan(table, task, output, active);
+                var transfer = IcebergCompactionRows.transfer(table, task, ignored -> false, output, active);
+                surviving = Math.addExact(surviving, transfer.survivingRows());
             }
             var files = output.finish();
-            long writtenRows = 0;
-            for (var file : files) writtenRows = Math.addExact(writtenRows, file.recordCount());
-            if (writtenRows != expectedRows) {
+            IcebergCompactionRows.requireFinalizedRows(files, surviving);
+            if (surviving != expectedRows) {
                 throw new IllegalStateException("Iceberg stage does not cover the admitted input rows");
             }
             active.run();
@@ -206,18 +205,6 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
         return task.spec().specId() == specId && file.specId() == specId && file.format() == FileFormat.PARQUET
                 && task.deletes().isEmpty() && task.residual().op() == Expression.Operation.TRUE && task.start() == 0
                 && task.length() == file.fileSizeInBytes() && file.fileSizeInBytes() > 0 && file.recordCount() >= 0;
-    }
-
-    private static void scan(Table table, FileScanTask task, IcebergRollingDataFiles output, Runnable requireActive) {
-        requireActive.run();
-        long rows = IcebergCompactionExecutor.scanSurvivingRows(table, table.schema(), task, ignored -> false,
-                (row, position) -> {
-                    if ((position & (CHECK_ROWS - 1)) == 0) requireActive.run();
-                    output.write(row);
-                }, true);
-        if (rows != task.file().recordCount()) {
-            throw new IllegalStateException("Iceberg compaction scan differs from original row count");
-        }
     }
 
     private static void discardOnFailure(Runnable discardUnsubmitted, Throwable failure) {

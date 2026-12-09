@@ -438,17 +438,18 @@ public final class IcebergCompactionExecutor {
         var schema = table.schema();
         try (var output = new IcebergRollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
                 targetFileSizeBytes, SortOrder.unsorted(), stagedPathPrefix)) {
+            long surviving = 0;
             for (var task : tasks) {
                 rejectEqualityDeletes(task);
-                long rows = scanSurvivingRows(table, schema, task, deletedPositions(table, task),
-                        (row, position) -> output.write(row), true);
-                if (rows != task.file().recordCount()) {
-                    throw new IllegalStateException("Compaction scan differs from its original file row count");
-                }
+                var transfer = IcebergCompactionRows.transfer(table, task, deletedPositions(table, task),
+                        output, () -> {});
+                surviving = Math.addExact(surviving, transfer.survivingRows());
                 oldDataFiles.add(task.file());
                 oldDeleteFiles.addAll(task.deletes());
             }
-            newDataFiles.addAll(output.finish());
+            var files = output.finish();
+            IcebergCompactionRows.requireFinalizedRows(files, surviving);
+            newDataFiles.addAll(files);
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to finish streamed compacted data files", failure);
         }
@@ -542,28 +543,7 @@ public final class IcebergCompactionExecutor {
 
     static long scanSurvivingRows(Table table, Schema schema, FileScanTask task,
             LongPredicate deletedPositions, ObjLongConsumer<Record> consumer, boolean exact) {
-        try (CloseableIterable<Record> reader = Parquet
-                .read(table.io().newInputFile(task.file().path().toString()))
-                .project(schema)
-                .createReaderFunc(fs -> GenericParquetReaders.buildReader(schema, fs))
-                .split(task.start(), task.length())
-                .build()) {
-
-            long position = task.start();
-            for (Record row : reader) {
-                if (exact && position >= task.file().recordCount()) {
-                    throw new IllegalStateException("Logical scan exceeded exact physical file row count");
-                }
-                if (!deletedPositions.test(position)) {
-                    consumer.accept(row, position);
-                }
-                position++;
-            }
-            return position - task.start();
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read data file: " + task.file().path(), e);
-        }
+        return IcebergCompactionRows.scan(table, schema, task, deletedPositions, consumer, exact, () -> {});
     }
 
     /** Streams the arranged rows into the actual target-sized SDK output files. */
