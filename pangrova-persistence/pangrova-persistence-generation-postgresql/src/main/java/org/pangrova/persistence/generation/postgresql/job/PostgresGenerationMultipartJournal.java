@@ -4,6 +4,14 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.execution.GenerationMultipart.Completion;
+import org.pangrova.generation.api.execution.GenerationMultipart.Draft;
+import org.pangrova.generation.api.execution.GenerationMultipart.Part;
+import org.pangrova.generation.api.execution.GenerationMultipart.Phase;
+import org.pangrova.generation.api.execution.GenerationMultipart.State;
+import org.pangrova.generation.api.execution.GenerationMultipart.Verification;
+
+import static org.pangrova.generation.api.execution.GenerationMultipart.MAX_PAGE;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
@@ -49,10 +57,14 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     }
 
     @Override
-    public State reserve(GenerationLease lease, Draft draft, Instant now) {
+    public State reserve(GenerationLease lease, Draft draft, Optional<String> preparedTarget, Instant now) {
         Objects.requireNonNull(draft);
+        Objects.requireNonNull(preparedTarget);
         return current(lease, now, (connection, context) -> {
             String target = target(context.job(), lease, draft);
+            if (preparedTarget.isPresent() && !preparedTarget.orElseThrow().equals(target)) {
+                throw new IllegalArgumentException("Native multipart draft differs from the original target");
+            }
             var existing = find(connection, lease, draft.ordinal());
             if (existing.isPresent()) {
                 State state = existing.orElseThrow();
