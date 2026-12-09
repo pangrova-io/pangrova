@@ -1,8 +1,11 @@
 """Dataset Arrow Flight + file-backed HTTP ranges; not a deployed Pangrova Worker."""
 
+from contextlib import contextmanager
 from dataclasses import replace
 import hashlib
+import json
 from pathlib import Path
+import sqlite3
 import struct
 import sys
 import tempfile
@@ -13,6 +16,7 @@ import pyarrow as pa
 import pyarrow.flight as flight
 
 from pangrova import Client, PangrovaError
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest
 from pangrova.files import FileClient, FileLocation, FileSpace
 from test_client import coordinator
@@ -22,7 +26,8 @@ from test_seekable_file import SparseRangeFixture
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples/python"
 sys.path.insert(0, str(EXAMPLES))
 try:
-    from rgbd_episode import COLUMNS, MAX_FRAME_BYTES, frames, read_frame
+    from rgbd_episode import (COLUMNS, FRAME_LAYOUT, MAX_FRAME_BYTES, consume_frame_range,
+                              frames, read_frame)
 finally:
     sys.path.remove(str(EXAMPLES))
 
@@ -94,6 +99,116 @@ class RGBDEpisodeTest(unittest.TestCase):
                     with frames(rest.client, files, space, replace(manifest, row_count=0)) as stream:
                         self.assertEqual(list(stream), [])
                     self.assertEqual(server.calls, [(0, 2), (2, 3)])
+
+    def consumer_planes(self, frame, ordinal):
+        self.assertTrue(frame.rgb8.readonly)
+        self.assertTrue(frame.depth_mm_le.readonly)
+        self.assertEqual(struct.unpack("<HH", frame.depth_mm_le), (5000 + ordinal, 65530 + ordinal))
+        return bytes(frame.rgb8), bytes(frame.depth_mm_le)
+
+    def test_explicit_ordinal_partition_resumes_frame_consumption_from_durable_checkpoint(self):
+        space = FileSpace("volumes", "lake", "robot", "sensors")
+        location = FileLocation(space.kind, space.catalog, space.schema, space.space, "camera/front.rgbd")
+        # Synthetic independent observations at exact nanosecond timestamps,
+        # including values beyond float64's integer precision.
+        count = 6
+        colors = [bytes([i + 1, i + 11, i + 21, i + 31, i + 41, i + 51]) for i in range(count)]
+        depths = [struct.pack("<HH", 5000 + i, 65530 + i) for i in range(count)]
+        timestamps = [19_000_000_000_000_000 + i for i in range(count)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "front.rgbd"
+            path.write_bytes(b"HEADER" + b"".join(a + b for a, b in zip(colors, depths)) + b"END")
+            store = SparseRangeFixture(path, location)
+            descriptors = [dict(zip(COLUMNS, ("synthetic-episode", timestamps[i], 2, 1, location.path,
+                                store.version, store.size, store.etag, 6 + i * 10,
+                                hashlib.sha256(colors[i] + depths[i]).hexdigest()))) for i in range(count)]
+            flight_server = DescriptorFlight(descriptors)
+            thread = Thread(target=flight_server.serve)
+            thread.start()
+            self.addCleanup(thread.join)
+            self.addCleanup(flight_server.shutdown)
+            rest = FixtureRest(flight_server)
+            self.addCleanup(rest.close)
+            rest.manifest["columns"] = list(COLUMNS)
+            rest.manifest["splitRowCounts"] = {"all": count}
+            rest.segments = [(0, 5, 48 << 20), (5, 6, 48 << 20)]
+            with rest.client() as client:
+                manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+            request = DatasetRangeRequest(manifest, 0, count, COLUMNS).partition(1, 2)
+            self.assertEqual((request.start, request.stop), (3, 6))
+            # This SQLite database belongs to the consuming application. Its
+            # output rows and confirmed cursor share one real transaction.
+            database_path = Path(directory) / "consumer.db"
+            identity = json.dumps([FRAME_LAYOUT, space.kind, space.catalog, space.schema, space.space])
+
+            @contextmanager
+            def database():
+                connection = sqlite3.connect(database_path)
+                try:
+                    with connection:
+                        yield connection
+                finally:
+                    connection.close()
+
+            with database() as connection:
+                connection.executescript("""
+                    CREATE TABLE consumer_state (identity TEXT NOT NULL, checkpoint TEXT NOT NULL);
+                    CREATE TABLE observations (ordinal INTEGER PRIMARY KEY, timestamp_ns INTEGER NOT NULL,
+                        rgb BLOB NOT NULL, depth BLOB NOT NULL);
+                """)
+                connection.execute("INSERT INTO consumer_state VALUES (?, ?)",
+                                   (identity, json.dumps(DatasetRangeCheckpoint.begin(request).to_dict())))
+
+            def load():
+                with database() as connection:
+                    saved_identity, state = connection.execute("SELECT * FROM consumer_state").fetchone()
+                    self.assertEqual(saved_identity, identity)
+                    return DatasetRangeCheckpoint.from_dict(json.loads(state))
+
+            @contextmanager
+            def transaction(before, after):
+                with database() as connection:
+                    def consume(ordinal, frame):
+                        rgb, depth = self.consumer_planes(frame, ordinal)
+                        connection.execute("INSERT INTO observations VALUES (?, ?, ?, ?)",
+                                           (ordinal, frame.timestamp_ns, rgb, depth))
+
+                    yield consume
+                    self.assertEqual(connection.execute(
+                        "UPDATE consumer_state SET checkpoint = ? WHERE identity = ? AND checkpoint = ?",
+                        (json.dumps(after.to_dict()), identity, json.dumps(before.to_dict()))).rowcount, 1)
+
+            with store.worker() as origin, coordinator(store.coordinator(origin)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                    first = consume_frame_range(rest.client, files, space, load(), request,
+                                                transaction, frame_budget=1)
+                    self.assertEqual(first.next_position, 4)
+                    self.assertEqual(first, load())
+                    self.assertEqual(store.ranges, [(36, 46)])
+                    self.assertEqual(flight_server.calls, [(3, 5)])
+                    self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+                # Fresh FILE client and a freshly deserialized durable checkpoint.
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[origin], allow_insecure=True)
+                    completed = consume_frame_range(rest.client, files, space, load(), request,
+                                                    transaction, frame_budget=4)
+                    self.assertTrue(completed.complete)
+                    self.assertEqual(completed, load())
+                    self.assertEqual(store.ranges, [(36, 46), (46, 56), (56, 66)])
+                    self.assertEqual(store.bytes_served, 30)
+                    self.assertEqual(flight_server.calls, [(3, 5), (4, 5), (5, 6)])
+                    self.assertEqual(consume_frame_range(rest.client, files, space, completed, request,
+                                                         transaction, frame_budget=1), completed)
+                    self.assertEqual(flight_server.calls, [(3, 5), (4, 5), (5, 6)])
+                    self.assertEqual(store.bytes_served, 30)
+            with database() as connection:
+                self.assertEqual(connection.execute("SELECT * FROM observations ORDER BY ordinal").fetchall(),
+                                 [(i, timestamps[i], colors[i], depths[i]) for i in range(3, count)])
+            opens = [event[2] for event in rest.events if event[1] == "/v1/training-datasets/open-range"]
+            self.assertTrue(all(page["columns"] == list(COLUMNS) for page in opens))
+            self.assertEqual([(page["start"], page["stop"]) for page in opens],
+                             [(3, 5), (4, 5), (5, 6)])
 
     def test_invalid_extents_rejected_before_io(self):
         space = FileSpace("stages", "lake", "robot", "recordings")

@@ -454,7 +454,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 table.refresh();
                 long base = table.currentSnapshot().snapshotId();
                 var publication = verifyRangeMode(db, metadata, new IcebergMetadata(peer, CATALOG), sinks,
-                        new IcebergOutputHandleCodec(), mode, visible, () -> {
+                        new IcebergOutputHandleCodec(), mode, RangeFixture.inserts(visible), () -> {
                             table.refresh();
                             return table.currentSnapshot().snapshotId();
                         }, OptionalInt.empty()).orElseThrow();
@@ -472,10 +472,27 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         }
     }
 
+    static void verifyPaimonJdbcPublication(PGSimpleDataSource db, Path warehouse, String mode, boolean visible)
+            throws Exception {
+        var options = new org.apache.paimon.options.Options();
+        options.setString("warehouse", warehouse.toUri().toString());
+        options.setString("metastore", "jdbc");
+        options.setString("uri", db.getURL());
+        options.setString("jdbc.user", db.getUser());
+        options.setString("jdbc.password", db.getPassword() == null ? "" : db.getPassword());
+        var batch = visible && "MERGE".equals(mode) ? RangeFixture.mutations() : RangeFixture.inserts(visible);
+        verifyRangeModePaimon(db, options, warehouse, mode, batch, OptionalInt.empty());
+    }
+
     private static void verifyRangeModePaimon(PGSimpleDataSource db, Path warehouse, String mode,
             boolean visible, OptionalInt unsupportedSdkVersion) throws Exception {
         var options = new org.apache.paimon.options.Options();
         options.setString("warehouse", warehouse.toUri().toString());
+        verifyRangeModePaimon(db, options, warehouse, mode, RangeFixture.inserts(visible), unsupportedSdkVersion);
+    }
+
+    private static void verifyRangeModePaimon(PGSimpleDataSource db, org.apache.paimon.options.Options options,
+            Path warehouse, String mode, RangeFixture batch, OptionalInt unsupportedSdkVersion) throws Exception {
         var context = org.apache.paimon.catalog.CatalogContext.create(options);
         try (var catalog = org.apache.paimon.catalog.CatalogFactory.createCatalog(context);
                 var peer = org.apache.paimon.catalog.CatalogFactory.createCatalog(context)) {
@@ -498,11 +515,12 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         org.apache.paimon.data.BinaryString.fromString("x"), 6));
                 commit.commit(write.prepareCommit());
             }
+            long original = currentPaimonTable(catalog, id).latestSnapshot().orElseThrow().id();
             var metadata = new PaimonMetadata(catalog, CATALOG, new PaimonSplitRegistry());
             var reopened = new PaimonMetadata(peer, CATALOG, new PaimonSplitRegistry());
             var sinks = new PaimonPageSinkProvider(peer, warehouse.resolve("spill").toString());
             var publication = verifyRangeMode(db, metadata, reopened, sinks, new PaimonOutputHandleCodec(),
-                    mode, visible, () -> currentPaimonTable(catalog, id).latestSnapshot().orElseThrow().id(),
+                    mode, batch, () -> currentPaimonTable(catalog, id).latestSnapshot().orElseThrow().id(),
                     unsupportedSdkVersion);
             var current = currentPaimonTable(catalog, id);
             if (unsupportedSdkVersion.isPresent()) {
@@ -512,16 +530,29 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 assertThat(current.snapshotManager().latestSnapshotOfUser(published.fingerprint()))
                         .hasValueSatisfying(snapshot -> assertThat(snapshot.id()).isEqualTo(published.snapshot()));
             }
-            var read = current.newReadBuilder().withProjection(new int[]{0, 1, 2});
-            var rows = new ArrayList<String>();
-            try (var iterator = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
-                while (iterator.hasNext()) {
-                    var row = iterator.next();
-                    rows.add(row.getLong(0) + ":" + row.getString(1) + ":" + row.getInt(2));
-                }
+            // Reopen a new SDK catalog after publication and independently read both frozen versions.
+            try (var observer = org.apache.paimon.catalog.CatalogFactory.createCatalog(context)) {
+                var independent = currentPaimonTable(observer, id);
+                long selected = publication.map(RangeModePublication::snapshot).orElse(original);
+                assertThat(independent.latestSnapshot().orElseThrow().id()).isEqualTo(selected);
+                assertThat(readPaimon(independent.copy(Map.of("scan.snapshot-id", Long.toString(original)))))
+                        .containsExactlyInAnyOrderElementsOf(expectedRows(false));
+                assertThat(readPaimon(independent.copy(Map.of("scan.snapshot-id", Long.toString(selected)))))
+                        .containsExactlyInAnyOrderElementsOf(batch.expectedRows());
             }
-            assertThat(rows).containsExactlyInAnyOrderElementsOf(expectedRows(visible));
         }
+    }
+
+    private static List<String> readPaimon(org.apache.paimon.table.FileStoreTable table) throws Exception {
+        var read = table.newReadBuilder().withProjection(new int[]{0, 1, 2});
+        var rows = new ArrayList<String>();
+        try (var iterator = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
+            while (iterator.hasNext()) {
+                var row = iterator.next();
+                rows.add(row.getLong(0) + ":" + row.getString(1) + ":" + row.getInt(2));
+            }
+        }
+        return rows;
     }
 
     private static org.apache.paimon.table.FileStoreTable currentPaimonTable(
@@ -538,12 +569,39 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 : List.of("1:x:4", "2:x:8", "3:x:6");
     }
 
+    private record RangeFixture(List<String> payloads, List<String> expectedRows,
+            long envelopeCount, Optional<Instant> earliest, Optional<Instant> latest) {
+        private static RangeFixture inserts(boolean visible) {
+            var time = visible ? Optional.of(Instant.ofEpochMilli(1700000000000L)) : Optional.<Instant>empty();
+            return new RangeFixture(visible ? List.of("""
+                    {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
+                     "data":[{"id":4,"region":"z","value":10}]}
+                    """) : List.of(), CdcCheckpointPublicationIntegrationTest.expectedRows(visible),
+                    visible ? 1 : 0, time, time);
+        }
+
+        private static RangeFixture mutations() {
+            return new RangeFixture(List.of("""
+                    {"type":"UPDATE","database":"raw","table":"events","es":1700000000000,
+                     "data":[{"id":2,"region":"q","value":9}],"old":[{"region":"x","value":8}]}
+                    """, """
+                    {"type":"DELETE","database":"raw","table":"events","es":1700000001000,
+                     "data":[{"id":3,"region":"x","value":6}]}
+                    """, """
+                    {"type":"INSERT","database":"raw","table":"events","es":1700000002000,
+                     "data":[{"id":4,"region":"z","value":10}]}
+                    """), List.of("1:x:4", "2:q:9", "4:z:10"), 3,
+                    Optional.of(Instant.ofEpochMilli(1700000000000L)),
+                    Optional.of(Instant.ofEpochMilli(1700000002000L)));
+        }
+    }
+
     private record RangeModePublication(String fingerprint, long snapshot) {}
 
     /** Local exact traversal fixture; the real Kafka broker proof is a separate hosted test. */
     private static Optional<RangeModePublication> verifyRangeMode(PGSimpleDataSource db,
             ConnectorMetadata metadata, ConnectorMetadata reopened, ConnectorPageSinkProvider sinks,
-            ConnectorOutputHandleCodec codec, String mode, boolean visible, java.util.function.LongSupplier snapshot,
+            ConnectorOutputHandleCodec codec, String mode, RangeFixture batch, java.util.function.LongSupplier snapshot,
             OptionalInt unsupportedSdkVersion) throws IOException {
         var name = "cdc-invisible-" + UUID.randomUUID();
         var stream = stream(false).toBuilder().streamName(name).checkpointId(name)
@@ -577,10 +635,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         .addAllWriteColumnNames(codec.writeColumnNames(output)))).build();
         var writePlan = new CdcWriteAuthority.CdcWritePlan(output, binding, receipt,
                 new WriteAllocationIntent(mode, Map.of()));
-        var reader = new FixtureReader(5, 8, visible ? List.of("""
-                {"type":"INSERT","database":"raw","table":"events","es":1700000000000,
-                 "data":[{"id":4,"region":"z","value":10}]}
-                """) : List.of(), Optional.of(inventory(stream.sourceProvider(), 5, 8)));
+        var reader = new FixtureReader(5, 8, batch.payloads(), Optional.of(inventory(stream.sourceProvider(), 5, 8)));
         long base = output.writeBaseSnapshotId().orElseThrow();
         var plan = CdcTaskPlanner.plan(stream, CdcTaskPlanner.SourceOffsets.observe(reader), writePlan, starts,
                 100L, 100L, 1, attempt(anchor),
@@ -597,13 +652,12 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                         CdcCheckpointPublicationIntegrationTest.class.getClassLoader()).get(stream.sourceFormat()),
                 new BoundCdcPageSinkWriter(sinks, SESSION, codec.deserialize(codec.codecVersion(), payload)),
                 () -> false).ingest();
-        assertThat(ingested.consumedRecordCount()).isEqualTo(visible ? 1L : 0L);
-        assertThat(ingested.decodedEnvelopeCount()).isEqualTo(visible ? 1L : 0L);
+        assertThat(ingested.consumedRecordCount()).isEqualTo(batch.payloads().size());
+        assertThat(ingested.decodedEnvelopeCount()).isEqualTo(batch.envelopeCount());
         assertThat(ingested.commitFragments()).singleElement().satisfies(fragment -> assertThat(fragment).isNotEmpty());
         assertThat(ingested.eventTimeEvidence().ranges()).singleElement().satisfies(evidence -> {
-            assertThat(evidence.earliest()).isEqualTo(visible
-                    ? Optional.of(Instant.ofEpochMilli(1700000000000L)) : Optional.empty());
-            assertThat(evidence.latest()).isEqualTo(evidence.earliest());
+            assertThat(evidence.earliest()).isEqualTo(batch.earliest());
+            assertThat(evidence.latest()).isEqualTo(batch.latest());
         });
         var fragments = unsupportedSdkVersion.isPresent()
                 ? PaimonCdcSerializerFixture.priorEmptyFragments(ingested.commitFragments(), unsupportedSdkVersion.getAsInt())
@@ -640,9 +694,17 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         states.saveStateIfEpoch(replacement, stream.epoch());
         var checkpoint = new JdbcWriteCommitJournal(db).findCdcCheckpoint(
                 TENANT, stream.streamName(), stream.checkpointId()).orElseThrow();
+        assertThat(checkpoint.commitFingerprint()).isEqualTo(intent.commitFingerprint());
         assertThat(checkpoint.cdcSource()).isEqualTo(intent.cdcSource());
+        assertThat(checkpoint.cdcSource().ranges()).containsExactly(
+                new CdcSourceCommitIdentity.OffsetRange(PARTITION.topic(), PARTITION.partition(), 5, 8));
+        assertThat(new JdbcWriteCommitJournal(db).getReceipt(intent.queryId()).orElseThrow().cdcSource())
+                .isEqualTo(intent.cdcSource());
         assertThat(new JdbcStreamOffsetStore(db).acknowledgeCommitted(replacement, checkpoint.commitFingerprint()))
                 .containsExactlyEntriesOf(Map.of(PARTITION, 8L));
+        assertThat(new JdbcStreamOffsetStore(db).acknowledgeCommitted(replacement, checkpoint.commitFingerprint()))
+                .containsExactlyEntriesOf(Map.of(PARTITION, 8L));
+        assertThat(snapshot.getAsLong()).isEqualTo(published);
         return Optional.of(new RangeModePublication(intent.commitFingerprint(), published));
     }
 

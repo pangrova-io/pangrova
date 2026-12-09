@@ -386,3 +386,44 @@ For a materialized RGB-D observation index, `examples/python/rgbd_episode.py`
 illustrates a bounded frame read using a fixed Dataset version and exact FILE
 version. The application supplies the original media layout and frame checksum;
 it does not make external media retention implicit or qualify Native deployment.
+Assign fixed, disjoint logical ordinal partitions to external consumers:
+
+```bash
+python examples/python/rgbd_episode.py --dataset lake.training.frames --version 7 \
+  --volume lake.robot.media --worker-origin https://worker.example:8081 \
+  --partitions 8 --partition 3
+```
+
+Each selected observation yields its exact global ordinal, episode ID, integer
+nanosecond timestamp, RGB8 plane and little-endian uint16 depth plane. The
+example opens only the selected byte range of the original conditional FILE
+version and verifies its SHA-256 before giving it to the application. With
+NumPy installed in the **application** environment, `numpy_planes(frame)`
+provides read-only, shaped `(height, width, 3)` uint8 and `(height, width)`
+little-endian uint16 array views of that same bounded frame allocation. Release
+the arrays and frame after consumption; writable normalization, GPU transfer,
+tensor conversion and model training are external responsibilities.
+
+For restartable jobs, the example's `consume_frame_range` accepts an immutable
+`DatasetRangeRequest`, its saved `DatasetRangeCheckpoint`, and a caller-owned
+transaction context manager. The transaction receives the previous and
+proposed per-frame cursors and yields a sink that consumes `(ordinal, frame)`.
+Advance the durable position only when that sink and its transaction exit
+successfully. Persist the exact FILE space, packed layout revision
+(`packed-rgb8-depth-u16le-v1`) and application checkpoint identity together
+with application outputs. On restart, restore the saved cursor and independently
+load the same Dataset version and assigned range. Reading a Flight descriptor,
+opening a FILE range or converting arrays is not consumption acknowledgement.
+
+The component regression uses actual PyArrow Flight, disk-backed HTTP FILE
+ranges and a real SQLite application transaction. A stop mid-page followed by
+a fresh client and restored checkpoint reads only the remaining media. An
+optional external NumPy qualification reuses the same flow with actual
+array views; run it in an application environment that supplies NumPy:
+
+```bash
+python pangrova-client/pangrova-client-python/tests/qualification/rgbd_numpy_consumer.py
+```
+
+Neither component qualification proves distributed trainer execution, a managed
+production Native Worker, or retention of externally referenced media.

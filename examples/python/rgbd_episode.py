@@ -25,13 +25,14 @@ import re
 import struct
 
 from pangrova import Client
-from pangrova.dataset import DatasetRangeRequest
+from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
 from pangrova.files import FileClient, FileLocation, FileSpace, FileVersion
 
 COLUMNS = ("episode_id", "timestamp_ns", "width", "height", "object_path", "object_version",
            "object_size", "object_etag", "frame_offset", "frame_sha256")
 MAX_FRAME_BYTES = 16 * 1024 * 1024
+FRAME_LAYOUT = "packed-rgb8-depth-u16le-v1"
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,40 @@ def read_frame(files, space, episode, timestamp, width, height, path, version, s
     return RGBDFrame(episode, timestamp, width, height, view[:3 * pixels], view[3 * pixels:])
 
 
+def numpy_planes(frame: RGBDFrame):
+    """Optional external NumPy views; no media copy, model, or SDK dependency.
+
+    The returned arrays retain this frame's bounded allocation and are read-only.
+    An external decoder or trainer chooses its own writable tensor conversion.
+    """
+    import numpy as np
+
+    rgb = np.frombuffer(frame.rgb8, dtype=np.uint8).reshape(frame.height, frame.width, 3)
+    depth = np.frombuffer(frame.depth_mm_le, dtype="<u2").reshape(frame.height, frame.width)
+    return rgb, depth
+
+
+@contextmanager
+def frames_in_range(factory, files, space, request):
+    """Yield caller-selected immutable global ordinals and their verified media."""
+    if not isinstance(request, DatasetRangeRequest) or request.columns != COLUMNS:
+        raise ValueError("An exact materialized RGB-D descriptor range is required")
+    with iter_dataset_range(factory, request) as batches:
+        def stream():
+            for start, _, batch in batches:
+                for ordinal, row in enumerate(zip(*(batch.column(name) for name in COLUMNS)), start):
+                    frame = read_frame(files, space, *(value.as_py() for value in row))
+                    try:
+                        yield ordinal, frame
+                    finally:
+                        del frame
+        rows = stream()
+        try:
+            yield rows
+        finally:
+            rows.close()
+
+
 @contextmanager
 def frames(factory, files, space, manifest):
     """Hold one descriptor batch and one frame at a time if the caller releases consumed frames."""
@@ -79,16 +114,45 @@ def frames(factory, files, space, manifest):
         yield iter(())
         return
     request = DatasetRangeRequest(manifest, 0, manifest.row_count, COLUMNS)
-    with iter_dataset_range(factory, request) as batches:
-        def stream():
-            for _, _, batch in batches:
-                for row in zip(*(batch.column(name) for name in COLUMNS)):
-                    yield read_frame(files, space, *(value.as_py() for value in row))
-        rows = stream()
+    with frames_in_range(factory, files, space, request) as indexed:
+        rows = (frame for _, frame in indexed)
         try:
             yield rows
         finally:
             rows.close()
+
+
+def consume_frame_range(factory, files, space, checkpoint, request, transaction, *, frame_budget):
+    """Consume at most one caller-selected frame budget from a saved range.
+
+    The application transaction receives the original and proposed immutable
+    ordinal checkpoint and yields a sink (ordinal, frame). It must commit
+    output and checkpoint together; reading or decoding never advances it.
+    The application also persists its fixed FileSpace and FRAME_LAYOUT as part
+    of its job identity. No training state, shuffle, or automatic retry lives
+    in Pangrova. Restore the application's saved checkpoint after a failure.
+    """
+    if (type(frame_budget) is not int or frame_budget <= 0
+            or not isinstance(checkpoint, DatasetRangeCheckpoint)
+            or not isinstance(request, DatasetRangeRequest) or request.columns != COLUMNS):
+        raise ValueError("An exact RGB-D range, checkpoint and positive frame budget are required")
+    remaining = checkpoint.remaining_request(request)
+    if remaining is None:
+        return checkpoint
+    with frames_in_range(factory, files, space, remaining) as indexed:
+        for number, (ordinal, frame) in enumerate(indexed, 1):
+            candidate = checkpoint.advance(ordinal, ordinal + 1)
+            consumed = False
+            with transaction(checkpoint, candidate) as sink:
+                sink(ordinal, frame)
+                consumed = True
+            if not consumed:
+                raise RuntimeError("Application transaction did not finish consuming the frame")
+            checkpoint = candidate
+            del frame
+            if number == frame_budget:
+                break
+    return checkpoint
 
 
 def qualified(text):
@@ -106,7 +170,11 @@ def main():
     group.add_argument("--stage", type=qualified)
     group.add_argument("--volume", type=qualified)
     parser.add_argument("--worker-origin", action="append", required=True)
+    parser.add_argument("--partitions", type=int, default=1, help="Fixed number of application-assigned ordinal slots")
+    parser.add_argument("--partition", type=int, default=0, help="This consumer's global ordinal slot")
     args = parser.parse_args()
+    if not 0 <= args.partition < args.partitions:
+        parser.error("Partition must be inside a positive fixed partition count")
 
     def connect():
         return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
@@ -119,13 +187,21 @@ def main():
     with connect() as client:
         manifest = get_materialized_dataset_manifest(client, *args.dataset, args.version)
         files = FileClient(client, worker_origins=args.worker_origin, ca_file=os.environ.get("PANGROVA_FILE_CA"))
-        with frames(connect, files, space, manifest) as rows:
-            for frame in rows:
-                # A caller may expose the same two bounded planes as NumPy/PyTorch tensors.
+        if not set(COLUMNS).issubset(manifest.columns):
+            raise ValueError("Dataset lacks required RGB-D descriptor columns")
+        if not manifest.row_count:
+            return
+        request = DatasetRangeRequest(manifest, 0, manifest.row_count, COLUMNS).partition(
+            args.partition, args.partitions)
+        if request is None:
+            return
+        with frames_in_range(connect, files, space, request) as rows:
+            for ordinal, frame in rows:
+                # Optional external numpy_planes(frame) exposes the same bounded allocation.
                 pixel = (frame.height // 2) * frame.width + frame.width // 2
                 rgb = tuple(frame.rgb8[3 * pixel:3 * pixel + 3])
                 depth = struct.unpack_from("<H", frame.depth_mm_le, 2 * pixel)[0]
-                print(frame.episode_id, frame.timestamp_ns, rgb, depth)
+                print(ordinal, frame.episode_id, frame.timestamp_ns, rgb, depth)
                 del frame
 
 
