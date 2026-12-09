@@ -384,23 +384,10 @@ public final class AstToSqlNodeConverter {
             return convertExpression(gbe.expression());
         }
         if (item instanceof GroupingSets gs) {
-            List<List<Expression>> sets = gs.sets();
-            if (isRollupPattern(sets)) {
-                SqlNode[] cols = sets.get(0).stream()
-                        .map(this::convertExpression).toArray(SqlNode[]::new);
-                return SqlStdOperatorTable.ROLLUP.createCall(POS, cols);
-            }
-            if (isCubePattern(sets)) {
-                SqlNode[] cols = sets.get(0).stream()
-                        .map(this::convertExpression).toArray(SqlNode[]::new);
-                return SqlStdOperatorTable.CUBE.createCall(POS, cols);
-            }
-            return SqlStdOperatorTable.GROUPING_SETS.createCall(
-                    POS,
-                    sets.stream()
-                            .map(set -> (SqlNode) new SqlNodeList(
-                                    set.stream().map(this::convertExpression).toList(), POS))
-                            .toArray(SqlNode[]::new));
+            // Preserve explicit grouping membership. Cardinality alone cannot establish
+            // that a collection is a ROLLUP prefix sequence or a CUBE power set.
+            return SqlStdOperatorTable.GROUPING_SETS.createCall(POS,
+                    gs.sets().stream().map(this::convertGroupingSet).toArray(SqlNode[]::new));
         }
         if (item instanceof CubeGroupBy cube) {
             return SqlStdOperatorTable.CUBE.createCall(
@@ -415,22 +402,16 @@ public final class AstToSqlNodeConverter {
         throw new IllegalArgumentException("Unknown GroupByItem type: " + item.getClass().getSimpleName());
     }
 
-    private boolean isRollupPattern(List<List<Expression>> sets) {
-        if (sets.isEmpty() || !sets.get(sets.size() - 1).isEmpty()) return false;
-        int maxSize = sets.get(0).size();
-        if (maxSize == 0) return false;
-        if (sets.size() != maxSize + 1) return false;
-        for (int i = 0; i < sets.size(); i++) {
-            if (sets.get(i).size() != maxSize - i) return false;
+    /** Match Calcite's grouping syntax: empty set, scalar grouping key, or a ROW of multiple keys. */
+    private SqlNode convertGroupingSet(List<Expression> set) {
+        if (set.isEmpty()) {
+            return new SqlNodeList(List.of(), POS);
         }
-        return true;
-    }
-
-    private boolean isCubePattern(List<List<Expression>> sets) {
-        if (sets.isEmpty()) return false;
-        int n = sets.get(0).size();
-        if (n == 0) return false;
-        return sets.size() == (1 << n) && sets.stream().anyMatch(List::isEmpty);
+        if (set.size() == 1) {
+            return convertExpression(set.get(0));
+        }
+        return SqlStdOperatorTable.ROW.createCall(POS,
+                set.stream().map(this::convertExpression).toArray(SqlNode[]::new));
     }
 
     SqlNodeList convertOrderBy(List<SortItem> orderBy) {

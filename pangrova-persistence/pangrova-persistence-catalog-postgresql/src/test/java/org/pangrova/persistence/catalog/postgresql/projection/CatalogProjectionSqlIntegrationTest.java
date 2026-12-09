@@ -87,6 +87,55 @@ class CatalogProjectionSqlIntegrationTest {
         }
     }
 
+    @Test
+    void separatelyStoredFieldsExactlyMatchCanonicalPayloadForEmptyAndUnicodeValues() throws SQLException {
+        verifyCanonicalProjectionFields(MigratedPostgres.create());
+    }
+
+    static void verifyCanonicalProjectionFields(DataSource source) throws SQLException {
+        var descriptor = new CatalogDescriptor("catalog", CatalogType.FEDERATION, "inventory", CatalogState.ACTIVE,
+                Map.of(), "", Set.of());
+        new PostgresCatalogDeploymentRepository(source).saveCatalogDescriptor(descriptor);
+        var repository = new PostgresTableProjectionRepository(source);
+        var empty = new TableMetadata("catalog", "db", "empty", List.of(), Map.of(), List.of(),
+                Map.of(), null, null);
+        var unicode = new TableMetadata("catalog", "db", "unicode", List.of(),
+                Map.of("地区", "identity"), List.of("地区", "value"),
+                Map.of("地区", "中文\"\n", "quote", "a'b\\c"),
+                Instant.parse("2026-12-09T00:00:00.123456789Z"), null);
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            CatalogProjectionSql.observeSchemas(connection, "catalog", List.of("db"));
+            assertThat(CatalogProjectionSql.upsert(connection, empty)).isTrue();
+            assertThat(CatalogProjectionSql.upsert(connection, unicode)).isTrue();
+            connection.commit();
+        }
+        assertThat(repository.loadTable("catalog", "db", "empty")).contains(empty);
+        assertThat(repository.loadTable("catalog", "db", "unicode")).contains(unicode);
+        try (var connection = source.getConnection(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT table_name,partition_spec=(columns->'partitionSpec'),
+                            sort_order=(columns->'sortOrder'),properties=(columns->'properties'),
+                            partition_spec::text,sort_order::text,properties->>'地区'
+                        FROM table_metadata ORDER BY table_name
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("empty");
+            assertThat(rows.getBoolean(2)).isTrue();
+            assertThat(rows.getBoolean(3)).isTrue();
+            assertThat(rows.getBoolean(4)).isTrue();
+            assertThat(rows.getString(5)).isEqualTo("{}");
+            assertThat(rows.getString(6)).isEqualTo("[]");
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("unicode");
+            assertThat(rows.getBoolean(2)).isTrue();
+            assertThat(rows.getBoolean(3)).isTrue();
+            assertThat(rows.getBoolean(4)).isTrue();
+            assertThat(rows.getString(7)).isEqualTo(unicode.properties().get("地区"));
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
     private static Map<String, String> wideProperties() {
         var properties = new LinkedHashMap<String, String>();
         var random = new Random(20261209);

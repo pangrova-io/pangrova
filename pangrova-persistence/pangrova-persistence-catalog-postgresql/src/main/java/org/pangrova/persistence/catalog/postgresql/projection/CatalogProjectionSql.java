@@ -3,9 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.projection;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.object.TableMetadata;
-import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.metadata.codec.table.TableMetadataSerializer;
-import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -57,15 +55,20 @@ public final class CatalogProjectionSql {
 
     /**
      * Inserts or updates projected table metadata and reports whether a row changed.
+     * The three separately stored derived fields come from the same canonical table
+     * payload; avoid independently serializing and transmitting those values again.
      * Repeated observations refresh the timestamp but retain identical JSONB values,
      * so PostgreSQL can reuse their existing out-of-line storage.
      */
     public static boolean upsert(Connection connection, TableMetadata table) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
                 """
+                WITH payload(metadata) AS MATERIALIZED (SELECT ?::jsonb)
                 INSERT INTO table_metadata (catalog_name, schema_name, table_name,
                     columns, partition_spec, sort_order, properties, table_created_at,
-                    table_updated_at, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+                    table_updated_at, synced_at)
+                SELECT ?,?,?,metadata,metadata->'partitionSpec',metadata->'sortOrder',
+                    metadata->'properties',?,?,? FROM payload WHERE TRUE
                 ON CONFLICT (catalog_name, schema_name, table_name) DO UPDATE SET
                     columns=CASE WHEN table_metadata.columns IS NOT DISTINCT FROM EXCLUDED.columns
                         THEN table_metadata.columns ELSE EXCLUDED.columns END,
@@ -78,16 +81,13 @@ public final class CatalogProjectionSql {
                     table_created_at=EXCLUDED.table_created_at, table_updated_at=EXCLUDED.table_updated_at,
                     synced_at=EXCLUDED.synced_at
                 """)) {
-            statement.setString(1, table.catalog());
-            statement.setString(2, table.schema());
-            statement.setString(3, table.table());
-            setJson(statement, 4, TABLES.serialize(table));
-            setJson(statement, 5, json(table.partitionSpec()));
-            setJson(statement, 6, json(table.sortOrder()));
-            setJson(statement, 7, json(table.properties()));
-            statement.setTimestamp(8, timestamp(table.createdAt()));
-            statement.setTimestamp(9, timestamp(table.updatedAt()));
-            statement.setTimestamp(10, Timestamp.from(Instant.now()));
+            setJson(statement, 1, TABLES.serialize(table));
+            statement.setString(2, table.catalog());
+            statement.setString(3, table.schema());
+            statement.setString(4, table.table());
+            statement.setTimestamp(5, timestamp(table.createdAt()));
+            statement.setTimestamp(6, timestamp(table.updatedAt()));
+            statement.setTimestamp(7, Timestamp.from(Instant.now()));
             return statement.executeUpdate() > 0;
         }
     }
@@ -124,14 +124,6 @@ public final class CatalogProjectionSql {
         statement.setString(1, ref.catalog());
         statement.setString(2, ref.schema());
         statement.setString(3, ref.table());
-    }
-
-    private static String json(Object value) {
-        try {
-            return CanonicalJsonMapper.writeValueAsString(value);
-        } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
-            throw new MetastoreException("Cannot encode projection value", failure);
-        }
     }
 
     private static Timestamp timestamp(Instant value) {
