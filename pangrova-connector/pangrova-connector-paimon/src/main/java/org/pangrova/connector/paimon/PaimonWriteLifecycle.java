@@ -62,6 +62,11 @@ final class PaimonWriteLifecycle {
     }
 
     PaimonOutputTableHandle create(org.pangrova.connector.api.metadata.table.ConnectorTableMetadata metadata) {
+        if (metadata.typedColumns().stream().anyMatch(column -> column.writeDefault().isPresent())) {
+            // Paimon 2.1.1 substitutes its default for explicit NULL at write time.
+            // Until that differs from omission, do not silently claim SQL DEFAULT semantics.
+            throw new UnsupportedOperationException("Paimon CREATE column DEFAULT is not supported");
+        }
         PaimonTableHandleFactory.requireWriteDeclarationSupported(metadata.properties());
         var schema = org.pangrova.connector.paimon.schema.PaimonSchemaBuilder.buildPaimonSchema(metadata);
         var id = PaimonTableIdentity.physicalIdentifier(catalog, metadata.table().schema(), metadata.table().table());

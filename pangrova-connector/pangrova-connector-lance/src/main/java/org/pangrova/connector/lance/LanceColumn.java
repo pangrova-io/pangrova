@@ -29,6 +29,9 @@ public record LanceColumn(String name, PangrovaType type, TypeSignature signatur
     }
 
     static LanceColumn from(ConnectorTableMetadata.Column column) {
+        if (column.writeDefault().isPresent()) {
+            throw new UnsupportedOperationException("Lance column DEFAULT is not supported");
+        }
         Type parameterized = column.parameterizedType() == null
                 ? PangrovaTypeConverter.toType(column.type()) : column.parameterizedType();
         if (parameterized == null) {

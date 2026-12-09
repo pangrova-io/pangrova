@@ -2,7 +2,9 @@ package org.pangrova.planner.metadata;
 
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.parser.api.ast.LiteralColumnValues;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.types.value.ColumnValue;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,7 +22,9 @@ public final class TableDeclarationCompiler {
                 .map(col -> new ConnectorTableMetadata.Column(
                         col.name(), DdlTypeMapper.map(col.type()),
                         OptionalInt.empty(),
-                        DdlTypeMapper.parameterizedType(col.type())))
+                        DdlTypeMapper.parameterizedType(col.type()),
+                        col.defaultValue().map(LiteralColumnValues::convert)
+                                .filter(value -> !(value instanceof ColumnValue.NullValue))))
                 .toList();
         List<String> columnNames = stmt.columns().stream()
                 .map(CreateTableStatement.ColumnDefinition::name).toList();

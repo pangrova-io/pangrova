@@ -142,6 +142,37 @@ class DefaultColumnValueTest extends SqlE2ETestBase {
         }
     }
 
+    @Nested
+    @DisplayName("CREATE TABLE retains the original typed default declaration")
+    class CreateColumnDefaults {
+        @Test
+        @DisplayName("Fresh table DEFAULT works without an ALTER and preserves explicit NULL")
+        void createUsesDefaultsForInitialAndLaterWrites() {
+            sqlRunner.executeDdl("CREATE TABLE " + fqn()
+                    + " (id BIGINT, priority BIGINT DEFAULT 42, status VARCHAR DEFAULT '', "
+                    + "amount DECIMAL(16,4) DEFAULT 12.3400)");
+
+            sqlRunner.execute("INSERT INTO " + fqn() + " (id) VALUES (1)");
+            sqlRunner.execute("INSERT INTO " + fqn()
+                    + " VALUES (2, NULL, NULL, NULL), (3, 7, 'custom', 88.1250)");
+            sqlRunner.execute("INSERT INTO " + fqn() + " VALUES (4, DEFAULT, DEFAULT, DEFAULT)");
+
+            var rows = sqlRunner.execute("SELECT id, priority, status, amount FROM " + fqn() + " ORDER BY id");
+            assertThat(rows).hasSize(4);
+            for (int index : List.of(0, 3)) {
+                assertThat(rows.get(index).getRaw("priority")).isEqualTo(42L);
+                assertThat(rows.get(index).getRaw("status")).isEqualTo("");
+                assertThat(rows.get(index).getRaw("amount")).isEqualTo(new java.math.BigDecimal("12.3400"));
+            }
+            assertThat(rows.get(1).getRaw("priority")).isNull();
+            assertThat(rows.get(1).getRaw("status")).isNull();
+            assertThat(rows.get(1).getRaw("amount")).isNull();
+            assertThat(rows.get(2).getRaw("priority")).isEqualTo(7L);
+            assertThat(rows.get(2).getRaw("status")).isEqualTo("custom");
+            assertThat(rows.get(2).getRaw("amount")).isEqualTo(new java.math.BigDecimal("88.1250"));
+        }
+    }
+
     // --- Task 1.4.9: Default value type mismatch produces error ---
 
     @Nested

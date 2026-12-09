@@ -14,7 +14,7 @@ import java.time.OffsetDateTime;
 import java.util.UUID;
 
 /** Converts neutral DDL defaults to the exact selected Iceberg primitive declaration. */
-final class IcebergDefaultLiterals {
+public final class IcebergDefaultLiterals {
     private IcebergDefaultLiterals() {}
 
     static Literal<?> raw(Object value) {
@@ -22,10 +22,12 @@ final class IcebergDefaultLiterals {
         if (value instanceof String text) return Literal.of(text);
         if (value instanceof Boolean flag) return Literal.of(flag);
         if (value instanceof UUID uuid) return Literal.of(uuid);
+        if (value instanceof byte[] bytes) return Literal.of(bytes);
         throw new IllegalArgumentException("Unsupported default value type: " + value.getClass().getName());
     }
 
-    static Literal<?> convert(Object value, Type type) {
+    /** Selects the exact official primitive type for both CREATE and ALTER declarations. */
+    public static Literal<?> convert(Object value, Type type) {
         if (!(type instanceof Type.PrimitiveType primitive)) {
             throw new IllegalArgumentException("Default values for non-primitive column type " + type
                     + " are unsupported");
