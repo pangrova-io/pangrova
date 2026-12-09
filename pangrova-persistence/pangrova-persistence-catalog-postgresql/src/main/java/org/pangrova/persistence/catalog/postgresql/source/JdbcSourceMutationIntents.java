@@ -20,7 +20,8 @@ final class JdbcSourceMutationIntents {
             + "base_version,base_revision,base_origin_catalog_revision,base_manifest_sha256,base_schema_sha256,"
             + "base_manifest_size,base_naming_scheme,base_revision_scope_sha256,base_payload_sha256,"
             + "target_version,target_revision,target_schema_sha256,target_payload,row_count,operation,"
-            + "field_id,source_name,target_name,target_row_count,selected_row_ids";
+            + "field_id,source_name,target_name,target_row_count,selected_row_ids,"
+            + "field_arrow_schema,field_allocation_id";
     private static final String INSERT_COLUMNS = COLUMNS + ",owner_id,owner_incarnation,owner_token";
     private static final String VALUES = String.join(",", Collections.nCopies(INSERT_COLUMNS.split(",").length, "?"));
     private static final String MATCH = "execution_id=? AND catalog_name=? AND catalog_incarnation=? "
@@ -32,26 +33,33 @@ final class JdbcSourceMutationIntents {
             + "AND target_schema_sha256=? AND target_payload=? "
             + "AND row_count=? AND operation=? AND field_id IS NOT DISTINCT FROM ? "
             + "AND source_name IS NOT DISTINCT FROM ? AND target_name IS NOT DISTINCT FROM ? "
-            + "AND target_row_count IS NOT DISTINCT FROM ? AND selected_row_ids IS NOT DISTINCT FROM ?";
+            + "AND target_row_count IS NOT DISTINCT FROM ? AND selected_row_ids IS NOT DISTINCT FROM ? "
+            + "AND field_arrow_schema IS NOT DISTINCT FROM ? AND field_allocation_id IS NOT DISTINCT FROM ?";
 
     private record Intent(String executionId, SourceSnapshot base, SourceTableState target,
-            String operation, Integer fieldId, String sourceName, String targetName, List<Long> stableIds) {
+            String operation, Integer fieldId, String sourceName, String targetName, List<Long> stableIds,
+            byte[] fieldSchema, String fieldAllocationId) {
         static Intent schema(SourceSchemaEvolutionIntent source) {
             var change = source.change();
             if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
                 return new Intent(source.executionId(), source.base(), source.target(), "RENAME_COLUMN",
-                        rename.fieldId(), rename.sourceName(), rename.targetName(), List.of());
+                        rename.fieldId(), rename.sourceName(), rename.targetName(), List.of(), null, null);
             }
             if (change instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
                 return new Intent(source.executionId(), source.base(), source.target(), "DROP_COLUMN",
-                        drop.fieldId(), drop.sourceName(), null, List.of());
+                        drop.fieldId(), drop.sourceName(), null, List.of(), null, null);
+            }
+            if (change instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
+                return new Intent(source.executionId(), source.base(), source.target(), "ADD_NULL_COLUMN",
+                        addition.fieldId(), null, addition.targetName(), List.of(), addition.arrowFieldSchema(),
+                        source.fieldAllocationId());
             }
             throw new IllegalArgumentException("Unsupported schema evolution intent");
         }
 
         static Intent rows(SourceRowDeletionIntent deletion) {
             return new Intent(deletion.executionId(), deletion.base(), deletion.target(), "DELETE_ROWS",
-                    null, null, null, deletion.stableRowIds());
+                    null, null, null, deletion.stableRowIds(), null, null);
         }
     }
 
@@ -153,6 +161,8 @@ final class JdbcSourceMutationIntents {
             statement.setLong(parameter++, target.rows());
             statement.setObject(parameter++, intent.stableIds().toArray(Long[]::new), java.sql.Types.ARRAY);
         }
+        statement.setBytes(parameter++, intent.fieldSchema());
+        statement.setString(parameter++, intent.fieldAllocationId());
         return parameter;
     }
 }

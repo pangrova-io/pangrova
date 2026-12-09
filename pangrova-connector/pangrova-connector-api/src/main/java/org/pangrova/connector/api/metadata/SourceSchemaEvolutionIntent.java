@@ -1,9 +1,12 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity;
 
 import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.Objects;
 
 /**
@@ -15,9 +18,8 @@ import java.util.Objects;
 public record SourceSchemaEvolutionIntent(String executionId, SourceSnapshot base, SourceTableState target,
         Change change) {
 
-    public sealed interface Change permits RenameColumn, DropColumn {
+    public sealed interface Change permits RenameColumn, DropColumn, AddNullableColumn {
         int fieldId();
-        String sourceName();
     }
 
     /** A top-level rename retains the original field ID; Native must prove that identity. */
@@ -39,6 +41,43 @@ public record SourceSchemaEvolutionIntent(String executionId, SourceSnapshot bas
         }
     }
 
+    /**
+     * Reservation of one proposed field identity and exact one-field Arrow IPC schema.
+     * This is not proof that the proposed ID is the SDK's next persistent allocation.
+     * Native must independently verify the original manifest's high-water mark and
+     * nullable scalar schema before a candidate can be prepared.
+     */
+    public record AddNullableColumn(int fieldId, String targetName, byte[] arrowFieldSchema) implements Change {
+        private static final int MAX_FIELD_SCHEMA_BYTES = 64 * 1024;
+
+        public AddNullableColumn {
+            if (fieldId < 0 || !validText(targetName)
+                    || RetainedLogicalRowIdentity.FIELD_NAME.equalsIgnoreCase(targetName)
+                    || arrowFieldSchema == null || arrowFieldSchema.length == 0
+                    || arrowFieldSchema.length > MAX_FIELD_SCHEMA_BYTES) {
+                throw new IllegalArgumentException("Schema addition requires its proposed persistent field and schema");
+            }
+            arrowFieldSchema = arrowFieldSchema.clone();
+        }
+
+        @Override
+        public byte[] arrowFieldSchema() {
+            return arrowFieldSchema.clone();
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return this == other || other instanceof AddNullableColumn that
+                    && fieldId == that.fieldId && targetName.equals(that.targetName)
+                    && Arrays.equals(arrowFieldSchema, that.arrowFieldSchema);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Objects.hash(fieldId, targetName) + Arrays.hashCode(arrowFieldSchema);
+        }
+    }
+
     public SourceSchemaEvolutionIntent {
         Objects.requireNonNull(base);
         Objects.requireNonNull(target);
@@ -47,6 +86,30 @@ public record SourceSchemaEvolutionIntent(String executionId, SourceSnapshot bas
             throw new IllegalArgumentException("Schema evolution requires an exact accepted base");
         }
         requireTarget(base.table(), target);
+    }
+
+    /**
+     * Stable identity of this exact proposed allocation, derived from the original
+     * immutable transition rather than supplied or reallocated by a retrying owner.
+     * It is a reservation identifier, not a Native schema observation or grant.
+     */
+    public String fieldAllocationId() {
+        if (!(change instanceof AddNullableColumn addition)) {
+            throw new IllegalStateException("Only nullable-field addition reserves a new field identity");
+        }
+        var reference = base.reference();
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {"pangrova-source-nullable-field-allocation-v1", executionId,
+            reference.deployment().catalog(), reference.deployment().incarnation(),
+            Long.toString(reference.deployment().revision()), reference.tenant(), reference.tableId(),
+            reference.datasetUri(), Long.toString(reference.generation()), reference.membershipId(),
+            Long.toString(reference.version()), HexFormat.of().formatHex(reference.manifestSha256()),
+            Integer.toString(addition.fieldId()), addition.targetName(),
+            Sha256Digests.sha256Hex(addition.arrowFieldSchema()), HexFormat.of().formatHex(target.schemaSha256()),
+            Sha256Digests.sha256Hex(target.payload())}) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        return HexFormat.of().formatHex(digest.digest());
     }
 
     private static boolean matchesAcceptedBase(SourceSnapshot base) {

@@ -1,6 +1,9 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
 import com.google.protobuf.ByteString;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -300,7 +303,11 @@ class JdbcSourceMutationIssuanceIntegrationTest {
 
     @Test
     void schemaMutationRetainsSameOriginalAuthorityAfterSharedMigration() throws Exception {
-        var fixture = fixture("schema-mutation");
+        verifySchemaMutation(MigratedPostgres.create());
+    }
+
+    static void verifySchemaMutation(DataSource source) throws Exception {
+        var fixture = fixture("schema-mutation", source);
         var base = fixture.catalog().snapshot(fixture.catalog().load(KEY).orElseThrow());
         var target = new SourceTableState(KEY, "table-id", ROOT, 1, 3, 2, 2,
                 Sha256Digests.sha256().digest(bytes("renamed schema")), new byte[]{2});
@@ -330,6 +337,64 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThat(recovered.firstDispatch()).isFalse();
         assertThat(fixture.catalog().load(KEY).orElseThrow().version()).isOne();
         requireStored(fixture.source(), intent.executionId(), "RENAME_COLUMN", null);
+    }
+
+    @Test
+    void nullableFieldReservationReopensExactOriginalMetadataWithoutPublishing() throws Exception {
+        verifyNullableFieldReservation(MigratedPostgres.create());
+    }
+
+    static void verifyNullableFieldReservation(DataSource source) throws Exception {
+        var fixture = fixture("nullable-field-reservation", source);
+        var base = fixture.catalog().snapshot(fixture.catalog().load(KEY).orElseThrow());
+        byte[] field = new Schema(List.of(Field.nullable("quality", new ArrowType.Int(64, true))))
+                .serializeAsMessage();
+        // The target fence represents proposed metadata; this test does not claim an SDK allocation proof.
+        var target = new SourceTableState(KEY, "table-id", ROOT, 1, 3, 2, base.table().rows(),
+                Sha256Digests.sha256().digest(field), new byte[]{2});
+        var intent = new SourceSchemaEvolutionIntent(fixture.owner().get().executionId(), base, target,
+                new SourceSchemaEvolutionIntent.AddNullableColumn(7, "quality", field));
+        var allocation = intent.fieldAllocationId();
+        long originalToken = fixture.owner().get().fencingToken();
+        fixture.catalog().recordSchemaEvolutionIntent(intent);
+        fixture.moveOwner();
+        var reopened = newCatalog(source, fixture.owner());
+        var replay = new SourceSchemaEvolutionIntent(intent.executionId(), base, target,
+                new SourceSchemaEvolutionIntent.AddNullableColumn(7, "quality", field.clone()));
+        assertThat(replay.change()).isEqualTo(intent.change());
+        assertThat(replay.fieldAllocationId()).isEqualTo(allocation);
+        reopened.recordSchemaEvolutionIntent(replay);
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT operation,field_id,target_name,field_arrow_schema,field_allocation_id,
+                    owner_token,base_membership_id FROM managed_source_mutation_intents WHERE execution_id=?
+                """)) {
+            query.setString(1, intent.executionId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("ADD_NULL_COLUMN");
+                assertThat(row.getInt(2)).isEqualTo(7);
+                assertThat(row.getString(3)).isEqualTo("quality");
+                assertThat(row.getBytes(4)).containsExactly(field);
+                assertThat(row.getString(5)).isEqualTo(allocation);
+                assertThat(row.getLong(6)).isEqualTo(originalToken);
+                assertThat(row.getString(7)).isEqualTo(base.reference().membershipId());
+                assertThat(row.next()).isFalse();
+            }
+            try (var count = connection.prepareStatement("""
+                    SELECT count(*) FROM managed_source_mutation_preparations WHERE execution_id=?
+                    """)) {
+                count.setString(1, intent.executionId());
+                try (var row = count.executeQuery()) {
+                    assertThat(row.next()).isTrue();
+                    assertThat(row.getLong(1)).isZero();
+                }
+            }
+        }
+        var unchanged = reopened.snapshot(reopened.load(KEY).orElseThrow());
+        assertThat(unchanged.reference().membershipId()).isEqualTo(base.reference().membershipId());
+        assertThat(unchanged.table().version()).isOne();
+        assertThat(unchanged.table().rows()).isEqualTo(base.table().rows());
+        assertThat(unchanged.table().schemaSha256()).containsExactly(base.table().schemaSha256());
     }
 
     private record Fixture(DataSource source, JdbcManagedSourceCatalog catalog, JdbcExecutionAnchorStore anchors,
