@@ -193,7 +193,12 @@ public final class DatasetPhysicalManifest {
         public record VerifiedMember(DatasetPhysicalLocator locator, DataSplit descriptor) {
             public VerifiedMember {
                 Objects.requireNonNull(locator);
-                Objects.requireNonNull(descriptor);
+                descriptor = DataSplit.newBuilder(Objects.requireNonNull(descriptor)).build();
+            }
+
+            @Override
+            public DataSplit descriptor() {
+                return DataSplit.newBuilder(descriptor).build();
             }
         }
 
