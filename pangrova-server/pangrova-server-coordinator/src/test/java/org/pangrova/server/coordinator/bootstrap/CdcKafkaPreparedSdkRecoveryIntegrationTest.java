@@ -5,6 +5,7 @@ import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -35,6 +36,13 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     void recoverCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)
             throws Exception {
         verify((PGSimpleDataSource) MigratedPostgres.create(), directory, published, KAFKA.getBootstrapServers());
+    }
+
+    @Test
+    void independentWorkersKeepBothSlotsUsefulAndPublishOriginalDurablePlanOrder(@TempDir Path directory)
+            throws Exception {
+        CdcMultiPartitionSdkPublicationFixture.verify((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, KAFKA.getBootstrapServers());
     }
 
     static void verify(PGSimpleDataSource db, Path directory, boolean published, String bootstrap) throws Exception {
