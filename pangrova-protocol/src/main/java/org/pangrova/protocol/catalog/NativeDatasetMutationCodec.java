@@ -1,17 +1,23 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import org.apache.arrow.vector.ipc.ReadChannel;
+import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceAddNullableField;
+import org.pangrova.protocol.v2.LanceDropField;
 import org.pangrova.protocol.v2.LanceMutationCandidate;
 import org.pangrova.protocol.v2.LanceMutationIntent;
 import org.pangrova.protocol.v2.LanceMutationSource;
 import org.pangrova.protocol.v2.LancePartitionReadReceipts;
+import org.pangrova.protocol.v2.LanceRenameField;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
@@ -19,6 +25,11 @@ import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.protocol.v2.SchemaEvolutionOperation;
 import org.pangrova.protocol.v2.SecurityContext;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.Channels;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -121,6 +132,58 @@ public final class NativeDatasetMutationCodec {
         return source;
     }
 
+    /**
+     * Bind only the immutable typed field change. This is a wire description, not SDK dispatch admission,
+     * field allocation proof or permission to publish. The existing request gate remains independent.
+     */
+    public static PrepareSchemaEvolutionRequest.Builder bindSchemaChange(PrepareSchemaEvolutionRequest.Builder builder,
+            SourceSchemaEvolutionIntent intent) {
+        builder.clearChange().clearColumnNames().clearNewFieldSchema();
+        if (intent.change() instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
+            return builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
+                    .addAllColumnNames(List.of(rename.sourceName(), rename.targetName()))
+                    .setRenameField(LanceRenameField.newBuilder().setFieldId(rename.fieldId())
+                            .setSourceName(rename.sourceName()).setTargetName(rename.targetName()));
+        }
+        if (intent.change() instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
+            return builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN)
+                    .addColumnNames(drop.sourceName()).setDropField(LanceDropField.newBuilder()
+                            .setFieldId(drop.fieldId()).setSourceName(drop.sourceName()));
+        }
+        if (intent.change() instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
+            byte[] declaration = addition.arrowFieldSchema();
+            requireNullableField(addition, declaration);
+            return builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN)
+                    .addColumnNames(addition.targetName()).setAddNullableField(LanceAddNullableField.newBuilder()
+                            .setAllocatedFieldId(addition.fieldId()).setFieldAllocationId(intent.fieldAllocationId())
+                            .setArrowFieldSchema(ByteString.copyFrom(declaration)));
+        }
+        throw new IllegalArgumentException("Unsupported typed schema evolution");
+    }
+
+    private static void requireNullableField(SourceSchemaEvolutionIntent.AddNullableColumn addition, byte[] bytes) {
+        requireField(addition.fieldId(), addition.targetName());
+        var framing = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        if (bytes.length < 8 || framing.getInt() != MessageSerializer.IPC_CONTINUATION_TOKEN
+                || framing.getInt() != bytes.length - 8) {
+            throw new IllegalArgumentException("Nullable field requires one exact Arrow IPC schema message");
+        }
+        try (var channel = new ReadChannel(Channels.newChannel(new ByteArrayInputStream(bytes)))) {
+            var schema = MessageSerializer.deserializeSchema(channel);
+            if (schema == null || channel.bytesRead() != bytes.length || schema.getFields().size() != 1
+                    || !schema.getCustomMetadata().isEmpty()) {
+                throw new IllegalArgumentException("Nullable field requires a single Arrow field declaration");
+            }
+            var field = schema.getFields().get(0);
+            if (!addition.targetName().equals(field.getName()) || !field.isNullable() || !field.getChildren().isEmpty()
+                    || field.getDictionary() != null || !field.getMetadata().isEmpty()) {
+                throw new IllegalArgumentException("Nullable field declaration differs from its ordinary typed intent");
+            }
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("Invalid nullable Arrow field declaration", failure);
+        }
+    }
+
     /** Validate the typed SDK field operation and exact accepted source before preparation. */
     public static AcceptedSourceSnapshot requireRequest(PrepareSchemaEvolutionRequest request) {
         var source = requireSource(request.getSource(), request.getCatalog());
@@ -154,7 +217,7 @@ public final class NativeDatasetMutationCodec {
                 }
             }
             case ADD_NULLABLE_FIELD -> {
-                // Field allocation and physical Arrow declaration have no qualified producer yet.
+                // A typed reservation exists, but production dispatch and independent adoption remain unqualified.
                 throw new UnsupportedOperationException("Nullable field allocation is not qualified");
             }
             default -> throw new IllegalArgumentException("Schema evolution needs a typed field operation");

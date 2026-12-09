@@ -49,7 +49,6 @@ import org.pangrova.protocol.v2.LanceObservedMutationMember;
 import org.pangrova.protocol.v2.LanceObservedSchemaField;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.ObserveRowDeletionResult;
-import org.pangrova.protocol.v2.LanceRenameField;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
@@ -314,13 +313,13 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var intent = new SourceSchemaEvolutionIntent(fixture.owner().get().executionId(), base, target,
                 new SourceSchemaEvolutionIntent.RenameColumn(7, "label", "category"));
         var selected = source(fixture, base.reference());
-        var request = PrepareSchemaEvolutionRequest.newBuilder().setCatalog(CATALOG).setSecurity(SECURITY)
-                .setDatasetUri(ROOT).setVersion(1).setManifestSha256(selected.getAcceptedSnapshot().getManifestSha256())
-                .setSource(selected).setExecutionId(intent.executionId()).setExecutionOwner(owner(fixture))
-                .setControlEpoch(1).setDeadlineEpochMs(fixture.owner().get().expiresAt().toEpochMilli())
-                .setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
-                .addAllColumnNames(List.of("label", "category")).setRenameField(LanceRenameField.newBuilder()
-                        .setFieldId(7).setSourceName("label").setTargetName("category")).build();
+        var request = NativeDatasetMutationCodec.bindSchemaChange(
+                PrepareSchemaEvolutionRequest.newBuilder().setCatalog(CATALOG).setSecurity(SECURITY)
+                        .setDatasetUri(ROOT).setVersion(1)
+                        .setManifestSha256(selected.getAcceptedSnapshot().getManifestSha256())
+                        .setSource(selected).setExecutionId(intent.executionId()).setExecutionOwner(owner(fixture))
+                        .setControlEpoch(1).setDeadlineEpochMs(fixture.owner().get().expiresAt().toEpochMilli()), intent)
+                .build();
         byte[] scope = DeferredAuthorizationScopeCodec.encode(DeferredAuthorizationScope.raw(
                 TABLE, Set.of("label"), TABLE));
         var issued = fixture.catalog().issueSchemaMutation(intent, request, "https://worker.fixture", scope);
@@ -364,6 +363,21 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThat(replay.change()).isEqualTo(intent.change());
         assertThat(replay.fieldAllocationId()).isEqualTo(allocation);
         reopened.recordSchemaEvolutionIntent(replay);
+        // Bind the exact recorded allocation to canonical wire metadata without entering SDK dispatch.
+        var selected = source(fixture, base.reference());
+        var request = NativeDatasetMutationCodec.bindSchemaChange(PrepareSchemaEvolutionRequest.newBuilder()
+                .setCatalog(CATALOG).setSecurity(SECURITY).setDatasetUri(ROOT).setVersion(base.reference().version())
+                .setManifestSha256(selected.getAcceptedSnapshot().getManifestSha256()).setSource(selected)
+                .setExecutionId(replay.executionId()).setExecutionOwner(owner(fixture)).setControlEpoch(1)
+                .setDeadlineEpochMs(fixture.owner().get().expiresAt().toEpochMilli()), replay).build();
+        var decoded = PrepareSchemaEvolutionRequest.parseFrom(request.toByteArray());
+        assertThat(decoded).isEqualTo(request);
+        assertThat(decoded.getOperation()).isEqualTo(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN);
+        assertThat(decoded.getColumnNamesList()).containsExactly("quality");
+        assertThat(decoded.getNewFieldSchema().isEmpty()).isTrue();
+        assertThat(decoded.getAddNullableField().getAllocatedFieldId()).isEqualTo(7);
+        assertThat(decoded.getAddNullableField().getFieldAllocationId()).isEqualTo(allocation);
+        assertThat(decoded.getAddNullableField().getArrowFieldSchema().toByteArray()).containsExactly(field);
         try (var connection = source.getConnection(); var query = connection.prepareStatement("""
                 SELECT operation,field_id,target_name,field_arrow_schema,field_allocation_id,
                     owner_token,base_membership_id FROM managed_source_mutation_intents WHERE execution_id=?

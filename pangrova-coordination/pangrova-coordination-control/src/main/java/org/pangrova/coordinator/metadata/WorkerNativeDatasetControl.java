@@ -60,11 +60,8 @@ import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
-import org.pangrova.protocol.v2.SchemaEvolutionOperation;
 import org.pangrova.protocol.v2.LanceMutationIntent;
 import org.pangrova.protocol.v2.LanceMutationSource;
-import org.pangrova.protocol.v2.LanceRenameField;
-import org.pangrova.protocol.v2.LanceDropField;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -798,19 +795,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setManifestSha256(preparation.source().getAcceptedSnapshot().getManifestSha256())
                 .setExecutionId(preparation.executionId()).setExecutionOwner(preparation.owner())
                 .setControlEpoch(preparation.epoch()).setDeadlineEpochMs(preparation.deadline());
-        if (change.change() instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
-            builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
-                    .addAllColumnNames(List.of(rename.sourceName(), rename.targetName()))
-                    .setRenameField(LanceRenameField.newBuilder().setFieldId(rename.fieldId())
-                            .setSourceName(rename.sourceName()).setTargetName(rename.targetName()));
-        } else if (change.change() instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
-            builder.setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN)
-                    .addColumnNames(drop.sourceName()).setDropField(LanceDropField.newBuilder()
-                            .setFieldId(drop.fieldId()).setSourceName(drop.sourceName()));
-        } else {
-            throw new IllegalArgumentException("Unsupported typed schema evolution");
-        }
-        var request = builder.build();
+        var request = NativeDatasetMutationCodec.bindSchemaChange(builder, change).build();
         NativeDatasetMutationCodec.requireRequest(request);
         return request;
     }
