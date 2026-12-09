@@ -23,6 +23,7 @@ import org.pangrova.security.api.mask.ColumnMaskSource;
 import org.pangrova.persistence.security.api.policy.GrantStore;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.security.api.policy.PrivilegeGrants;
 import org.pangrova.persistence.security.api.policy.RoleStore;
 import org.pangrova.security.api.rowfilter.RowFilterSource;
 
@@ -219,9 +220,7 @@ public final class DynamicRbacAccessControl implements AccessControl {
     }
 
     private void requireModelGrant(UserIdentity user, String modelName, Privilege required) {
-        boolean granted = resolveGrants(user).stream().anyMatch(grant ->
-                grant.privilege().implies(required) && grant.coversModel(modelName));
-        if (!granted) {
+        if (!PrivilegeGrants.coversModel(resolveGrants(user), modelName, required)) {
             throw new AuthorizationDeniedException("User '%s' lacks %s on model '%s'"
                     .formatted(user.principal(), required.name(), modelName));
         }

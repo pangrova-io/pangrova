@@ -85,7 +85,7 @@ final class QueryRuntimeFactory {
             throw new IllegalStateException("embedding model catalog requires the durable metadata DataSource");
         }
         var registry = new org.pangrova.persistence.ai.postgresql.embedding.JdbcEmbeddingModelRegistry(
-                dependencies.metadataDataSource(), "admin", "users");
+                dependencies.metadataDataSource());
         registry.validateSchema();
         return registry;
     }

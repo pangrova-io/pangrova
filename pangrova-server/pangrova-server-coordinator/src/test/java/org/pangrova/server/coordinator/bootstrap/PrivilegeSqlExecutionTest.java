@@ -9,6 +9,10 @@ import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcherContext;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.ai.control.exception.EmbeddingRegistryAccessDeniedException;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
+import org.pangrova.persistence.ai.postgresql.embedding.JdbcEmbeddingModelRegistry;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
@@ -168,6 +172,57 @@ class PrivilegeSqlExecutionTest extends ContainerTestBase {
                 .isInstanceOf(AuthorizationDeniedException.class);
         execute(dispatcher, "REVOKE TENANT \"Tenant.One\" FROM bob", "admin");
         assertThat(store.getTenantForUser("bob")).isEmpty();
+    }
+
+    @Test
+    void modelPrivilegeSqlDrivesTheDurableRegistryAndPublicationAuthority() throws Exception {
+        // Bootstrap: no role name implies authority and SQL rejects a literal wildcard target, so the
+        // delegable model grants an administrator delegates from come from the administrative store.
+        for (var privilege : List.of(Privilege.MANAGE_MODEL, Privilege.USAGE_MODEL)) {
+            grants.addGrant(new PrivilegeGrant(null, "owners", privilege, "MODEL", "*",
+                    null, null, null, true, false, "provisioner", Instant.now()));
+        }
+        var registry = new JdbcEmbeddingModelRegistry(source);
+        registry.validateSchema();
+        registry.create(boundModel("bge_m3", 768), identity("admin"));
+        var bob = identity("bob");
+        assertThatThrownBy(() -> registry.find("bge_m3", bob))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
+        assertThat(registry.listAll(bob)).isEmpty();
+
+        var dispatcher = dispatcher(factory);
+        assertThatThrownBy(() -> execute(dispatcher, "GRANT USAGE_MODEL ON MODEL \"*\" TO ROLE reader", "admin"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(grants.listGrantsForRoles(Set.of("reader"))).isEmpty();
+
+        execute(dispatcher, "GRANT USAGE_MODEL ON MODEL bge_m3 TO ROLE reader", "admin");
+        assertThat(registry.find("bge_m3", bob)).isPresent();
+        assertThat(registry.listAll(bob)).extracting(EmbeddingModelDescriptor::name).containsExactly("bge_m3");
+        // The deferred publication authority reads the same grant rows, so one REVOKE closes both planes.
+        assertThat(observeModelGrantAuthority("bob")).hasSize(1);
+
+        execute(dispatcher, "REVOKE USAGE_MODEL ON MODEL bge_m3 FROM ROLE reader CASCADE", "admin");
+        assertThatThrownBy(() -> registry.find("bge_m3", bob))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
+        assertThatThrownBy(() -> observeModelGrantAuthority("bob"))
+                .isInstanceOf(AuthorizationDeniedException.class);
+    }
+
+    private List<org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot>
+            observeModelGrantAuthority(String principal) throws Exception {
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            return new JdbcCurrentModelAuthority().observe(connection, principal, Set.of("bge_m3"));
+        }
+    }
+
+    private static EmbeddingModelDescriptor boundModel(String name, int dimension) {
+        return new EmbeddingModelDescriptor(name,
+                new EmbeddingModelDescriptor.ProviderRoute("openai-compatible",
+                        "https://api.example.com/v1/embeddings", "secret-ref-key"),
+                new EmbeddingModelDescriptor.EmbeddingContract(dimension, "", ""),
+                new EmbeddingModelDescriptor.ServingLimits(32, 100), 0,
+                new EmbeddingModelDescriptor.DeploymentFence("model-v7", "04" + "00".repeat(31)));
     }
 
     private StatementDispatcher dispatcher(MetadataExecutionFactory executionFactory) {

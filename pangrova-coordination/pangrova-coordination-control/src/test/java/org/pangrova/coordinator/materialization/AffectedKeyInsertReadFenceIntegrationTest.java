@@ -126,7 +126,6 @@ import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
@@ -691,7 +690,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
 
     static WriteAuthorityResolver authorityResolver(Fixture fixture) {
         return GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(fixture.registry(), fixture.db(), null,
-                new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()), new PostgresDeferredTenantAuthority(),
+                new JdbcCurrentModelAuthority(), new PostgresDeferredTenantAuthority(),
                 AuthorizationTransactionGate::lockPublication, (connection, principal, scope) -> {
                     throw new AssertionError("Reserved internal generation never uses the ordinary external-table gate");
                 });

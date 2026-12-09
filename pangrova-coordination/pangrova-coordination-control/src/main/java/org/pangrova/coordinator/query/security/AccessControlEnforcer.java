@@ -350,12 +350,6 @@ public final class AccessControlEnforcer {
         return org.pangrova.connector.api.enums.MetadataTableKind.baseTableName(table);
     }
 
-    /** Requires the invoking principal to hold USAGE MODEL before a governed model is placed. */
-    public void checkModelUsage(UserIdentity identity, String modelName) {
-        rejectAnonymous(identity);
-        accessControl.checkCanUseModel(identity, modelName);
-    }
-
     /** The same access-control authority, for placement that must not widen model reach. */
     public ModelAccessControl modelAuthority() {
         return accessControl;

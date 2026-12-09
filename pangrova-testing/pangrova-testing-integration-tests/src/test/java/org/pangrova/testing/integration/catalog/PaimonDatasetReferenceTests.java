@@ -68,8 +68,7 @@ final class PaimonDatasetReferenceTests {
         var root = proof.root();
         var stores = new PostgresTableStoreFactory().create(Optional.of(db));
         var repository = new PostgresCatalogDeploymentRepository(db);
-        var models = new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(
-                new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader());
+        var models = new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority();
         var tableAuthority = new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
                 new org.pangrova.metadata.security.MetadataTableControlPolicyProjections());
         var host = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,
@@ -271,8 +270,7 @@ final class PaimonDatasetReferenceTests {
         var factory = explicitlyPrivate ? PaimonAuthoritativeCatalogFactory.withPrivateMetadata(serving,
                 PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
                     throw new AssertionError("Literal fixture declaration needs no secrets");
-                }, new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(
-                        new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader()),
+                }, new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(),
                         BundledPaimonTestFormat.load(PaimonDatasetReferenceTests.class.getClassLoader()),
                         stores.control())) : serving;
         var registry = new CatalogRegistry(stores, repository, factory, null, null);

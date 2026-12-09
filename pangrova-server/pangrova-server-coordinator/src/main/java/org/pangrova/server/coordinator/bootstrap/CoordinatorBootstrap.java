@@ -11,7 +11,6 @@ import org.pangrova.persistence.indexing.postgresql.build.JdbcIndexBuildClaimRep
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.common.exception.BootstrapFailedException;
@@ -59,8 +58,7 @@ public final class CoordinatorBootstrap {
     private final CoordinatorBootstrapConfig config;
     private final Path admissionStateDirectory;
     private final CoordinatorCompactionDeployment compactionDeployment;
-    private final CurrentModelAuthority modelAuthority =
-            new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
+    private final CurrentModelAuthority modelAuthority = new JdbcCurrentModelAuthority();
     private final PostgresGenerationStores artifactStores = new PostgresGenerationStores(modelAuthority,
             CoordinatorTableWriteAuthority.create());
     private final org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorLifecycleAdmission lifecycle =

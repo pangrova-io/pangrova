@@ -46,6 +46,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
 class DefaultWorkerSelectorModelResolutionTest {
 
@@ -168,8 +169,8 @@ class DefaultWorkerSelectorModelResolutionTest {
                 .isInstanceOf(NoAvailableWorkerException.class)
                 .hasMessageContaining("catalog is unavailable");
 
-        ConcurrentMapEmbeddingModelRegistry registry = new ConcurrentMapEmbeddingModelRegistry(
-                "embedding_admin", "embedding_user");
+        ConcurrentMapEmbeddingModelRegistry registry =
+                ModelAuthorityFixtures.modelGrantRegistry("admin");
         UserIdentity admin = new UserIdentity(
                 "admin", Set.of("embedding_admin"), null, Instant.now());
         registry.create(embeddingDescriptor(availability), admin);

@@ -13,7 +13,6 @@
  */
 package org.pangrova.persistence.ai.postgresql.embedding;
 
-import org.pangrova.ai.control.exception.DimensionMismatchException;
 import org.pangrova.ai.control.embedding.EmbeddingModelAlterTarget;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
 import org.pangrova.ai.control.embedding.EmbeddingModelRevision;
@@ -22,7 +21,9 @@ import org.pangrova.ai.control.exception.ModelDropUnavailableException;
 import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.ai.control.exception.VersionConflictException;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -47,8 +48,10 @@ import java.util.Optional;
  * operations: if the current DB version does not match the expected version, a
  * {@link VersionConflictException} is thrown and no update is applied.</p>
  *
- * <p>Access requires current direct PostgreSQL roles. Each model stores its
- * administrative and invocation role policy; transient identity groups are not authority.</p>
+ * <p>Access is decided by the {@code MODEL} privileges granted to the caller's current effective
+ * roles: {@code MANAGE_MODEL} to register and alter a definition, {@code USAGE_MODEL} to invoke or
+ * list it. The table stores no role names, so {@code GRANT}/{@code REVOKE} is the only way to
+ * change model authority and one decision serves the Coordinator and this store.</p>
  *
  * <p>Call {@link #validateSchema()} after the canonical metadata migrations to validate the backing table.</p>
  */
@@ -64,8 +67,8 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
                     + " (model_name, provider, endpoint, dimension, api_key_secret,"
                     + "  max_batch_size, max_rps, query_prefix, document_prefix, version,"
                     + "  deployment_version, deployment_signature_sha256, incarnation_id,"
-                    + "  has_dependents, admin_role, usage_role)"
-                    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                    + "  has_dependents)"
+                    + " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
     private static final String SELECT_BY_NAME_SQL =
             "SELECT model_name, provider, endpoint, dimension, api_key_secret,"
@@ -93,20 +96,10 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
             "UPDATE " + TABLE + " SET has_dependents = ? WHERE model_name = ?";
 
     private final DataSource dataSource;
-    private final String adminRole;
-    private final String usageRole;
 
-    /** Creates a registry whose new models explicitly require the given persistent roles. */
-    public JdbcEmbeddingModelRegistry(DataSource dataSource, String adminRole, String usageRole) {
+    /** Creates a registry whose authority is exactly the {@code MODEL} privileges in force. */
+    public JdbcEmbeddingModelRegistry(DataSource dataSource) {
         this.dataSource = Objects.requireNonNull(dataSource, "dataSource required");
-        if (adminRole == null || adminRole.isBlank()) {
-            throw new IllegalArgumentException("adminRole required");
-        }
-        if (usageRole == null || usageRole.isBlank()) {
-            throw new IllegalArgumentException("usageRole required");
-        }
-        this.adminRole = adminRole;
-        this.usageRole = usageRole;
     }
 
     /**
@@ -118,7 +111,7 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
              var stmt = conn.createStatement()) {
             try (var schema = stmt.executeQuery("SELECT model_name,provider,endpoint,dimension,api_key_secret,"
                     + "max_batch_size,max_rps,query_prefix,document_prefix,version,deployment_version,"
-                    + "deployment_signature_sha256,incarnation_id,has_dependents,admin_role,usage_role "
+                    + "deployment_signature_sha256,incarnation_id,has_dependents "
                     + "FROM " + TABLE + " WHERE FALSE")) {
                 schema.getMetaData();
             }
@@ -130,16 +123,26 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
 
     @Override
     public void authorizeCreate(String name, UserIdentity user) {
-        requireAdmin(user, "CREATE", name);
+        try (Connection conn = dataSource.getConnection()) {
+            EmbeddingModelGrantAuthority.require(
+                    EmbeddingModelGrantAuthority.currentGrants(conn, user), user, name,
+                    Privilege.MANAGE_MODEL, "CREATE");
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Failed to read model management authority", failure);
+        }
     }
 
     @Override
     public EmbeddingModelAlterTarget prepareAlter(String name, UserIdentity user) {
-        requireAdmin(user, "ALTER", name);
         try (Connection conn = dataSource.getConnection()) {
-            RegisteredModel model = findRecordByName(conn, name)
-                    .orElseThrow(() -> new ModelNotFoundException(name));
-            return model.alterTarget();
+            // The target returned here is a hint only: ALTER re-reads both the grants and the
+            // incarnation while holding the mutation lock, which is what makes a stale or
+            // concurrently revoked target fail closed rather than the read below being atomic.
+            List<PrivilegeGrant> grants = EmbeddingModelGrantAuthority.currentGrants(conn, user);
+            var found = findRecordByName(conn, name);
+            // Deny before reporting absence, so an unauthorized caller learns neither.
+            EmbeddingModelGrantAuthority.require(grants, user, name, Privilege.MANAGE_MODEL, "ALTER");
+            return found.orElseThrow(() -> new ModelNotFoundException(name)).alterTarget();
         } catch (SQLException e) {
             throw new IllegalStateException(
                     "Failed to prepare embedding model alteration: " + name, e);
@@ -148,14 +151,15 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
 
     @Override
     public void create(EmbeddingModelDescriptor descriptor, UserIdentity user) {
-        authorizeCreate(descriptor.name(), user);
         if (descriptor.version() != 0) {
             throw new IllegalArgumentException("New model version must be 0, got: " + descriptor.version());
         }
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             AuthorizationTransactionGate.lockMutation(conn);
-            EmbeddingModelRoleAuthority.requireRole(conn, user, adminRole, "CREATE", descriptor.name());
+            EmbeddingModelGrantAuthority.require(
+                    EmbeddingModelGrantAuthority.currentGrants(conn, user), user, descriptor.name(),
+                    Privilege.MANAGE_MODEL, "CREATE");
             insert(conn, descriptor, java.util.UUID.randomUUID().toString(), false);
             conn.commit();
         } catch (SQLException e) {
@@ -173,11 +177,12 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
             EmbeddingModelAlterTarget target,
             EmbeddingModelDescriptor replacement, UserIdentity user) {
         String name = target.descriptor().name();
-        requireAdmin(user, "ALTER", name);
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             AuthorizationTransactionGate.lockMutation(conn);
-            EmbeddingModelRoleAuthority.requireModelRole(conn, user, name, true, "ALTER");
+            EmbeddingModelGrantAuthority.require(
+                    EmbeddingModelGrantAuthority.currentGrants(conn, user), user, name,
+                    Privilege.MANAGE_MODEL, "ALTER");
             RegisteredModel current = findRecordByName(conn, name)
                     .orElseThrow(() -> new ModelNotFoundException(name));
             EmbeddingModelRevision.requireValidReplacement(
@@ -204,10 +209,11 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
 
     @Override
     public void drop(String name, boolean cascade, UserIdentity user) {
-        requireAdmin(user, "DROP", name);
         try (Connection conn = dataSource.getConnection()) {
-            findRecordByName(conn, name)
-                    .orElseThrow(() -> new ModelNotFoundException(name));
+            List<PrivilegeGrant> grants = EmbeddingModelGrantAuthority.currentGrants(conn, user);
+            var found = findRecordByName(conn, name);
+            EmbeddingModelGrantAuthority.require(grants, user, name, Privilege.MANAGE_MODEL, "DROP");
+            found.orElseThrow(() -> new ModelNotFoundException(name));
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to drop embedding model: " + name, e);
         }
@@ -217,11 +223,12 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
     @Override
     public Optional<EmbeddingModelDescriptor> find(String name, UserIdentity user) {
         try (Connection conn = dataSource.getConnection()) {
-            var found = findRecordByName(conn, name);
-            if (found.isPresent()) {
-                EmbeddingModelRoleAuthority.requireModelRole(conn, user, name, false, "FIND");
-            }
-            return found.map(RegisteredModel::descriptor);
+            // Deny before reporting absence, exactly as the in-memory registry and the mutation paths
+            // do: an unprivileged caller must not learn whether a model name is registered.
+            EmbeddingModelGrantAuthority.require(
+                    EmbeddingModelGrantAuthority.currentGrants(conn, user), user, name,
+                    Privilege.USAGE_MODEL, "FIND");
+            return findRecordByName(conn, name).map(RegisteredModel::descriptor);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to find embedding model: " + name, e);
         }
@@ -229,32 +236,23 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
 
     @Override
     public List<EmbeddingModelDescriptor> listAll(UserIdentity user) {
-        try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(SELECT_ALL_SQL);
-             ResultSet rs = ps.executeQuery()) {
+        try (Connection conn = dataSource.getConnection()) {
+            // The caller's grant set is read once: visibility is a per-name decision over that set,
+            // not a query per registered model.
+            List<PrivilegeGrant> grants = EmbeddingModelGrantAuthority.currentGrants(conn, user);
             var result = new ArrayList<EmbeddingModelDescriptor>();
-            while (rs.next()) {
-                if (EmbeddingModelRoleAuthority.hasModelRole(conn, user, rs.getString("model_name"), false)) {
-                    result.add(rowToDescriptor(rs));
+            try (PreparedStatement ps = conn.prepareStatement(SELECT_ALL_SQL);
+                 ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    String name = rs.getString("model_name");
+                    if (EmbeddingModelGrantAuthority.covers(grants, name, Privilege.USAGE_MODEL)) {
+                        result.add(rowToDescriptor(rs));
+                    }
                 }
             }
             return List.copyOf(result);
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to list embedding models", e);
-        }
-    }
-
-    @Override
-    public void validateDimension(String modelName, int columnDimension) {
-        try (Connection conn = dataSource.getConnection()) {
-            EmbeddingModelDescriptor descriptor = findRecordByName(conn, modelName)
-                    .map(RegisteredModel::descriptor)
-                    .orElseThrow(() -> new ModelNotFoundException(modelName));
-            if (descriptor.dimension() != columnDimension) {
-                throw new DimensionMismatchException(modelName, descriptor.dimension(), columnDimension);
-            }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to validate dimension for model: " + modelName, e);
         }
     }
 
@@ -307,9 +305,7 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
             ps.setString(parameter++, d.deploymentVersion());
             ps.setString(parameter++, d.deploymentSignatureSha256());
             ps.setString(parameter++, incarnationId);
-            ps.setBoolean(parameter++, hasDependents);
-            ps.setString(parameter++, adminRole);
-            ps.setString(parameter, usageRole);
+            ps.setBoolean(parameter, hasDependents);
             ps.executeUpdate();
         }
     }
@@ -389,17 +385,4 @@ public final class JdbcEmbeddingModelRegistry implements EmbeddingModelRegistry 
             return new EmbeddingModelAlterTarget(descriptor, incarnationId);
         }
     }
-
-    private void requireAdmin(UserIdentity user, String operation, String modelName) {
-        try (var connection = dataSource.getConnection()) {
-            if ("CREATE".equals(operation)) {
-                EmbeddingModelRoleAuthority.requireRole(connection, user, adminRole, operation, modelName);
-            } else {
-                EmbeddingModelRoleAuthority.requireModelRole(connection, user, modelName, true, operation);
-            }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Cannot read current model administration authority", failure);
-        }
-    }
-
 }

@@ -15,7 +15,6 @@ import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthorit
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
 import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
 import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
 import org.pangrova.query.api.session.QuerySession;
@@ -185,7 +184,7 @@ class PaimonPrivateDeploymentUseIntegrationTest {
         var serving = new PluginConnectorHandleFactory(loader, LITERAL_ONLY, descriptor -> Optional.empty());
         try {
             var authority = withAuthority ? PaimonAuthoritativeCatalogFactory.create(db, LITERAL_ONLY,
-                    new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+                    new JdbcCurrentModelAuthority(),
                     serving.bundledService("paimon", org.pangrova.protocol.catalog.PaimonCatalogFormat.class),
                     stores.control())
                     : Optional.<PaimonAuthoritativeCatalogFactory>empty();

@@ -1158,10 +1158,14 @@ never covers a model. `Privilege.implies` remains OWNER > ALL > specific, so
 `MANAGE_MODEL` does not imply `USAGE_MODEL`; an administrator grants both explicitly.
 SQL targets must be exact names — `GRANT USAGE_MODEL ON MODEL "*" ...` is rejected —
 so broad model reach comes only from an administrative store grant.
+Every registry operation, including a read of a single model, decides the grant before
+it reports whether the name is registered, so an unprivileged caller cannot use the
+registry to enumerate which models exist. `SHOW EMBEDDING MODELS` returns only the
+names the caller's current grants cover.
 
 The Coordinator enforces `USAGE_MODEL` at the point a deployment is chosen, not only
 at provider egress. `DefaultWorkerSelector.resolveExactModel` checks the invoking
-principal for every governed model — including `AI_EMBED`, whose registry role check
+principal for every governed model — including `AI_EMBED`, whose registry grant check
 remains in force — and `RetrievalIntentCollector` resolves Cross-Encoder rerank
 through that same selector instead of scanning Worker inventories itself. A selector
 without an access-control authority, or a query without an authenticated principal,

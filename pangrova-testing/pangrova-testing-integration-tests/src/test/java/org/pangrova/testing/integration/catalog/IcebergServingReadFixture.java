@@ -32,7 +32,6 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 
 import javax.sql.DataSource;
@@ -52,7 +51,7 @@ final class IcebergServingReadFixture {
     private static JdbcManagedSourceCatalog authority(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
         return new JdbcManagedSourceCatalog(db, first.declaration().deployment(), ignored -> first.owner(),
-                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
     }
 

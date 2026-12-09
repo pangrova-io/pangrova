@@ -10,7 +10,6 @@ import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLea
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
@@ -120,7 +119,7 @@ public final class PaimonPreparedRecoveryProcess {
                 }, executor, 20)) {
             var factory = PaimonAuthoritativeCatalogFactory.create(db, value -> {
                 throw new AssertionError("Recovery of retained immutable metadata does not resolve secrets");
-            }, new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+            }, new JdbcCurrentModelAuthority(),
                     inventory.bundledService("paimon", PaimonCatalogFormat.class), store).orElseThrow();
             var qualification = new CoordinatorCompactionDeployment(target -> Optional.empty(),
                     (worker, security, work) -> Optional.empty(), 1, LEASE, operations -> {

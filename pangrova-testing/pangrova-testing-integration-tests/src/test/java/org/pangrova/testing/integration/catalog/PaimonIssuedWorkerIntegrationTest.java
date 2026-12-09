@@ -54,7 +54,6 @@ import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
@@ -411,7 +410,7 @@ public class PaimonIssuedWorkerIntegrationTest {
     private static PaimonAuthoritativeCatalogFactory discover(DataSource db) {
         return PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
             throw new AssertionError("Literal test catalog needs no secret resolution");
-        }, new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+        }, new JdbcCurrentModelAuthority(),
                 BundledPaimonTestFormat.load(PaimonIssuedWorkerIntegrationTest.class.getClassLoader()),
                 new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
                         .create(Optional.of(db)).control()).orElseThrow();
@@ -505,7 +504,7 @@ public class PaimonIssuedWorkerIntegrationTest {
     private static Planned servingAppend(DataSource db, CatalogDescriptor descriptor, Catalog catalog, UUID table) {
         var deployment = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                 descriptor.revision());
-        var models = new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
+        var models = new JdbcCurrentModelAuthority();
         var controls = new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
                 new org.pangrova.metadata.security.MetadataTableControlPolicyProjections());
         var host = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db, deployment,

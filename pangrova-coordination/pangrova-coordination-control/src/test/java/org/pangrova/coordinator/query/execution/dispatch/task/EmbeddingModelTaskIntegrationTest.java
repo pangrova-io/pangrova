@@ -19,6 +19,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.ai.control.embedding.ConcurrentMapEmbeddingModelRegistry;
 import org.pangrova.ai.control.model.EmbeddingModelExecutionAdmission;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.ai.control.exception.EmbeddingRegistryAccessDeniedException;
 import org.pangrova.ai.control.exception.ModelDropUnavailableException;
 import org.pangrova.query.api.session.QuerySession;
@@ -48,10 +49,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class EmbeddingModelTaskIntegrationTest {
 
-    private static final String ADMIN_GROUP = "embedding_admin";
-    private static final String USAGE_GROUP = "embedding_user";
+    private static final String ADMIN_ROLE = "embedding_admin";
     private static final UserIdentity ADMIN = new UserIdentity(
-            "admin", Set.of(ADMIN_GROUP), Map.of(), Instant.now());
+            "admin", Set.of(ADMIN_ROLE), Map.of(), Instant.now());
 
     @Test
     void parserToCreateTaskPersistsExactDeploymentFence() {
@@ -185,8 +185,9 @@ class EmbeddingModelTaskIntegrationTest {
             resolverCalled.set(true);
             return availability();
         });
+        // Membership in a role is not authority: only a MODEL management grant can create or alter.
         UserIdentity unprivileged = new UserIdentity(
-                "reader", Set.of(USAGE_GROUP), Map.of(), Instant.now());
+                "reader", Set.of("embedding_user"), Map.of(), Instant.now());
 
         assertThatThrownBy(() -> create.execute(
                 new CreateEmbeddingModelStatement("catalog_embed", Map.of()),
@@ -237,8 +238,9 @@ class EmbeddingModelTaskIntegrationTest {
         });
         AlterEmbeddingModelStatement statement = new AlterEmbeddingModelStatement(
                 "catalog_embed", Map.of("expected_version", "0", "max_batch_size", "16"));
+        // Membership in a role is not authority: only a MODEL management grant can create or alter.
         UserIdentity unprivileged = new UserIdentity(
-                "reader", Set.of(USAGE_GROUP), Map.of(), Instant.now());
+                "reader", Set.of("embedding_user"), Map.of(), Instant.now());
 
         assertThatThrownBy(() -> task.execute(statement, context(unprivileged)))
                 .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
@@ -321,7 +323,7 @@ class EmbeddingModelTaskIntegrationTest {
     }
 
     private static ConcurrentMapEmbeddingModelRegistry registry() {
-        return new ConcurrentMapEmbeddingModelRegistry(ADMIN_GROUP, USAGE_GROUP);
+        return ModelAuthorityFixtures.modelGrantRegistry(ADMIN.principal());
     }
 
     private static StatementExecutionContext context(UserIdentity identity) {

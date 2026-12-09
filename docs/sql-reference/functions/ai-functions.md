@@ -378,7 +378,8 @@ SELECT AI_EMBED('configured_binary_embedding',
 - The built-in OpenAI-compatible `/v1/embeddings` dialect is text-only; it never base64-encodes media as ordinary text
 - FILE input requires a separately installed provider implementation that advertises the exact binary modality
 - The model must be registered via `CREATE EMBEDDING MODEL`
-- Executing the function requires `USAGE_MODEL` on that model name as well as the registered model's admin or usage role
+- Executing the function requires `USAGE_MODEL` on that model name, read from the
+  caller's current role grants; `MANAGE_MODEL` alone does not authorize invocation
 
 **See Also:** [Vector Search](vector-search.md), [CREATE EMBEDDING MODEL](#create-embedding-model)
 

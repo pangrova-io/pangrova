@@ -2366,8 +2366,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                         metadataBootstrap.catalogRegistry()) : featureAccessControl;
         var embeddingRegistry = new org.pangrova.persistence.ai.postgresql.embedding.JdbcEmbeddingModelRegistry(
                 java.util.Objects.requireNonNull(
-                        stateStoreDataSource, "E2E PostgreSQL state store must be initialized"),
-                E2eCurrentAuthority.MODEL_ADMIN_ROLE, E2eCurrentAuthority.MODEL_USAGE_ROLE);
+                        stateStoreDataSource, "E2E PostgreSQL state store must be initialized"));
         embeddingRegistry.validateSchema();
         TaskScheduler scheduler = new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty());
         sharedGeneratedValueCoordinator = E2eCurrentAuthority.generatedValues(new E2eCurrentAuthority.GeneratedServices(

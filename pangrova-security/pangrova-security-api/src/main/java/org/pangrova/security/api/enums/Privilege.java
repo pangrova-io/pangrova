@@ -72,12 +72,14 @@ public enum Privilege {
 
     /**
      * Returns true if this privilege implies the given required privilege
-     * according to the hierarchy: OWNER > ALL > specific.
+     * according to the hierarchy: OWNER &gt; ALL &gt; specific. Model privileges
+     * stay separate: {@code MANAGE_MODEL} redefines a deployment while
+     * {@code USAGE_MODEL} places it in a query, so an administrator grants both
+     * deliberately rather than acquiring invocation as a side effect.
      */
     public boolean implies(Privilege required) {
         if (this == required) return true;
         if (this == OWNER) return true;
-        if (this == ALL) return required != OWNER;
-        return false;
+        return this == ALL && required != OWNER;
     }
 }

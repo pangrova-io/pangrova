@@ -65,7 +65,6 @@ import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatal
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory;
@@ -151,7 +150,7 @@ class PaimonMixedDatasetServiceIntegrationTest {
         append(table, "first", 7L);
         String icebergSnapshot = Long.toString(table.currentSnapshot().snapshotId());
         var stores = new PostgresTableStoreFactory().create(Optional.of(db));
-        var models = new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
+        var models = new JdbcCurrentModelAuthority();
         var tableAuthority = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
         var factory = PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
             throw new AssertionError("Fixture credentials are literal");

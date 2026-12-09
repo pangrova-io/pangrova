@@ -52,7 +52,6 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -354,7 +353,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(
                         new WriteDeclarationSnapshot(target, HASH, HASH, false), List.of()))));
         var fence = new JdbcExecutionTransactionFence();
-        var models = new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
+        var models = new JdbcCurrentModelAuthority();
         var tables = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
         var security = stores == null
                 ? new JdbcWriteCommitObjectAuthority.Security(fence, models, tables, IcebergReservedWritePlan::verify)

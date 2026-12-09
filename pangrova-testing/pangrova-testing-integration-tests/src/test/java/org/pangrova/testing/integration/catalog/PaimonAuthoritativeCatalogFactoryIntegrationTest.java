@@ -34,7 +34,6 @@ import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
@@ -176,7 +175,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
             });
             var authority = PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
                 throw new AssertionError("Literal test catalog needs no secret resolution");
-            }, new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+            }, new JdbcCurrentModelAuthority(),
                     Optional.of(lease.scopedService()), new org.pangrova.persistence.table.postgresql.provider
                             .PostgresTableStoreFactory().create(Optional.of(db)).control()).orElseThrow();
             result = proof.verify(authority.open(deployment), owner);
@@ -272,7 +271,7 @@ class PaimonAuthoritativeCatalogFactoryIntegrationTest {
     private static PaimonAuthoritativeCatalogFactory discover(DataSource db) {
         return PaimonAuthoritativeCatalogFactory.create(db, ignored -> {
             throw new AssertionError("Literal test catalog needs no secret resolution");
-        }, new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+        }, new JdbcCurrentModelAuthority(),
                 BundledPaimonTestFormat.load(PaimonAuthoritativeCatalogFactoryIntegrationTest.class.getClassLoader()),
                 new org.pangrova.persistence.table.postgresql.provider.PostgresTableStoreFactory()
                         .create(Optional.of(db)).control()).orElseThrow();

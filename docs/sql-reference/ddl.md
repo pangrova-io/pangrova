@@ -485,9 +485,10 @@ so a principal without `USAGE_MODEL` receives no model binding, and a Coordinato
 without a configured access-control authority denies model invocation rather than
 allowing it. Revocation takes effect on the next query, because the grant is read
 from the principal's current roles at that point; it does not cancel a query already
-admitted. `MANAGE_MODEL` is the grant that names definition authority, while the
-embedding model statements check the admin and usage roles recorded on the catalog
-entry, so both gates apply to those models. The model DDL statements are documented in
+admitted. `CREATE/ALTER/DROP EMBEDDING MODEL` and model inspection are authorized by
+the same `MODEL` grants—`MANAGE_MODEL` to change an entry and `USAGE_MODEL` to read or
+invoke it—so there is one grant set to audit rather than a role name baked into the
+catalog row. The model DDL statements are documented in
 [AI Functions](functions/ai-functions.md); grant mutation semantics are in
 [SQL privilege administration](../architecture/security.md#sql-privilege-administration).
 

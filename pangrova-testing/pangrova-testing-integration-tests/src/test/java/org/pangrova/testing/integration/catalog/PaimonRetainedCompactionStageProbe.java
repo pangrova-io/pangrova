@@ -424,8 +424,7 @@ final class PaimonRetainedCompactionStageProbe {
 
     private static Connector coordinator(DataSource db, PaimonCompactionAuthority.Admission admitted,
             Map<String, String> config, Supplier<ObjectStoreAccessorProvider> stores) {
-        var models = new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority(
-                new org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader());
+        var models = new org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority();
         var tableAuthority = new org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority(
                 new org.pangrova.metadata.security.MetadataTableControlPolicyProjections());
         var host = new org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog(db,

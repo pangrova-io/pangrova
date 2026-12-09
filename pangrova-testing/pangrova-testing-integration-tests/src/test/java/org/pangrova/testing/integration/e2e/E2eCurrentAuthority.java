@@ -102,6 +102,20 @@ final class E2eCurrentAuthority {
                         && grant.coversModel("*"))) {
             grants.addGrant(PrivilegeGrant.of(SQL_ROLE, Privilege.USAGE_MODEL, "MODEL", "*", null, null, null));
         }
+        // The registry decides model authority from these grants alone, so provisioning the roles
+        // without them would leave the E2E user unable to register or invoke any model.
+        if (grants.listGrantsForRoles(Set.of(MODEL_ADMIN_ROLE)).stream()
+                .noneMatch(grant -> grant.privilege() == Privilege.MANAGE_MODEL
+                        && grant.coversModel("*"))) {
+            grants.addGrant(PrivilegeGrant.of(MODEL_ADMIN_ROLE, Privilege.MANAGE_MODEL, "MODEL", "*",
+                    null, null, null));
+        }
+        if (grants.listGrantsForRoles(Set.of(MODEL_USAGE_ROLE)).stream()
+                .noneMatch(grant -> grant.privilege() == Privilege.USAGE_MODEL
+                        && grant.coversModel("*"))) {
+            grants.addGrant(PrivilegeGrant.of(MODEL_USAGE_ROLE, Privilege.USAGE_MODEL, "MODEL", "*",
+                    null, null, null));
+        }
         roles.grantRoleToUser(UserRoleAssignment.of(principal, MODEL_ADMIN_ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(principal, MODEL_USAGE_ROLE));
     }
