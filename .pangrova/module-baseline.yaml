@@ -648,6 +648,7 @@ artifacts:
       - org.pangrova.connector.iceberg.read
       - org.pangrova.connector.iceberg.type
       - org.pangrova.connector.iceberg.write
+      - org.pangrova.testfixtures.iceberg
     providers:
       "org.pangrova.connector.api.plugin.ConnectorFactory":
         - org.pangrova.connector.iceberg.IcebergConnectorFactory
@@ -1367,8 +1368,9 @@ artifacts:
     path: pangrova-filesystem/pangrova-filesystem-api
     mainPackages:
       - org.pangrova.filesystem.api.blob
-      - org.pangrova.filesystem.api.enums
+      - org.pangrova.filesystem.api.blob.enums
       - org.pangrova.filesystem.api.object
+      - org.pangrova.filesystem.api.object.enums
       - org.pangrova.filesystem.api.profile
     pomDependencies:
       pangrova-common: compile
@@ -1379,8 +1381,9 @@ artifacts:
         - pangrova-common
     exportedPackages:
       - org.pangrova.filesystem.api.blob
-      - org.pangrova.filesystem.api.enums
+      - org.pangrova.filesystem.api.blob.enums
       - org.pangrova.filesystem.api.object
+      - org.pangrova.filesystem.api.object.enums
       - org.pangrova.filesystem.api.profile
     providers:
       {}
@@ -4572,6 +4575,7 @@ artifacts:
         - pangrova-common
         - pangrova-config
         - pangrova-connector-api
+        - pangrova-connector-iceberg
         - pangrova-connector-lance
         - pangrova-connector-paimon
         - pangrova-connector-runtime
@@ -5408,6 +5412,7 @@ artifacts:
       - org.pangrova.testing.testkit.security.mask
       - org.pangrova.testing.testkit.security.policy
       - org.pangrova.testing.testkit.security.rowfilter
+      - org.pangrova.testing.testkit.tableformat
     pomDependencies:
       pangrova-common: compile
       pangrova-connector-api: compile
@@ -5472,6 +5477,7 @@ artifacts:
       - org.pangrova.testing.testkit.security.mask
       - org.pangrova.testing.testkit.security.policy
       - org.pangrova.testing.testkit.security.rowfilter
+      - org.pangrova.testing.testkit.tableformat
     providers:
       {}
   pangrova-transport-client:

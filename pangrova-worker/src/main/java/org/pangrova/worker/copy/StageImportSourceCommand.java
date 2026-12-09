@@ -1,12 +1,12 @@
 package org.pangrova.worker.copy;
 
-import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
+import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
 import org.pangrova.protocol.rest.copy.preparation.PrepareStageImportRequest;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.protocol.v2.PreparedFileSource;

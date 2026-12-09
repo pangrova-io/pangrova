@@ -1,7 +1,7 @@
 package org.pangrova.filesystem.s3.blob;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
+import org.pangrova.filesystem.api.blob.enums.ManagedPublicationPresence;
 
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 

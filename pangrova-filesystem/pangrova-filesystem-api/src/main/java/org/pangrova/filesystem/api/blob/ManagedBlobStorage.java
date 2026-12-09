@@ -1,10 +1,10 @@
 package org.pangrova.filesystem.api.blob;
 
-import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
-import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.function.LongConsumer;
+import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
+import org.pangrova.filesystem.api.blob.enums.ManagedPublicationPresence;
 
 import org.pangrova.common.api.annotation.Internal;
 

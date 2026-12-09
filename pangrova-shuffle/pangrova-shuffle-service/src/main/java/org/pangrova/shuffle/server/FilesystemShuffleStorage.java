@@ -1,6 +1,5 @@
 package org.pangrova.shuffle.server;
 
-import org.pangrova.filesystem.api.enums.ObjectNamespaceCreateOutcome;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.List;
@@ -8,6 +7,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
+import org.pangrova.filesystem.api.object.enums.ObjectNamespaceCreateOutcome;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
