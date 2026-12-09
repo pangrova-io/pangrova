@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.maintenance;
 
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
+
 /**
  * SPI for exact physical garbage collection of one resource domain.
  *

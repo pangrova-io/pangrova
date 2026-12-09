@@ -1,4 +1,4 @@
-package org.pangrova.common.maintenance;
+package org.pangrova.common.maintenance.constants;
 
 /** Shared bounded admission envelope for distributed maintenance control-plane facts. */
 public final class CompactionControlLimits {

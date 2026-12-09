@@ -16,6 +16,7 @@ import java.util.function.Function;
 import org.pangrova.connector.api.enums.WriterFenceKind;
 import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -52,7 +53,7 @@ import org.pangrova.protocol.v2.DataSplit;
 
 /** Observes schema before query admission and holds the original physical publication until query drain. */
 final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManager,
-        org.pangrova.connector.api.compaction.CompactionBinding {
+        CompactionMaintenanceProvider {
     private static final TableCapabilities CAPABILITIES = new TableCapabilities(false, false, false, true, false,
             false, Set.of(), Set.of(), WriterFenceKind.NONE);
     private final String catalog;

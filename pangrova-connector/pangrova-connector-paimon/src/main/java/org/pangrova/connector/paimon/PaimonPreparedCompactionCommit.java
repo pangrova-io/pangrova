@@ -7,7 +7,6 @@ import org.apache.paimon.rest.requests.CommitTableRequest;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
-import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;

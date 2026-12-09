@@ -75,6 +75,7 @@ public final class DirectoryTransactionPublisher {
         }
     }
 
+    /** Publishes the directory operation to the selected authorities and records its outcome. */
     public PublishResult publish(DirectoryOperation operation, List<String> authorities) {
         Objects.requireNonNull(operation, "operation");
         Objects.requireNonNull(authorities, "authorities");

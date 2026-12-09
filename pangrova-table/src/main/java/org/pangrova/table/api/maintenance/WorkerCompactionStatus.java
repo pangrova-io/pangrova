@@ -13,7 +13,6 @@ public record WorkerCompactionStatus(TableMaintenanceRun run, Optional<Observati
         Objects.requireNonNull(observation);
     }
 
-
     public record Observation(ExecutionState executionState, Optional<Boolean> originalLeaseLive,
             Optional<Page> latestPage) {
         public Observation {

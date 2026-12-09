@@ -10,6 +10,7 @@ import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
@@ -55,7 +56,7 @@ import java.util.function.Consumer;
  */
 public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePublicationMetadata,
         org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata,
-        org.pangrova.connector.api.compaction.CompactionBinding {
+        CompactionMaintenanceProvider {
 
     static final long DEFAULT_PIN_TTL_MS = 1_800_000L; // 30 minutes
     static final long DEFAULT_COMMIT_TIMEOUT_MS = 30_000L; // 30 seconds

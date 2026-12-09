@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -56,7 +57,7 @@ final class WorkerCompactionStatement {
         return Optional.of(new WorkerCompactionRunHost.Target(
                 source.record(), operation, mode, version, physical.orElseThrow(),
                 CatalogExecutionBindingFactory.from(descriptor), security,
-                run -> org.pangrova.connector.api.compaction.CompactionBinding.resolve(metadata, session, source.handle(), run), () -> {
+                run -> CompactionMaintenanceProvider.resolve(metadata, session, source.handle(), run), () -> {
                     requireActive.run();
                     var fresh = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
                     control.requireActiveIdentity(

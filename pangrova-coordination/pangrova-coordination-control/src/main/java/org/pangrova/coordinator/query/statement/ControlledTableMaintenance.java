@@ -24,6 +24,7 @@ import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -835,7 +836,7 @@ public final class ControlledTableMaintenance {
         if (operation.isCompaction()) {
             var authority = this.compactionAuthority;
             var connector = authority == null ? Optional.<CompactionMaintenance>empty()
-                    : org.pangrova.connector.api.compaction.CompactionBinding.resolve(metadata, session, handle, run);
+                    : CompactionMaintenanceProvider.resolve(metadata, session, handle, run);
             if (connector.isPresent()) {
                 rows = executeDistributedCompaction(connector.orElseThrow(), authority, run,
                         admittedIdentity, requireAuthority);

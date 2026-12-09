@@ -283,7 +283,6 @@ public final class IndexGarbageCollector implements AutoCloseable {
         return false;
     }
 
-
     private record PurgeAttempt(PurgeState state, int mappingsRetired) {}
 
     private GcResult.DroppedProgress purgeDropped() {

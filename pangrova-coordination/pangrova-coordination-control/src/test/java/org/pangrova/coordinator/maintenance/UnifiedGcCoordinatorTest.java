@@ -15,7 +15,6 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.pangrova.coordinator.maintenance.enums.DomainStatus;
 import org.pangrova.coordinator.maintenance.enums.GcDomain;
-import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
 
 class UnifiedGcCoordinatorTest {
 

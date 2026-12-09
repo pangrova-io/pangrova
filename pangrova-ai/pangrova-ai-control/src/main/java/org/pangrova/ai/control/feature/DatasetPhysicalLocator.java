@@ -46,7 +46,8 @@ public sealed interface DatasetPhysicalLocator {
 
         @Override
         public Identity identity() {
-            return new Identity(DatasetPhysicalLocatorDomain.OBJECT_REVISION, revision.objectKey(), revision.versionId());
+            return new Identity(DatasetPhysicalLocatorDomain.OBJECT_REVISION, revision.objectKey(),
+                    revision.versionId());
         }
 
         @Override
@@ -70,8 +71,8 @@ public sealed interface DatasetPhysicalLocator {
         @Override
         public Identity identity() {
             // A single frozen manifest may contain multiple partitions in a shared carrier object.
-            return new Identity(DatasetPhysicalLocatorDomain.MANIFEST_PARTITION, publication.membershipId() + ":" + partitionId,
-                    publication.manifestSha256());
+            return new Identity(DatasetPhysicalLocatorDomain.MANIFEST_PARTITION,
+                    publication.membershipId() + ":" + partitionId, publication.manifestSha256());
         }
 
         @Override

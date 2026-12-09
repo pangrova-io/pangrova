@@ -1,11 +1,11 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.connector.api.enums.RetentionBound;
 
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import org.pangrova.connector.api.enums.RetentionBound;
 
 /**
  * Describes how a connector's governed snapshot-expiration procedure represents
@@ -51,7 +51,6 @@ public record SnapshotExpirationArgumentPolicy(
             throw new IllegalArgumentException("Count window must refer to count arguments");
         }
     }
-
 
     /**
      * Optional ordering constraint for count-window procedures.

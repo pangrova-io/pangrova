@@ -1,7 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
 import java.util.Map;
 import java.util.Objects;

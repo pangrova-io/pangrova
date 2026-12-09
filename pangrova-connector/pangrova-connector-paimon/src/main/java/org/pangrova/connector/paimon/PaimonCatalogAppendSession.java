@@ -95,7 +95,6 @@ public final class PaimonCatalogAppendSession {
                 (table, publish, messages) -> publish.commit(messages));
     }
 
-
     @FunctionalInterface
     private interface AppendOperation {
         void run(org.apache.paimon.table.FileStoreTable table,

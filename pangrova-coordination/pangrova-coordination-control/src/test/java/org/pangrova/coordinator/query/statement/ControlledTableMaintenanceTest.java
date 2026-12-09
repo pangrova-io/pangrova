@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -827,7 +828,7 @@ class ControlledTableMaintenanceTest {
     }
 
     private static final class TestMetadata implements ConnectorMetadata,
-            org.pangrova.connector.api.compaction.CompactionBinding {
+            CompactionMaintenanceProvider {
 
         private final Map<String, ConnectorTableMetadata> tables = new LinkedHashMap<>();
         private final Map<String, String> uuids = new LinkedHashMap<>();
@@ -1081,14 +1082,15 @@ class ControlledTableMaintenanceTest {
         }
 
         @Override
-        public boolean tryRenew(String leaseKey, String holderId, long epoch, Duration duration) {
+        public boolean tryRenew(String leaseKey, String holderId, long leaseEpoch, Duration duration) {
             renewals.incrementAndGet();
             LeaseEntry entry = active.get(leaseKey);
-            return renewalAllowed && entry != null && entry.holderId().equals(holderId) && entry.epoch() == epoch;
+            return renewalAllowed && entry != null && entry.holderId().equals(holderId)
+                    && entry.epoch() == leaseEpoch;
         }
 
         @Override
-        public boolean release(String leaseKey, String holderId, long epoch) {
+        public boolean release(String leaseKey, String holderId, long leaseEpoch) {
             if (failRelease) {
                 throw new IllegalStateException("controlled lease release failure");
             }

@@ -475,7 +475,6 @@ public final class DatasetRetainedSourceAuthority {
                 receipt.version().definition().privateSingletonQualification());
     }
 
-
     /** Both descriptor domains are derived from the same exact retained source observation. */
     private record RetainedSplitEvidence(DatasetSourceHold hold, DataSplit ordinary,
             org.pangrova.protocol.catalog.PaimonRetainedFileRead authoritative) {
