@@ -171,6 +171,57 @@ class StreamingBootstrapDdlIntegrationTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void committedIdleFleetReceivesOneFiniteSweepWithoutRepeatedPeriodicTimers() throws Exception {
+        verifyFiniteIdleSweep(SharedPostgresContainer.migratedDataSource("stream_feed_finite_sweep"));
+    }
+
+    static void verifyFiniteIdleSweep(DataSource source) throws Exception {
+        var jdbc = source.unwrap(PGSimpleDataSource.class);
+        var streaming = new StreamingBootstrap(source);
+        var names = java.util.stream.IntStream.range(0, 9).mapToObj(index -> "orders_" + index).toList();
+        for (String name : names) {
+            streaming.getDdlExecutor().create(new CreateStreamStatement(Identifier.of(name), false, "kafka",
+                    Map.of("bootstrap.servers", "unused:9092", "topic", name), "debezium-json",
+                    Identifier.of("catalog", "db", name), Map.of()), TENANT, "creator");
+        }
+        var observed = new java.util.concurrent.LinkedBlockingQueue<Map<String,
+                org.pangrova.streaming.api.checkpoint.StreamState>>();
+        try (var feed = new JdbcRunningStreamFeed(jdbc.getURL(), jdbc.getUser(), jdbc.getPassword())) {
+            feed.start(() -> observed.add(feed.snapshot()));
+            feed.setActive(true);
+            var committed = observed.poll(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertThat(committed).isNotNull().containsOnlyKeys(names.toArray(String[]::new));
+            var admission = new CdcStreamAdmission(2, Duration.ofSeconds(5));
+            var workers = new java.util.ArrayDeque<Runnable>();
+            var reconciler = new java.util.ArrayDeque<Runnable>();
+            var completed = new java.util.ArrayList<String>();
+            var signal = new java.util.concurrent.atomic.AtomicReference<CdcReconcileSignals>();
+            // No broker execution is claimed here: a deterministic ordinary idle result
+            // isolates scheduling of the genuine committed stream definitions.
+            java.util.function.Predicate<org.pangrova.streaming.api.checkpoint.StreamState> idle = state -> {
+                assertThat(state).isSameAs(committed.get(state.streamName()));
+                completed.add(state.streamName());
+                return false;
+            };
+            Runnable hint = () -> signal.get().request();
+            signal.set(new CdcReconcileSignals(reconciler::add, () -> true,
+                    () -> admission.offer(committed, value -> true, workers::add, idle, hint, false)));
+            admission.offer(committed, value -> true, workers::add, idle, hint, true);
+            for (int pass = 0; pass < 6 && (!workers.isEmpty() || !reconciler.isEmpty()); pass++) {
+                assertThat(workers.size()).isLessThanOrEqualTo(2);
+                while (!workers.isEmpty()) workers.removeFirst().run();
+                assertThat(reconciler.size()).isLessThanOrEqualTo(1);
+                if (!reconciler.isEmpty()) reconciler.removeFirst().run();
+            }
+            assertThat(completed).containsExactlyElementsOf(names);
+            assertThat(workers).isEmpty();
+            assertThat(reconciler).isEmpty();
+            assertThat(admission.activeCount()).isZero();
+            feed.setActive(false);
+        }
+    }
+
     private static void terminateListener(DataSource source, int predecessor) throws SQLException {
         try (var admin = source.getConnection();
              var terminate = admin.prepareStatement("SELECT pg_terminate_backend(?)")) {

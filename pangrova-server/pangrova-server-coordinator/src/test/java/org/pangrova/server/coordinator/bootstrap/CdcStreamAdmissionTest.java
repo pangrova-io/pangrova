@@ -148,6 +148,74 @@ class CdcStreamAdmissionTest {
         assertThat(admission.activeCount()).isZero();
     }
 
+    @Test
+    void idleCohortsContinueFiniteCommittedSweepWithoutWaitingForEachPeriodicTick() {
+        var clock = new java.util.concurrent.atomic.AtomicLong();
+        var admission = new CdcStreamAdmission(2, Duration.ofSeconds(5), clock::get);
+        var queued = new ArrayDeque<Runnable>();
+        var completed = new ArrayList<String>();
+        var hints = new ArrayList<Integer>();
+        Map<String, StreamState> running = java.util.stream.IntStream.range(0, 9).boxed()
+                .collect(java.util.stream.Collectors.toUnmodifiableMap(i -> "s" + i, i -> stream("s" + i)));
+        java.util.function.Predicate<StreamState> execute = state -> {
+            completed.add(state.streamName());
+            // Some ordinary idle probes take longer than the cooldown itself. They
+            // still cannot rewind this finite sweep or starve a later ready peer.
+            clock.addAndGet(Duration.ofSeconds(6).toNanos());
+            return false;
+        };
+        Runnable hint = () -> hints.add(admission.activeCount());
+        admission.offer(running, value -> true, queued::add, execute, hint, true);
+        for (int pass = 0; pass < 5; pass++) {
+            assertThat(queued.size()).isBetween(1, 2);
+            int before = hints.size();
+            while (!queued.isEmpty()) queued.removeFirst().run();
+            assertThat(admission.activeCount()).isZero();
+            if (pass < 4) {
+                assertThat(hints.size()).isGreaterThan(before);
+                // The actual runtime coalesces multiple completion hints into one pass.
+                admission.offer(running, value -> true, queued::add, execute, hint, false);
+            } else {
+                assertThat(hints.size()).isEqualTo(before);
+            }
+        }
+        assertThat(completed).containsExactly("s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8");
+        assertThat(queued).isEmpty();
+        // A previously coalesced completion hint can arrive after this sweep ends.
+        // Even if idle cooldowns have elapsed, it must not start an idle spin.
+        admission.offer(running, value -> true, queued::add, execute, hint, false);
+        assertThat(queued).isEmpty();
+    }
+
+    @Test
+    void committedSnapshotChangeWhileSlotsOccupiedContinuesAfterIdleRelease() {
+        var admission = new CdcStreamAdmission(1, Duration.ofSeconds(5), () -> 0);
+        var queue = new ArrayDeque<Runnable>();
+        var completed = new ArrayList<String>();
+        var hints = new ArrayList<Integer>();
+        var a = stream("a");
+        var first = Map.of("a", a);
+        var next = Map.of("a", a, "b", stream("b"), "c", stream("c"));
+        java.util.function.Predicate<StreamState> execute = state -> {
+            completed.add(state.streamName());
+            return false;
+        };
+        Runnable hint = () -> hints.add(admission.activeCount());
+        admission.offer(first, value -> true, queue::add, execute, hint, false);
+        admission.offer(next, value -> true, queue::add, execute, hint, false);
+        assertThat(queue).hasSize(1);
+        queue.removeFirst().run();
+        assertThat(hints).containsExactly(0);
+        admission.offer(next, value -> true, queue::add, execute, hint, false);
+        queue.removeFirst().run();
+        admission.offer(next, value -> true, queue::add, execute, hint, false);
+        queue.removeFirst().run();
+        assertThat(completed).containsExactly("a", "b", "c");
+        // The remaining name was already cooled; at most one terminal scan, no new dispatch.
+        admission.offer(next, value -> true, queue::add, execute, hint, false);
+        assertThat(queue).isEmpty();
+    }
+
     private static void offer(CdcStreamAdmission admission, Map<String, StreamState> running,
             ArrayDeque<Runnable> queue, List<String> completed) {
         admission.offer(running, value -> true, queue::add,

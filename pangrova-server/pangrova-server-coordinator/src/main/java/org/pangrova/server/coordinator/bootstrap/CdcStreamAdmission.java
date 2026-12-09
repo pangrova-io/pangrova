@@ -24,6 +24,12 @@ final class CdcStreamAdmission {
     private final long retryNanos;
     private final LongSupplier monotonicNanos;
     private String lastOffered;
+    private Map<String, StreamState> sweepSnapshot;
+    private List<String> sweepNames = List.of();
+    private int sweepIndex;
+    private int sweepRemaining;
+    private boolean sweepPeriodic;
+    private boolean restartRequested;
 
     CdcStreamAdmission(int parallelism, Duration idleRetry) {
         this(parallelism, idleRetry, System::nanoTime);
@@ -44,46 +50,84 @@ final class CdcStreamAdmission {
      * reconfigured definition is still fenced by the runtime before starting its actual batch.
      */
     void offer(Map<String, StreamState> running, Predicate<StreamState> eligible, Executor executor,
-            Predicate<StreamState> run, Runnable onProgress, boolean periodic) {
+            Predicate<StreamState> run, Runnable requestPass, boolean periodic) {
         Objects.requireNonNull(running);
         Objects.requireNonNull(eligible);
         Objects.requireNonNull(executor);
         Objects.requireNonNull(run);
-        Objects.requireNonNull(onProgress);
-        // Slots released by fast batches become available to the next pass.
-        int remaining = availableBudget(running);
-        if (running.isEmpty() || remaining == 0) return;
-
-        // Only names are sorted, and only when a slot is available. Do not retain queued source
-        // readers or old StreamState values for all the running streams across reconciler polls.
-        var names = new ArrayList<>(running.keySet());
-        names.sort(String::compareTo);
-        int index = startAfterLast(names);
-        for (int visited = 0; visited < names.size() && remaining > 0; visited++) {
-            String name = names.get(index);
-            index = index + 1 == names.size() ? 0 : index + 1;
-            var state = running.get(name);
-            if (!available(name, state, periodic) || !eligible.test(state)) continue;
-            var slot = reserve(name, state, periodic);
+        Objects.requireNonNull(requestPass);
+        // This is the one committed immutable feed snapshot. Reserve a finite
+        // sweep even when all slots are occupied, so their eventual release
+        // can continue the as-yet-unvisited definitions without a timer.
+        int remaining = prepareSweep(running, periodic);
+        while (remaining > 0) {
+            var visit = nextVisit();
+            if (visit == null) break;
+            var state = running.get(visit.name());
+            if (!available(visit.name(), state, visit.periodic()) || !eligible.test(state)) continue;
+            var slot = reserve(visit.name(), state, visit.periodic());
             if (slot != null) {
-                submit(executor, slot, state, run, onProgress);
+                // Cursor and finite visit bound are committed before submitting;
+                // even an inline executor cannot refill this invocation's budget.
                 remaining--;
+                submit(executor, slot, state, run, requestPass);
             }
         }
+        // A nonempty completion during this sweep can request one new sweep
+        // after the final unvisited (possibly ineligible) definition is examined.
+        if (readyForRestart()) requestPass.run();
+    }
+
+    private record Visit(String name, boolean periodic) {}
+
+    private synchronized int prepareSweep(Map<String, StreamState> running, boolean periodic) {
+        boolean changed = sweepSnapshot != running;
+        if (changed) {
+            // The JDBC feed publishes immutable snapshots only on committed
+            // definition changes. Do not sort or retain another full key list
+            // on every completed data batch.
+            deferred.entrySet().removeIf(entry -> running.get(entry.getKey()) != entry.getValue().state());
+            var ordered = new ArrayList<>(running.keySet());
+            ordered.sort(String::compareTo);
+            sweepNames = List.copyOf(ordered);
+            sweepSnapshot = running;
+            sweepRemaining = 0;
+            restartRequested = false;
+        }
+        if (sweepRemaining == 0 && !sweepNames.isEmpty() && (changed || periodic || restartRequested)) {
+            sweepIndex = startAfterLast(sweepNames);
+            sweepRemaining = sweepNames.size();
+            sweepPeriodic = periodic;
+            restartRequested = false;
+        } else if (periodic) {
+            // The timer may arrive halfway through a hinted finite pass. It
+            // can admit an unvisited idle peer, but cannot rewind the cursor.
+            sweepPeriodic = true;
+        }
+        return parallelism - active.size();
+    }
+
+    private synchronized Visit nextVisit() {
+        if (sweepRemaining == 0) return null;
+        var visit = new Visit(sweepNames.get(sweepIndex), sweepPeriodic);
+        sweepIndex = sweepIndex + 1 == sweepNames.size() ? 0 : sweepIndex + 1;
+        sweepRemaining--;
+        return visit;
     }
 
     private void submit(Executor executor, Slot slot, StreamState state, Predicate<StreamState> run,
-            Runnable onProgress) {
+            Runnable requestPass) {
         try {
             executor.execute(() -> {
                 boolean progressed = false;
                 try {
                     progressed = run.test(state);
                 } finally {
-                    complete(slot, state, progressed);
+                    // Release this exact local owner before requesting a coalesced pass. A
+                    // successful nonempty batch may start more work; an idle batch can only
+                    // continue the finite unvisited remainder of the current sweep.
+                    if (complete(slot, state, progressed)) requestPass.run();
                 }
-                // Only an actual successful nonempty batch requests another pass, after the local slot exits.
-                if (progressed) onProgress.run();
             });
         } catch (RuntimeException | Error rejected) {
             // If submission did not happen, do not leave the stream marked active. Only this
@@ -98,12 +142,6 @@ final class CdcStreamAdmission {
         int found = Collections.binarySearch(names, lastOffered);
         int start = found < 0 ? -found - 1 : found + 1;
         return start == names.size() ? 0 : start;
-    }
-
-    private synchronized int availableBudget(Map<String, StreamState> running) {
-        // A changed or removed committed definition is not delayed by an earlier local observation.
-        deferred.entrySet().removeIf(entry -> running.get(entry.getKey()) != entry.getValue().state());
-        return parallelism - active.size();
     }
 
     private synchronized boolean available(String name, StreamState state, boolean periodic) {
@@ -123,13 +161,23 @@ final class CdcStreamAdmission {
     }
 
     private synchronized void release(Slot slot) {
-        active.remove(slot.name, slot);
+        if (active.remove(slot.name, slot)) restartRequested = true;
     }
 
-    private synchronized void complete(Slot slot, StreamState state, boolean progressed) {
-        if (active.remove(slot.name, slot) && !progressed) {
+    private synchronized boolean readyForRestart() {
+        return sweepRemaining == 0 && restartRequested && !sweepNames.isEmpty() && active.size() < parallelism;
+    }
+
+    private synchronized boolean complete(Slot slot, StreamState state, boolean progressed) {
+        if (!active.remove(slot.name, slot)) return false;
+        if (progressed) {
+            restartRequested = true;
+        } else {
             deferred.put(slot.name, new Cooldown(state, monotonicNanos.getAsLong() + retryNanos));
         }
+        // Do not turn a stale idle-continuation hint into a fresh sweep. Only
+        // the timer, changed snapshot, or actual nonempty progress grants one.
+        return restartRequested || sweepRemaining > 0;
     }
 
     private record Cooldown(StreamState state, long retryAtNanos) {}
