@@ -1,11 +1,17 @@
 package org.pangrova.persistence.materialization.postgresql;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.GcLedgerEntry;
+import org.pangrova.materialization.api.enums.GcState;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
@@ -20,6 +26,41 @@ class JdbcMaterializationGenerationGcTest extends ContainerTestBase {
     @Test
     void scanCursorSurvivesRepositoryReopenAndWrapsPastProtectedRows() throws Exception {
         verifyScan(MigratedPostgres.create());
+    }
+
+    @Test
+    void originalPendingCollectionDecisionReopensAcrossIndependentRepositories() throws Exception {
+        verifyPendingReplay(MigratedPostgres.create());
+    }
+
+    static void verifyPendingReplay(DataSource source) throws Exception {
+        JdbcMaterializationRepositoryTest.verifySuccessiveScheduledPublications(source);
+        Instant future = Instant.now().plusSeconds(60).truncatedTo(ChronoUnit.MICROS);
+        var owner = new JdbcMaterializationRepository(source);
+        var generation = owner.findCollectableGenerations(future, future, 10).get(0);
+        String evidence = "state=" + generation.state().name() + " attempt=" + generation.producingAttempt().value()
+                + " table=" + generation.physicalTable().qualifiedName();
+        var failed = GcLedgerEntry.pending(generation.id(), evidence, future.minusSeconds(10));
+        owner.recordGcDecision(failed);
+        owner.updateGcDecision(failed.entryId(), GcState.FAILED, future.minusSeconds(9));
+        var peer = new JdbcMaterializationRepository(source);
+        GcLedgerEntry original;
+        var callers = Executors.newFixedThreadPool(2);
+        try {
+            var first = callers.submit(() -> owner.beginGcDecision(generation,
+                    GcLedgerEntry.pending(generation.id(), evidence, future.minusSeconds(5))).orElseThrow());
+            var second = callers.submit(() -> peer.beginGcDecision(generation,
+                    GcLedgerEntry.pending(generation.id(), evidence, future.minusSeconds(5))).orElseThrow());
+            original = first.get(30, TimeUnit.SECONDS);
+            assertThat(second.get(30, TimeUnit.SECONDS)).isEqualTo(original);
+        } finally {
+            callers.shutdownNow();
+        }
+        var reopened = new JdbcMaterializationRepository(source);
+        assertThat(reopened.beginGcDecision(generation, GcLedgerEntry.pending(generation.id(), evidence, future)))
+                .contains(original);
+        assertThat(reopened.findGcHistory(generation.object().tenant(), Optional.of(generation.object()), 10))
+                .hasSize(2).extracting(entry -> entry.entryId()).containsExactly(original.entryId(), failed.entryId());
     }
 
     static void verifyScan(DataSource source) throws Exception {

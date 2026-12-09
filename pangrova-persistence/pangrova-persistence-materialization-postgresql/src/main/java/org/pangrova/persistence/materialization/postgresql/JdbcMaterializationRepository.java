@@ -615,7 +615,9 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                     state = result.getString("state");
                 }
             }
-            if (!expectedState.equals(state) || !collectableUnderLock(connection, generation)) {
+            if (!expectedState.equals(state) || !collectableUnderLock(connection, generation)
+                    || !generation.id().equals(entry.generation())
+                    || !JdbcMaterializationGenerationGc.lockPending(connection, entry)) {
                 return false;
             }
             physicalDrop.run();
@@ -632,7 +634,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             }
             try (PreparedStatement statement = connection.prepareStatement(
                     "UPDATE materialization.gc_ledger SET state='APPLIED', updated_at=? "
-                            + "WHERE entry_id=? AND state<>'APPLIED'")) {
+                            + "WHERE entry_id=? AND state='PENDING'")) {
                 setInstant(statement, 1, event.occurredAt());
                 statement.setObject(2, entry.entryId());
                 statement.executeUpdate();
@@ -928,6 +930,11 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     @Override
     public void recordGcDecision(GcLedgerEntry entry) {
         readerPins.recordGcDecision(entry);
+    }
+
+    @Override
+    public Optional<GcLedgerEntry> beginGcDecision(Generation generation, GcLedgerEntry proposed) {
+        return generationGc.begin(generation, proposed);
     }
 
     @Override

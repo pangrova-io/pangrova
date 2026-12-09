@@ -594,6 +594,13 @@ public interface MaterializationRepository {
     void recordGcDecision(GcLedgerEntry entry);
 
     /**
+     * Persists or reopens the original pending collection decision for the same
+     * observed generation and immutable evidence. A changed generation returns
+     * empty; a previous terminal failure remains history, not a new admission.
+     */
+    Optional<GcLedgerEntry> beginGcDecision(Generation generation, GcLedgerEntry proposed);
+
+    /**
      * Collects one generation while holding its row lock.
      *
      * <p>The generation is re-validated under {@code FOR UPDATE} immediately

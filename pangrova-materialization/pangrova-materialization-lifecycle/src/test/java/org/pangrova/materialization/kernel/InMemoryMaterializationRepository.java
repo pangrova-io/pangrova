@@ -2,6 +2,7 @@ package org.pangrova.materialization.kernel;
 
 import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
 import org.pangrova.materialization.api.enums.GcState;
+import org.pangrova.materialization.api.enums.GcDecision;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -941,7 +942,11 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         Instant now = clock.now();
         boolean pinned = readerPins.getOrDefault(generation.id(), List.of()).stream()
                 .anyMatch(pin -> pin.reader().kind() == ReaderKind.REFRESH_ATTEMPT || pin.isActiveAt(now));
-        if (pinned || hasLiveBase(generation) || publishedGeneration(generation.id())) {
+        if (pinned || hasLiveBase(generation) || publishedGeneration(generation.id())
+                || !generation.id().equals(entry.generation()) || entry.state() != GcState.PENDING
+                || entry.decision() != GcDecision.COLLECT || gcLedger.stream().noneMatch(pending -> pending.entryId().equals(entry.entryId())
+                        && pending.generation().equals(entry.generation()) && pending.decision() == GcDecision.COLLECT
+                        && pending.state() == GcState.PENDING && pending.evidence().equals(entry.evidence()))) {
             return false;
         }
         physicalDrop.run();
@@ -1160,6 +1165,23 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     @Override
     public void recordGcDecision(GcLedgerEntry entry) {
         gcLedger.add(entry);
+    }
+
+    @Override
+    public Optional<GcLedgerEntry> beginGcDecision(Generation generation, GcLedgerEntry proposed) {
+        if (!generation.id().equals(proposed.generation())
+                || proposed.decision() != GcDecision.COLLECT
+                || proposed.state() != GcState.PENDING || !generation.state().canTransitionTo(GenerationState.COLLECTED)) {
+            throw new IllegalArgumentException("GC requires a pending collection for the observed generation");
+        }
+        var current = generations.get(generation.id());
+        if (current == null || current.state() != generation.state()) return Optional.empty();
+        var original = gcLedger.stream().filter(entry -> entry.generation().equals(proposed.generation())
+                && entry.state() == GcState.PENDING && entry.decision() == proposed.decision()
+                && entry.evidence().equals(proposed.evidence())).findFirst();
+        if (original.isPresent()) return original;
+        recordGcDecision(proposed);
+        return Optional.of(proposed);
     }
 
     @Override
