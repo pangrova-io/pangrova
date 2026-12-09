@@ -26,17 +26,8 @@ bool FirstRowHeapComparator::operator()(
   // Min-heap: return true if lhs should come AFTER rhs.
   // We want smallest primary key popped first.
   // For equal keys, lowest sequence number popped first (first row).
-  facebook::velox::CompareFlags flags;
-  flags.nullsFirst = false;
-  flags.ascending = true;
-
-  for (auto idx : key_indices_) {
-    auto cmp = lhs.batch->childAt(idx)->compare(
-        rhs.batch->childAt(idx).get(), lhs.row, rhs.row, flags);
-    if (cmp.has_value() && cmp.value() != 0) {
-      return cmp.value() > 0;
-    }
-  }
+  const auto comparison = comparePersistedPrimaryKeys(lhs, rhs, key_indices_);
+  if (comparison != 0) return comparison > 0;
 
   // Keys are equal: pop lower sequence number first (ascending).
   // lhs should come AFTER rhs if lhs.seq > rhs.seq.
@@ -232,18 +223,7 @@ void FirstRowMergeReader::pushCurrentRow(int reader_index) {
 bool FirstRowMergeReader::keysEqual(
     const HeapEntry& a,
     const HeapEntry& b) const {
-  facebook::velox::CompareFlags flags;
-  flags.nullsFirst = false;
-  flags.ascending = true;
-
-  for (auto idx : key_indices_) {
-    auto cmp = a.batch->childAt(idx)->compare(
-        b.batch->childAt(idx).get(), a.row, b.row, flags);
-    if (cmp.has_value() && cmp.value() != 0) {
-      return false;
-    }
-  }
-  return true;
+  return comparePersistedPrimaryKeys(a, b, key_indices_) == 0;
 }
 
 int64_t FirstRowMergeReader::extractSequenceNumber(

@@ -15,10 +15,10 @@ Table functions produce rows in the FROM clause. `UNNEST` and
 | Function | Description |
 |----------|-------------|
 | `EXPLODE(array)` | Expands an array into rows |
-| `POSEXPLODE(array)` | Expands an array into rows with position index |
+| `POSEXPLODE(array)` | Expands an array into rows, with the one-based position first and then the element value(s) |
 | `GENERATE_SERIES(start, end[, step])` | Generates inclusive BIGINT values; step defaults to 1 |
 | `UNNEST(collection)` | Expands an array or map in the FROM clause |
-| `UNNEST(collection) WITH ORDINALITY` | Adds the position of each expanded row |
+| `UNNEST(collection) WITH ORDINALITY` | Adds the one-based position after the expanded value(s) |
 
 **Example:**
 

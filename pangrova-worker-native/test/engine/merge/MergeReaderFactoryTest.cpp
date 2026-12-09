@@ -3,11 +3,16 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <bit>
 #include <memory>
+#include <type_traits>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "TestMemoryHelper.h"
 #include "engine/split/SplitConfig.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/merge/AggregationMergeReader.h"
@@ -16,6 +21,8 @@
 #include "engine/merge/MergeReaderFactory.h"
 #include "engine/merge/PartialUpdateMergeReader.h"
 #include "velox/type/Type.h"
+#include "velox/vector/DecodedVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace pangrova::merge::test {
 namespace {
@@ -44,6 +51,89 @@ class MergeReaderFactoryTest : public ::testing::Test {
     return config;
   }
 };
+
+// The official Paimon SDK preserves the physical distinction of two signed
+// zero keys across ordinary writes. Exercise the same sorted source rows
+// through all Native MOR engines, including a dictionary-encoded key column.
+class FloatingKeyFileReader final : public RowReaderWrapper {
+ public:
+  explicit FloatingKeyFileReader(RowVectorPtr batch) : batch_(std::move(batch)) {}
+  RowVectorPtr next(uint64_t, facebook::velox::memory::MemoryPool*) override {
+    return std::exchange(batch_, nullptr);
+  }
+  bool hasNext() const override { return static_cast<bool>(batch_); }
+ private:
+  RowVectorPtr batch_;
+};
+
+template <typename T>
+void checkSdkFloatingKeyOrder(const std::string& engine, facebook::velox::memory::MemoryPool* pool,
+    const TypePtr& keyType) {
+  using Bits = std::conditional_t<std::is_same_v<T, float>, uint32_t, uint64_t>;
+  const std::array<T, 4> keys{T{-1}, -T{0}, T{0}, T{1}};
+  auto schema = ROW({"key", "seq", "value"}, {keyType, BIGINT(), INTEGER()});
+  auto source = [&](int version, bool dictionary) {
+    auto key = BaseVector::create(keyType, keys.size(), pool);
+    auto seq = BaseVector::create(BIGINT(), keys.size(), pool);
+    auto value = BaseVector::create(INTEGER(), keys.size(), pool);
+    auto* keyFlat = key->template asFlatVector<T>();
+    auto* seqFlat = seq->asFlatVector<int64_t>();
+    auto* valueFlat = value->asFlatVector<int32_t>();
+    for (vector_size_t row = 0; row < static_cast<vector_size_t>(keys.size()); ++row) {
+      keyFlat->set(dictionary ? keys.size() - 1 - row : row, keys[row]);
+      seqFlat->set(row, version * 100 + row);
+      valueFlat->set(row, version * 100 + row);
+    }
+    if (dictionary) {
+      auto indices = AlignedBuffer::allocate<vector_size_t>(keys.size(), pool);
+      for (vector_size_t row = 0; row < static_cast<vector_size_t>(keys.size()); ++row) {
+        indices->asMutable<vector_size_t>()[row] = keys.size() - 1 - row;
+      }
+      key = BaseVector::wrapInDictionary(nullptr, indices, keys.size(), key);
+    }
+    return std::make_shared<RowVector>(pool, schema, nullptr, keys.size(),
+        std::vector<VectorPtr>{key, seq, value});
+  };
+  split::PaimonConfig config;
+  config.merge_engine = engine;
+  config.needs_merge = true;
+  config.primary_keys = {"key"};
+  config.sequence_column = "seq";
+  if (engine == "aggregation") config.aggregation_specs = {{"value", "SUM"}};
+  auto merger = MergeReaderFactory::create(config, schema);
+  ASSERT_NE(merger, nullptr);
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<FloatingKeyFileReader>(source(0, false)));
+  readers.push_back(std::make_unique<FloatingKeyFileReader>(source(1, true)));
+  merger->initialize(std::move(readers));
+  vector_size_t seen = 0;
+  while (auto rows = merger->next(1, pool)) {
+    ASSERT_EQ(rows->size(), 1);
+    ASSERT_LT(seen, static_cast<vector_size_t>(keys.size()));
+    DecodedVector actualKey(*rows->childAt(0));
+    DecodedVector actualValue(*rows->childAt(2));
+    ASSERT_FALSE(actualKey.isNullAt(0));
+    ASSERT_FALSE(actualValue.isNullAt(0));
+    EXPECT_EQ(std::bit_cast<Bits>(actualKey.valueAt<T>(0)), std::bit_cast<Bits>(keys[seen]));
+    const int expected = engine == "first_row" ? seen
+        : engine == "aggregation" ? 100 + 2 * seen : 100 + seen;
+    EXPECT_EQ(actualValue.valueAt<int32_t>(0), expected);
+    ++seen;
+  }
+  EXPECT_EQ(seen, static_cast<vector_size_t>(keys.size()));
+  EXPECT_EQ(merger->getStats().input_rows, 8);
+  EXPECT_EQ(merger->getStats().output_rows, 4);
+  EXPECT_EQ(merger->getStats().merged_rows, 4);
+}
+
+TEST_F(MergeReaderFactoryTest, PreservesSdkSignedZeroPhysicalPrimaryKeys) {
+  auto pool = pangrova::test::testLeafPool("floating_key_merge");
+  for (const std::string engine : {"deduplicate", "partial_update", "aggregation", "first_row"}) {
+    SCOPED_TRACE(engine);
+    checkSdkFloatingKeyOrder<float>(engine, pool.get(), REAL());
+    checkSdkFloatingKeyOrder<double>(engine, pool.get(), DOUBLE());
+  }
+}
 
 // =============================================================================
 // Returns nullptr when needs_merge is false (COW / read-optimized).

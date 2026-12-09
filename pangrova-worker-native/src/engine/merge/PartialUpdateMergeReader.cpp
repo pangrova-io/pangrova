@@ -199,18 +199,7 @@ void PartialUpdateMergeReader::pushCurrentRow(int reader_index) {
 bool PartialUpdateMergeReader::keysEqual(
     const HeapEntry& a,
     const HeapEntry& b) const {
-  facebook::velox::CompareFlags flags;
-  flags.nullsFirst = false;
-  flags.ascending = true;
-
-  for (auto idx : key_indices_) {
-    auto cmp = a.batch->childAt(idx)->compare(
-        b.batch->childAt(idx).get(), a.row, b.row, flags);
-    if (cmp.has_value() && cmp.value() != 0) {
-      return false;
-    }
-  }
-  return true;
+  return comparePersistedPrimaryKeys(a, b, key_indices_) == 0;
 }
 
 int64_t PartialUpdateMergeReader::extractSequenceNumber(

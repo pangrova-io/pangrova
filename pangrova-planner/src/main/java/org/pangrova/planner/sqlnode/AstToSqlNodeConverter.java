@@ -44,6 +44,8 @@ import org.apache.calcite.sql.SqlPivot;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSelectKeyword;
 import org.apache.calcite.sql.SqlSnapshot;
+import org.apache.calcite.sql.SqlStarExclude;
+import org.apache.calcite.sql.SqlUnnestOperator;
 import org.apache.calcite.sql.SqlUnpivot;
 import org.apache.calcite.sql.SqlUnresolvedFunction;
 import org.apache.calcite.sql.SqlWith;
@@ -300,22 +302,49 @@ public final class AstToSqlNodeConverter {
         SqlNode unnest;
         if (funcRef.functionType() == TableFunctionType.POSEXPLODE
                 || funcRef.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
-            // Preserve the value column followed by the ordinality column.
-            unnest = new org.apache.calcite.sql.SqlUnnestOperator(true)
+            // Keep the standard UNNEST layout through validation and relational lowering.
+            unnest = new SqlUnnestOperator(true)
                     .createCall(POS, argument);
         } else {
             unnest = SqlStdOperatorTable.UNNEST.createCall(POS, argument);
         }
-        if (funcRef.alias().isPresent()) {
-            List<SqlNode> operands = new java.util.ArrayList<>();
-            operands.add(unnest);
-            operands.add(new SqlIdentifier(funcRef.alias().get(), POS));
-            for (String colAlias : funcRef.columnAliases()) {
-                operands.add(new SqlIdentifier(colAlias, POS));
-            }
-            return SqlStdOperatorTable.AS.createCall(POS, operands.toArray(SqlNode[]::new));
+        if (funcRef.functionType() == TableFunctionType.POSEXPLODE) {
+            return positionFirst(funcRef, unnest);
         }
-        return unnest;
+        return aliasTableFunction(unnest, funcRef, funcRef.columnAliases());
+    }
+
+    private static SqlNode aliasTableFunction(SqlNode node, TableFunctionRef funcRef, List<String> columnAliases) {
+        if (funcRef.alias().isEmpty()) {
+            return node;
+        }
+        List<SqlNode> operands = new ArrayList<>();
+        operands.add(node);
+        operands.add(new SqlIdentifier(funcRef.alias().orElseThrow(), POS));
+        for (String columnAlias : columnAliases) {
+            operands.add(new SqlIdentifier(columnAlias, POS));
+        }
+        return SqlStdOperatorTable.AS.createCall(POS, operands.toArray(SqlNode[]::new));
+    }
+
+    /** POSEXPLODE exposes the position before the collection's expanded fields. */
+    private static SqlNode positionFirst(TableFunctionRef funcRef, SqlNode unnest) {
+        // Bind aliases against the standard element(s)-then-ordinality layout first.
+        // This preserves Calcite's column count, types, and scalar table-alias behavior.
+        var columns = new ArrayList<>(funcRef.columnAliases());
+        String position = SqlUnnestOperator.ORDINALITY_COLUMN_NAME;
+        if (!columns.isEmpty()) {
+            position = columns.remove(0);
+            columns.add(position);
+        }
+        SqlNode input = aliasTableFunction(unnest, funcRef, columns);
+        var ordinal = new SqlIdentifier(position, POS);
+        // Let Calcite derive the remaining fields: ARRAY, MAP and ROW may have different widths.
+        var rest = new SqlStarExclude(POS, SqlIdentifier.star(POS),
+                new SqlNodeList(List.of(new SqlIdentifier(position, POS)), POS));
+        var projection = new SqlSelect(POS, null, new SqlNodeList(List.of(ordinal, rest), POS),
+                input, null, null, null, null, null, null, null, null, null);
+        return aliasTableFunction(SqlStdOperatorTable.LATERAL.createCall(POS, projection), funcRef, List.of());
     }
 
     private SqlNode convertGenerateSeries(TableFunctionRef funcRef) {

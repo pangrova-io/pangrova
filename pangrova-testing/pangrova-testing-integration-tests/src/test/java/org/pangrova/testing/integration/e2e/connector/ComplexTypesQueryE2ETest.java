@@ -127,12 +127,16 @@ class ComplexTypesQueryE2ETest extends PangrovaE2ETestBase {
             executeDdl("CREATE TABLE " + fqn()
                     + " (id BIGINT, items ARRAY(VARCHAR))");
             executeDml("INSERT INTO " + fqn() + " VALUES "
-                    + "(1, ARRAY['x', 'y', 'z'])");
+                    + "(1, ARRAY['x', 'y', 'z']),"
+                    + "(2, ARRAY['p'])");
 
             List<TypedRow> rows = executeQuery(
                     "SELECT id, pos, item FROM " + fqn()
                     + ", LATERAL POSEXPLODE(items) AS t(pos, item)");
-            assertThat(rows).hasSize(3);
+            assertThat(rows).extracting(row -> row.getLong("id"),
+                    row -> row.getInt("pos"), row -> row.getString("item"))
+                    .containsExactlyInAnyOrder(tuple(1L, 1, "x"), tuple(1L, 2, "y"),
+                            tuple(1L, 3, "z"), tuple(2L, 1, "p"));
 
             executeDdl("DROP TABLE " + fqn());
         }
