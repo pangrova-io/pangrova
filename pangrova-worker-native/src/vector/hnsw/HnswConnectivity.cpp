@@ -16,8 +16,8 @@ namespace {
 constexpr uint32_t kUnassigned = std::numeric_limits<uint32_t>::max();
 
 struct Components {
-  std::vector<uint32_t> membership;
-  std::vector<uint32_t> minimum;
+  resource::OwnerVector<uint32_t> membership;
+  resource::OwnerVector<uint32_t> minimum;
 };
 
 struct DfsFrame {
@@ -27,18 +27,22 @@ struct DfsFrame {
 
 // Iterative Tarjan: one forward traversal, no reverse-edge copy and no
 // recursion proportional to the number of source vectors.
-Components stronglyConnectedComponents(const LevelGraph& graph, size_t maximum) {
+Components stronglyConnectedComponents(const LevelGraph& graph, size_t maximum,
+    resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) {
   const size_t size = graph.size();
-  std::vector<uint32_t> discovery(size, kUnassigned);
-  std::vector<uint32_t> low(size);
-  std::vector<uint8_t> active(size, 0);
-  std::vector<uint32_t> stack;
-  std::vector<DfsFrame> frames;
+  resource::OwnerVector<uint32_t> discovery(size, kUnassigned, &owner);
+  resource::OwnerVector<uint32_t> low(size, &owner);
+  resource::OwnerVector<uint8_t> active(size, 0, &owner);
+  resource::OwnerVector<uint32_t> stack(&owner);
+  resource::OwnerVector<DfsFrame> frames(&owner);
   stack.reserve(size);
   frames.reserve(size);
-  Components result{std::vector<uint32_t>(size, kUnassigned), {}};
+  Components result{resource::OwnerVector<uint32_t>(size, kUnassigned, &owner),
+      resource::OwnerVector<uint32_t>(&owner)};
   result.minimum.reserve(size);
   uint32_t sequence = 0;
+  size_t work = 0;
+  const auto live = [&] { if ((++work % 256) == 0) checkpoint(); };
   auto discover = [&](uint32_t node) {
     discovery[node] = low[node] = sequence++;
     active[node] = 1;
@@ -46,9 +50,11 @@ Components stronglyConnectedComponents(const LevelGraph& graph, size_t maximum) 
     frames.push_back({node, 0});
   };
   for (uint32_t root = 0; root < size; ++root) {
+    live();
     if (discovery[root] != kUnassigned) continue;
     discover(root);
     while (!frames.empty()) {
+      live();
       auto& frame = frames.back();
       const uint32_t node = frame.node;
       if (graph[node].empty()) throw std::logic_error("HNSW node lacks level zero");
@@ -72,6 +78,7 @@ Components stronglyConnectedComponents(const LevelGraph& graph, size_t maximum) 
         const auto component = static_cast<uint32_t>(result.minimum.size());
         uint32_t member;
         do {
+          live();
           member = stack.back();
           stack.pop_back();
           active[member] = 0;
@@ -87,6 +94,7 @@ Components stronglyConnectedComponents(const LevelGraph& graph, size_t maximum) 
       }
     }
   }
+  checkpoint();
   return result;
 }
 
@@ -117,27 +125,33 @@ uint64_t connectivityScratchBytes(uint64_t count) {
   return count * std::max(kTarjanBytes, kRepairBytes);
 }
 
-void ensureLevelZeroConnectivity(LevelGraph& graph, size_t maximum, const VertexDistance& distance) {
+void ensureLevelZeroConnectivity(LevelGraph& graph, size_t maximum, const VertexDistance& distance,
+    const std::function<void()>& checkpoint) {
+  auto& owner = *graph.get_allocator().resource();
   if (graph.empty() || graph.size() >= kUnassigned || maximum == 0 || maximum >= kUnassigned) {
     throw std::invalid_argument("HNSW connectivity requires a non-empty bounded graph");
   }
+  checkpoint();
   const auto count = static_cast<uint32_t>(graph.size());
   {
-    const auto components = stronglyConnectedComponents(graph, maximum);
+    const auto components = stronglyConnectedComponents(graph, maximum, owner, checkpoint);
     if (components.minimum.size() <= 1) return; // Connected builds retain exactly their original edges.
     const auto component_count = static_cast<uint32_t>(components.minimum.size());
-    std::vector<uint32_t> order;
+    resource::OwnerVector<uint32_t> order(&owner);
     order.reserve(component_count);
     for (uint32_t node = 0; node < count; ++node) {
+      if ((node % 256) == 0) checkpoint();
       const auto component = components.membership[node];
       if (components.minimum[component] == node) order.push_back(component);
     }
-    std::vector<uint32_t> next(component_count);
+    resource::OwnerVector<uint32_t> next(component_count, &owner);
     for (uint32_t index = 0; index < component_count; ++index) {
+      if ((index % 256) == 0) checkpoint();
       next[order[index]] = order[(index + 1) % component_count];
     }
-    std::vector<BridgePlan> plans(component_count);
+    resource::OwnerVector<BridgePlan> plans(component_count, &owner);
     for (uint32_t node = 0; node < count; ++node) {
+      checkpoint();
       const auto component = components.membership[node];
       auto& plan = plans[component];
       if (plan.kind == BridgeKind::EXISTS) continue;
@@ -170,6 +184,7 @@ void ensureLevelZeroConnectivity(LevelGraph& graph, size_t maximum, const Vertex
       // A cycle among the original strongly connected components. Replacing
       // only external edges preserves all within-component paths.
       for (uint32_t component = 0; component < component_count; ++component) {
+        if ((component % 256) == 0) checkpoint();
         const auto& plan = plans[component];
         if (plan.kind == BridgeKind::EXISTS) continue;
         auto& edges = graph[plan.donor][0];
@@ -183,6 +198,7 @@ void ensureLevelZeroConnectivity(LevelGraph& graph, size_t maximum, const Vertex
       // reserves one existing degree slot per node; it provides strong
       // reachability from every possible upper-layer descent entry.
       for (uint32_t node = 0; node < count; ++node) {
+        if ((node % 256) == 0) checkpoint();
         const auto target = static_cast<int64_t>((node + 1) % count);
         auto& edges = graph[node][0];
         if (std::find(edges.begin(), edges.end(), target) != edges.end()) continue;
@@ -191,7 +207,7 @@ void ensureLevelZeroConnectivity(LevelGraph& graph, size_t maximum, const Vertex
       }
     }
   }
-  if (stronglyConnectedComponents(graph, maximum).minimum.size() != 1) {
+  if (stronglyConnectedComponents(graph, maximum, owner, checkpoint).minimum.size() != 1) {
     throw std::logic_error("HNSW level zero connectivity repair did not converge");
   }
 }

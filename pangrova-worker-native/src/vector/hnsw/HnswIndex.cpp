@@ -45,7 +45,20 @@ uint64_t splitMix64(uint64_t value) {
 
 }  // namespace
 
-HnswIndex::HnswIndex(HnswConfig config) : config_(config) {}
+HnswIndex::HnswIndex(HnswConfig config, resource::OwnerMemoryResource& owner)
+    : config_(config), vectors_(&owner), levels_(&owner), links_(&owner) {}
+
+void HnswIndex::initializeGraph(size_t count) {
+  links_.clear();
+  links_.reserve(count);
+  for (size_t i = 0; i < count; ++i) links_.emplace_back(&allocationOwner());
+}
+
+void HnswIndex::initializeLevels(size_t node, size_t count) {
+  auto& levels = links_[node];
+  levels.reserve(count);
+  for (size_t i = 0; i < count; ++i) levels.emplace_back(&allocationOwner());
+}
 
 const float* HnswIndex::vectorAt(int64_t node) const {
   return vectors_.data() + node * config_.dimension;
@@ -157,7 +170,7 @@ resource::OwnerVector<HnswIndex::Neighbor> HnswIndex::searchLayer(
 }
 
 void HnswIndex::prune(int64_t node, int32_t level, int64_t maximum,
-                      std::vector<Neighbor>& scratch) {
+                      resource::OwnerVector<Neighbor>& scratch, const std::function<void()>& checkpoint) {
   auto& neighbors = links_[static_cast<size_t>(node)][static_cast<size_t>(level)];
   scratch.clear();
   const auto* base = vectorAt(node);
@@ -165,6 +178,7 @@ void HnswIndex::prune(int64_t node, int32_t level, int64_t maximum,
   // The old comparator repeatedly measured the same high-dimensional edge.
   // Preserve its exact distance and node-id order, evaluating each edge once.
   for (int64_t neighbor : neighbors) {
+    checkpoint();
     scratch.push_back({neighbor, vectorDistance(base, vectorAt(neighbor), dimension)});
   }
   std::sort(scratch.begin(), scratch.end(), [](const Neighbor& left, const Neighbor& right) {
@@ -180,13 +194,13 @@ void HnswIndex::prune(int64_t node, int32_t level, int64_t maximum,
 }
 
 void HnswIndex::connect(int64_t node, int64_t neighbor, int32_t level,
-                        std::vector<Neighbor>& scratch) {
+                        resource::OwnerVector<Neighbor>& scratch, const std::function<void()>& checkpoint) {
   links_[static_cast<size_t>(node)][static_cast<size_t>(level)].push_back(neighbor);
   links_[static_cast<size_t>(neighbor)][static_cast<size_t>(level)].push_back(node);
   prune(node, level, level == 0 ? config_.max_connections * 2
-                               : config_.max_connections, scratch);
+                               : config_.max_connections, scratch, checkpoint);
   prune(neighbor, level, level == 0 ? config_.max_connections * 2
-                                   : config_.max_connections, scratch);
+                                   : config_.max_connections, scratch, checkpoint);
 }
 
 uint64_t HnswIndex::estimatePeakBuildBytes(
@@ -225,8 +239,9 @@ uint64_t HnswIndex::estimatePeakBuildBytes(
 
 void HnswIndex::build(
     const float* vectors, int64_t count, int64_t dimension,
-    uint64_t memory_grant_bytes, uint64_t retained_input_bytes) {
-  if (vectors == nullptr || count <= 0 ||
+    uint64_t memory_grant_bytes, uint64_t retained_input_bytes,
+    const std::function<void()>& checkpoint) {
+  if (!checkpoint || vectors == nullptr || count <= 0 ||
       static_cast<uint64_t>(count) > kMaximumNodes || dimension <= 0 ||
       static_cast<uint64_t>(dimension) > kMaximumDimension ||
       config_.dimension != dimension ||
@@ -247,18 +262,25 @@ void HnswIndex::build(
     throw std::runtime_error(
         "RESOURCE_EXHAUSTED: HNSW estimated peak exceeds memory grant");
   }
+  checkpoint();
   vectors_.assign(vectors, vectors + values);
   levels_.resize(static_cast<size_t>(count));
   // A new build owns a new graph; retained adjacency from a previous standalone
   // build must never participate in insertion or the connectivity proof.
-  links_.clear();
-  links_.resize(static_cast<size_t>(count));
+  initializeGraph(static_cast<size_t>(count));
   entry_point_ = -1;
   maximum_level_ = -1;
+  // Check every inserted row and every bounded tranche of its search and
+  // pruning distance work, rather than querying the task clock per edge.
+  uint64_t traversal_work = 0;
+  const std::function<void()> traversal_checkpoint = [&] {
+    if ((++traversal_work % 64) == 0) checkpoint();
+  };
   for (int64_t node = 0; node < count; ++node) {
+    checkpoint();
     const int32_t node_level = deterministicLevel(node);
     levels_[static_cast<size_t>(node)] = node_level;
-    links_[static_cast<size_t>(node)].resize(static_cast<size_t>(node_level) + 1);
+    initializeLevels(static_cast<size_t>(node), static_cast<size_t>(node_level) + 1);
     if (entry_point_ < 0) {
       entry_point_ = node;
       maximum_level_ = node_level;
@@ -273,12 +295,12 @@ void HnswIndex::build(
     }
     int64_t entry = entry_point_;
     for (int32_t level = maximum_level_; level > node_level; --level) {
-      entry = greedySearch(vectorAt(node), entry, level);
+      entry = greedySearch(vectorAt(node), entry, level, &traversal_checkpoint);
     }
     for (int32_t level = std::min(node_level, maximum_level_);
          level >= 0; --level) {
       auto candidates = searchLayer(
-          vectorAt(node), entry, level, config_.ef_construction, node, resource::standaloneHeapResource());
+          vectorAt(node), entry, level, config_.ef_construction, node, allocationOwner(), &traversal_checkpoint);
       const size_t selected = std::min(
           candidates.size(), static_cast<size_t>(config_.max_connections));
       // Reuse one temporary edge list across connections on this level. The
@@ -286,10 +308,11 @@ void HnswIndex::build(
       // ef-sized result and at most 2*M+1 neighbors coexist, below the
       // existing 96*ef scratch estimate (ef >= M >= 2).
       static_assert(sizeof(Neighbor) <= 24);
-      std::vector<Neighbor> prune_scratch;
+      resource::OwnerVector<Neighbor> prune_scratch(&allocationOwner());
       prune_scratch.reserve(static_cast<size_t>(config_.max_connections * 2 + 1));
       for (size_t index = 0; index < selected; ++index) {
-        connect(node, candidates[index].node_id, level, prune_scratch);
+        traversal_checkpoint();
+        connect(node, candidates[index].node_id, level, prune_scratch, traversal_checkpoint);
       }
       if (!candidates.empty()) {
         entry = candidates.front().node_id;
@@ -310,7 +333,7 @@ void HnswIndex::build(
   detail::ensureLevelZeroConnectivity(links_, static_cast<size_t>(config_.max_connections * 2),
       [&](uint32_t left, uint32_t right) {
         return vectorDistance(vectorAt(left), vectorAt(right), static_cast<size_t>(dimension));
-      });
+      }, checkpoint);
   if (memory_grant_bytes != std::numeric_limits<uint64_t>::max() &&
       checkedAdd(retained_input_bytes, memoryBytes()) > memory_grant_bytes) {
     throw std::runtime_error("RESOURCE_EXHAUSTED: HNSW connected graph exceeds memory grant");
@@ -348,7 +371,8 @@ resource::OwnerVector<HnswCandidate> HnswIndex::search(
   return result;
 }
 
-bool HnswIndex::save(const std::string& path) const {
+bool HnswIndex::save(const std::string& path, const std::function<void()>& checkpoint) const {
+  checkpoint();
   std::ofstream output(path, std::ios::binary | std::ios::trunc);
   if (!output || levels_.empty()) {
     return false;
@@ -360,18 +384,20 @@ bool HnswIndex::save(const std::string& path) const {
   ann::writeUint64(output, static_cast<uint64_t>(config_.metric));
   ann::writeUint64(output, static_cast<uint64_t>(entry_point_));
   ann::writeUint32(output, static_cast<uint32_t>(maximum_level_));
-  if (!ann::writeLittleEndianArray<float>(output, vectors_)) {
+  if (!ann::writeLittleEndianArray<float>(output, vectors_, checkpoint)) {
     return false;
   }
   for (size_t node = 0; node < levels_.size(); ++node) {
+    checkpoint();
     ann::writeUint32(output, static_cast<uint32_t>(levels_[node]));
     for (const auto& level : links_[node]) {
       ann::writeUint32(output, static_cast<uint32_t>(level.size()));
-      if (!ann::writeLittleEndianArray<int64_t>(output, level)) {
+      if (!ann::writeLittleEndianArray<int64_t>(output, level, checkpoint)) {
         return false;
       }
     }
   }
+  checkpoint();
   output.flush();
   return output.good();
 }
@@ -406,7 +432,7 @@ std::optional<uint64_t> HnswIndex::residentBytesFromDisk(
         resident, checkedMultiply(count, sizeof(int32_t)));
     resident = checkedAdd(
         resident,
-        checkedMultiply(count, sizeof(std::vector<std::vector<int64_t>>)));
+        checkedMultiply(count, sizeof(detail::Levels)));
     input.seekg(static_cast<std::streamoff>(vector_bytes), std::ios::cur);
     if (!input) {
       return std::nullopt;
@@ -421,7 +447,7 @@ std::optional<uint64_t> HnswIndex::residentBytesFromDisk(
           resident,
           checkedMultiply(
               static_cast<uint64_t>(level_count) + 1,
-              sizeof(std::vector<int64_t>)));
+              sizeof(detail::Neighbors)));
       for (uint32_t level = 0; level <= level_count; ++level) {
         uint32_t degree = 0;
         if (!ann::readUint32(input, degree) || degree > connections * 2) {
@@ -471,7 +497,7 @@ bool HnswIndex::load(
   HnswIndex loaded({static_cast<int64_t>(dimension),
                     static_cast<int64_t>(connections),
                     static_cast<int64_t>(connections),
-                    static_cast<DistanceMetric>(metric)});
+                    static_cast<DistanceMetric>(metric)}, allocationOwner());
   loaded.vectors_.resize(static_cast<size_t>(count * dimension));
   if (!ann::readLittleEndianArray<float>(input, loaded.vectors_) ||
       std::any_of(loaded.vectors_.begin(), loaded.vectors_.end(),
@@ -479,7 +505,7 @@ bool HnswIndex::load(
     return false;
   }
   loaded.levels_.resize(static_cast<size_t>(count));
-  loaded.links_.resize(static_cast<size_t>(count));
+  loaded.initializeGraph(static_cast<size_t>(count));
   for (uint64_t node = 0; node < count; ++node) {
     uint32_t level_count = 0;
     if (!ann::readUint32(input, level_count) || level_count > kMaximumLevel ||
@@ -487,7 +513,7 @@ bool HnswIndex::load(
       return false;
     }
     loaded.levels_[node] = static_cast<int32_t>(level_count);
-    loaded.links_[node].resize(static_cast<size_t>(level_count) + 1);
+    loaded.initializeLevels(node, static_cast<size_t>(level_count) + 1);
     for (auto& level : loaded.links_[node]) {
       uint32_t degree = 0;
       if (!ann::readUint32(input, degree) || degree > connections * 2) {
@@ -497,7 +523,7 @@ bool HnswIndex::load(
       if (!ann::readLittleEndianArray<int64_t>(input, level)) {
         return false;
       }
-      std::unordered_set<int64_t> unique;
+      resource::OwnerUnorderedSet<int64_t> unique{resource::OwnerAllocator<int64_t>(&allocationOwner())};
       for (const int64_t neighbor : level) {
         if (neighbor < 0 || static_cast<uint64_t>(neighbor) >= count ||
             static_cast<uint64_t>(neighbor) == node || !unique.emplace(neighbor).second) {
@@ -512,16 +538,23 @@ bool HnswIndex::load(
   }
   loaded.entry_point_ = static_cast<int64_t>(entry);
   loaded.maximum_level_ = static_cast<int32_t>(maximum_level);
-  *this = std::move(loaded);
+  // Both instances were created with the same owner; exchange the fully
+  // verified graph without copying any nested container into a different owner.
+  config_ = loaded.config_;
+  vectors_.swap(loaded.vectors_);
+  levels_.swap(loaded.levels_);
+  links_.swap(loaded.links_);
+  entry_point_ = loaded.entry_point_;
+  maximum_level_ = loaded.maximum_level_;
   return true;
 }
 
 uint64_t HnswIndex::memoryBytes() const {
   uint64_t result = sizeof(*this) + vectors_.capacity() * sizeof(float) +
       levels_.capacity() * sizeof(int32_t) +
-      links_.capacity() * sizeof(std::vector<std::vector<int64_t>>);
+      links_.capacity() * sizeof(detail::Levels);
   for (const auto& node : links_) {
-    result += node.capacity() * sizeof(std::vector<int64_t>);
+    result += node.capacity() * sizeof(detail::Neighbors);
     for (const auto& level : node) {
       result += level.capacity() * sizeof(int64_t);
     }

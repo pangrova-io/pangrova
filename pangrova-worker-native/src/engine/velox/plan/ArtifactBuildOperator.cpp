@@ -734,14 +734,14 @@ void ArtifactBuildOperator::buildAndPublish() {
                           static_cast<int64_t>(row_positions_.size()),
                           dimension_, graph_path, context);
   } else if (config_.kind == ArtifactBuildKind::HNSW) {
-    vector::hnsw::HnswIndex index(config_.hnsw);
+    vector::hnsw::HnswIndex index(config_.hnsw, input_memory_);
     const uint64_t retained_input_bytes = std::max(input_memory_.liveBytes(),
         static_cast<uint64_t>(vectors_.capacity() * sizeof(float) +
             row_positions_.capacity() * sizeof(uint64_t) +
             unique_row_positions_.size() * 64));
     index.build(vectors_.data(), static_cast<int64_t>(row_positions_.size()),
-                dimension_, config_.task.max_input_bytes, retained_input_bytes);
-    VELOX_USER_CHECK(index.save(graph_path),
+                dimension_, config_.task.max_input_bytes, retained_input_bytes, artifact_output_checkpoint);
+    VELOX_USER_CHECK(index.save(graph_path, artifact_output_checkpoint),
                      "Failed to save Native HNSW index");
     vector::ann::writeRawVectorSidecar(vectors_path, vectors_, artifact_output_checkpoint);
   } else {
@@ -800,8 +800,8 @@ void ArtifactBuildOperator::buildAndPublish() {
   const auto elapsed = std::chrono::steady_clock::now() - started;
   report.mutable_usage()->set_cpu_nanos(
       std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-  // Exact allocation-request peak for retained source input; graph-specific
-  // admission and its existing scratch accounting remain independent.
+  // Exact allocation-request peak includes HNSW and IVF-PQ resident or scratch
+  // storage charged to this owner. DiskANN retains its separate graph admission.
   report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
   report.mutable_usage()->set_spill_bytes(local_output_bytes);
   report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
