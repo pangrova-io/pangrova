@@ -116,7 +116,7 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
         var tasks = planSdkGroups(table, snapshot, requireAuthority);
         requireAuthority.run();
         var collected = new ArrayList<CompactionPlan.Group>();
-        var hasMore = planGroups(table, snapshot, tasks, plan.budget(), cursor.ordinal(), collected);
+        var hasMore = planGroups(table, snapshot, tasks, cursor, collected);
         Optional<CompactionPlanPage.Cursor> next = Optional.empty();
         if (hasMore) {
             long nextOrdinal = cursor.ordinal() + collected.size();
@@ -422,18 +422,29 @@ public final class PaimonCompactionMaintenance implements CompactionMaintenance 
     }
 
     private boolean planGroups(FileStoreTable table, Snapshot snapshot, List<PaimonCompactionInputGroup> tasks,
-            CompactionPlan.Budget spiBudget, long fromOrdinal, List<CompactionPlan.Group> collected) {
-        String[] layoutFingerprint = {null};
-        int emitted = 0;
-        for (int i = 0; i < tasks.size(); i++) {
-            if (layoutFingerprint[0] == null) {
-                layoutFingerprint[0] = layoutFingerprint(table);
+            CompactionPlanPage.Cursor cursor, List<CompactionPlan.Group> collected) {
+        var plan = cursor.plan();
+        var spiBudget = plan.budget();
+        if (cursor.ordinal() >= tasks.size()) return false;
+        String layout = layoutFingerprint(table);
+        // The validated provider cursor and encoded group references are ASCII.
+        // Include the actual incoming AND outgoing continuation bytes; leaving
+        // either out can turn an otherwise valid first group into an unusable page.
+        long used = cursor.token().map(String::length).orElse(0);
+        for (int i = Math.toIntExact(cursor.ordinal()); i < tasks.size(); i++) {
+            if (collected.size() >= spiBudget.maxGroupsPerPage()) return true;
+            var group = toSpiGroup(i, table, snapshot, tasks.get(i), layout);
+            int referenceBytes = group.inputReference().length();
+            int nextTokenBytes = i + 1 < tasks.size() ? continuationToken(plan.fingerprint(), i + 1L).length() : 0;
+            if (used + referenceBytes + nextTokenBytes > spiBudget.maxReferenceBytesPerPage()) {
+                if (collected.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "One Paimon compaction group and its cursors exceed the page budget");
+                }
+                return true;
             }
-            long current = i;
-            if (current < fromOrdinal) continue;
-            if (emitted >= spiBudget.maxGroupsPerPage()) return true;
-            collected.add(toSpiGroup(current, table, snapshot, tasks.get(i), layoutFingerprint[0]));
-            emitted++;
+            collected.add(group);
+            used += referenceBytes;
         }
         return false;
     }

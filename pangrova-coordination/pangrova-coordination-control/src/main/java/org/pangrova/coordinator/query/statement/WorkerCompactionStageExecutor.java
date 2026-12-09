@@ -10,10 +10,13 @@ import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.BooleanSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Bounded visit to one already issued page of actual Worker stage attempts.
@@ -29,12 +32,19 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
     private final ExecutionAnchor anchor;
     private final AdmissionSelector selector;
     private final int maxActionsPerVisit;
+    private final LongSupplier monotonicNanos;
     private PageProgress current;
 
     /** Binds the caller-owned run context and bounded visit policy to the existing dispatcher. */
     public WorkerCompactionStageExecutor(WorkerCompactionStageDispatcher dispatcher,
             CatalogExecutionBinding catalog, String schema, String table, ExecutionAnchor anchor,
             AdmissionSelector selector, int maxActionsPerVisit) {
+        this(dispatcher, catalog, schema, table, anchor, selector, maxActionsPerVisit, System::nanoTime);
+    }
+
+    WorkerCompactionStageExecutor(WorkerCompactionStageDispatcher dispatcher,
+            CatalogExecutionBinding catalog, String schema, String table, ExecutionAnchor anchor,
+            AdmissionSelector selector, int maxActionsPerVisit, LongSupplier monotonicNanos) {
         this.dispatcher = Objects.requireNonNull(dispatcher, "dispatcher");
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.schema = Objects.requireNonNull(schema, "schema");
@@ -45,6 +55,7 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
             throw new IllegalArgumentException("Compaction scheduler visit requires a positive action limit");
         }
         this.maxActionsPerVisit = maxActionsPerVisit;
+        this.monotonicNanos = Objects.requireNonNull(monotonicNanos, "monotonic clock");
     }
 
     void requireRun(CompactionPlan plan) {
@@ -56,13 +67,20 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
     @Override
     public Optional<List<CompactionStage.Receipt>> stageOrReplayAvailable(
             CompactionPageAuthority.Issued issued, Runnable requireAuthority) {
-        return forVisit().stageOrReplayAvailable(issued, requireAuthority);
+        return forVisit(Duration.ofNanos(Long.MAX_VALUE)).stageOrReplayAvailable(issued, requireAuthority);
     }
 
-    /** One budget spans every page in the caller's scheduler quantum. */
-    CompactionPageExecution.DeferredStageExecutor forVisit() {
+    /** One action and elapsed budget spans every group and page in the scheduler quantum. */
+    CompactionPageExecution.DeferredStageExecutor forVisit(Duration elapsedLimit) {
+        long quantum = Objects.requireNonNull(elapsedLimit, "elapsed limit").toNanos();
+        if (quantum <= 0) throw new IllegalArgumentException("Compaction elapsed limit must be positive");
         var budget = new VisitBudget(maxActionsPerVisit);
-        return (issued, requireAuthority) -> stagePage(issued, requireAuthority, budget);
+        long started = monotonicNanos.getAsLong();
+        // Always allow the first complete group operation. Yield only between groups;
+        // expiry cannot cancel a dispatched task, infer a drain, or advance the page.
+        BooleanSupplier canBeginGroup = () -> budget.remaining == maxActionsPerVisit
+                || monotonicNanos.getAsLong() - started < quantum;
+        return (issued, requireAuthority) -> stagePage(issued, requireAuthority, budget, canBeginGroup);
     }
 
     /** A partial finite sweep has never visited every currently pending original group. */
@@ -72,7 +90,8 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
     }
 
     private synchronized Optional<List<CompactionStage.Receipt>> stagePage(
-            CompactionPageAuthority.Issued issued, Runnable requireAuthority, VisitBudget budget) {
+            CompactionPageAuthority.Issued issued, Runnable requireAuthority, VisitBudget budget,
+            BooleanSupplier canBeginGroup) {
         requireRun(issued.page().cursor().plan());
         requireAuthority.run();
         if (current == null || !current.issued.page().cursor().equals(issued.page().cursor())) {
@@ -88,7 +107,7 @@ public final class WorkerCompactionStageExecutor implements CompactionPageExecut
         int allowance = Math.min(budget.remaining, current.unvisited);
         for (int i = 0; i < allowance; i++) {
             requireAuthority.run();
-            if (!budget.take()) break;
+            if (!canBeginGroup.getAsBoolean() || !budget.take()) break;
             int index = current.pending.getFirst();
             var attempt = issued.attempts().get(index);
             var work = new CompactionStageCodec.Work(catalog, schema, table,

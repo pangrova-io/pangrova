@@ -58,7 +58,8 @@ public final class WorkerCompactionRunScheduler {
         if (!plan.equals(requested.plan())) {
             throw new IllegalArgumentException("Compaction visitor requires its original admitted plan");
         }
-        var execution = CompactionPageExecution.withDeferredStages(connector, authority, stages.forVisit());
+        var execution = CompactionPageExecution.withDeferredStages(
+                connector, authority, stages.forVisit(elapsedLimit));
         return execution.advanceAvailableBatch(requested, pageLimit, elapsedLimit, requireAuthority, onSettled);
     }
 }

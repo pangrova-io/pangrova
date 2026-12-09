@@ -338,6 +338,75 @@ class WorkerCompactionStageDispatcherTest {
     }
 
     @Test
+    void elapsedVisitBudgetYieldsInsideTheOriginalPendingPageAndReplaysAfterRestart() {
+        var f = new Fixture();
+        var plan = f.work.attempt().plan();
+        var attempts = new ArrayList<CompactionStage.Attempt>();
+        attempts.add(f.work.attempt());
+        for (int i = 1; i <= 2; i++) {
+            var group = new CompactionPlan.Group(i, f.work.attempt().group().scope(),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex("input-" + i), "inventory-" + i,
+                    1, 10, 4096);
+            attempts.add(new CompactionStage.Attempt(plan, group, UUID.randomUUID()));
+        }
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        var page = new CompactionPlanPage(cursor,
+                attempts.stream().map(CompactionStage.Attempt::group).toList(), Optional.empty());
+        var authority = new SchedulerPage(new CompactionPageAuthority.Issued(page, attempts));
+        // All original Worker receipts and joined drains have become available during the outage.
+        var retained = attempts.stream().map(f::retainFinishedGroup).toList();
+        var nanos = new java.util.concurrent.atomic.AtomicLong();
+        f.onOriginalRead = () -> nanos.addAndGet(11);
+        var originalStage = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.successor(), work -> {
+                    throw new AssertionError("Original completed work never selects a replacement Worker");
+                }, 8, nanos::get);
+        var scheduler = new WorkerCompactionRunScheduler(plan, authority, authority, originalStage);
+        var execution = new WorkerCompactionRunExecution(plan, scheduler, authority, authority);
+        var quantum = java.time.Duration.ofNanos(10);
+        for (int i = 0; i < 2; i++) {
+            f.originalReads.clear();
+            var progress = execution.visit(4, quantum, () -> {});
+            assertTrue(progress.pending());
+            assertEquals(Optional.of(cursor), progress.next());
+            assertEquals(0, progress.completedPages());
+            assertEquals(List.of(attempts.get(i).attemptId()), f.originalReads.stream().distinct().toList());
+            assertTrue(!execution.shouldWaitForWorker(progress)); // unvisited groups can progress immediately
+            assertEquals(0, authority.settlements);
+        }
+
+        // A replacement Coordinator's local continuation is empty; the durable page and exact
+        // original receipts remain authoritative. Re-read each group within its own visit.
+        var restartedStage = new WorkerCompactionStageExecutor(f.adapter, f.work.catalog(), f.work.schemaName(),
+                f.work.tableName(), f.successor(), work -> {
+                    throw new AssertionError("Recovered work never selects a replacement Worker");
+                }, 8, nanos::get);
+        var restarted = new WorkerCompactionRunExecution(plan,
+                new WorkerCompactionRunScheduler(plan, authority, authority, restartedStage), authority, authority);
+        for (int i = 0; i < attempts.size(); i++) {
+            f.originalReads.clear();
+            var progress = restarted.visit(4, quantum, () -> {});
+            assertEquals(List.of(attempts.get(i).attemptId()), f.originalReads.stream().distinct().toList());
+            if (i + 1 < attempts.size()) {
+                assertTrue(progress.pending());
+                assertTrue(!restarted.shouldWaitForWorker(progress));
+                assertEquals(0, authority.settlements);
+            } else {
+                assertTrue(!progress.pending());
+                assertEquals(1, progress.completedPages());
+                assertEquals(Optional.empty(), progress.next());
+            }
+        }
+        assertTrue(restarted.readyToPublish());
+        assertEquals(Optional.of(retained), authority.state.settled());
+        assertEquals(1, authority.settlements);
+        assertEquals(0, authority.publications);
+        assertEquals(new CompactionMaintenance.Publication(1, 1, false), restarted.publish(() -> {}));
+        assertEquals(1, authority.publications);
+        assertTrue(f.calls.isEmpty()); // durable originals required no dispatch, new placement or extra drain
+    }
+
+    @Test
     void boundedRunPublishesOnlyAfterDurableStageAndDrainAndReusesExactReceiptOnReplay() {
         var f = new Fixture();
         var request = f.request.taskRequest();
@@ -696,6 +765,7 @@ class WorkerCompactionStageDispatcherTest {
 
         private final List<String> calls = new ArrayList<>();
         private final List<UUID> originalReads = new ArrayList<>();
+        private Runnable onOriginalRead = () -> {};
         private int stageEvidenceReads;
         private final java.util.Map<UUID, StageEvidence> retainedStages = new java.util.HashMap<>();
         private final CompactionStageCodec.Work work = work();
@@ -773,6 +843,7 @@ class WorkerCompactionStageDispatcherTest {
         @Override
         public Optional<Original> original(UUID runId, long pageOrdinal, long groupOrdinal, UUID attemptId) {
             originalReads.add(attemptId);
+            onOriginalRead.run();
             if (retainedStages.containsKey(attemptId)) {
                 // Represents the already compacted durable journal association in this fixture.
                 return Optional.of(new Original(0, Optional.empty(), true, true));
