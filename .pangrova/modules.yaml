@@ -624,6 +624,7 @@ artifacts:
     path: pangrova-connector/pangrova-connector-iceberg
     moduleName: org.pangrova.connector.iceberg
     packageRoots: [org.pangrova.connector.iceberg]
+    testPackageRoots: [org.pangrova.testfixtures.iceberg]
     exports: [org.pangrova.connector.iceberg]
     allowedImports: [pangrova-common, pangrova-protocol, pangrova-types, pangrova-batch, pangrova-connector-api, pangrova-persistence-query-api, pangrova-indexing-api, pangrova-generation-codec, pangrova-filesystem-api, pangrova-filesystem-s3, pangrova-filesystem-oss]
     forbiddenImports: [pangrova-connector-runtime, pangrova-coordination-control, pangrova-worker, pangrova-planner, pangrova-metadata-catalog, pangrova-materialization-lifecycle]
