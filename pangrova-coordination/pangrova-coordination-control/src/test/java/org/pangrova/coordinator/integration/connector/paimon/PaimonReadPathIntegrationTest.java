@@ -373,6 +373,56 @@ class PaimonReadPathIntegrationTest {
     }
 
     @Test
+    void exactHistoricalTimestampProjectionPreservesMillisecondAndNanosecondValues() throws Exception {
+        var id = Identifier.create(DATABASE, "timestamp_projection");
+        catalog.createTable(id, Schema.newBuilder()
+                .column("id", DataTypes.BIGINT())
+                .column("event_ms", DataTypes.TIMESTAMP(3))
+                .column("event_ns", DataTypes.TIMESTAMP(9))
+                .primaryKey("id").option("bucket", "1").build(), false);
+        var millisecond = java.time.LocalDateTime.of(2026, 12, 9, 1, 2, 3, 987_000_000);
+        var nanosecond = millisecond.withNano(987_654_321);
+        var table = catalog.getTable(id);
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            writer.write(GenericRow.of(7L, org.apache.paimon.data.Timestamp.fromLocalDateTime(millisecond),
+                    org.apache.paimon.data.Timestamp.fromLocalDateTime(nanosecond)));
+            commit.commit(writer.prepareCommit());
+        }
+        var latest = catalog.getTable(id).newBatchWriteBuilder();
+        try (var writer = latest.newWrite(); var commit = latest.newCommit()) {
+            writer.write(GenericRow.of(7L, org.apache.paimon.data.Timestamp.fromLocalDateTime(millisecond.plusDays(1)),
+                    org.apache.paimon.data.Timestamp.fromLocalDateTime(nanosecond.plusDays(1))));
+            commit.commit(writer.prepareCommit());
+        }
+        var current = (PaimonTableHandle) metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, "timestamp_projection"));
+        var bound = metadata.bindRead(SESSION, current.withTimeTravelSnapshot("1"));
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get("event_ns"), columns.get("event_ms")), NO_FILTER);
+                    try {
+                        rows.addAll(drainSource(source).stream().flatMap(page -> page.rows().stream()).toList());
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getTimestamp("event_ms")).isEqualTo(millisecond);
+            assertThat(row.getTimestamp("event_ns")).isEqualTo(nanosecond);
+        });
+    }
+
+    @Test
     void pageSourceIsFinishedAfterDrain() {
         PaimonSplit split = firstSplit();
         PaimonTableHandle handle = createTestTableHandle();

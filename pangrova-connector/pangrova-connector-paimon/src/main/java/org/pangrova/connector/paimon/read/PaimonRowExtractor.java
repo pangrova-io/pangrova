@@ -3,6 +3,8 @@ package org.pangrova.connector.paimon.read;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.TimestampType;
+import org.apache.paimon.types.LocalZonedTimestampType;
 import org.pangrova.common.api.annotation.Internal;
 
 /**
@@ -36,8 +38,11 @@ public final class PaimonRowExtractor {
                 DecimalType dt = (DecimalType) type;
                 yield row.getDecimal(ordinal, dt.getPrecision(), dt.getScale()).toBigDecimal();
             }
-            case TIMESTAMP_WITHOUT_TIME_ZONE -> row.getTimestamp(ordinal, 6).toLocalDateTime();
-            case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> row.getTimestamp(ordinal, 6).toLocalDateTime();
+            // Paimon uses the declared precision to choose compact versus extended binary row layout.
+            case TIMESTAMP_WITHOUT_TIME_ZONE ->
+                    row.getTimestamp(ordinal, ((TimestampType) type).getPrecision()).toLocalDateTime();
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
+                    row.getTimestamp(ordinal, ((LocalZonedTimestampType) type).getPrecision()).toLocalDateTime();
             case BINARY, VARBINARY -> row.getBinary(ordinal);
             case TIME_WITHOUT_TIME_ZONE -> row.getInt(ordinal);
             default -> throw new IllegalArgumentException("Unsupported Paimon type: " + type.getTypeRoot());
