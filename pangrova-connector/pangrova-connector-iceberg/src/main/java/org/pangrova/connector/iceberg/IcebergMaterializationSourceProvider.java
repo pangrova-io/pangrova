@@ -22,7 +22,6 @@ import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
@@ -41,9 +40,15 @@ import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.RetainedReadRelease;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
+import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.appendOnly;
+import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.checkProofBudget;
+import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.requireAppendOnly;
+import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.requireSnapshot;
+import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.visitSnapshotsAfter;
 import static org.pangrova.connector.iceberg.IcebergMaterializationPins.requireExact;
 import static org.pangrova.connector.iceberg.IcebergMaterializationPins.tagName;
 
@@ -506,61 +511,6 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         }
     }
 
-    private static void requireAppendOnly(
-            Table table, long fromId, long toId, SourceRef source) {
-        if (!appendOnly(table, fromId, toId, source)) {
-            throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.PROOF_INCOMPLETE,
-                    "Iceberg change interval " + fromId + ".." + toId + " of "
-                            + source.canonicalName() + " is not append-only");
-        }
-    }
-
-    private static boolean appendOnly(Table table, long fromId, long toId, SourceRef source) {
-        if (fromId == toId) {
-            requireSnapshot(table, fromId, source);
-            return true;
-        }
-        List<Snapshot> range = snapshotsAfter(table, fromId, toId, source);
-        for (Snapshot snapshot : range) {
-            if (!"append".equals(snapshot.operation())) {
-                return false;
-            }
-            if (!snapshot.deleteManifests(table.io()).isEmpty()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static List<Snapshot> snapshotsAfter(
-            Table table, long fromId, long toId, SourceRef source) {
-        requireSnapshot(table, fromId, source);
-        Snapshot current = requireSnapshot(table, toId, source);
-        List<Snapshot> range = new ArrayList<>();
-        while (current != null && current.snapshotId() != fromId) {
-            range.add(current);
-            Long parent = current.parentId();
-            current = parent == null ? null : table.snapshot(parent);
-        }
-        if (current == null) {
-            throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
-                    "Iceberg snapshot " + fromId + " is not an ancestor of " + toId
-                            + " for " + source.canonicalName());
-        }
-        return range;
-    }
-
-    private static Snapshot requireSnapshot(Table table, long id, SourceRef source) {
-        Snapshot snapshot = table.snapshot(id);
-        if (snapshot == null) {
-            throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                    "Iceberg snapshot " + id + " of " + source.canonicalName() + " is no longer available");
-        }
-        return snapshot;
-    }
-
     private static boolean sameCurrentShape(Table table, SourceSnapshotRef from, SourceSnapshotRef to) {
         String shape = schemaFingerprint(table);
         return Sha256Digests.equalSha256(shape, from.schemaFingerprint())
@@ -597,14 +547,15 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         }
         PartitionSpec spec = table.spec();
         Map<PartitionChange, String> changes = new LinkedHashMap<>();
-        for (Snapshot snapshot : snapshotsAfter(table, fromId, toId, source)) {
-            collectPartitions(table, spec, snapshot.addedDataFiles(table.io()), changes, source);
-            collectPartitions(table, spec, snapshot.removedDataFiles(table.io()), changes, source);
+        var budget = SplitPlanningBudget.standard();
+        visitSnapshotsAfter(table, fromId, toId, source, budget, snapshot -> {
+            collectPartitions(table, spec, snapshot.addedDataFiles(table.io()), changes, source, budget);
+            collectPartitions(table, spec, snapshot.removedDataFiles(table.io()), changes, source, budget);
             // A merge-on-read delete changes the rows of its partition without
             // touching any data file, so delete-file partitions are changes too.
-            collectPartitions(table, spec, snapshot.addedDeleteFiles(table.io()), changes, source);
-            collectPartitions(table, spec, snapshot.removedDeleteFiles(table.io()), changes, source);
-        }
+            collectPartitions(table, spec, snapshot.addedDeleteFiles(table.io()), changes, source, budget);
+            collectPartitions(table, spec, snapshot.removedDeleteFiles(table.io()), changes, source, budget);
+        });
         // Keep the historical order for ordinary partitions, with a typed tie-breaker
         // so punctuation in values cannot collapse distinct legitimate partitions.
         return changes.entrySet().stream()
@@ -616,9 +567,10 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
 
     private static void collectPartitions(Table table, PartitionSpec spec,
             Iterable<? extends ContentFile<?>> files, Map<PartitionChange, String> changes,
-            SourceRef source) {
+            SourceRef source, SplitPlanningBudget budget) {
         Types.StructType partitionType = spec.partitionType();
         for (ContentFile<?> file : files) {
+            checkProofBudget(budget);
             if (file.specId() != spec.specId()) {
                 throw new MaterializationSourceException(
                         MaterializationSourceFailureReason.SHAPE_MISMATCH,

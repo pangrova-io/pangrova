@@ -60,6 +60,8 @@ class IcebergExactMaterializationRefreshTest {
             var from = pin(provider, table, before, "from-owner");
 
             table.newAppend().appendFile(write(table, List.of(new Row(2, "us", 7), new Row(3, "eu", 5)))).commit();
+            table.newAppend().appendFile(write(table, List.of(new Row(4, "africa", 8)))).commit();
+            table.newAppend().appendFile(write(table, List.of(new Row(5, "apac", 11)))).commit();
             long target = table.currentSnapshot().snapshotId();
             var to = pin(provider, table, target, "to-owner");
             var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
@@ -74,7 +76,7 @@ class IcebergExactMaterializationRefreshTest {
             assertThat(incremental).containsExactlyInAnyOrderElementsOf(
                     read(table, table.newScan().useSnapshot(target).planFiles()));
             assertThat(incremental).containsExactlyInAnyOrder(new Row(1, "eu", 4), new Row(1, "eu", 4),
-                    new Row(2, "us", 7), new Row(3, "eu", 5));
+                    new Row(2, "us", 7), new Row(3, "eu", 5), new Row(4, "africa", 8), new Row(5, "apac", 11));
 
             provider.unpin(from);
             assertThat(table.snapshot(before)).isNotNull();
@@ -96,9 +98,11 @@ class IcebergExactMaterializationRefreshTest {
             table.newAppend().appendFile(eu).appendFile(us).appendFile(apac).commit();
             long before = table.currentSnapshot().snapshotId();
             var from = pin(provider, table, before, "before-owner");
-            table.newOverwrite().deleteFile(eu).deleteFile(us)
-                    .addFile(write(table, List.of(new Row(1, "eu", 5))))
-                    .addFile(write(table, List.of(new Row(4, "africa", 11)))).commit();
+            DataFile updated = write(table, List.of(new Row(1, "eu", 5)));
+            table.newOverwrite().deleteFile(eu).deleteFile(us).addFile(updated).commit();
+            table.newAppend().appendFile(write(table, List.of(new Row(4, "africa", 11)))).commit();
+            table.newOverwrite().deleteFile(updated)
+                    .addFile(write(table, List.of(new Row(1, "eu", 6)))).commit();
             long target = table.currentSnapshot().snapshotId();
             var to = pin(provider, table, target, "target-owner");
             var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
@@ -117,7 +121,7 @@ class IcebergExactMaterializationRefreshTest {
                     .stream().filter(row -> changed.contains("'" + row.region() + "'")).toList());
             assertThat(incremental).containsExactlyInAnyOrderElementsOf(
                     read(table, table.newScan().useSnapshot(target).planFiles()));
-            assertThat(incremental).containsExactlyInAnyOrder(new Row(1, "eu", 5), new Row(4, "africa", 11),
+            assertThat(incremental).containsExactlyInAnyOrder(new Row(1, "eu", 6), new Row(4, "africa", 11),
                     new Row(3, "apac", 9), new Row(3, "apac", 9));
 
             table.refresh();
