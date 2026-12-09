@@ -8,6 +8,9 @@ import org.pangrova.materialization.api.domain.PhysicalTableRef;
 /** Canonical SQL and fingerprint helpers shared by built-in refresh strategies. */
 public final class RefreshSql {
 
+    // Inline membership predicates are control-plane SQL, not a bulk partition transport.
+    static final int MAX_INLINE_MEMBERSHIP_SQL_CHARS = 256 * 1024;
+
     private RefreshSql() {
     }
 

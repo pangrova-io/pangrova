@@ -33,7 +33,7 @@ import java.util.Optional;
 public final class AffectedKeyRefreshStrategy implements RefreshStrategy {
 
     private static final int MAX_KEYS = 512;
-    private static final int MAX_SQL_CHARS = 256 * 1024;
+    private static final int MAX_SQL_CHARS = RefreshSql.MAX_INLINE_MEMBERSHIP_SQL_CHARS;
 
     @Override
     public StrategyId id() {

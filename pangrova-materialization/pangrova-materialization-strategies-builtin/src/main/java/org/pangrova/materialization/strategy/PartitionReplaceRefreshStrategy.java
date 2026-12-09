@@ -2,7 +2,6 @@ package org.pangrova.materialization.strategy;
 
 import org.pangrova.materialization.api.enums.PartitionAlignmentShape;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -51,11 +50,15 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
 
     @Override
     public StrategyCompatibility validate(RefreshContext context) {
-        return baseProblem(context)
-                .or(() -> alignmentProblem(context))
-                .or(() -> partitionProblem(context))
+        return structureProblem(context)
+                .or(() -> render(context).isEmpty() ? Optional.of(PartitionReplacementSql.LIMIT_REASON)
+                        : Optional.empty())
                 .map(StrategyCompatibility::incompatible)
                 .orElseGet(StrategyCompatibility::supported);
+    }
+
+    private static Optional<String> structureProblem(RefreshContext context) {
+        return baseProblem(context).or(() -> alignmentProblem(context)).or(() -> partitionProblem(context));
     }
 
     private static Optional<String> baseProblem(RefreshContext context) {
@@ -139,22 +142,15 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
 
     @Override
     public RefreshPlan plan(RefreshContext context) {
-        StrategyCompatibility compatibility = validate(context);
-        if (!compatibility.compatible()) {
-            throw MaterializationException.incrementalUnsupported(compatibility.reason());
+        var problem = structureProblem(context);
+        if (problem.isPresent()) {
+            throw MaterializationException.incrementalUnsupported(problem.orElseThrow());
         }
+        var rendered = render(context).orElseThrow(() ->
+                MaterializationException.incrementalUnsupported(PartitionReplacementSql.LIMIT_REASON));
         Generation base = context.baseGeneration().orElseThrow();
         SourceRef source = context.sourceVector().snapshots().keySet().iterator().next();
         ChangeSetPlan changeSet = context.changeSets().get(source);
-        List<PartitionChange> changes = changeSet.changedPartitions();
-        PartitionAlignment alignment = context.partitionAlignment();
-        String canonicalSql = changes.isEmpty()
-                ? copyOf(base)
-                : copyOf(base) + " WHERE " + unchangedPredicate(changes, alignment)
-                        + " UNION ALL SELECT * FROM ("
-                        + RefreshSql.definitionQuery(context.definition().sql())
-                        + ") AS pg_partition_refresh WHERE "
-                        + changedPredicate(changes, alignment);
         Map<SourceRef, ChangeSetPlan> changeSets = new LinkedHashMap<>();
         changeSets.put(source, changeSet);
         String fingerprint = RefreshSql.sha256("partition-replace:v1|"
@@ -164,8 +160,8 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
                 + context.sourceVector().canonicalHash() + '|'
                 + changeSet.planFingerprint() + '|'
                 + context.candidateTable().qualifiedName() + '|'
-                + changedPredicate(changes, alignment));
-        return new RefreshPlan(kind(), canonicalSql, changeSets, fingerprint);
+                + rendered.changedPredicate());
+        return new RefreshPlan(kind(), rendered.sql(), changeSets, fingerprint);
     }
 
     @Override
@@ -194,8 +190,11 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
         }
     }
 
-    private static String copyOf(Generation base) {
-        return "SELECT * FROM " + RefreshSql.qualified(base.physicalTable());
+    private static Optional<PartitionReplacementSql.Rendered> render(RefreshContext context) {
+        SourceRef source = context.sourceVector().snapshots().keySet().iterator().next();
+        return PartitionReplacementSql.render(context.baseGeneration().orElseThrow(),
+                context.definition().sql(), context.changeSets().get(source).changedPartitions(),
+                context.partitionAlignment());
     }
 
     /**
@@ -217,56 +216,4 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
         return columns == null ? List.of() : columns;
     }
 
-    /** Predicate selecting the rows of every changed partition. */
-    private static String changedPredicate(
-            List<PartitionChange> changes, PartitionAlignment alignment) {
-        List<String> partitions = new ArrayList<>(changes.size());
-        for (PartitionChange change : changes) {
-            StringBuilder predicate = new StringBuilder();
-            for (PartitionValue value : change.values()) {
-                String column = quoteOutput(value.column(), alignment);
-                if (!predicate.isEmpty()) {
-                    predicate.append(" AND ");
-                }
-                predicate.append(value.literal() == null
-                        ? column + " IS NULL" : column + " = " + value.literal());
-            }
-            partitions.add('(' + predicate.toString() + ')');
-        }
-        return String.join(" OR ", partitions);
-    }
-
-    /**
-     * Predicate keeping the rows of every unchanged partition.
-     *
-     * <p>Comparing a null partition value with a literal yields NULL, and
-     * {@code NOT NULL} would silently drop that row. Each column difference is
-     * therefore written as {@code IS NULL OR <>}, which never evaluates to
-     * NULL.</p>
-     */
-    private static String unchangedPredicate(
-            List<PartitionChange> changes, PartitionAlignment alignment) {
-        List<String> partitions = new ArrayList<>(changes.size());
-        for (PartitionChange change : changes) {
-            StringBuilder predicate = new StringBuilder();
-            for (PartitionValue value : change.values()) {
-                String column = quoteOutput(value.column(), alignment);
-                if (!predicate.isEmpty()) {
-                    predicate.append(" OR ");
-                }
-                predicate.append(value.literal() == null
-                        ? column + " IS NOT NULL"
-                        : "(" + column + " IS NULL OR " + column + " <> " + value.literal() + ")");
-            }
-            partitions.add('(' + predicate.toString() + ')');
-        }
-        return String.join(" AND ", partitions);
-    }
-
-    private static String quoteOutput(String sourceColumn, PartitionAlignment alignment) {
-        PartitionAlignment.Column mapped = alignment.columnFor(sourceColumn)
-                .orElseThrow(() -> MaterializationException.incrementalUnsupported(
-                        "partition column " + sourceColumn + " has no output column"));
-        return RefreshSql.quote(mapped.outputColumn());
-    }
 }
