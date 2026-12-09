@@ -9,9 +9,10 @@ import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 
-/** Decodes explicitly declared, zone-free source temporal units into the neutral Java values. */
+/** Decodes declared temporal units and zoned instants into the neutral Java values. */
 final class DebeziumLogicalTemporal {
 
     private static final long MILLIS_PER_SECOND = 1_000L;
@@ -35,6 +36,7 @@ final class DebeziumLogicalTemporal {
             case "io.debezium.time.Timestamp" -> timestamp(integer(value), MILLIS_PER_SECOND);
             case "io.debezium.time.MicroTimestamp" -> timestamp(integer(value), MICROS_PER_SECOND);
             case "io.debezium.time.NanoTimestamp" -> timestamp(integer(value), NANOS_PER_SECOND);
+            case "io.debezium.time.ZonedTimestamp" -> zonedTimestamp(value);
             default -> null;
         };
     }
@@ -48,6 +50,14 @@ final class DebeziumLogicalTemporal {
 
     private static LocalTime timeOfDay(long value, long unitsPerSecond) {
         return LocalTime.ofNanoOfDay(Math.multiplyExact(value, NANOS_PER_SECOND / unitsPerSecond));
+    }
+
+    private static LocalDateTime zonedTimestamp(JsonNode value) {
+        if (!value.isTextual()) {
+            throw new CdcRecordConversionException("Zoned timestamp has no offset-qualified ISO text", null);
+        }
+        // SQL zoned timestamp storage represents the instant in the neutral UTC timestamp domain.
+        return OffsetDateTime.parse(value.textValue()).withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
     }
 
     private static LocalDateTime timestamp(long value, long unitsPerSecond) {
