@@ -2,8 +2,6 @@ package org.pangrova.connector.paimon;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
-import org.apache.paimon.append.AppendCompactCoordinator;
-import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.manifest.FileKind;
@@ -16,7 +14,6 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
-import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ScanMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -158,18 +155,7 @@ final class PaimonCompaction {
                 || !PaimonManifestClosure.ordinaryStorage(table.coreOptions())) {
             throw new UnsupportedOperationException("Unbucketed COMPACT requires ordinary append files");
         }
-        var coordinator = new AppendCompactCoordinator(table, false);
-        List<AppendCompactTask> tasks;
-        try {
-            tasks = coordinator.run();
-        } catch (EndOfScanException empty) {
-            tasks = List.of();
-        }
-        // Do not pretend a bounded first planning batch represents a whole larger inventory.
-        // The distributed maintenance executor owns multi-batch planning and publication.
-        if (coordinator.batchRemainFiles()) {
-            throw new UnsupportedOperationException("Unbucketed COMPACT exceeds one SDK planning batch");
-        }
+        var tasks = PaimonUnbucketedCompactionPlanning.plan(table, before);
         var manager = table.snapshotManager();
         manager.invalidateCache();
         var source = manager.latestSnapshot();
