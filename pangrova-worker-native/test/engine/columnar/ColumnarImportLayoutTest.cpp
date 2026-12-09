@@ -155,6 +155,96 @@ TEST(ColumnarImportLayoutTest, LargeListImportsOnlyVisibleLogicalSequenceWithNul
   EXPECT_EQ(decoded.valueAt<facebook::velox::StringView>(start + 2).str(), "river");
 }
 
+TEST(ColumnarImportLayoutTest, SlicedListAndMapImportOnlyTheirVisibleChildren) {
+  auto values = std::make_shared<arrow::StringBuilder>();
+  auto listType = arrow::list(arrow::field("token", arrow::utf8(), true,
+      arrow::key_value_metadata({"logical"}, {"token-sequence"})));
+  arrow::ListBuilder lists(arrow::default_memory_pool(), values, listType);
+  auto keys = std::make_shared<arrow::StringBuilder>();
+  auto items = std::make_shared<arrow::Int64Builder>();
+  auto mapType = arrow::map(arrow::utf8(), arrow::int64(), true);
+  arrow::MapBuilder maps(arrow::default_memory_pool(), keys, items, mapType);
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(maps.Append().ok());
+  for (int i = 0; i < 50000; ++i) {
+    ASSERT_TRUE(values->Append("prefix").ok());
+    ASSERT_TRUE(keys->Append("prefix-" + std::to_string(100000 + i)).ok());
+    ASSERT_TRUE(items->Append(i).ok());
+  }
+  ASSERT_TRUE(lists.AppendNull().ok());
+  ASSERT_TRUE(maps.AppendNull().ok());
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(values->Append("lake").ok());
+  ASSERT_TRUE(values->AppendNull().ok());
+  ASSERT_TRUE(values->Append("river").ok());
+  ASSERT_TRUE(maps.Append().ok());
+  ASSERT_TRUE(keys->Append("camera").ok());
+  ASSERT_TRUE(items->Append(17).ok());
+  ASSERT_TRUE(keys->Append("depth").ok());
+  ASSERT_TRUE(items->AppendNull().ok());
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(maps.Append().ok());
+  ASSERT_TRUE(lists.Append().ok());
+  ASSERT_TRUE(values->Append("suffix").ok());
+  ASSERT_TRUE(maps.Append().ok());
+  ASSERT_TRUE(keys->Append("suffix").ok());
+  ASSERT_TRUE(items->Append(99).ok());
+  auto fullList = lists.Finish().ValueOrDie();
+  auto fullMap = maps.Finish().ValueOrDie();
+  auto schema = arrow::schema({arrow::field("sequence", listType), arrow::field("sensors", mapType)},
+      arrow::key_value_metadata({"dataset"}, {"visible-window"}));
+  auto input = arrow::RecordBatch::Make(schema, 3, {fullList->Slice(1, 3), fullMap->Slice(1, 3)});
+  auto task = pangrova::test::testLeafPool("sliced-list-map-import");
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(task);
+  ColumnarImportUsage usage;
+  auto normalized = normalizeImportLayout(*input, pool, usage).ValueOrDie();
+  ASSERT_TRUE(normalized->ValidateFull().ok());
+  EXPECT_TRUE(normalized->schema()->Equals(*schema, true));
+  EXPECT_TRUE(normalized->Equals(*input));
+  auto list = std::static_pointer_cast<arrow::ListArray>(normalized->column(0));
+  auto map = std::static_pointer_cast<arrow::MapArray>(normalized->column(1));
+  EXPECT_EQ(list->values()->length(), 3);
+  EXPECT_EQ(map->keys()->length(), 2);
+  EXPECT_EQ(map->items()->length(), 2);
+  EXPECT_EQ(usage.allocatedOffsetBytes,
+      list->value_offsets()->capacity() + map->value_offsets()->capacity());
+  auto fullValues = std::static_pointer_cast<arrow::ListArray>(fullList)->values();
+  EXPECT_EQ(list->values()->data()->buffers.at(2), fullValues->data()->buffers.at(2));
+  auto fullKeys = std::static_pointer_cast<arrow::MapArray>(fullMap)->keys();
+  EXPECT_EQ(map->keys()->data()->buffers.at(2), fullKeys->data()->buffers.at(2));
+
+  ArrowCData exported;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
+  auto row = std::dynamic_pointer_cast<facebook::velox::RowVector>(
+      facebook::velox::importFromArrowAsOwner(exported.schema, exported.array, task.get()));
+  ASSERT_NE(row, nullptr);
+  auto array = row->childAt(0)->as<facebook::velox::ArrayVector>();
+  auto nativeMap = row->childAt(1)->as<facebook::velox::MapVector>();
+  ASSERT_NE(array, nullptr);
+  ASSERT_NE(nativeMap, nullptr);
+  EXPECT_TRUE(array->isNullAt(0));
+  EXPECT_TRUE(nativeMap->isNullAt(0));
+  EXPECT_EQ(array->offsetAt(1), 0);
+  EXPECT_EQ(nativeMap->offsetAt(1), 0);
+  EXPECT_EQ(array->sizeAt(1), 3);
+  EXPECT_EQ(nativeMap->sizeAt(1), 2);
+  EXPECT_EQ(array->sizeAt(2), 0);
+  EXPECT_EQ(nativeMap->sizeAt(2), 0);
+  EXPECT_EQ(array->elements()->size(), 3);
+  EXPECT_EQ(nativeMap->mapKeys()->size(), 2);
+  EXPECT_EQ(nativeMap->mapValues()->size(), 2);
+  facebook::velox::DecodedVector tokens(*array->elements());
+  facebook::velox::DecodedVector sensorNames(*nativeMap->mapKeys());
+  facebook::velox::DecodedVector sensorValues(*nativeMap->mapValues());
+  EXPECT_EQ(tokens.valueAt<facebook::velox::StringView>(0).str(), "lake");
+  EXPECT_TRUE(tokens.isNullAt(1));
+  EXPECT_EQ(tokens.valueAt<facebook::velox::StringView>(2).str(), "river");
+  EXPECT_EQ(sensorNames.valueAt<facebook::velox::StringView>(0).str(), "camera");
+  EXPECT_EQ(sensorNames.valueAt<facebook::velox::StringView>(1).str(), "depth");
+  EXPECT_EQ(sensorValues.valueAt<int64_t>(0), 17);
+  EXPECT_TRUE(sensorValues.isNullAt(1));
+}
+
 std::shared_ptr<arrow::Array> fixedVectors() {
   arrow::DoubleBuilder builder;
   for (const auto value : {1.0000000001, 0.0, -4.0, 7.0, 0.0, 9.0, 3.0, 4.0, 5.0}) {

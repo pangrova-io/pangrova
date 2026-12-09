@@ -12,11 +12,14 @@ import org.pangrova.types.ArrayType;
 import org.pangrova.types.MapType;
 import org.pangrova.types.RowField;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.data.GenericDataUtil;
+import org.pangrova.types.value.ColumnValue;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.function.IntSupplier;
 
@@ -307,7 +310,7 @@ public final class IcebergTypeMapper {
         PangrovaType type = toPangrovaType(field.type());
         org.pangrova.types.Type paramType = toParameterizedType(field.type());
         return new ConnectorTableMetadata.Column(
-                field.name(), type, OptionalInt.of(field.fieldId()), paramType);
+                field.name(), type, OptionalInt.of(field.fieldId()), paramType, writeDefault(field));
     }
 
     private static ConnectorTableMetadata.Column toColumnWithProperties(
@@ -316,7 +319,19 @@ public final class IcebergTypeMapper {
         org.pangrova.types.Type paramType =
                 toParameterizedType(field.type(), field.name(), tableProperties);
         return new ConnectorTableMetadata.Column(
-                field.name(), type, OptionalInt.of(field.fieldId()), paramType);
+                field.name(), type, OptionalInt.of(field.fieldId()), paramType, writeDefault(field));
+    }
+
+    private static Optional<ColumnValue> writeDefault(Types.NestedField field) {
+        // The selected SDK schema is authoritative. An initial default describes
+        // missing historical data, while a write default applies only to omitted input.
+        Object value = GenericDataUtil.internalToGeneric(field.type(), field.writeDefault());
+        if (value == null) return Optional.empty();
+        if (value instanceof CharSequence text) value = text.toString();
+        if (value instanceof java.time.OffsetDateTime timestamp) {
+            value = java.time.LocalDateTime.ofInstant(timestamp.toInstant(), java.time.ZoneOffset.UTC);
+        }
+        return Optional.of(ColumnValue.of(value));
     }
 
     private static PangrovaType mapPrimitiveToPangrova(Type.PrimitiveType primitive) {
