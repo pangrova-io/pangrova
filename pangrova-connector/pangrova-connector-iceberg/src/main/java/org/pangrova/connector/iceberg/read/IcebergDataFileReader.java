@@ -41,6 +41,17 @@ public final class IcebergDataFileReader {
             fields.add(MetadataColumns.ROW_POSITION);
             schema = new Schema(fields);
         }
+        return openProjected(inputFile, format, schema, offset, length);
+    }
+
+    /** Supported official JVM physical readers; does not advertise a serving or maintenance capability. */
+    public static boolean supports(FileFormat format) {
+        return format == FileFormat.PARQUET || format == FileFormat.ORC;
+    }
+
+    /** Opens the caller's already selected field-ID schema and exact physical interval. */
+    public static CloseableIterable<Record> openProjected(InputFile inputFile, FileFormat format,
+            Schema schema, long offset, long length) {
         return switch (format) {
             case PARQUET -> openParquetFile(inputFile, schema, offset, length);
             case ORC -> openOrcFile(inputFile, schema, offset, length);

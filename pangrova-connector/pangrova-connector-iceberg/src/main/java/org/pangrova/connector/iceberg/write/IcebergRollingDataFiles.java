@@ -1,15 +1,18 @@
 package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.orc.GenericOrcWriter;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.orc.ORC;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -25,6 +28,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     private final org.apache.iceberg.StructLike partition;
     private final long targetBytes;
     private final SortOrder order;
+    private final FileFormat format;
     private final String stagedPathPrefix;
     private final int maxFiles;
     private final long maxBytes;
@@ -35,23 +39,40 @@ final class IcebergRollingDataFiles implements AutoCloseable {
 
     IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix) {
-        this(table, schema, spec, partition, targetBytes, order, stagedPathPrefix,
-                Integer.MAX_VALUE, Long.MAX_VALUE, () -> {});
+        this(table, schema, spec, partition, targetBytes, order, stagedPathPrefix, FileFormat.PARQUET);
+    }
+
+    /** The existing ordinary local owner may explicitly select its table's qualified output format. */
+    IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
+            org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix,
+            FileFormat format) {
+        this(table, schema, spec, partition, targetBytes, order, stagedPathPrefix, format,
+                new OutputBudget(Integer.MAX_VALUE, Long.MAX_VALUE, () -> {}));
     }
 
     IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix,
             int maxFiles, long maxBytes, Runnable beforeIo) {
+        this(table, schema, spec, partition, targetBytes, order, stagedPathPrefix, FileFormat.PARQUET,
+                new OutputBudget(maxFiles, maxBytes, beforeIo));
+    }
+
+    private record OutputBudget(int maxFiles, long maxBytes, Runnable beforeIo) {}
+
+    private IcebergRollingDataFiles(Table table, Schema schema, PartitionSpec spec,
+            org.apache.iceberg.StructLike partition, long targetBytes, SortOrder order, String stagedPathPrefix,
+            FileFormat format, OutputBudget budget) {
         this.table = table;
         this.schema = schema;
         this.spec = spec;
         this.partition = partition;
         this.targetBytes = targetBytes;
         this.order = order;
+        this.format = format;
         this.stagedPathPrefix = stagedPathPrefix;
-        this.maxFiles = maxFiles;
-        this.maxBytes = maxBytes;
-        this.beforeIo = beforeIo;
+        this.maxFiles = budget.maxFiles();
+        this.maxBytes = budget.maxBytes();
+        this.beforeIo = budget.beforeIo();
     }
 
     void write(Record row) {
@@ -61,7 +82,7 @@ final class IcebergRollingDataFiles implements AutoCloseable {
                     throw new IllegalStateException("Iceberg compaction exceeds its admitted stage output");
                 }
                 beforeIo.run();
-                current = newWriter(table, schema, spec, partition, order, stagedPathPrefix);
+                current = newWriter(table, schema, spec, partition, order, stagedPathPrefix, format);
             }
             current.write(row);
             if (current.length() >= targetBytes) {
@@ -104,21 +125,21 @@ final class IcebergRollingDataFiles implements AutoCloseable {
     }
 
     private static DataWriter<Record> newWriter(Table table, Schema schema,
-            PartitionSpec spec, org.apache.iceberg.StructLike partition, SortOrder order, String stagedPathPrefix)
-            throws IOException {
-        String name = UUID.randomUUID() + ".parquet";
+            PartitionSpec spec, org.apache.iceberg.StructLike partition, SortOrder order, String stagedPathPrefix,
+            FileFormat format) throws IOException {
+        String name = format.addExtension(UUID.randomUUID().toString());
         String path = stagedPathPrefix == null
                 ? table.locationProvider().newDataLocation(spec, partition, name)
                 : stagedPathPrefix + name;
         OutputFile outputFile = table.io().newOutputFile(path);
-        return Parquet.writeData(outputFile)
-                .forTable(table)
-                .schema(schema)
-                .withSpec(spec)
-                .withPartition(partition)
-                .withSortOrder(order)
-                .createWriterFunc(GenericParquetWriter::create)
-                .overwrite()
-                .build();
+        return switch (format) {
+            case PARQUET -> Parquet.writeData(outputFile).forTable(table).schema(schema)
+                    .withSpec(spec).withPartition(partition).withSortOrder(order)
+                    .createWriterFunc(GenericParquetWriter::create).overwrite().build();
+            case ORC -> ORC.writeData(outputFile).forTable(table).schema(schema)
+                    .withSpec(spec).withPartition(partition).withSortOrder(order)
+                    .createWriterFunc(GenericOrcWriter::buildWriter).overwrite().build();
+            default -> throw new UnsupportedOperationException("Unsupported Iceberg compaction output " + format);
+        };
     }
 }

@@ -6,9 +6,8 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.parquet.Parquet;
+import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
 import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 
 import java.io.IOException;
@@ -54,12 +53,15 @@ final class IcebergCompactionRows {
 
     private static Transfer transferTo(Table table, FileScanTask task, LongPredicate deletedPositions,
             Consumer<Record> survivor, Runnable checkpoint) {
-        if (task.file().format() != FileFormat.PARQUET || task.start() != 0
+        if (!IcebergDataFileReader.supports(task.file().format()) || task.start() != 0
                 || task.length() != task.file().fileSizeInBytes() || task.file().recordCount() < 0) {
-            throw new IllegalArgumentException("Iceberg row transfer requires its original whole Parquet file");
+            throw new IllegalArgumentException("Iceberg row transfer requires an original whole supported data file");
         }
         long[] surviving = {0};
-        long physical = scan(table, table.schema(), task, deletedPositions, (row, position) -> {
+        checkpoint.run();
+        var reader = IcebergDataFileReader.openProjected(table.io().newInputFile(task.file().location()),
+                task.file().format(), table.schema(), task.start(), task.length());
+        long physical = visitRows(reader, task, deletedPositions, (row, position) -> {
             survivor.accept(row);
             surviving[0] = Math.incrementExact(surviving[0]);
         }, true, checkpoint);
@@ -81,12 +83,18 @@ final class IcebergCompactionRows {
     static long scan(Table table, Schema schema, FileScanTask task, LongPredicate deletedPositions,
             ObjLongConsumer<Record> consumer, boolean exact, Runnable checkpoint) {
         checkpoint.run();
-        try (CloseableIterable<Record> reader = Parquet
-                .read(table.io().newInputFile(task.file().path().toString()))
-                .project(schema)
-                .createReaderFunc(fs -> GenericParquetReaders.buildReader(schema, fs))
-                .split(task.start(), task.length())
-                .build()) {
+        // Existing CDC/logical Parquet callers retain their current format boundary.
+        if (task.file().format() != FileFormat.PARQUET) {
+            throw new UnsupportedOperationException("Iceberg Parquet row scan requires its original Parquet file");
+        }
+        var reader = IcebergDataFileReader.openProjected(table.io().newInputFile(task.file().location()),
+                FileFormat.PARQUET, schema, task.start(), task.length());
+        return visitRows(reader, task, deletedPositions, consumer, exact, checkpoint);
+    }
+
+    private static long visitRows(CloseableIterable<Record> reader, FileScanTask task,
+            LongPredicate deletedPositions, ObjLongConsumer<Record> consumer, boolean exact, Runnable checkpoint) {
+        try (reader) {
             long position = task.start();
             for (Record row : reader) {
                 // Check every physical row block, including those containing
