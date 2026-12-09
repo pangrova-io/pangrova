@@ -1,6 +1,5 @@
 """Actual Arrow Flight transport + production terminal-confirming reader; endpoint authority is a fixture."""
 
-from contextlib import contextmanager
 from hashlib import sha256
 from threading import Thread
 from time import monotonic
@@ -12,7 +11,6 @@ import pyarrow.flight as flight
 from pangrova._dataset_locator import (
     LocatorCheckpoint, POSITION, verify_locator_page, consume_locator_page,
     discover_physical_member, discover_physical_members, read_and_confirm_physical_page,
-    iter_physical_member_pages, consume_physical_member, LocatorMetadataCursor,
 )
 from pangrova.dataset import DatasetSourceVersion, SnapshotDatasetManifest
 from test_dataset_client import FixtureRest
@@ -20,11 +18,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from weakref import ref
 import sqlite3
+import sys
 from pangrova._flight import FlightBatchStream
 from pangrova.client import QueryBatchStream
 from pangrova.dataset import DatasetReadError
 from pangrova.errors import QueryError
 from pangrova.models import QueryStatus, ResultEndpoint
+
+EXAMPLES = Path(__file__).resolve().parents[3] / "examples/python"
+sys.path.insert(0, str(EXAMPLES))
+try:
+    from physical_dataset_dispatch import PhysicalDatasetDispatch
+finally:
+    sys.path.remove(str(EXAMPLES))
 
 SCHEMA = pa.schema([pa.field("body", pa.string(), nullable=False)])
 WIRE = pa.schema([pa.field(POSITION, pa.int64(), nullable=False), *SCHEMA])
@@ -206,45 +212,27 @@ class LocatorPageTest(unittest.TestCase):
             # positions. Restart enumeration from the actual page continuation.
             with TemporaryDirectory() as directory:
                 database = Path(directory) / "consumer.db"
-                @contextmanager
-                def transaction():
-                    connection = sqlite3.connect(database)
-                    try:
-                        with connection:
-                            yield connection
-                    finally:
-                        connection.close()
-
-                with transaction() as connection:
-                    connection.executescript("""
-                        CREATE TABLE assignments (member TEXT PRIMARY KEY, token TEXT NOT NULL);
-                        CREATE TABLE metadata (plan TEXT NOT NULL, last_member TEXT, done INTEGER NOT NULL);
-                        CREATE TABLE outputs (member TEXT NOT NULL, body TEXT NOT NULL,
-                                              PRIMARY KEY (member, body));
-                    """)
-                pages = iter_physical_member_pages(connect, manifest, limit=1)
-                first_page = next(pages)
-                self.assertEqual(first_page.starts, (INITIAL,))
+                with sqlite3.connect(database) as connection:
+                    connection.execute("""CREATE TABLE outputs (member TEXT NOT NULL, body TEXT NOT NULL,
+                                           PRIMARY KEY (member, body))""")
+                connection.close()
+                dispatcher = PhysicalDatasetDispatch(database, manifest, SCHEMA, 2)
+                self.assertTrue(dispatcher.discover_page(connect, limit=1))
+                self.assertFalse(dispatcher.complete())
                 self.assertEqual(server.calls, [])
                 self.assertEqual(len(factories), 1)
-                with transaction() as connection:
-                    connection.execute("INSERT INTO assignments VALUES (?, ?)",
-                                       (INITIAL.member_id, INITIAL.to_token()))
-                    connection.execute("INSERT INTO metadata VALUES (?, ?, 0)",
-                                       (first_page.next.plan_sha256, first_page.next.last_member_id))
-                pages.close()
-                with transaction() as connection:
-                    cursor = LocatorMetadataCursor(*connection.execute("SELECT plan, last_member FROM metadata WHERE done = 0").fetchone())
-                next_pages = list(iter_physical_member_pages(connect, manifest, cursor, limit=1))
-                self.assertEqual([page.starts for page in next_pages], [(second,)])
-                with transaction() as connection:
-                    connection.execute("INSERT INTO assignments VALUES (?, ?)",
-                                       (second.member_id, second.to_token()))
-                    connection.execute("UPDATE metadata SET last_member = ?, done = 1", (second.member_id,))
+                # A fresh client process resumes the durable metadata cursor.
+                dispatcher = PhysicalDatasetDispatch(database, manifest, SCHEMA, 2)
+                self.assertTrue(dispatcher.discover_page(connect, limit=1))
+                self.assertFalse(dispatcher.discover_page(connect, limit=1))
+                self.assertFalse(dispatcher.complete())
+                self.assertEqual([event[2]["after"] for event in rest.events
+                                  if event[0] == "POST" and event[1].endswith("/qualification/physical-members")],
+                                 [None, {"planSha256": INITIAL.plan_sha256, "lastMemberId": INITIAL.member_id}])
 
                 after_first = LocatorCheckpoint(INITIAL.plan_sha256, INITIAL.member_id, 8)
                 after_second = LocatorCheckpoint(second.plan_sha256, second.member_id, 19)
-                requests = [(INITIAL, "first-1"), (after_first, "first-2"),
+                requests = [(INITIAL, "first-1"), (INITIAL, "first-1"), (after_first, "first-2"),
                             (second, "second-1"), (after_second, "second-2")]
                 for index, (before, ticket) in enumerate(requests):
                     read_id = f"fixture-read-{index + 1}"
@@ -261,50 +249,97 @@ class LocatorPageTest(unittest.TestCase):
                 previous_page = []
                 commits = []
 
-                def persist(before, batches, end):
+                def persist(connection, before, batches, end):
                     self.assertTrue(all(batch() is None for batch in previous_page))
                     previous_page[:] = [ref(batch) for batch in batches]
-                    read_id = f"fixture-read-{len(commits) + 1}"
+                    read_id = f"fixture-read-{len(commits) + 2}"
                     self.assertIn((read_id, "FINISHED"), rest.range_observations)
                     self.assertEqual(rest.events[-1], ("DELETE", "/v1/training-datasets/reads/" + read_id))
-                    with transaction() as connection:
-                        # Caller commits its result and exact position in the
-                        # same transaction, including the empty final page.
-                        for batch in batches:
-                            connection.executemany("INSERT INTO outputs VALUES (?, ?)",
-                                                   [(before.member_id, row) for row in batch.column(0).to_pylist()])
-                        changed = connection.execute(
-                            "UPDATE assignments SET token = ? WHERE member = ? AND token = ?",
-                            (end.to_token(), before.member_id, before.to_token())).rowcount
-                        self.assertEqual(changed, 1)
+                    for batch in batches:
+                        connection.executemany("INSERT INTO outputs VALUES (?, ?)",
+                                               [(before.member_id, row) for row in batch.column(0).to_pylist()])
                     commits.append(end)
 
-                def load(member):
-                    with transaction() as connection:
-                        return LocatorCheckpoint.from_token(connection.execute(
-                            "SELECT token FROM assignments WHERE member = ?", (member,)).fetchone()[0])
+                def consume(worker, budget):
+                    # Separate application process state, not an open stream
+                    # or in-memory traversal index.
+                    consumer = PhysicalDatasetDispatch(database, manifest, SCHEMA, 2)
+                    return consumer.consume_member(connect, worker, persist,
+                                                   max_rows=2, max_bytes=4096, max_pages=budget)
 
-                def consume(member, budget):
-                    return consume_physical_member(connect, manifest, load(member), SCHEMA,
-                                                   max_rows=2, max_bytes=4096, max_pages=budget, commit=persist)
+                def failed_output(connection, before, batches, end):
+                    connection.execute("INSERT INTO outputs VALUES (?, ?)",
+                                       (before.member_id, batches[0].column(0)[0].as_py()))
+                    raise IOError("application output unavailable")
 
-                self.assertEqual(consume(INITIAL.member_id, 1), after_first)
-                # Independent consumer resumes from durable SQLite state,
-                # not an open stream or in-memory traversal index.
-                self.assertTrue(consume(INITIAL.member_id, 4).exhausted)
-                self.assertTrue(consume(second.member_id, 4).exhausted)
+                # An ordinary application sink failure rolls back its output
+                # and position together, even after the verified read closed.
+                with self.assertRaisesRegex(IOError, "application output unavailable"):
+                    dispatcher.consume_member(connect, 0, failed_output,
+                                              max_rows=2, max_bytes=4096, max_pages=1)
+                with sqlite3.connect(database) as connection:
+                    self.assertEqual(connection.execute("SELECT count(*) FROM outputs").fetchone(), (0,))
+                    self.assertEqual(connection.execute(
+                        "SELECT token, complete FROM dispatch_members WHERE worker = 0").fetchone(),
+                        (INITIAL.to_token(), 0))
+                connection.close()
+
+                self.assertEqual(consume(0, 1), after_first)
+                self.assertTrue(consume(0, 4).exhausted)
+                self.assertFalse(dispatcher.complete())
+                self.assertTrue(consume(1, 4).exhausted)
+                self.assertTrue(dispatcher.complete())
                 self.assertTrue(all(batch() is None for batch in previous_page))
-                with transaction() as connection:
+                with sqlite3.connect(database) as connection:
                     rows = connection.execute("SELECT member, body FROM outputs ORDER BY member, body").fetchall()
-                    self.assertEqual(connection.execute("SELECT done FROM metadata").fetchone()[0], 1)
+                    self.assertEqual(connection.execute("SELECT complete FROM dispatch_metadata").fetchone()[0], 1)
+                    assignments = connection.execute("SELECT worker, complete FROM dispatch_members ORDER BY ordinal").fetchall()
+                    self.assertEqual(assignments, [(0, 1), (1, 1)])
+                connection.close()
                 self.assertEqual(rows, [(INITIAL.member_id, "row-13"), (INITIAL.member_id, "row-2"),
                                         (INITIAL.member_id, "row-8"), (second.member_id, "row-19"),
                                         (second.member_id, "row-4")])
-                self.assertEqual(server.calls, [b"first-1", b"first-2", b"second-1", b"second-2"])
-                self.assertEqual(len(factories), 6)  # two metadata calls, four fresh read Clients
-                self.assertEqual([event[1] for event in rest.range_observations], ["FINISHED"] * 4)
-                self.assertEqual(consume(second.member_id, 4), load(second.member_id))
-                self.assertEqual(len(factories), 6)  # exhausted means no additional network work
+                self.assertEqual(server.calls, [b"first-1", b"first-1", b"first-2", b"second-1", b"second-2"])
+                self.assertEqual(len(factories), 7)  # two metadata calls, five fresh read Clients
+                self.assertEqual([event[1] for event in rest.range_observations], ["FINISHED"] * 5)
+                self.assertIsNone(consume(1, 4))
+                self.assertEqual(len(factories), 7)  # exhausted means no additional network work
+        finally:
+            rest.close()
+            server.shutdown()
+            thread.join()
+
+    def test_external_dispatcher_empty_inventory_finishes_metadata_only(self):
+        server = _Flight([], WIRE)
+        thread = Thread(target=server.serve)
+        thread.start()
+        rest = FixtureRest(server)
+        try:
+            manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
+                                               "c" * 64, ("body",), rest.retention,
+                                               (DatasetSourceVersion("lake.raw.samples", "LANCE", "1"),))
+            rest.qualification_member_pages = [
+                {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
+                 "checkpointTokens": [], "nextMemberId": None},
+            ]
+            with TemporaryDirectory() as directory:
+                database = Path(directory) / "empty.db"
+                dispatcher = PhysicalDatasetDispatch(database, manifest, SCHEMA, 2)
+                self.assertTrue(dispatcher.discover_page(rest.client, limit=1))
+                reopened = PhysicalDatasetDispatch(database, manifest, SCHEMA, 2)
+                self.assertFalse(reopened.discover_page(rest.client, limit=1))
+                self.assertTrue(reopened.complete())
+                self.assertIsNone(reopened.consume_member(rest.client, 0,
+                    lambda *_: self.fail("Empty inventory cannot produce an output"),
+                    max_rows=2, max_bytes=4096, max_pages=1))
+                with sqlite3.connect(database) as connection:
+                    self.assertEqual(connection.execute(
+                        "SELECT plan, cursor, ordinal, complete FROM dispatch_metadata").fetchone(),
+                        (INITIAL.plan_sha256, None, 0, 1))
+                    self.assertEqual(connection.execute("SELECT count(*) FROM dispatch_members").fetchone(), (0,))
+                connection.close()
+                self.assertEqual(len(rest.events), 1)
+                self.assertEqual(rest.opened, 0)
         finally:
             rest.close()
             server.shutdown()
