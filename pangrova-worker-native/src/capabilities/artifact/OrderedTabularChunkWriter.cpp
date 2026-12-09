@@ -147,30 +147,55 @@ void OrderedTabularChunkWriter::append(const std::shared_ptr<arrow::RecordBatch>
     while (position < batch->num_rows()) {
       requireLive();
       if (!sink_) openChunk();
-      auto count = batch->num_rows() - position;
-      for (;;) {
-        requireLive();
+      const auto remaining = batch->num_rows() - position;
+      const auto available = availablePayloadBytes();
+      {
+        // Fast path: keep the ordinary full batch intact. Release its
+        // payload before probing smaller slices so only one trial is live.
         arrow::ipc::IpcPayload payload;
-        check(arrow::ipc::GetRecordBatchPayload(*batch->Slice(position, count), options_, &payload));
-        if (payloadSize(payload, options_) <= availablePayloadBytes()) {
+        check(arrow::ipc::GetRecordBatchPayload(*batch->Slice(position, remaining), options_, &payload));
+        if (payloadSize(payload, options_) <= available) {
           writePayload(payload);
-          current_rows_ += static_cast<uint64_t>(count);
-          position += count;
-          break;
-        }
-        if (current_rows_ > 0) {
-          // Complete the previous independent stream before trying the next
-          // batch, avoiding an arbitrary partial row slice when it fits fresh.
-          closeChunk();
-          openChunk();
-          count = batch->num_rows() - position;
+          current_rows_ += static_cast<uint64_t>(remaining);
+          position += remaining;
           continue;
         }
-        if (count == 1) {
+      }
+      // The uncompressed Arrow IPC payload includes exact framing, offsets,
+      // alignment and nested buffers. Probe contiguous row prefixes against
+      // the remaining grant, rather than discarding a partially filled
+      // object or repeatedly halving an oversized batch. Never retain a
+      // trial payload or estimate the final serialized byte extent.
+      int64_t low = 1;
+      int64_t high = remaining - 1;
+      int64_t fitting = 0;
+      while (low <= high) {
+        requireLive();
+        const auto count = low + (high - low) / 2;
+        arrow::ipc::IpcPayload trial;
+        check(arrow::ipc::GetRecordBatchPayload(*batch->Slice(position, count), options_, &trial));
+        if (payloadSize(trial, options_) <= available) {
+          fitting = count;
+          low = count + 1;
+        } else {
+          high = count - 1;
+        }
+      }
+      if (fitting == 0) {
+        if (current_rows_ == 0) {
           throw std::runtime_error("A single training row exceeds its immutable chunk byte grant");
         }
-        count /= 2;
+        // No positive prefix fits the current stream. Only now seal it and
+        // retry the identical remaining slice in a freshly budgeted object.
+        closeChunk();
+        continue;
       }
+      requireLive();
+      arrow::ipc::IpcPayload payload;
+      check(arrow::ipc::GetRecordBatchPayload(*batch->Slice(position, fitting), options_, &payload));
+      writePayload(payload);
+      current_rows_ += static_cast<uint64_t>(fitting);
+      position += fitting;
     }
   } catch (...) {
     failed_ = true;

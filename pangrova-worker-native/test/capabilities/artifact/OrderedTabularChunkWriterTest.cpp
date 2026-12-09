@@ -94,6 +94,58 @@ TEST(OrderedTabularChunkWriterTest, SplitsOversizedBatchesIntoExactIndependentOr
   EXPECT_EQ(expected, 120);
 }
 
+TEST(OrderedTabularChunkWriterTest, PacksOrdinaryVariableWidthBatchesIntoExistingCohortGrant) {
+  auto schema = sourceSchema();
+  constexpr uint64_t limit = 16 * 1024;
+  struct Case {
+    int rows_per_batch;
+    int batches;
+    int width;
+    uint32_t objects;
+  };
+  // One oversized producer batch and multiple individually fitting batches
+  // both use remaining exact capacity. Neither changes the admitted limits.
+  for (const auto& fixture : {Case{100, 1, 1000, 6}, Case{15, 8, 700, 5}}) {
+    pangrova::test::TestTempDirectory directory;
+    const auto total = limit * fixture.objects;
+    OrderedTabularChunkWriter writer(directory.path(), schema, arrow::default_memory_pool(),
+        limit, total, fixture.objects, [] { return false; });
+    for (int b = 0; b < fixture.batches; ++b) {
+      writer.append(batch(schema, b * fixture.rows_per_batch, fixture.rows_per_batch, fixture.width));
+    }
+    const auto& chunks = writer.finish();
+    ASSERT_EQ(chunks.size(), fixture.objects);
+    uint64_t bytes = 0;
+    std::vector<TabularRangeFile> files;
+    for (const auto& chunk : chunks) {
+      EXPECT_EQ(chunk.ordinal, files.size());
+      EXPECT_EQ(std::filesystem::file_size(chunk.path), chunk.size_bytes);
+      EXPECT_LE(chunk.size_bytes, limit);
+      bytes += chunk.size_bytes;
+      files.push_back({chunk.path, chunk.size_bytes, digest(chunk.path),
+          chunk.row_count, 0, chunk.row_count});
+    }
+    EXPECT_LE(bytes, total);
+    const auto rows = fixture.rows_per_batch * fixture.batches;
+    auto verified = VerifiedTabularRangeReader::open(std::move(files), schema, {"label", "id"},
+        rows, total, limit, arrow::default_memory_pool(), [] { return false; });
+    ASSERT_TRUE(verified.ok()) << verified.status();
+    int expected = 0;
+    while (auto next = (*verified)->next(5).ValueOrDie()) {
+      auto ids = std::static_pointer_cast<arrow::Int64Array>(next->column(1));
+      auto labels = std::static_pointer_cast<arrow::StringArray>(next->column(0));
+      for (int64_t row = 0; row < next->num_rows(); ++row, ++expected) {
+        EXPECT_EQ(ids->Value(row), expected);
+        EXPECT_EQ(labels->IsNull(row), expected % 7 == 0);
+        if (expected % 7 != 0) {
+          EXPECT_EQ(labels->GetString(row), std::string(fixture.width + expected % 19, 'a' + expected % 26));
+        }
+      }
+    }
+    EXPECT_EQ(expected, rows);
+  }
+}
+
 TEST(OrderedTabularChunkWriterTest, GenuineEmptyInputProducesExactlyOneSchemaBearingObject) {
   pangrova::test::TestTempDirectory directory;
   auto schema = sourceSchema();
