@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <functional>
 #include <limits>
@@ -304,6 +305,16 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   config.source_object_channel = channels.at("source_object_id");
   config.row_position_channel = channels.at("row_position");
   config.max_fill_keys = binding.resources().fill_keys();
+  config.deadline_epoch_ms = artifact_build_context_->deadline_epoch_ms;
+  config.read_budget = artifact_build_context_->read_budget;
+  const auto checkpoint = [&] {
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    if (config.read_budget->stopped() ||
+        (config.deadline_epoch_ms > 0 && now >= config.deadline_epoch_ms)) {
+      throw std::runtime_error("Generated-value source validation cancelled or deadline expired");
+    }
+  };
   config.sources.reserve(bundles.size());
   uint64_t remaining_read_bytes = binding.resources().object_store_read_bytes();
   std::vector<std::string> ordered_sources;
@@ -314,6 +325,7 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
   }
   std::sort(ordered_sources.begin(), ordered_sources.end());
   for (const auto& source_id : ordered_sources) {
+    checkpoint();
     const auto& bundle = bundles.at(source_id);
     auto values_object = artifact::ImmutableArtifactCache::instance().materialize(
         *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget);
@@ -321,28 +333,31 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
     auto locator_object = artifact::ImmutableArtifactCache::instance().materialize(
         *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget);
     remaining_read_bytes -= bundle.locators->size_bytes();
-    auto segment = artifact::GeneratedValueSegment::read(
-        values_object.local_path, bundle.values->row_count(), dimension,
-        bundle.values->size_bytes());
+    // Preserve the original complete canonical payload validation, but
+    // discard its bounded scratch before sharing the immutable source plan.
+    // No driver retains the full generated-value matrix.
+    artifact::GeneratedValueSegmentReader segment(values_object.local_path,
+        bundle.values->row_count(), dimension, bundle.values->size_bytes());
+    segment.validateAll(checkpoint);
     auto locators = artifact::RowLocatorSidecar::readPhysicalRowPositions(
-        locator_object.local_path, bundle.locators->row_count());
-    if (locators.size() != segment.row_count) {
+        locator_object.local_path, bundle.locators->row_count(), checkpoint);
+    if (locators.size() != segment.rowCount()) {
       throw std::runtime_error(
           "VeloxPlanConverter: generated-values segment and locators differ");
     }
     GeneratedValuesForSource source;
-    source.dimension = segment.dimension;
-    source.values = std::move(segment.values);
-    source.validity = std::move(segment.validity);
+    source.dimension = segment.dimension();
+    source.row_count = segment.rowCount();
     source.row_ordinals.reserve(locators.size());
     for (size_t ordinal = 0; ordinal < locators.size(); ++ordinal) {
+      checkpoint();
       if (!source.row_ordinals.emplace(locators[ordinal], ordinal).second) {
         throw std::runtime_error(
             "VeloxPlanConverter: generated-values locators contain a duplicate");
       }
     }
-    source.leases.push_back(std::move(values_object));
-    source.leases.push_back(std::move(locator_object));
+    source.values = std::move(values_object);
+    source.locators = std::move(locator_object);
     if (!config.sources.emplace(source_id, std::move(source)).second) {
       throw std::runtime_error(
           "VeloxPlanConverter: duplicate generated-values source object");

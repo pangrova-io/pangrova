@@ -656,7 +656,7 @@ void ArtifactBuildOperator::buildAndPublish() {
     const auto locators_path = (scratch.path() / "segment.locators").string();
     artifact::GeneratedValueSegment::write(
         values_path, vectors_, generated_validity_, row_positions_.size(),
-        static_cast<uint32_t>(dimension_));
+        static_cast<uint32_t>(dimension_), artifact_output_checkpoint);
     artifact::RowLocatorSidecar::writePhysicalRowPositions(
         locators_path, row_positions_, artifact_output_checkpoint);
     const uint64_t local_output_bytes =

@@ -3,6 +3,7 @@
 
 #include "capabilities/artifact/GeneratedValueSegment.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -11,56 +12,14 @@
 #include <limits>
 #include <stdexcept>
 
+#include "vector/ann/BinaryIndexIo.h"
+
 namespace pangrova::artifact {
 namespace {
 
 constexpr std::array<char, 8> kMagic{'P', 'G', 'G', 'E', 'N', 'V', '0', '2'};
 constexpr uint64_t kHeaderBytes = 8 + 4 + 4 + 4 + 4 + 8;
 constexpr uint32_t kValidityEncoding = 1;
-
-void writeLittleEndian32(std::ostream& output, uint32_t value) {
-  std::array<char, 4> bytes{};
-  for (size_t index = 0; index < bytes.size(); ++index) {
-    bytes[index] = static_cast<char>((value >> (index * 8)) & 0xffU);
-  }
-  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
-
-void writeLittleEndian64(std::ostream& output, uint64_t value) {
-  std::array<char, 8> bytes{};
-  for (size_t index = 0; index < bytes.size(); ++index) {
-    bytes[index] = static_cast<char>((value >> (index * 8)) & 0xffU);
-  }
-  output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-}
-
-uint32_t readLittleEndian32(std::istream& input) {
-  std::array<unsigned char, 4> bytes{};
-  input.read(reinterpret_cast<char*>(bytes.data()),
-             static_cast<std::streamsize>(bytes.size()));
-  if (!input) {
-    throw std::runtime_error("Truncated generated-value segment");
-  }
-  uint32_t value = 0;
-  for (size_t index = 0; index < bytes.size(); ++index) {
-    value |= static_cast<uint32_t>(bytes[index]) << (index * 8);
-  }
-  return value;
-}
-
-uint64_t readLittleEndian64(std::istream& input) {
-  std::array<unsigned char, 8> bytes{};
-  input.read(reinterpret_cast<char*>(bytes.data()),
-             static_cast<std::streamsize>(bytes.size()));
-  if (!input) {
-    throw std::runtime_error("Truncated generated-value segment");
-  }
-  uint64_t value = 0;
-  for (size_t index = 0; index < bytes.size(); ++index) {
-    value |= static_cast<uint64_t>(bytes[index]) << (index * 8);
-  }
-  return value;
-}
 
 uint64_t payloadBytes(uint64_t rows, uint32_t dimension) {
   if (rows == 0 || dimension == 0 ||
@@ -82,20 +41,92 @@ void requireValue(float value, bool valid) {
   }
 }
 
+void requireReadValue(float value, bool valid) {
+  if (!std::isfinite(value) ||
+      (!valid && std::bit_cast<uint32_t>(value) != 0)) {
+    throw std::runtime_error(
+        "Generated-value segment has a non-finite or non-canonical NULL payload");
+  }
+}
+
+struct SegmentHeader {
+  uint32_t dimension;
+  uint64_t rows;
+  uint64_t bitmap_bytes;
+  uint64_t payload_bytes;
+};
+
+SegmentHeader readHeader(std::ifstream& input, const std::string& path,
+    uint64_t expected_rows, uint32_t expected_dimension, uint64_t max_bytes) {
+  if (path.empty() || expected_rows == 0 || expected_dimension == 0 ||
+      expected_dimension > GeneratedValueSegment::kMaxDimension || max_bytes < kHeaderBytes) {
+    throw std::invalid_argument("Invalid generated-value read contract");
+  }
+  const uint64_t file_size = std::filesystem::file_size(path);
+  if (file_size > max_bytes || file_size < kHeaderBytes ||
+      file_size > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max())) {
+    throw std::runtime_error("Generated-value segment exceeds its byte grant or is truncated");
+  }
+  if (!input) throw std::runtime_error("Cannot open generated-value segment: " + path);
+  std::array<char, 8> magic{};
+  input.read(magic.data(), static_cast<std::streamsize>(magic.size()));
+  uint32_t version, kind, dimension, encoding;
+  uint64_t rows;
+  if (!input || magic != kMagic || !vector::ann::readUint32(input, version) ||
+      !vector::ann::readUint32(input, kind) ||
+      version != GeneratedValueSegment::kSchemaVersion ||
+      kind != GeneratedValueSegment::kFloatVectorKind ||
+      !vector::ann::readUint32(input, dimension) ||
+      !vector::ann::readUint32(input, encoding) ||
+      !vector::ann::readUint64(input, rows)) {
+    throw std::runtime_error("Unsupported generated-value segment contract");
+  }
+  const uint64_t payload = payloadBytes(rows, dimension);
+  const uint64_t bitmap = bitmapBytes(rows);
+  if (encoding != kValidityEncoding || rows != expected_rows ||
+      dimension != expected_dimension ||
+      payload > std::numeric_limits<uint64_t>::max() - kHeaderBytes - bitmap ||
+      file_size != kHeaderBytes + bitmap + payload) {
+    throw std::runtime_error("Generated-value segment row count, dimension or size mismatch");
+  }
+  return {dimension, rows, bitmap, payload};
+}
+
+void seek(std::ifstream& input, uint64_t offset) {
+  input.seekg(static_cast<std::streamoff>(offset));
+  if (!input) throw std::runtime_error("Cannot seek exact generated-value segment");
+}
+
+template <typename T>
+void readCells(std::ifstream& input, std::span<T> destination) {
+  if (!vector::ann::readLittleEndianArray<T>(input, destination)) {
+    throw std::runtime_error("Generated-value segment is truncated");
+  }
+}
+
+void requireBitmapPadding(std::span<const uint8_t> bitmap, uint64_t rows) {
+  if (rows % 8 != 0 && (bitmap.back() >> (rows % 8)) != 0) {
+    throw std::runtime_error("Generated-value validity bitmap is non-canonical");
+  }
+}
+
 }  // namespace
 
 void GeneratedValueSegment::write(const std::string& path,
                                   std::span<const float> values,
                                   std::span<const uint8_t> validity,
-                                  uint64_t row_count, uint32_t dimension) {
+                                  uint64_t row_count, uint32_t dimension,
+                                  const std::function<void()>& checkpoint) {
+  const auto payload = payloadBytes(row_count, dimension);
   if (path.empty() || dimension > kMaxDimension ||
-      payloadBytes(row_count, dimension) / sizeof(float) != values.size() ||
-      validity.size() != row_count) {
+      payload / sizeof(float) != values.size() || validity.size() != row_count ||
+      payload > std::numeric_limits<uint64_t>::max() - kHeaderBytes - bitmapBytes(row_count)) {
     throw std::invalid_argument(
         "Generated-value segment path, row count or dimension is invalid");
   }
   std::vector<uint8_t> bitmap(static_cast<size_t>(bitmapBytes(row_count)), 0);
   for (size_t row = 0; row < validity.size(); ++row) {
+    if ((row % 8192) == 0 && checkpoint) checkpoint();
     if (validity[row] > 1) {
       throw std::invalid_argument(
           "Generated-value validity must contain only 0 or 1");
@@ -103,90 +134,144 @@ void GeneratedValueSegment::write(const std::string& path,
     bitmap[row / 8] |= static_cast<uint8_t>(validity[row] << (row % 8));
   }
   for (size_t index = 0; index < values.size(); ++index) {
+    if ((index % 16'384) == 0 && checkpoint) checkpoint();
     requireValue(values[index], validity[index / dimension] != 0);
   }
+  if (checkpoint) checkpoint();
   std::ofstream output(path, std::ios::binary | std::ios::trunc);
   if (!output) {
     throw std::runtime_error("Cannot create generated-value segment: " + path);
   }
   output.write(kMagic.data(), static_cast<std::streamsize>(kMagic.size()));
-  writeLittleEndian32(output, kSchemaVersion);
-  writeLittleEndian32(output, kFloatVectorKind);
-  writeLittleEndian32(output, dimension);
-  writeLittleEndian32(output, kValidityEncoding);
-  writeLittleEndian64(output, row_count);
-  output.write(reinterpret_cast<const char*>(bitmap.data()),
-               static_cast<std::streamsize>(bitmap.size()));
-  for (float value : values) {
-    writeLittleEndian32(output, std::bit_cast<uint32_t>(value));
+  vector::ann::writeUint32(output, kSchemaVersion);
+  vector::ann::writeUint32(output, kFloatVectorKind);
+  vector::ann::writeUint32(output, dimension);
+  vector::ann::writeUint32(output, kValidityEncoding);
+  vector::ann::writeUint64(output, row_count);
+  const auto live = [&] { if (checkpoint) checkpoint(); };
+  if (!vector::ann::writeLittleEndianArray<uint8_t>(output, bitmap, live) ||
+      !vector::ann::writeLittleEndianArray<float>(output, values, live)) {
+    throw std::runtime_error("Failed to write generated-value segment: " + path);
   }
+  live();
   output.flush();
   if (!output.good()) {
-    throw std::runtime_error("Failed to flush generated-value segment: " +
-                             path);
+    throw std::runtime_error("Failed to flush generated-value segment: " + path);
   }
+  output.close();
+  if (!output.good() || std::filesystem::file_size(path) != kHeaderBytes + bitmap.size() + values.size_bytes()) {
+    throw std::runtime_error("Generated-value segment closure or byte size differs: " + path);
+  }
+  live();
+}
+
+GeneratedValueSegmentReader::GeneratedValueSegmentReader(
+    const std::string& path, uint64_t expected_rows, uint32_t expected_dimension, uint64_t max_bytes)
+    : input_(path, std::ios::binary) {
+  const auto header = readHeader(input_, path, expected_rows, expected_dimension, max_bytes);
+  dimension_ = header.dimension;
+  rows_ = header.rows;
+  bitmap_bytes_ = header.bitmap_bytes;
+}
+
+void GeneratedValueSegmentReader::validateAll(const std::function<void()>& checkpoint) {
+  // One small validity window and one payload window, independent of source
+  // row count or vector width. The same immutable cache file is retained.
+  std::array<uint8_t, 8 * 1024> validity{};
+  std::array<float, 64 * 1024 / sizeof(float)> payload{};
+  for (uint64_t first = 0; first < rows_;) {
+    if (checkpoint) checkpoint();
+    const uint64_t count = std::min<uint64_t>(validity.size() * 8, rows_ - first);
+    auto bitmap = std::span<uint8_t>(validity).first(static_cast<size_t>(bitmapBytes(count)));
+    seek(input_, kHeaderBytes + first / 8);
+    readCells(input_, bitmap);
+    requireBitmapPadding(bitmap, count);
+    if (checkpoint) checkpoint();
+    seek(input_, kHeaderBytes + bitmap_bytes_ + first * dimension_ * sizeof(float));
+    const uint64_t cells = count * dimension_;
+    for (uint64_t consumed = 0; consumed < cells;) {
+      if (checkpoint) checkpoint();
+      auto window = std::span<float>(payload).first(static_cast<size_t>(
+          std::min<uint64_t>(payload.size(), cells - consumed)));
+      readCells(input_, window);
+      if (checkpoint) checkpoint();
+      for (size_t index = 0; index < window.size(); ++index) {
+        const auto row = (consumed + index) / dimension_;
+        const bool valid = ((bitmap[row / 8] >> (row % 8)) & 1U) != 0;
+        requireReadValue(window[index], valid);
+      }
+      consumed += window.size();
+    }
+    first += count;
+  }
+  if (checkpoint) checkpoint();
+}
+
+size_t GeneratedValueSegmentReader::maxRowsPerRead() const noexcept {
+  return std::max<size_t>(1, 64 * 1024 / (dimension_ * sizeof(float)));
+}
+
+void GeneratedValueSegmentReader::readRows(uint64_t first, size_t count,
+    std::span<float> destination, const std::function<void(size_t, bool)>& validity,
+    const std::function<void()>& checkpoint) {
+  if (!validity || first >= rows_ || count == 0 || count > maxRowsPerRead() ||
+      count > rows_ - first || destination.size() != count * dimension_) {
+    throw std::invalid_argument("Generated-value selected rows differ from their exact bounds");
+  }
+  if (checkpoint) checkpoint();
+  // Even for 1-D vectors, one 64KiB payload run has at most 16,384 rows.
+  // One extra validity byte handles a non-byte-aligned initial ordinal.
+  std::array<uint8_t, 2049> bitmap{};
+  const auto first_byte = first / 8;
+  const auto last_byte = (first + count - 1) / 8;
+  auto selected = std::span<uint8_t>(bitmap).first(
+      static_cast<size_t>(last_byte - first_byte + 1));
+  seek(input_, kHeaderBytes + first_byte);
+  readCells(input_, selected);
+  if (last_byte == bitmap_bytes_ - 1) requireBitmapPadding(selected, rows_);
+  if (checkpoint) checkpoint();
+  seek(input_, kHeaderBytes + bitmap_bytes_ + first * dimension_ * sizeof(float));
+  readCells(input_, destination);
+  if (checkpoint) checkpoint();
+  for (size_t row = 0; row < count; ++row) {
+    if (checkpoint) checkpoint();
+    const auto bit = first % 8 + row;
+    const bool valid = ((selected[bit / 8] >> (bit % 8)) & 1U) != 0;
+    for (float value : destination.subspan(row * dimension_, dimension_)) requireReadValue(value, valid);
+    validity(row, valid);
+  }
+}
+
+bool GeneratedValueSegmentReader::readRow(uint64_t ordinal, std::span<float> destination,
+    const std::function<void()>& checkpoint) {
+  bool valid = false;
+  readRows(ordinal, 1, destination, [&](size_t, bool value) { valid = value; }, checkpoint);
+  return valid;
 }
 
 GeneratedValueSegmentData GeneratedValueSegment::read(
     const std::string& path, uint64_t expected_rows,
     uint32_t expected_dimension, uint64_t max_bytes) {
-  if (path.empty() || expected_rows == 0 || expected_dimension == 0 ||
-      expected_dimension > kMaxDimension || max_bytes < kHeaderBytes) {
-    throw std::invalid_argument("Invalid generated-value read contract");
-  }
-  const uint64_t file_size = std::filesystem::file_size(path);
-  if (file_size > max_bytes || file_size < kHeaderBytes) {
-    throw std::runtime_error(
-        "Generated-value segment exceeds its byte grant or is truncated");
-  }
   std::ifstream input(path, std::ios::binary);
-  if (!input) {
-    throw std::runtime_error("Cannot open generated-value segment: " + path);
-  }
-  std::array<char, 8> magic{};
-  input.read(magic.data(), static_cast<std::streamsize>(magic.size()));
-  if (!input || magic != kMagic ||
-      readLittleEndian32(input) != kSchemaVersion ||
-      readLittleEndian32(input) != kFloatVectorKind) {
-    throw std::runtime_error("Unsupported generated-value segment contract");
-  }
-  const uint32_t dimension = readLittleEndian32(input);
-  const uint32_t encoding = readLittleEndian32(input);
-  const uint64_t rows = readLittleEndian64(input);
-  const uint64_t payload = payloadBytes(rows, dimension);
-  const uint64_t bitmap_size = bitmapBytes(rows);
-  if (encoding != kValidityEncoding || rows != expected_rows ||
-      dimension != expected_dimension ||
-      payload >
-          std::numeric_limits<uint64_t>::max() - kHeaderBytes - bitmap_size ||
-      file_size != kHeaderBytes + bitmap_size + payload) {
-    throw std::runtime_error(
-        "Generated-value segment row count, dimension or size mismatch");
-  }
+  const auto header = readHeader(input, path, expected_rows, expected_dimension, max_bytes);
   GeneratedValueSegmentData result;
-  result.dimension = dimension;
-  result.row_count = rows;
-  std::vector<uint8_t> bitmap(static_cast<size_t>(bitmap_size));
-  input.read(reinterpret_cast<char*>(bitmap.data()),
-             static_cast<std::streamsize>(bitmap.size()));
-  if (!input || (rows % 8 != 0 && (bitmap.back() >> (rows % 8)) != 0)) {
-    throw std::runtime_error(
-        "Generated-value validity bitmap is truncated or non-canonical");
+  result.dimension = header.dimension;
+  result.row_count = header.rows;
+  if (header.rows > result.validity.max_size() ||
+      header.payload_bytes / sizeof(float) > result.values.max_size()) {
+    throw std::runtime_error("Generated-value segment exceeds addressable allocation");
   }
-  result.validity.reserve(static_cast<size_t>(rows));
-  for (uint64_t row = 0; row < rows; ++row) {
-    result.validity.push_back((bitmap[row / 8] >> (row % 8)) & 1U);
+  std::vector<uint8_t> bitmap(static_cast<size_t>(header.bitmap_bytes));
+  readCells(input, std::span<uint8_t>(bitmap));
+  requireBitmapPadding(bitmap, header.rows);
+  result.validity.resize(static_cast<size_t>(header.rows));
+  for (size_t row = 0; row < result.validity.size(); ++row) {
+    result.validity[row] = (bitmap[row / 8] >> (row % 8)) & 1U;
   }
-  result.values.reserve(static_cast<size_t>(payload / sizeof(float)));
-  for (uint64_t index = 0; index < payload / sizeof(float); ++index) {
-    const float value = std::bit_cast<float>(readLittleEndian32(input));
-    if (!std::isfinite(value) || (result.validity[index / dimension] == 0 &&
-                                  std::bit_cast<uint32_t>(value) != 0)) {
-      throw std::runtime_error(
-          "Generated-value segment has a non-finite or "
-          "non-canonical NULL payload");
-    }
-    result.values.push_back(value);
+  result.values.resize(static_cast<size_t>(header.payload_bytes / sizeof(float)));
+  readCells(input, std::span<float>(result.values));
+  for (size_t index = 0; index < result.values.size(); ++index) {
+    requireReadValue(result.values[index], result.validity[index / header.dimension] != 0);
   }
   return result;
 }

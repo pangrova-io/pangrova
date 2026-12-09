@@ -6,6 +6,7 @@
 #include "CanonicalTestPlan.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 
+#include <array>
 #include <cstdlib>
 #include <stdexcept>
 #include <filesystem>
@@ -276,16 +277,32 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
         std::dynamic_pointer_cast<const GeneratedValuesOverlayNode>(converted);
     ASSERT_NE(overlay, nullptr);
     ASSERT_EQ(overlay->config()->sources.size(), 1);
-    EXPECT_EQ(overlay->config()->sources.at("object-1").dimension, 2);
-    EXPECT_EQ(overlay->config()->sources.at("object-1").validity, validity);
+    const auto& source = overlay->config()->sources.at("object-1");
+    EXPECT_EQ(source.dimension, 2);
+    EXPECT_EQ(source.row_count, 2);
+    // The exact cache leases, not a retained validity or vector matrix,
+    // now own the source. Check the actual reopened physical rows.
+    artifact::GeneratedValueSegmentReader proof(source.values.local_path,
+        source.row_count, source.dimension, source.values.size_bytes);
+    std::array<float, 2> observed{};
+    for (size_t row = 0; row < validity.size(); ++row) {
+      EXPECT_EQ(proof.readRow(row, observed), validity[row] != 0);
+      EXPECT_EQ(observed[0], validity[row] ? static_cast<float>(row * 2 + 1) : 0.0F);
+      EXPECT_EQ(observed[1], validity[row] ? static_cast<float>(row * 2 + 2) : 0.0F);
+    }
 
+    // Exercise both ordinary reverse-order sparse hydration and an adjacent
+    // mixed-NULL run written directly into the output vector.
+    const bool adjacent = validity[0] == 0 && validity[1] != 0;
+    const std::vector<int64_t> positions = adjacent ? std::vector<int64_t>{3, 8}
+                                                   : std::vector<int64_t>{8, 3};
     facebook::velox::test::VectorMaker maker(pool_.get());
     auto input = maker.rowVector(
         {std::string(kSourceObjectIdColumnName),
          std::string(kPhysicalRowPositionColumnName), "description"},
         {maker.flatVector<std::string>({"object-1", "object-1"}),
-         maker.flatVector<int64_t>({8, 3}),
-         maker.flatVector<std::string>({"second", "first"})});
+         maker.flatVector<int64_t>(positions),
+         maker.flatVector<std::string>({"first input", "second input"})});
     auto values = std::make_shared<facebook::velox::core::ValuesNode>(
         "overlay-values", std::vector<facebook::velox::RowVectorPtr>{input},
         true);
@@ -344,15 +361,15 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
           outputs.front()->childAt(3)->as<facebook::velox::ArrayVector>();
       ASSERT_NE(arrays, nullptr);
       facebook::velox::DecodedVector elements(*arrays->elements());
-      EXPECT_EQ(arrays->isNullAt(0), validity[1] == 0);
-      EXPECT_EQ(arrays->isNullAt(1), validity[0] == 0);
-      if (validity[1]) {
-        EXPECT_FLOAT_EQ(elements.valueAt<float>(arrays->offsetAt(0)), 3.0F);
-        EXPECT_FLOAT_EQ(elements.valueAt<float>(arrays->offsetAt(0) + 1), 4.0F);
-      }
-      if (validity[0]) {
-        EXPECT_FLOAT_EQ(elements.valueAt<float>(arrays->offsetAt(1)), 1.0F);
-        EXPECT_FLOAT_EQ(elements.valueAt<float>(arrays->offsetAt(1) + 1), 2.0F);
+      for (facebook::velox::vector_size_t row = 0; row < 2; ++row) {
+        const size_t ordinal = adjacent ? row : 1 - row;
+        EXPECT_EQ(arrays->isNullAt(row), validity[ordinal] == 0);
+        if (validity[ordinal]) {
+          EXPECT_FLOAT_EQ(elements.valueAt<float>(arrays->offsetAt(row)),
+                          static_cast<float>(ordinal * 2 + 1));
+          EXPECT_FLOAT_EQ(elements.valueAt<float>(arrays->offsetAt(row) + 1),
+                          static_cast<float>(ordinal * 2 + 2));
+        }
       }
     }
   }
