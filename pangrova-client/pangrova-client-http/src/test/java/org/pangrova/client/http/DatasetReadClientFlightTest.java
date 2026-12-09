@@ -212,9 +212,11 @@ class DatasetReadClientFlightTest {
         }
     }
 
-    @Test
-    void logicalRangeExportsOneNativeArrowIpcAcrossExactPageClose() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void logicalRangeExportsOneNativeArrowIpcAcrossExactPageClose(boolean dictionaryPages) throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.dictionaryPages = dictionaryPages;
             var request = logicalRange();
             var checkpoint = DatasetRangeCheckpoint.begin(request);
             var bytes = new ByteArrayOutputStream();
@@ -222,7 +224,11 @@ class DatasetReadClientFlightTest {
                 assertThat(rest.trainingDatasets().exportLogicalRangeArrowIpc(request, output, TIMEOUT)).isEqualTo(6);
                 assertThat(output.isOpen()).isTrue();
             }
-            DatasetReadFlightTestData.assertIpcPayload(bytes.toByteArray(), 2, COLUMNS);
+            if (dictionaryPages) {
+                DatasetReadFlightTestData.assertDictionaryIpcPayload(bytes.toByteArray(), 2, COLUMNS);
+            } else {
+                DatasetReadFlightTestData.assertIpcPayload(bytes.toByteArray(), 2, COLUMNS);
+            }
             var remainder = new DatasetRangeRequest(request.versionStatus(), STOP, request.stop(), COLUMNS);
             assertThat(fixture.plannedRequests).containsExactly(expectedRange(request), expectedRange(remainder));
             assertThat(fixture.flightCalls).hasValue(2);

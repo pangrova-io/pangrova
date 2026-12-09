@@ -28,6 +28,7 @@ import org.apache.arrow.vector.types.pojo.DictionaryEncoding;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.pangrova.transport.client.ArrowBatchDecoder;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -64,6 +65,26 @@ final class DatasetReadFlightTestData {
                 assertThat(payloads.get(offset + 1)).isNull();
                 assertThat(payloads.get(offset + 2)).containsExactly(3);
             }
+        }
+    }
+
+    static void assertDictionaryIpcPayload(byte[] bytes, int pages, List<String> columns) throws IOException {
+        try (var allocator = new RootAllocator(16L * 1024 * 1024);
+                var reader = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
+            var schema = reader.getVectorSchemaRoot().getSchema();
+            assertThat(schema.getCustomMetadata()).containsEntry("dataset.schema", "fixture");
+            assertThat(schema.getFields().get(1).getMetadata()).containsEntry("logical.media", "bytes");
+            assertThat(schema.getFields().get(1).getDictionary().getId()).isEqualTo(1);
+            assertThat(schema.getFields()).extracting(Field::getName).containsExactlyElementsOf(columns);
+        }
+        var decoded = ArrowBatchDecoder.decode(bytes);
+        assertThat(decoded.rows()).hasSize(pages * 3);
+        for (int index = 0; index < decoded.rows().size(); index++) {
+            int number = index % 3;
+            Object[] row = decoded.rows().get(index);
+            assertThat(row[0]).isEqualTo(41L + number);
+            if (number == 1) assertThat(row[1]).isNull();
+            else assertThat((byte[]) row[1]).containsExactly((byte) (number + 1));
         }
     }
 
