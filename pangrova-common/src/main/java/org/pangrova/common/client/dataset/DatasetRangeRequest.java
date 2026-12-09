@@ -1,4 +1,4 @@
-package org.pangrova.common.client.metadata;
+package org.pangrova.common.client.dataset;
 
 import java.util.HashSet;
 import java.util.List;

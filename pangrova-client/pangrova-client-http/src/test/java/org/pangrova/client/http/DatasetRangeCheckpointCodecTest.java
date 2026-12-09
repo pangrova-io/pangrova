@@ -1,11 +1,11 @@
 package org.pangrova.client.http;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.common.client.metadata.DatasetRangeCheckpoint;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
-import org.pangrova.common.client.metadata.DatasetVersionId;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
+import org.pangrova.common.client.dataset.DatasetRangeCheckpoint;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetVersionStatus.SourceVersion;
 import org.pangrova.common.enums.DatasetReadCapability;
 import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.enums.DatasetVersionState;

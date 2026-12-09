@@ -41,9 +41,6 @@ public enum QueryLifecycleState {
 
     private static final Map<String, QueryLifecycleState> BY_NAME = Arrays.stream(values())
             .collect(Collectors.toUnmodifiableMap(Enum::name, Function.identity()));
-    private static final Set<QueryLifecycleState> TERMINAL = Arrays.stream(values())
-            .filter(QueryLifecycleState::terminal)
-            .collect(Collectors.toUnmodifiableSet());
 
     private final boolean terminal;
     private final boolean streamReadable;
@@ -57,7 +54,9 @@ public enum QueryLifecycleState {
 
     /** The states after which no further transition is possible. */
     public static Set<QueryLifecycleState> terminalStates() {
-        return TERMINAL;
+        return Arrays.stream(values())
+                .filter(QueryLifecycleState::terminal)
+                .collect(Collectors.toUnmodifiableSet());
     }
 
     /** The value carried by the {@code state} field of a query status or submission. */

@@ -439,6 +439,7 @@ artifacts:
       - org.pangrova.common.bloom
       - org.pangrova.common.cdc
       - org.pangrova.common.client.constants
+      - org.pangrova.common.client.dataset
       - org.pangrova.common.client.enums
       - org.pangrova.common.client.error
       - org.pangrova.common.client.exception
@@ -480,6 +481,7 @@ artifacts:
       - org.pangrova.common.bloom
       - org.pangrova.common.cdc
       - org.pangrova.common.client.constants
+      - org.pangrova.common.client.dataset
       - org.pangrova.common.client.enums
       - org.pangrova.common.client.error
       - org.pangrova.common.client.exception

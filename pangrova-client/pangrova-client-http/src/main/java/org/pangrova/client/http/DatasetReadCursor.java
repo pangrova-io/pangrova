@@ -2,8 +2,8 @@ package org.pangrova.client.http;
 
 import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.exception.PangrovaClientException;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.lifecycle.ResourceCloser;

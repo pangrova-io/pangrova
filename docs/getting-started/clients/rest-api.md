@@ -966,7 +966,7 @@ The Java REST SDK exposes this exact observation through the existing
 authenticated client owner:
 
 ```java
-import org.pangrova.common.client.metadata.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionId;
 
 var status = client.trainingDatasets().versionStatus(
         new DatasetVersionId("lakehouse", "training", "samples", 7));
@@ -983,7 +983,7 @@ For a published, unexpired **materialized** version, the typed Java SDK also
 discovers a nonempty bounded prefix without opening a read:
 
 ```java
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
 
 var request = new DatasetRangeRequest(status, 0, Math.min(status.rowCount(), 1000),
         java.util.List.of("id"));

@@ -5,8 +5,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import org.pangrova.common.client.metadata.DatasetRangeCheckpoint;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetRangeCheckpoint;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import java.io.IOException;

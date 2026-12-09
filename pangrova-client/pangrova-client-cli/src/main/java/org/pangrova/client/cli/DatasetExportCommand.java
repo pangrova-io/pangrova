@@ -1,9 +1,9 @@
 package org.pangrova.client.cli;
 
 import org.pangrova.client.http.DatasetClient;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
-import org.pangrova.common.client.metadata.DatasetVersionId;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus.SourceVersion;
 import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;

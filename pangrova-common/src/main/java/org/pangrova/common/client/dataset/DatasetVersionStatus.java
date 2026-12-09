@@ -1,4 +1,4 @@
-package org.pangrova.common.client.metadata;
+package org.pangrova.common.client.dataset;
 
 import org.pangrova.common.enums.DatasetReadCapability;
 import org.pangrova.common.enums.DatasetReadStrategy;

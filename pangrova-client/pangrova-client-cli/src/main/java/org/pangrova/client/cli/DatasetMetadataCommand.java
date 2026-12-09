@@ -1,8 +1,8 @@
 package org.pangrova.client.cli;
 
 import org.pangrova.client.http.DatasetClient;
-import org.pangrova.common.client.metadata.DatasetVersionId;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 
 import java.util.Map;
 import java.util.Objects;

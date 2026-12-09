@@ -1,4 +1,4 @@
-package org.pangrova.common.client.metadata;
+package org.pangrova.common.client.dataset;
 
 /** Exact logical Dataset version identifier, independent of its physical read strategy. */
 public record DatasetVersionId(String catalog, String schema, String name, long version) {
