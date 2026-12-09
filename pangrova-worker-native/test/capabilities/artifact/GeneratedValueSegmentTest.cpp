@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -49,6 +50,41 @@ TEST(GeneratedValueSegmentTest, RoundTripsExactFloatVectors) {
   EXPECT_EQ(restored.row_count, 2);
   EXPECT_EQ(restored.values, values);
   EXPECT_EQ(restored.validity, (std::vector<uint8_t>{1, 1}));
+}
+
+TEST(GeneratedValueSegmentTest, StreamedBitmapPreservesMultiWindowMixedNullRows) {
+  TestFile file;
+  constexpr size_t rows = 1'000'003;
+  constexpr size_t dimension = 2;
+  std::vector<uint8_t> validity(rows);
+  std::vector<float> values(rows * dimension);
+  for (size_t row = 0; row < rows; ++row) {
+    validity[row] = row % 5 != 0 && row % 17 != 0;
+    if (validity[row]) {
+      values[row * dimension] = static_cast<float>(row % 4096) / 8;
+      values[row * dimension + 1] = -static_cast<float>(row % 127) / 4;
+    }
+  }
+  size_t checkpoints = 0;
+  const auto checkpoint = [&] { ++checkpoints; };
+  GeneratedValueSegment::write(file.path(), values, validity, rows, dimension, checkpoint);
+  EXPECT_EQ(std::filesystem::file_size(file.path()), 32 + (rows + 7) / 8 + values.size() * sizeof(float));
+  EXPECT_GT(checkpoints, rows / 8192);
+  const auto bytes = std::filesystem::file_size(file.path());
+  auto restored = GeneratedValueSegment::read(file.path(), rows, dimension, bytes);
+  EXPECT_EQ(restored.validity, validity);
+  EXPECT_EQ(restored.values, values);
+
+  GeneratedValueSegmentReader reader(file.path(), rows, dimension, bytes);
+  reader.validateAll(checkpoint);
+  for (const size_t first : {size_t{0}, size_t{65'533}, size_t{131'069}, rows - 3}) {
+    const auto count = std::min<size_t>(17, rows - first);
+    std::vector<float> selected(count * dimension);
+    reader.readRows(first, count, selected, [&](size_t row, bool valid) {
+      EXPECT_EQ(valid, validity[first + row] != 0);
+    }, checkpoint);
+    EXPECT_TRUE(std::equal(selected.begin(), selected.end(), values.begin() + first * dimension));
+  }
 }
 
 TEST(GeneratedValueSegmentTest, RejectsCorruptionAndContractMismatch) {

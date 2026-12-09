@@ -124,14 +124,12 @@ void GeneratedValueSegment::write(const std::string& path,
     throw std::invalid_argument(
         "Generated-value segment path, row count or dimension is invalid");
   }
-  std::vector<uint8_t> bitmap(static_cast<size_t>(bitmapBytes(row_count)), 0);
   for (size_t row = 0; row < validity.size(); ++row) {
     if ((row % 8192) == 0 && checkpoint) checkpoint();
     if (validity[row] > 1) {
       throw std::invalid_argument(
           "Generated-value validity must contain only 0 or 1");
     }
-    bitmap[row / 8] |= static_cast<uint8_t>(validity[row] << (row % 8));
   }
   for (size_t index = 0; index < values.size(); ++index) {
     if ((index % 16'384) == 0 && checkpoint) checkpoint();
@@ -149,8 +147,24 @@ void GeneratedValueSegment::write(const std::string& path,
   vector::ann::writeUint32(output, kValidityEncoding);
   vector::ann::writeUint64(output, row_count);
   const auto live = [&] { if (checkpoint) checkpoint(); };
-  if (!vector::ann::writeLittleEndianArray<uint8_t>(output, bitmap, live) ||
-      !vector::ann::writeLittleEndianArray<float>(output, values, live)) {
+  // All validity and payload values were validated before creating the
+  // output. Pack the same little-endian bitmap in a fixed window; even a
+  // large source object no longer allocates another row-proportional array.
+  std::array<uint8_t, 8 * 1024> validity_window{};
+  for (size_t first = 0; first < validity.size();) {
+    live();
+    const size_t count = std::min(validity_window.size() * 8, validity.size() - first);
+    auto bitmap = std::span<uint8_t>(validity_window).first(static_cast<size_t>(bitmapBytes(count)));
+    std::fill(bitmap.begin(), bitmap.end(), 0);
+    for (size_t row = 0; row < count; ++row) {
+      bitmap[row / 8] |= static_cast<uint8_t>(validity[first + row] << (row % 8));
+    }
+    if (!vector::ann::writeLittleEndianArray<uint8_t>(output, bitmap, live)) {
+      throw std::runtime_error("Failed to write generated-value segment: " + path);
+    }
+    first += count;
+  }
+  if (!vector::ann::writeLittleEndianArray<float>(output, values, live)) {
     throw std::runtime_error("Failed to write generated-value segment: " + path);
   }
   live();
@@ -159,7 +173,7 @@ void GeneratedValueSegment::write(const std::string& path,
     throw std::runtime_error("Failed to flush generated-value segment: " + path);
   }
   output.close();
-  if (!output.good() || std::filesystem::file_size(path) != kHeaderBytes + bitmap.size() + values.size_bytes()) {
+  if (!output.good() || std::filesystem::file_size(path) != kHeaderBytes + bitmapBytes(row_count) + values.size_bytes()) {
     throw std::runtime_error("Generated-value segment closure or byte size differs: " + path);
   }
   live();
