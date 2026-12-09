@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -89,13 +90,13 @@ public final class LineageClient {
         try {
             return READER.readTree(response.body());
         } catch (IOException failure) {
-            throw new PangrovaProtocolException("INVALID_LINEAGE_RESPONSE",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_LINEAGE_RESPONSE.code(),
                     operation + " returned invalid JSON", response.statusCode());
         }
     }
 
     private static PangrovaProtocolException invalid(int status, String operation) {
-        return new PangrovaProtocolException("INVALID_LINEAGE_RESPONSE",
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_LINEAGE_RESPONSE.code(),
                 operation + " failed with HTTP " + status, status);
     }
 }

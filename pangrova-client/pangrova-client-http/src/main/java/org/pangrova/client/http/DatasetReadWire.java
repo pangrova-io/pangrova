@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
@@ -108,7 +109,8 @@ final class DatasetReadWire {
     }
 
     static PangrovaProtocolException invalid(String message) {
-        return new PangrovaProtocolException("INVALID_DATASET_READ_RESPONSE", message, HttpStatusCodes.OK);
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_DATASET_READ_RESPONSE.code(),
+                message, HttpStatusCodes.OK);
     }
 
     static PangrovaClientException expired() {

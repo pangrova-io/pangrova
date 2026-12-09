@@ -20,13 +20,13 @@ class RestErrorPayloadTest {
     @ParameterizedTest
     @ValueSource(strings = {"not json", "null", "{}", "{\"error_code\":\"\",\"message\":\"invalid\"}"})
     void malformedServerErrorRetainsHttpClassificationAndCause(String body) throws Exception {
-        assertMalformedError(body, 503, PangrovaServerException.class, "SERVER_ERROR");
+        assertMalformedError(body, 503, PangrovaServerException.class, "SERVER_ERROR_UNPARSEABLE");
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"not json", "null", "{}", "{\"error_code\":\"INVALID\"}"})
     void malformedClientErrorRetainsHttpClassificationAndCause(String body) throws Exception {
-        assertMalformedError(body, 400, PangrovaProtocolException.class, "HTTP_400");
+        assertMalformedError(body, 400, PangrovaProtocolException.class, "UNEXPECTED_HTTP_STATUS");
     }
 
     @ParameterizedTest
@@ -73,7 +73,7 @@ class RestErrorPayloadTest {
             assertThatThrownBy(client::listCatalogs)
                     .isInstanceOf(PangrovaProtocolException.class)
                     .satisfies(error -> assertThat(((PangrovaClientException) error).errorCode())
-                            .isEqualTo("HTTP_404"));
+                            .isEqualTo("UNEXPECTED_HTTP_STATUS"));
         } finally {
             server.stop(0);
         }

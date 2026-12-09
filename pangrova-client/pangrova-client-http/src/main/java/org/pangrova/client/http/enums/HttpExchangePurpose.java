@@ -6,15 +6,15 @@ import org.pangrova.common.client.exception.PangrovaProtocolException;
 
 /** Product-specific error semantics over the same bounded HTTP owner. */
 public enum HttpExchangePurpose {
-    FILE("INVALID_FILE_RESPONSE", "FILE"),
-    DATASET_METADATA("INVALID_DATASET_METADATA_RESPONSE", "Dataset metadata"),
-    DATASET_READ("INVALID_DATASET_READ_RESPONSE", "Dataset read"),
-    QUERY_DIAGNOSTICS("INVALID_QUERY_DIAGNOSTICS_RESPONSE", "Query diagnostics");
+    FILE(ClientFailureCode.INVALID_FILE_RESPONSE, "FILE"),
+    DATASET_METADATA(ClientFailureCode.INVALID_DATASET_METADATA_RESPONSE, "Dataset metadata"),
+    DATASET_READ(ClientFailureCode.INVALID_DATASET_READ_RESPONSE, "Dataset read"),
+    QUERY_DIAGNOSTICS(ClientFailureCode.INVALID_QUERY_DIAGNOSTICS_RESPONSE, "Query diagnostics");
 
-    private final String invalidCode;
+    private final ClientFailureCode invalidCode;
     private final String label;
 
-    HttpExchangePurpose(String invalidCode, String label) {
+    HttpExchangePurpose(ClientFailureCode invalidCode, String label) {
         this.invalidCode = invalidCode;
         this.label = label;
     }
@@ -32,7 +32,14 @@ public enum HttpExchangePurpose {
         return new PangrovaConnectionException(code.code(), label + " request " + detail, cause);
     }
 
+    /**
+     * Reports a response-contract failure under the shared client failure catalog.
+     *
+     * <p>A purpose-prefixed or ad-hoc code is unresolvable, so it silently opts the exchange out of the
+     * JDBC SQLSTATE family its condition belongs to and leaves callers parsing message text to tell one
+     * broken contract from another.</p>
+     */
     public PangrovaProtocolException invalid(String message, int status) {
-        return new PangrovaProtocolException(invalidCode, message, status);
+        return new PangrovaProtocolException(invalidCode.code(), message, status);
     }
 }

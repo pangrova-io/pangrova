@@ -5,6 +5,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.client.error.ErrorDetail;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
@@ -37,7 +38,7 @@ final class RestResponseHandler {
             return objectMapper.readValue(body, responseType);
         } catch (JsonProcessingException | IllegalArgumentException e) {
             throw new PangrovaProtocolException(
-                    "DESERIALIZATION_FAILED",
+                    ClientFailureCode.DESERIALIZATION_FAILED.code(),
                     "Failed to deserialize response for " + context, HttpStatusCodes.OK, e);
         }
     }
@@ -69,7 +70,7 @@ final class RestResponseHandler {
         if (statusCode >= HttpStatusCodes.BAD_REQUEST) {
             throw parseClientHttpError(statusCode, body, includeRawFallback);
         }
-        throw new PangrovaProtocolException("UNEXPECTED_STATUS",
+        throw new PangrovaProtocolException(ClientFailureCode.UNEXPECTED_HTTP_STATUS.code(),
                 "Unexpected HTTP status " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode);
     }
 
@@ -78,7 +79,7 @@ final class RestResponseHandler {
             ErrorDetail error = readError(body);
             return new PangrovaServerException(error.errorCode(), error.message(), statusCode);
         } catch (JsonProcessingException | IllegalArgumentException e) {
-            return new PangrovaServerException("SERVER_ERROR",
+            return new PangrovaServerException(ClientFailureCode.SERVER_ERROR_UNPARSEABLE.code(),
                     "HTTP " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode,
                     includeRawFallback ? e : null);
         }
@@ -89,7 +90,9 @@ final class RestResponseHandler {
             ErrorDetail error = readError(body);
             return new PangrovaClientException(error.errorCode(), error.message());
         } catch (JsonProcessingException | IllegalArgumentException e) {
-            return new PangrovaProtocolException("HTTP_" + statusCode,
+            // The status belongs in the exception's status field and message; encoding it into the code
+            // would produce a value no catalog entry resolves, so no caller could branch on it.
+            return new PangrovaProtocolException(ClientFailureCode.UNEXPECTED_HTTP_STATUS.code(),
                     "HTTP " + statusCode + (includeRawFallback ? ": " + body : ""), statusCode,
                     includeRawFallback ? e : null);
         }

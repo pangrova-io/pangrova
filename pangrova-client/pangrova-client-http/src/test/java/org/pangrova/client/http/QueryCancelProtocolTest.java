@@ -69,7 +69,8 @@ class QueryCancelProtocolTest {
         try (var peer = new CancelReply(status, "request rejected by upstream"); var client = peer.client()) {
             assertThatThrownBy(() -> client.cancelQuery(QUERY_ID)).isInstanceOf(PangrovaClientException.class)
                     .satisfies(failure -> assertThat(((PangrovaClientException) failure).errorCode())
-                            .isEqualTo(status == 500 ? "SERVER_ERROR" : "HTTP_" + status));
+                            .isEqualTo(status >= 500
+                                    ? "SERVER_ERROR_UNPARSEABLE" : "UNEXPECTED_HTTP_STATUS"));
             assertThat(peer.requests.get()).isEqualTo(1);
         }
     }
@@ -81,7 +82,7 @@ class QueryCancelProtocolTest {
             assertThatThrownBy(() -> client.cancelQuery(QUERY_ID)).isInstanceOf(PangrovaProtocolException.class)
                     .satisfies(failure -> {
                         var protocolFailure = (PangrovaProtocolException) failure;
-                        assertThat(protocolFailure.errorCode()).isEqualTo("CANCEL_RESPONSE_INVALID");
+                        assertThat(protocolFailure.errorCode()).isEqualTo("INVALID_CANCEL_RESPONSE");
                         assertThat(protocolFailure.httpStatusCode()).isEqualTo(status);
                     });
             assertThat(peer.requests.get()).isEqualTo(1);

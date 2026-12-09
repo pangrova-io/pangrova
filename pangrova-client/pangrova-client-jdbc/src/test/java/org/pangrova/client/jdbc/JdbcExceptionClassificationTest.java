@@ -129,7 +129,7 @@ class JdbcExceptionClassificationTest {
                     .satisfies(ex -> {
                         PangrovaSQLException failure = (PangrovaSQLException) ex;
                         assertThat(failure.getSQLState()).isEqualTo("08P01");
-                        assertThat(failure.errorCode()).isEqualTo("QUERY_STATUS_INVALID");
+                        assertThat(failure.errorCode()).isEqualTo("INVALID_QUERY_STATUS_RESPONSE");
                     });
         } finally {
             server.stop(0);

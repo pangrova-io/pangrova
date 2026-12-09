@@ -105,7 +105,50 @@ public enum ClientFailureCode {
     /** A catalog schema manifest exceeded the client's bound. */
     CATALOG_SCHEMA_MANIFEST_LIMIT,
     /** The peer is serving but has no capacity for this call right now. */
-    TRANSPORT_RESOURCE_EXHAUSTED;
+    TRANSPORT_RESOURCE_EXHAUSTED,
+
+    /**
+     * A control-plane response body did not match the contract its endpoint publishes.
+     *
+     * <p>Each member names the exchange whose decoder rejected the payload, because a caller deciding
+     * whether to retry needs to know which contract was broken; the HTTP status is carried separately on
+     * the exception rather than encoded into a synthesized, unresolvable code.</p>
+     */
+    INVALID_FILE_RESPONSE,
+    /** A dataset metadata response did not match the version that was requested. */
+    INVALID_DATASET_METADATA_RESPONSE,
+    /** A paged dataset read returned a body the client cannot interpret as its own cursor state. */
+    INVALID_DATASET_READ_RESPONSE,
+    /** A diagnostics or history response did not match the requested contract. */
+    INVALID_QUERY_DIAGNOSTICS_RESPONSE,
+    /** A SQL session response did not match the state machine the driver is driving. */
+    INVALID_SQL_SESSION_RESPONSE,
+    /** A cancellation response did not confirm the outcome the contract requires. */
+    INVALID_CANCEL_RESPONSE,
+    /** A query status body was not the owner projection the waiter is contractually owed. */
+    INVALID_QUERY_STATUS_RESPONSE,
+    /** A recovery receipt could not be replayed as the durable intent it claims. */
+    INVALID_QUERY_RECOVERY_RESPONSE,
+    /** A native catalog metadata response did not match its expected schema or row contract. */
+    INVALID_CATALOG_METADATA_RESPONSE,
+    /** A lineage response was not the JSON document the contract declares. */
+    INVALID_LINEAGE_RESPONSE,
+    /** A staged import response did not match the intent that was submitted. */
+    INVALID_STAGE_IMPORT_RESPONSE,
+    /** A control response was complete but exceeded the byte bound the client will admit. */
+    CONTROL_RESPONSE_LIMIT_EXCEEDED,
+    /** A status outside the documented range for the call arrived, so no result can be inferred. */
+    UNEXPECTED_HTTP_STATUS,
+    /** The FILE service answered with a status its own contract does not define. */
+    UNEXPECTED_FILE_STATUS,
+    /** A request body could not be encoded, so nothing was sent. */
+    SERIALIZATION_FAILED,
+    /** A response body could not be decoded against the declared type. */
+    DESERIALIZATION_FAILED,
+    /** The peer returned a server fault whose body carries no classifiable code. */
+    SERVER_ERROR_UNPARSEABLE,
+    /** The peer answered the health probe with a status that does not affirm health. */
+    HEALTH_CHECK_FAILED;
 
     private static final Map<String, ClientFailureCode> BY_NAME =
             Arrays.stream(values()).collect(Collectors.toUnmodifiableMap(Enum::name, Function.identity()));

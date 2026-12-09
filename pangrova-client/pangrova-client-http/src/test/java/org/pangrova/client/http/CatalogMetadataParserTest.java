@@ -18,7 +18,7 @@ class CatalogMetadataParserTest {
         assertThatThrownBy(() -> CatalogMetadataParser.parseColumns(null))
                 .isInstanceOf(PangrovaProtocolException.class)
                 .satisfies(error -> assertThat(((PangrovaProtocolException) error).errorCode())
-                        .isEqualTo("CATALOG_METADATA_INVALID"));
+                        .isEqualTo("INVALID_CATALOG_METADATA_RESPONSE"));
     }
 
     @Test

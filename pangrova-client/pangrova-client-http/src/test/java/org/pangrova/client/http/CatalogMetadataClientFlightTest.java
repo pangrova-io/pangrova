@@ -351,7 +351,7 @@ class CatalogMetadataClientFlightTest {
             fixture.wrongSchema = true;
             assertThatThrownBy(() -> client.catalogMetadata().listCatalogs(TIMEOUT))
                     .isInstanceOfSatisfying(PangrovaClientException.class,
-                            failure -> assertThat(failure.errorCode()).isEqualTo("INVALID_CATALOG_METADATA"));
+                            failure -> assertThat(failure.errorCode()).isEqualTo("INVALID_CATALOG_METADATA_RESPONSE"));
             assertThat(fixture.cancellations).hasValue(1);
         }
     }

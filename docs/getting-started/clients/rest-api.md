@@ -480,7 +480,8 @@ carrying `error_code` as `errorCode()`. An Iceberg REST catalog error body
 `errorCode()` is the published `type`, such as `NoSuchTableException` or
 `NotAuthorizedException`, so a caller classifies on the catalog contract instead
 of the status alone. A catalog body missing `type` or `message` is malformed and
-raises `PangrovaProtocolException` with `HTTP_<status>`. A failure the client detects on its own side
+raises `PangrovaProtocolException` with `UNEXPECTED_HTTP_STATUS`, whose `httpStatusCode()` reports the
+status that arrived. A failure the client detects on its own side
 carries a code from the shared client failure catalog on every HTTP channel, retried control request and
 bounded file, Dataset and diagnostic transfer alike: `REQUEST_TIMEOUT` when a per-request deadline expires,
 `CONNECTION_TIMEOUT` when a connection does not establish, `CONNECTION_REFUSED`, `DNS_RESOLUTION_FAILED`,

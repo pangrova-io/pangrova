@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.client.metadata.MetadataColumnInfo;
@@ -131,6 +132,7 @@ final class CatalogMetadataParser {
     }
 
     private static PangrovaProtocolException invalid(String message) {
-        return new PangrovaProtocolException("CATALOG_METADATA_INVALID", message, HttpStatusCodes.OK);
+        return new PangrovaProtocolException(
+                ClientFailureCode.INVALID_CATALOG_METADATA_RESPONSE.code(), message, HttpStatusCodes.OK);
     }
 }

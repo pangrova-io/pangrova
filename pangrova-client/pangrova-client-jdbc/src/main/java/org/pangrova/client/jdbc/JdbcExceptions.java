@@ -106,6 +106,9 @@ final class JdbcExceptions {
     private static String sqlState(ClientFailureCode code) {
         return switch (code) {
             case CONNECTION_FAILED, CONNECTION_REFUSED, CONNECTION_TIMEOUT, DNS_RESOLUTION_FAILED,
+                    // The endpoint answered but refused to affirm its own health, which is the condition
+                    // a caller probes for before deciding the server is usable.
+                    HEALTH_CHECK_FAILED,
                     TRANSPORT_CONNECTION_FAILED, TRANSPORT_UNAVAILABLE, TRANSPORT_TLS_REQUIRED,
                     TRANSPORT_TLS_CONFIGURATION_INVALID -> SQLSTATE_CONNECTION;
             case CONNECTION_INTERRUPTED, TRANSPORT_IDLE_TIMEOUT, TRANSPORT_LIFECYCLE_FAILED,
@@ -118,7 +121,15 @@ final class JdbcExceptions {
             case RESULT_ENDPOINT_MISSING, INVALID_QUERY_RESULT_DISPOSITION, DECODE_FAILED,
                     TRANSPORT_RESULT_SCHEMA_MISMATCH, TRANSPORT_RESULT_SCHEMA_MISSING,
                     TRANSPORT_RESULT_DETACH_MISSING, TRANSPORT_RESULT_CARDINALITY_MISMATCH,
-                    DATASET_READ_CARDINALITY_MISMATCH -> SQLSTATE_PROTOCOL;
+                    DATASET_READ_CARDINALITY_MISMATCH,
+                    // The peer answered in a way its own published contract does not allow, which is a
+                    // wire defect regardless of which exchange observed it.
+                    INVALID_FILE_RESPONSE, INVALID_DATASET_METADATA_RESPONSE, INVALID_DATASET_READ_RESPONSE,
+                    INVALID_QUERY_DIAGNOSTICS_RESPONSE, INVALID_SQL_SESSION_RESPONSE, INVALID_CANCEL_RESPONSE,
+                    INVALID_QUERY_STATUS_RESPONSE, INVALID_QUERY_RECOVERY_RESPONSE,
+                    INVALID_CATALOG_METADATA_RESPONSE, INVALID_LINEAGE_RESPONSE, INVALID_STAGE_IMPORT_RESPONSE,
+                    UNEXPECTED_HTTP_STATUS, UNEXPECTED_FILE_STATUS, SERIALIZATION_FAILED,
+                    DESERIALIZATION_FAILED -> SQLSTATE_PROTOCOL;
             case TRANSPORT_NOT_FOUND, DATASET_READ_FAILED, DATASET_RETENTION_EXPIRED, FILE_STREAM_FAILED,
                     FILE_STREAM_CLOSE_FAILED, CATALOG_SCHEMA_MANIFEST_LIMIT, TRANSPORT_RESOURCE_EXHAUSTED,
                     // The peer broke its promise about a result, which is neither a protocol defect nor a
@@ -126,7 +137,13 @@ final class JdbcExceptions {
                     RESULT_UNAVAILABLE,
                     // A client-side materialization bound, so the caller's limit was hit rather than the
                     // stream being malformed.
-                    RESULT_ROW_LIMIT_EXCEEDED -> SQLSTATE_GENERAL;
+                    RESULT_ROW_LIMIT_EXCEEDED,
+                    // A complete response that exceeded the client's admitted byte bound: the caller's
+                    // limit was reached, so this is not a defect in what the peer sent.
+                    CONTROL_RESPONSE_LIMIT_EXCEEDED,
+                    // A server fault the peer reported without a classifiable code, so nothing more
+                    // specific than a general error is honest.
+                    SERVER_ERROR_UNPARSEABLE -> SQLSTATE_GENERAL;
         };
     }
 }

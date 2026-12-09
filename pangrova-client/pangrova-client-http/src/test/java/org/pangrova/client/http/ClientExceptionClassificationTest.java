@@ -278,7 +278,7 @@ class ClientExceptionClassificationTest {
                         .isInstanceOf(PangrovaServerException.class)
                         .satisfies(ex -> {
                             PangrovaServerException serverEx = (PangrovaServerException) ex;
-                            assertThat(serverEx.errorCode()).isEqualTo("SERVER_ERROR");
+                            assertThat(serverEx.errorCode()).isEqualTo("SERVER_ERROR_UNPARSEABLE");
                             assertThat(serverEx.httpStatusCode()).isEqualTo(503);
                         });
 

@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.file.FileLocation;
 import org.pangrova.client.http.file.MultipartPart;
 import org.pangrova.client.http.file.MultipartReceipt;
@@ -229,7 +230,7 @@ final class FileWire {
 
     static void requireStatus(int actual, int expected) {
         if (actual >= HttpStatusCodes.BAD_REQUEST) {
-            throw new PangrovaProtocolException("FILE_HTTP_" + actual,
+            throw new PangrovaProtocolException(ClientFailureCode.UNEXPECTED_FILE_STATUS.code(),
                     "FILE service rejected the operation with HTTP " + actual, actual);
         }
         if (actual != expected) {

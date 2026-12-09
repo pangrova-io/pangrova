@@ -128,7 +128,7 @@ final class RetryableHttpExecutor {
             if (BoundedHttpExchange.containsLimitFailure(failure)) {
                 // A complete control body cannot be decoded within the admitted limit.
                 // This is not a transient connection failure and must not be retried.
-                throw new PangrovaProtocolException("CONTROL_RESPONSE_LIMIT_EXCEEDED",
+                throw new PangrovaProtocolException(ClientFailureCode.CONTROL_RESPONSE_LIMIT_EXCEEDED.code(),
                         "Coordinator control response exceeds its byte limit", -1);
             }
             ClientFailureCode code = HttpExchangeFailures.catalogCode(failure);

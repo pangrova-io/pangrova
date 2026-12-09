@@ -237,15 +237,22 @@ SQLSTATE family. A code that reaches the client from the Coordinator resolves to
 `org.pangrova.common.enums.PangrovaErrorCode`, the same catalog the Coordinator throws, so a rejected
 statement no longer reaches a caller as `HY000`.
 
+A rejected or undecodable response keeps the code of the exchange that rejected it, such as
+`INVALID_QUERY_STATUS_RESPONSE` for the owner projection or `INVALID_FILE_RESPONSE` for the FILE service,
+while the HTTP status stays on the exception's own status field. The status is never folded into the code,
+because a value built from runtime data resolves to no catalog entry and would erase the distinction
+between a broken contract, an expired authority and a cluster fault. `ClientFailureCodeCoveragePropertyTest`
+fails the build if any client source emits a code that resolves against neither catalog.
+
 | `getSQLState()` | Family | Representative codes |
 |-----------------|--------|----------------------|
-| `08001` | No usable connection | `CONNECTION_REFUSED`, `CONNECTION_TIMEOUT`, `DNS_RESOLUTION_FAILED`, `TRANSPORT_UNAVAILABLE`, `TRANSPORT_TLS_REQUIRED` |
+| `08001` | No usable connection | `CONNECTION_REFUSED`, `CONNECTION_TIMEOUT`, `DNS_RESOLUTION_FAILED`, `TRANSPORT_UNAVAILABLE`, `TRANSPORT_TLS_REQUIRED`, `HEALTH_CHECK_FAILED` |
 | `08006` | Connection broke mid-exchange | `CONNECTION_INTERRUPTED`, `TRANSPORT_IDLE_TIMEOUT`, `TRANSPORT_ERROR` |
-| `08P01` | The peer contradicted the result contract | `DECODE_FAILED`, `TRANSPORT_RESULT_SCHEMA_MISMATCH`, `TRANSPORT_RESULT_SCHEMA_MISSING`, `INVALID_QUERY_RESULT_DISPOSITION`, `RESULT_ENDPOINT_MISSING` |
+| `08P01` | The peer contradicted the result contract | `DECODE_FAILED`, `TRANSPORT_RESULT_SCHEMA_MISMATCH`, `TRANSPORT_RESULT_SCHEMA_MISSING`, `INVALID_QUERY_RESULT_DISPOSITION`, `RESULT_ENDPOINT_MISSING`, `INVALID_QUERY_STATUS_RESPONSE`, `INVALID_CANCEL_RESPONSE`, `INVALID_FILE_RESPONSE`, `UNEXPECTED_HTTP_STATUS`, `UNEXPECTED_FILE_STATUS`, `DESERIALIZATION_FAILED` |
 | `HY008` | The operation was cancelled | `QUERY_CANCELLED` |
 | `28000` | Authority for the call was refused | `TRANSPORT_UNAUTHORIZED`, `TRANSPORT_UNAUTHENTICATED` |
 | `HYT00` | A budget expired, raised as `java.sql.SQLTimeoutException` | `REQUEST_TIMEOUT`, `QUERY_STATUS_DEADLINE_EXCEEDED`, `TRANSPORT_TIMED_OUT`, `TRANSPORT_QUERY_DEADLINE_EXCEEDED` |
-| `HY000` | A driver condition with no standard class | `RESULT_UNAVAILABLE`, `RESULT_ROW_LIMIT_EXCEEDED`, `DATASET_RETENTION_EXPIRED`, `TRANSPORT_RESOURCE_EXHAUSTED` |
+| `HY000` | A driver condition with no standard class | `RESULT_UNAVAILABLE`, `RESULT_ROW_LIMIT_EXCEEDED`, `DATASET_RETENTION_EXPIRED`, `TRANSPORT_RESOURCE_EXHAUSTED`, `CONTROL_RESPONSE_LIMIT_EXCEEDED`, `SERVER_ERROR_UNPARSEABLE` |
 
 The `errorCode()` still carries the Coordinator's own value, and `getSQLState()` reports its family:
 

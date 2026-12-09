@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -175,7 +176,7 @@ final class DatasetMetadataWire {
     }
 
     static PangrovaProtocolException invalid() {
-        return new PangrovaProtocolException("INVALID_DATASET_METADATA_RESPONSE",
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_DATASET_METADATA_RESPONSE.code(),
                 "Dataset metadata does not match the requested version contract", HttpStatusCodes.OK);
     }
 }

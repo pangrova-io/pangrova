@@ -203,7 +203,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 SqlSessionRevisionResponse.class, routing.current(),
                 SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
         if (receipt == null || receipt.revision() != 0) {
-            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_SQL_SESSION_RESPONSE.code(),
                     "Open did not return revision zero", -1);
         }
         return receipt;
@@ -229,7 +229,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         var response = executor.executeWithRetry(routing.bind(selection, builder.build()));
         responseHandler.check(response);
         if (response.statusCode() != HttpStatusCodes.NO_CONTENT || !response.body().isEmpty()) {
-            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE", "Close requires an empty receipt", -1);
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_SQL_SESSION_RESPONSE.code(),
+                    "Close requires an empty receipt", -1);
         }
     }
 
@@ -264,7 +265,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
 
     private static SqlSessionRevisionResponse requireSession(SqlSessionRevisionResponse receipt, UUID expected) {
         if (receipt == null || !receipt.sessionId().equals(expected)) {
-            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_SQL_SESSION_RESPONSE.code(),
                     "SQL session receipt changed identity", -1);
         }
         return receipt;
@@ -309,7 +310,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             case HttpStatusCodes.OK -> CancelOutcome.ALREADY_TERMINAL;
             case HttpStatusCodes.ACCEPTED -> CancelOutcome.CANCEL_ACCEPTED;
             case HttpStatusCodes.NOT_FOUND -> CancelOutcome.NOT_FOUND;
-            default -> throw new PangrovaProtocolException("CANCEL_RESPONSE_INVALID",
+            default -> throw new PangrovaProtocolException(ClientFailureCode.INVALID_CANCEL_RESPONSE.code(),
                     "Unexpected query cancellation response status", status);
         };
         JsonNode node;
@@ -319,14 +320,14 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                     .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
                     .readValue(response.body());
         } catch (com.fasterxml.jackson.core.JsonProcessingException invalidBody) {
-            throw new PangrovaProtocolException("CANCEL_RESPONSE_INVALID",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_CANCEL_RESPONSE.code(),
                     "Query cancellation response is not valid JSON", status, invalidBody);
         }
         if (node == null || !node.isObject() || !java.util.Objects.equals(queryId, node.path("query_id").textValue())
                 || !expected.name().equals(node.path("outcome").textValue())
                 || !node.path("cancelled").isBoolean()
                 || node.path("cancelled").booleanValue() != (expected == CancelOutcome.CANCEL_ACCEPTED)) {
-            throw new PangrovaProtocolException("CANCEL_RESPONSE_INVALID",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_CANCEL_RESPONSE.code(),
                     "Query cancellation response does not match its requested identity and status", status);
         }
         return expected;
@@ -379,7 +380,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         HttpResponse<String> response = executor.execute(routing.bind(selection, builder.build()));
         if (response.statusCode() != HttpStatusCodes.OK) {
             throw new PangrovaConnectionException(
-                    "HEALTH_CHECK_FAILED",
+                    ClientFailureCode.HEALTH_CHECK_FAILED.code(),
                     "Server returned " + response.statusCode(),
                     null);
         }
@@ -478,7 +479,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class,
                     "GET " + request.path());
             if (!LiveQueryStatusTransport.coherent(status, receipt.queryId(), version)) {
-                throw new PangrovaProtocolException("QUERY_STATUS_INVALID",
+                throw new PangrovaProtocolException(ClientFailureCode.INVALID_QUERY_STATUS_RESPONSE.code(),
                         "Owner status identity, version, drain evidence or disposition mismatched",
                         response.statusCode());
             }
@@ -522,7 +523,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             responseHandler.check(response);
             var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class, "GET " + path);
             if (!receipt.queryId().equals(status.queryId()) || !status.recovered()) {
-                throw new PangrovaProtocolException("QUERY_RECOVERY_INVALID",
+                throw new PangrovaProtocolException(ClientFailureCode.INVALID_QUERY_RECOVERY_RESPONSE.code(),
                         "Receipt recovery requires a matching, physically drained terminal outcome",
                         response.statusCode());
             }
@@ -648,7 +649,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             return objectMapper.writeValueAsBytes(body);
         } catch (Exception e) {
             throw new PangrovaProtocolException(
-                    "SERIALIZATION_FAILED", "Failed to serialize request body for POST " + path, -1, e);
+                    ClientFailureCode.SERIALIZATION_FAILED.code(),
+                    "Failed to serialize request body for POST " + path, -1, e);
         }
     }
 
