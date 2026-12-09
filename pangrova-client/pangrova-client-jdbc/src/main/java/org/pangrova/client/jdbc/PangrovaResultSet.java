@@ -476,7 +476,7 @@ public final class PangrovaResultSet implements ResultSet {
         Object value = getObjectInternal(columnIndex);
         if (value == null) return null;
         ColumnDescriptor column = columns.get(columnIndex - 1);
-        if (column.logicalType().isPresent()) return VectorSqlArray.fromValue(value);
+        if (column.vector().isPresent()) return VectorSqlArray.fromValue(value);
         if (column.arrayElement().isPresent() && value instanceof List<?> values) {
             return new ListSqlArray(column.arrayElement().orElseThrow(), values);
         }

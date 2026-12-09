@@ -13,10 +13,6 @@
  */
 package org.pangrova.transport.client;
 
-import io.substrait.proto.Type;
-import org.pangrova.protocol.type.VectorLogicalType;
-import org.pangrova.protocol.v2.LogicalType;
-
 import java.sql.JDBCType;
 import java.sql.Types;
 import java.util.Objects;
@@ -32,23 +28,22 @@ import java.util.Optional;
  * @param precision column precision (0 if not applicable)
  * @param scale     column scale (0 if not applicable)
  * @param allowsNull nullability declared by the actual Arrow field
- * @param logicalType complete canonical declaration when the field is a VECTOR
+ * @param vector storage contract when the field is a VECTOR
  * @param arrayElement recursively declared element for an ordinary SQL ARRAY, never a VECTOR
  */
 public record ColumnDescriptor(String name, int sqlType, String typeName, int precision, int scale,
-                               boolean allowsNull, Optional<LogicalType> logicalType,
+                               boolean allowsNull, Optional<VectorDeclaration> vector,
                                Optional<ColumnDescriptor> arrayElement) {
-    /** Requires VECTOR presentation metadata to agree with its complete schema declaration. */
+    /** Requires VECTOR presentation metadata to agree with its declared storage contract. */
     public ColumnDescriptor {
-        Objects.requireNonNull(logicalType, "logicalType");
+        Objects.requireNonNull(vector, "vector");
         Objects.requireNonNull(arrayElement, "arrayElement");
-        if (logicalType.isPresent()) {
-            LogicalType declaration = logicalType.orElseThrow();
-            int dimension = VectorLogicalType.requireStorageDimension(declaration);
-            boolean vectorAllowsNull = declaration.getSubstraitType().getList().getNullability()
-                    == Type.Nullability.NULLABILITY_NULLABLE;
-            if (sqlType != Types.ARRAY || arrayElement.isPresent() || !declaration.getCanonicalSql().equals(typeName)
-                    || precision != dimension || scale != 0 || allowsNull != vectorAllowsNull) {
+        if (vector.isPresent()) {
+            VectorDeclaration declaration = vector.orElseThrow();
+            if (sqlType != Types.ARRAY || arrayElement.isPresent()
+                    || !declaration.canonicalSql().equals(typeName)
+                    || precision != declaration.dimension() || scale != 0
+                    || allowsNull != declaration.allowsNull()) {
                 throw new IllegalArgumentException("VECTOR metadata differs from its canonical declaration");
             }
         } else if (typeName.startsWith("VECTOR(")) {
@@ -69,15 +64,8 @@ public record ColumnDescriptor(String name, int sqlType, String typeName, int pr
 
     /** Java array representation actually emitted by the decoder for an annotated VECTOR column. */
     public Optional<Class<?>> vectorArrayClass() {
-        return logicalType.map(declaration -> {
-            var element = declaration.getSubstraitType().getList().getType();
-            if (element.hasFp64()) {
-                return element.getFp64().getNullability() == Type.Nullability.NULLABILITY_NULLABLE
-                        ? Double[].class : double[].class;
-            }
-            return element.getFp32().getNullability() == Type.Nullability.NULLABILITY_NULLABLE
-                    ? Float[].class : float[].class;
-        });
+        return vector.map(declaration ->
+                declaration.elementType().arrayClass(declaration.elementAllowsNull()));
     }
 
 }

@@ -1,5 +1,6 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.jdbc.exception.PangrovaSQLException;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -11,19 +12,28 @@ import java.sql.SQLException;
 final class JdbcExceptions {
     private JdbcExceptions() {}
 
+    /** SQLSTATE for a transport-classified failure; the Pangrova code carries the precise condition. */
+    private static final String GENERAL_ERROR = "HY000";
+
     static SQLException toSqlException(Exception e) {
         if (e instanceof PangrovaConnectionException ace) {
-            return new SQLException("[" + ace.errorCode() + "] " + ace.getMessage(), "08001", ace);
+            return classified(ace, "08001");
         }
         if (e instanceof PangrovaProtocolException ape) {
-            return new SQLException("[" + ape.errorCode() + "] " + ape.getMessage(), "08P01", ape);
+            return classified(ape, "08P01");
         }
         if (e instanceof PangrovaServerException ase) {
-            return new SQLException("[" + ase.errorCode() + "] " + ase.getMessage(), "HY000", ase);
+            return classified(ase, GENERAL_ERROR);
         }
         if (e instanceof PangrovaClientException acl) {
-            return new SQLException("[" + acl.errorCode() + "] " + acl.getMessage(), acl);
+            return classified(acl, GENERAL_ERROR);
         }
         return new SQLException("Query execution failed: " + e.getMessage(), e);
+    }
+
+    /** Keeps the code in the message for text consumers and as data for programmatic ones. */
+    private static SQLException classified(PangrovaClientException failure, String sqlState) {
+        return new PangrovaSQLException("[" + failure.errorCode() + "] " + failure.getMessage(),
+                sqlState, failure.errorCode(), null, failure);
     }
 }

@@ -16,6 +16,9 @@ import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.ExactModelResolver;
 import org.pangrova.ai.control.model.EmbeddingModelExecutionAdmission;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
+import org.pangrova.ai.control.exception.ModelNotFoundException;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.security.api.authorization.ModelAccessControl;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.scheduler.placement.TaskScheduler;
@@ -440,6 +443,11 @@ public final class DefaultWorkerSelector implements WorkerSelector {
                 .orElseThrow(NoAvailableWorkerException::new);
     }
 
+    /**
+     * Catalog failures are reported apart from worker absence: retrying a dispatch cannot fix an
+     * unregistered model or an unwired catalog, and callers treat {@link NoAvailableWorkerException}
+     * as a transient topology condition.
+     */
     @Override
     public org.pangrova.protocol.v2.ModelAvailability resolveExactModel(
             String modelName,
@@ -449,12 +457,11 @@ public final class DefaultWorkerSelector implements WorkerSelector {
         org.pangrova.ai.api.embedding.EmbeddingModelDescriptor descriptor = null;
         if (EmbeddingModelExecutionAdmission.isEmbeddingCapability(capability)) {
             if (embeddingModelRegistry == null) {
-                throw new NoAvailableWorkerException(
-                        "Embedding model catalog is unavailable; execution is denied");
+                throw new PangrovaException(PangrovaErrorCode.AI_EMBEDDING_CATALOG_UNAVAILABLE,
+                        "Embedding model catalog is not configured; governed model invocation is denied");
             }
             descriptor = embeddingModelRegistry.find(modelName, user)
-                    .orElseThrow(() -> new NoAvailableWorkerException(
-                            "Embedding model is not registered in the catalog: " + modelName));
+                    .orElseThrow(() -> new ModelNotFoundException(modelName));
         }
         org.pangrova.protocol.v2.ModelAvailability availability = ExactModelResolver.resolve(
                 workerManager.getActiveWorkers().stream()

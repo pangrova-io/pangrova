@@ -229,12 +229,17 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
     void aiEmbedFailsClosedForWrongModelCapability() {
         long before = embeddingRequestCount();
 
+        // Both names are absent from the embedding catalog, which is a permanent condition the
+        // caller must be able to tell apart from a transient worker absence it could retry past.
         assertThat(executeExpectingError(
                 "SELECT AI_EMBED('unadvertised-model', 'must not run')"))
-                .containsIgnoringCase("model");
+                .containsIgnoringCase("unadvertised-model")
+                .doesNotContainIgnoringCase("no active worker");
         assertThat(executeExpectingError(
                 "SELECT AI_EMBED('" + LOGICAL_MODEL + "', 'must not run')"))
-                .containsIgnoringCase("not registered in the catalog");
+                .containsIgnoringCase("embedding model not found")
+                .containsIgnoringCase(LOGICAL_MODEL)
+                .doesNotContainIgnoringCase("no active worker");
         assertThat(embeddingRequestCount()).isEqualTo(before);
     }
 

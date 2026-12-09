@@ -410,7 +410,6 @@ artifacts:
     pomDependencies:
       pangrova-client-http: compile
       pangrova-common: compile
-      pangrova-protocol: test
       pangrova-testing-kit: test
       pangrova-transport-client: compile
     imports:
@@ -421,7 +420,6 @@ artifacts:
       test:
         - pangrova-client-http
         - pangrova-common
-        - pangrova-protocol
         - pangrova-testing-kit
         - pangrova-transport-client
     exportedPackages: []
@@ -4559,6 +4557,7 @@ artifacts:
         - pangrova-transport-http
         - pangrova-types
       test:
+        - pangrova-ai-api
         - pangrova-ai-control
         - pangrova-cache-api
         - pangrova-client-http
@@ -5471,6 +5470,7 @@ artifacts:
     path: pangrova-transport/pangrova-transport-client
     mainPackages:
       - org.pangrova.transport.client
+      - org.pangrova.transport.client.enums
       - org.pangrova.transport.client.exception
       - org.pangrova.transport.client.security
     pomDependencies:
@@ -5483,10 +5483,10 @@ artifacts:
         - pangrova-protocol
       test:
         - pangrova-common
-        - pangrova-protocol
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.transport.client
+      - org.pangrova.transport.client.enums
       - org.pangrova.transport.client.exception
       - org.pangrova.transport.client.security
     providers:

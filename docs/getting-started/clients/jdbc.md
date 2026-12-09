@@ -193,6 +193,23 @@ try-with-resources to close statements and results. Query timeout and fetch-size
 values must be non-negative; fetch size is a hint, not an Arrow batch-size or
 memory bound.
 
+### Typed ARRAY Parameters
+
+`Connection.createArrayOf` accepts the element type names `BOOLEAN`, `TINYINT`, `SMALLINT`, `INT`,
+`INTEGER`, `BIGINT`, `FLOAT`, `REAL`, `DOUBLE`, `DOUBLE PRECISION`, `DECIMAL(p, s)`, `NUMERIC(p, s)`,
+`VARCHAR`, `STRING`, `VARBINARY`, `DATE`, `TIME`, `TIMESTAMP`, `UUID`, and the nested form
+`ARRAY(<element>)`. `PreparedStatement.setArray` binds through the same typed literal renderer as scalar
+parameters and casts each element to its declared type, so null elements keep their declared type and an
+empty array renders as `CAST(ARRAY[] AS ARRAY(<element>))`.
+
+Validation happens before submission. An `Array` whose reported base type disagrees with its declared
+element type, a missing element type name, a `null` array, and a Java value of the wrong class each fail
+with SQLState `07006`. A value that cannot be represented in the declared element type — an out-of-range
+integral, a DECIMAL exceeding its declared precision or scale, a non-finite float, or a temporal value
+finer than microseconds — fails with SQLState `22003` instead of being truncated. An unrecognized element
+type name raises `SQLFeatureNotSupportedException`. A nullable array column needs an explicit SQL `NULL`
+literal in the statement text because `setArray` requires a non-null `Array`.
+
 ### UUID Result Values
 
 Results declared with the canonical Arrow `arrow.uuid` extension are exposed by
@@ -201,6 +218,38 @@ string. JDBC metadata reports `Types.OTHER`, type name `UUID`, display width 36,
 and precision and scale 0. Untagged 16-byte binary values remain binary values.
 This describes client result decoding; SQL and connector UUID support requires
 separate end-to-end validation.
+
+### Error Reporting
+
+A failed statement raises a `PangrovaSQLException`, which is the ordinary `SQLException` plus the
+Coordinator's domain code as data:
+
+| Accessor | Content |
+|----------|---------|
+| `errorCode()` | Pangrova error code reported by the Coordinator, for example `AI-0001` |
+| `errorType()` | Server-side failure type, when the Coordinator reported one |
+| `getSQLState()` | Transport class: `08001` connection, `08P01` protocol, `HY000` server or client failure |
+| `getCause()` | The original `PangrovaClientException` subclass, for transport failures |
+
+`SQLException.getErrorCode()` remains `0` because Pangrova codes are strings rather than vendor
+integers, so a retry or error-mapping policy reads `errorCode()`. The code is still prefixed to the
+message as `[CODE] message` for log readers.
+
+Branch on the code rather than the message, and only retry what is worth retrying:
+`COORDINATOR-0001` means no active Worker currently serves the required capability and can succeed
+once the topology converges, while `AI-0001`, `AI-0009`, and a privilege denial are permanent for the
+query and repeat identically on every attempt. See
+[Model Resolution and Failure Semantics](../../sql-reference/functions/ai-functions.md#model-resolution-and-failure-semantics).
+
+### Client Dependency Boundary
+
+The driver and its result transport expose no Coordinator wire types: no Protobuf-generated
+`pangrova-protocol` class and no Substrait type appears in a public signature, so an application needs
+only the driver and the Arrow runtime it already pulls in. A declared vector column reaches the client
+as `Types.ARRAY` whose `ResultSetMetaData` type name is the canonical form `VECTOR(<dimension>)` or
+`VECTOR(<dimension>,DOUBLE)`, and `getObject` returns `float[]` or `double[]` according to the declared
+coordinate precision. The Coordinator can therefore evolve its internal logical-type schema without
+forcing a driver upgrade.
 
 ### Connection Properties
 
@@ -374,5 +423,5 @@ schema arguments.
 | Connection pooling | Use HikariCP or similar; Pangrova connections are lightweight |
 | Timeout configuration | Tune `connectTimeoutMs`/`requestTimeoutMs` for production |
 | Catalog selection | Use the URL catalog, or JDBC catalog/schema setters for subsequent stateless queries |
-| Error handling | Catch `SQLException` and check `getErrorCode()` for retry logic |
+| Error handling | Catch `SQLException`, cast to `PangrovaSQLException`, and branch on `errorCode()` for retry logic |
 | SSL in production | Always enable `ssl=true` when security is enabled |

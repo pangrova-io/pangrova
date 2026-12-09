@@ -2,6 +2,8 @@ package org.pangrova.client.jdbc;
 
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.jdbc.exception.QueryCancelledException;
+import org.pangrova.client.jdbc.exception.PangrovaSQLException;
+import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
@@ -154,11 +156,18 @@ final class QueryCompletionWaiter {
     record ReadyResult(ResultDisposition disposition, ResultEndpoint endpoint, boolean terminal,
                        Optional<QueryStatusResponse> terminalStatus) {}
 
+    /**
+     * Keeps the Coordinator's domain code as data: {@code SQLException.getErrorCode()} is an integer
+     * vendor code and Pangrova codes are strings, so callers read {@link PangrovaSQLException#errorCode()}.
+     */
     private static SQLException failedQueryException(QueryStatusResponse status, String queryId) {
-        String errorMsg = status.error() != null
-                ? "[" + status.error().errorCode() + "] " + status.error().message()
+        ErrorDetail error = status.error();
+        String errorMsg = error != null
+                ? "[" + error.errorCode() + "] " + error.message()
                 : "Query failed without error details";
-        return new SQLException("Query failed: " + errorMsg + ", queryId=" + queryId);
+        return new PangrovaSQLException("Query failed: " + errorMsg + ", queryId=" + queryId,
+                "HY000", error == null ? null : error.errorCode(),
+                error == null ? null : error.errorType());
     }
 
     private static QueryStatusResponse awaitStatus(QueryExecution query, QueryWaitTarget target,

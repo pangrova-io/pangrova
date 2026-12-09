@@ -21,7 +21,6 @@ import org.apache.arrow.vector.util.Text;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.pangrova.protocol.type.VectorLogicalType;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.channels.Channels;
@@ -65,11 +64,12 @@ class ArrowBatchDecoderVectorTest {
     void fullSchemaControlsCoordinatesForBothLayoutsEvenWhenTheBatchIsEmpty(
             boolean doublePrecision, boolean fixed, boolean parentNullable, boolean childNullable) throws Exception {
         Field field = vectorField(doublePrecision, fixed, parentNullable, childNullable);
-        var expectedType = VectorLogicalType.create(3,
-                doublePrecision ? VectorLogicalType.FLOAT64 : VectorLogicalType.FLOAT32, parentNullable, childNullable);
+        var expectedType = new VectorDeclaration(3, doublePrecision
+                ? VectorElementType.FLOAT64 : VectorElementType.FLOAT32,
+                parentNullable, childNullable);
         ResultBatch empty = ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(field))));
         assertThat(empty.rows()).isEmpty();
-        assertThat(empty.columns().get(0).logicalType()).contains(expectedType);
+        assertThat(empty.columns().get(0).vector()).contains(expectedType);
         try (RootAllocator allocator = new RootAllocator();
              VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(field)), allocator)) {
             root.allocateNew();
@@ -116,19 +116,49 @@ class ArrowBatchDecoderVectorTest {
         }
     }
 
+    /**
+     * A driver must compile and read results without the Coordinator's wire schema on its classpath,
+     * so no descriptor accessor may expose a generated protocol or Substrait type.
+     */
+    @Test
+    void descriptorSurfaceExposesNoWireSchemaTypes() {
+        for (var apiClass : List.of(ColumnDescriptor.class, ResultBatch.class)) {
+            for (var component : apiClass.getRecordComponents()) {
+                assertThat(component.getType().getName())
+                        .as("%s record component %s", apiClass.getSimpleName(), component.getName())
+                        .doesNotStartWith("org.pangrova.protocol.")
+                        .doesNotStartWith("io.substrait.");
+            }
+        }
+    }
+
+    @Test
+    void declarationsRejectDimensionsOutsideTheStorageContract() {
+        assertThatThrownBy(() -> new VectorDeclaration(0, VectorElementType.FLOAT32, true, false))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("dimension");
+        assertThatThrownBy(() -> new VectorDeclaration(65_536, VectorElementType.FLOAT32, true, false))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("dimension");
+        assertThatThrownBy(() -> new VectorDeclaration(3, null, true, false))
+                .isInstanceOf(NullPointerException.class);
+        assertThat(new VectorDeclaration(3, VectorElementType.FLOAT64, true, false).canonicalSql())
+                .isEqualTo("VECTOR(3,DOUBLE)");
+        assertThat(new VectorDeclaration(3, VectorElementType.FLOAT32, true, true).canonicalSql())
+                .isEqualTo("VECTOR(3)");
+    }
+
     @Test
     void descriptorsRejectDetachedOrInconsistentLogicalDeclarations() {
-        var logical = VectorLogicalType.create(3, VectorLogicalType.FLOAT64, false, true);
+        var declaration = new VectorDeclaration(3, VectorElementType.FLOAT64, false, true);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 3, 0, false,
                 Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3)", 3, 0, false,
-                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 2, 0, false,
-                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.DOUBLE, "VECTOR(3,DOUBLE)", 3, 0, false,
-                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 3, 0, true,
-                Optional.of(logical), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
     }
 
     @ParameterizedTest
@@ -229,7 +259,7 @@ class ArrowBatchDecoderVectorTest {
         var descriptor = result.columns().get(0);
         assertThat(descriptor.name()).isEqualTo("col");
         assertThat(descriptor.sqlType()).isEqualTo(Types.VARCHAR);
-        assertThat(descriptor.logicalType()).isEmpty();
+        assertThat(descriptor.vector()).isEmpty();
         assertThat(descriptor.vectorArrayClass()).isEmpty();
         assertThat(result.rows()).isEmpty();
     }

@@ -8,6 +8,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.ai.control.embedding.ConcurrentMapEmbeddingModelRegistry;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
 import org.pangrova.ai.control.embedding.ModelUpdateRequest;
+import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.api.enums.HealthState;
@@ -164,23 +165,40 @@ class DefaultWorkerSelectorModelResolutionTest {
         WorkerManager workers = workerManager();
         workers.registerWorker(worker("worker-a", availability));
 
+        UserIdentity admin = new UserIdentity(
+                "admin", Set.of("embedding_admin"), null, Instant.now());
+        UserIdentity unauthorized = new UserIdentity(
+                "other", Set.of("other"), null, Instant.EPOCH);
+        ConcurrentMapEmbeddingModelRegistry empty =
+                ModelAuthorityFixtures.modelGrantRegistry("admin");
+
+        // Both catalog failures are permanent: dispatch retry cannot fix them, so they must not be
+        // reported as the transient worker-absence condition that callers reschedule on.
         assertThatThrownBy(() -> selector(workers).resolveExactModel(
                 "catalog.embed", required, USER))
-                .isInstanceOf(NoAvailableWorkerException.class)
-                .hasMessageContaining("catalog is unavailable");
+                .isInstanceOf(PangrovaException.class)
+                .isNotInstanceOf(NoAvailableWorkerException.class)
+                .hasMessageContaining("catalog is not configured");
+        assertThatThrownBy(() -> selector(workers, empty).resolveExactModel(
+                "catalog.embed", required, admin))
+                .isInstanceOf(ModelNotFoundException.class)
+                .isNotInstanceOf(NoAvailableWorkerException.class);
+
+        // Placement decides catalog authority before presence, so it cannot enumerate registered names.
+        assertThatThrownBy(() -> selector(workers, empty).resolveExactModel(
+                "catalog.embed", required, unauthorized))
+                .isInstanceOf(PangrovaException.class)
+                .isNotInstanceOf(ModelNotFoundException.class)
+                .hasMessageContaining("lacks privilege");
 
         ConcurrentMapEmbeddingModelRegistry registry =
                 ModelAuthorityFixtures.modelGrantRegistry("admin");
-        UserIdentity admin = new UserIdentity(
-                "admin", Set.of("embedding_admin"), null, Instant.now());
         registry.create(embeddingDescriptor(availability), admin);
 
         assertThat(selector(workers, registry).resolveExactModel(
                 "catalog.embed", required, admin))
                 .isEqualTo(availability);
 
-        UserIdentity unauthorized = new UserIdentity(
-                "other", Set.of("other"), null, Instant.EPOCH);
         assertThatThrownBy(() -> selector(workers, registry).resolveExactModel(
                 "catalog.embed", required, unauthorized))
                 .isInstanceOf(PangrovaException.class)

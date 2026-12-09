@@ -3,6 +3,7 @@ package org.pangrova.client.jdbc;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.client.jdbc.exception.PangrovaSQLException;
 import org.pangrova.common.client.exception.PangrovaServerException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -65,6 +66,10 @@ class JdbcExceptionClassificationTest {
                         SQLException sqlEx = (SQLException) ex;
                         assertThat(sqlEx.getSQLState()).isEqualTo("HY000");
                         assertThat(sqlEx.getCause()).isInstanceOf(PangrovaServerException.class);
+                        // The reported code is data, not only message text a caller must parse.
+                        assertThat(sqlEx).isInstanceOf(PangrovaSQLException.class);
+                        assertThat(((PangrovaSQLException) sqlEx).errorCode())
+                                .isEqualTo("INTERNAL_ERROR");
                     });
         } finally {
             server.stop(0);

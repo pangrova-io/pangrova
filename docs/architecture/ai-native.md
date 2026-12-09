@@ -151,6 +151,17 @@ the canonical plan. Per-invocation results and audit records retain actual
 provider usage and request identity; generic Native task reports carry physical
 resource usage, not a separate LLM token/fee ledger or sensitive content.
 
+### Catalog authority versus Worker presence
+
+Model resolution needs two independent authorities to agree: the durable model catalog
+proves the caller may invoke the name, and the live Worker inventory proves a deployment
+actually serves it. Only the second is a topology fact, so only the second is reported as
+worker absence. An absent catalog name (`AI-0001`), an unwired catalog (`AI-0009`), or a
+missing `USAGE_MODEL` grant is permanent for the query, and surfacing it as a transient
+scheduling failure would let the dispatcher retry a fragment that no Worker can ever
+accept. Callers that reschedule on worker absence therefore cannot mistake a governance
+refusal for a departing Worker.
+
 ### Model signature versus deployment binding
 
 Two digests guard an AI invocation, and they are deliberately different values:

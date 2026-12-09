@@ -16,7 +16,8 @@ package org.pangrova.client.jdbc;
 import org.junit.jupiter.api.Test;
 import org.pangrova.transport.client.ColumnDescriptor;
 import org.pangrova.transport.client.ResultBatch;
-import org.pangrova.protocol.type.VectorLogicalType;
+import org.pangrova.transport.client.VectorDeclaration;
+import org.pangrova.transport.client.enums.VectorElementType;
 import org.pangrova.transport.client.ArrowBatchDecoder;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.Float4Vector;
@@ -158,7 +159,7 @@ class PangrovaResultSetVectorTest {
         double[] coordinates = {1.0000000000000002, -123456789.12345679};
         ResultBatch batch = new ResultBatch(
                 List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2,DOUBLE)", 2, 0, true,
-                        Optional.of(VectorLogicalType.create(2, VectorLogicalType.FLOAT64, true, false)), Optional.empty())),
+                        Optional.of(new VectorDeclaration(2, VectorElementType.FLOAT64, true, false)), Optional.empty())),
                 java.util.Collections.singletonList(new Object[] {coordinates}));
         try (PangrovaResultSet result = ResultSetTestFixtures.fromBatch(batch)) {
             assertThat(result.next()).isTrue();
@@ -183,7 +184,7 @@ class PangrovaResultSetVectorTest {
         float[] vector = {0.25f, -0.5f};
         ResultBatch batch = new ResultBatch(
                 List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0, true,
-                        Optional.of(VectorLogicalType.create(2)), Optional.empty())),
+                        Optional.of(new VectorDeclaration(2, VectorElementType.FLOAT32, true, false)), Optional.empty())),
                 List.<Object[]>of(new Object[] {vector}));
 
         try (PangrovaResultSet result = ResultSetTestFixtures.fromBatch(batch)) {
@@ -210,7 +211,7 @@ class PangrovaResultSetVectorTest {
         float[] vector = {0.25f, -0.5f};
         ResultBatch batch = new ResultBatch(
                 List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0, true,
-                        Optional.of(VectorLogicalType.create(2)), Optional.empty())),
+                        Optional.of(new VectorDeclaration(2, VectorElementType.FLOAT32, true, false)), Optional.empty())),
                 List.<Object[]>of(new Object[] {vector}));
         vector[0] = 100;
 

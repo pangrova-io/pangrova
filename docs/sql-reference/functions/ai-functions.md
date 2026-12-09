@@ -380,6 +380,8 @@ SELECT AI_EMBED('configured_binary_embedding',
 - The model must be registered via `CREATE EMBEDDING MODEL`
 - Executing the function requires `USAGE_MODEL` on that model name, read from the
   caller's current role grants; `MANAGE_MODEL` alone does not authorize invocation
+- A name that is not registered fails with `AI-0001` rather than being reported as an
+  unavailable Worker; see [Model Resolution and Failure Semantics](#model-resolution-and-failure-semantics)
 
 **See Also:** [Vector Search](vector-search.md), [CREATE EMBEDDING MODEL](#create-embedding-model)
 
@@ -619,6 +621,28 @@ SELECT FILE_FROM_BYTES(X'68656C6C6F', 'text/plain') AS text_file;
 **See Also:** [FILE_FROM_URL](#file_from_url)
 
 ---
+
+## Model Resolution and Failure Semantics
+
+Every `AI_*` call resolves the SQL model name to exactly one active Worker deployment before any
+fragment is dispatched. The resolution can fail for four distinct reasons, and they are deliberately
+reported as different conditions so that a caller can tell a fixable deployment gap apart from a
+query that must be rewritten:
+
+| Condition | Error | Retryable by the caller? | Resolution |
+|-----------|-------|--------------------------|------------|
+| The caller lacks `USAGE_MODEL` on the model name | authorization denial | No | Grant `USAGE_MODEL` to a role held by the caller |
+| The model name is absent from the embedding catalog | `AI-0001` | No | `CREATE EMBEDDING MODEL` for that name, or reference a registered model |
+| The Coordinator has no embedding catalog wired | `AI-0009` | No | Configure the AI control-plane store for the Coordinator |
+| No active Worker advertises the exact model and capability, or several disagree on its identity | no-available-worker failure | Yes, once the topology converges | Wait for or start a Worker that advertises the model; reconcile mismatched deployments |
+
+The last class is the only one the engine treats as transient: dispatch may be rescheduled onto a
+Worker that appears later. The first three are permanent for the life of the query, so they are never
+reported as worker absence — retrying a fragment cannot register a model or grant a privilege.
+
+The catalog and the Worker inventory are both required and neither implies the other. A model can be
+registered through `CREATE EMBEDDING MODEL` while no running Worker advertises that deployment, and a
+Worker can advertise a model the caller is not allowed to use.
 
 ## Embedding Model DDL
 

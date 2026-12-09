@@ -460,6 +460,13 @@ All error responses use a consistent format:
 | 422 | `API_VERSION_UNSUPPORTED` | Invalid or unsupported API version on a version-checked endpoint |
 | 500 | `INTERNAL_ERROR` | Server-side failure |
 
+A query that fails after acceptance is a different channel: `HTTP 200` status carries the failure in
+its `error` object, whose `error_code` is the Coordinator domain code rather than one of the values
+above. `COORDINATOR-0001` means no active Worker served the required capability and can converge on a
+later attempt, while a governance or catalog refusal such as `AI-0001` or `AI-0009` is permanent for
+that query. See
+[Model Resolution and Failure Semantics](../../sql-reference/functions/ai-functions.md#model-resolution-and-failure-semantics).
+
 The Java HTTP SDK maps each body to a typed exception. A flat `ErrorDetail` body
 raises `PangrovaClientException` for 4xx and `PangrovaServerException` for 5xx,
 carrying `error_code` as `errorCode()`. An Iceberg REST catalog error body

@@ -5,6 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.client.http.PangrovaRestClient;
+import org.pangrova.client.jdbc.exception.PangrovaSQLException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.SubmitQueryResponse;
@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 class QueryCompletionWaiterTest {
 
@@ -110,6 +112,37 @@ class QueryCompletionWaiterTest {
                     query, QueryCompletionWaiter.deadlineFor(5), 5))
                     .isInstanceOf(SQLException.class)
                     .hasMessageContaining("Query failed");
+        }
+    }
+
+    /**
+     * A driver caller must be able to branch on the Coordinator's domain code without parsing the
+     * failure text, which is the only channel {@code SQLException.getErrorCode()} could not carry.
+     */
+    @Test
+    void terminalFailureCarriesTheDomainErrorCodeAsData() throws Exception {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/query/submit", exchange -> sendJson(exchange,
+                "{\"query_id\":\"q-coded\",\"state\":\"RUNNING\","
+                        + "\"result_disposition\":\"PENDING\"}"));
+        server.createContext("/v1/query/q-coded/state", exchange -> sendJson(exchange, """
+                {"query_id":"q-coded","state":"FAILED","version":1,"drained":false,
+                 "result_disposition":"NONE",
+                 "error":{"error_code":"AI-0001","error_type":"ModelNotFoundException",
+                          "message":"Embedding model not found: catalog.embed"}}
+                """));
+        server.start();
+
+        try (PangrovaRestClient client = client()) {
+            var query = client.beginQuery("SELECT AI_EMBED('catalog.embed', 'x')", Map.of());
+            SQLException failure = catchThrowableOfType(
+                    () -> QueryCompletionWaiter.awaitResult(
+                            query, QueryCompletionWaiter.deadlineFor(5), 5),
+                    PangrovaSQLException.class);
+            assertThat(failure.errorCode()).isEqualTo("AI-0001");
+            assertThat(failure.errorType()).isEqualTo("ModelNotFoundException");
+            assertThat(failure.getSQLState()).isEqualTo("HY000");
+            assertThat(failure).hasMessageContaining("Embedding model not found: catalog.embed");
         }
     }
 

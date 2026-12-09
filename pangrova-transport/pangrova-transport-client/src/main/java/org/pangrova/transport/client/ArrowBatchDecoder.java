@@ -16,7 +16,7 @@ package org.pangrova.transport.client;
 import org.pangrova.transport.client.exception.TransportException;
 
 import org.pangrova.protocol.type.VectorLogicalType;
-import org.pangrova.protocol.v2.LogicalType;
+import org.pangrova.transport.client.enums.VectorElementType;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -171,7 +171,7 @@ public final class ArrowBatchDecoder {
 
     private static Object extractPhysicalValue(FieldVector vector, int row, ColumnDescriptor column,
             DictionaryProvider dictionaries) {
-        if (column.logicalType().isPresent()) {
+        if (column.vector().isPresent()) {
             return decodeVectorField(vector, row, column.precision(), column.allowsNull());
         }
         if (vector.isNull(row)) {
@@ -388,10 +388,10 @@ public final class ArrowBatchDecoder {
         }
         int vectorDimension = vectorDimension(field);
         if (vectorDimension > 0) {
-            LogicalType declaration = vectorDeclaration(field, vectorDimension);
+            VectorDeclaration declaration = vectorDeclaration(field, vectorDimension);
             return new ColumnDescriptor(
                     field.getName(), Types.ARRAY,
-                    declaration.getCanonicalSql(), vectorDimension, 0, field.isNullable(),
+                    declaration.canonicalSql(), vectorDimension, 0, field.isNullable(),
                     Optional.of(declaration), Optional.empty());
         }
         if (isArrayType(type)) {
@@ -424,12 +424,13 @@ public final class ArrowBatchDecoder {
         return true;
     }
 
-    private static LogicalType vectorDeclaration(Field field, int dimension) {
-        ArrowType.FloatingPoint element = (ArrowType.FloatingPoint) field.getChildren().get(0).getType();
-        return VectorLogicalType.create(dimension,
-                element.getPrecision() == org.apache.arrow.vector.types.FloatingPointPrecision.DOUBLE
-                        ? VectorLogicalType.FLOAT64 : VectorLogicalType.FLOAT32,
-                field.isNullable(), field.getChildren().get(0).isNullable());
+    private static VectorDeclaration vectorDeclaration(Field field, int dimension) {
+        Field element = field.getChildren().get(0);
+        ArrowType.FloatingPoint precision = (ArrowType.FloatingPoint) element.getType();
+        return new VectorDeclaration(dimension,
+                precision.getPrecision() == org.apache.arrow.vector.types.FloatingPointPrecision.DOUBLE
+                        ? VectorElementType.FLOAT64 : VectorElementType.FLOAT32,
+                field.isNullable(), element.isNullable());
     }
 
     private static int vectorDimension(Field field) {

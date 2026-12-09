@@ -237,6 +237,8 @@ public enum PangrovaErrorCode {
     AI_EMBEDDING_MODEL_DROP_UNAVAILABLE(
             "AI-0007", "Embedding model drop requires durable dependency coordination"),
     AI_CONTROL_STORE_ERROR("AI-0008", "AI control-plane store persistence failure"),
+    AI_EMBEDDING_CATALOG_UNAVAILABLE(
+            "AI-0009", "Embedding model catalog is not configured on the Coordinator"),
     AI_EMBEDDING_PROVIDER_UNAVAILABLE("AI-3003", "Embedding provider unavailable"),
     AI_BRANCH_NOT_FOUND("AI-3008", "Branch does not exist"),
     AI_BRANCH_ALREADY_EXISTS("AI-3011", "Branch already exists"),

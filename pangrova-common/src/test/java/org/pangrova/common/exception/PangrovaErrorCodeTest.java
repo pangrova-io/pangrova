@@ -16,6 +16,16 @@ class PangrovaErrorCodeTest {
         }
     }
 
+    /** Two constants sharing a code would make a client-visible failure ambiguous. */
+    @Test
+    void codesAreUnique() {
+        assertThat(java.util.Arrays.stream(PangrovaErrorCode.values())
+                .map(PangrovaErrorCode::getCode)
+                .distinct()
+                .count())
+                .isEqualTo(PangrovaErrorCode.values().length);
+    }
+
     @Test
     void expectedCodeValues() {
         assertThat(PangrovaErrorCode.CONFIG_MISSING_KEY.getCode()).isEqualTo("CONFIG-0001");
@@ -30,6 +40,8 @@ class PangrovaErrorCodeTest {
                 .isEqualTo("AI-3017");
         assertThat(PangrovaErrorCode.AI_EMBEDDING_MODEL_DROP_UNAVAILABLE.getCode())
                 .isEqualTo("AI-0007");
+        assertThat(PangrovaErrorCode.AI_EMBEDDING_CATALOG_UNAVAILABLE.getCode())
+                .isEqualTo("AI-0009");
         assertThat(PangrovaErrorCode.MATERIALIZATION_OBJECT_NOT_FOUND.getCode())
                 .isEqualTo("MATERIALIZATION-0001");
         assertThat(PangrovaErrorCode.MATERIALIZATION_REQUEST_REJECTED.getCode())
@@ -55,6 +67,6 @@ class PangrovaErrorCodeTest {
 
     @Test
     void enumHasExpectedSize() {
-        assertThat(PangrovaErrorCode.values()).hasSize(196);
+        assertThat(PangrovaErrorCode.values()).hasSize(197);
     }
 }
