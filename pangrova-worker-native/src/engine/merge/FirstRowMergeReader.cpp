@@ -113,20 +113,24 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::next(
   output_rows.reserve(std::min(batch_size, static_cast<uint64_t>(1024)));
 
   while (!heap_->empty() && output_rows.size() < batch_size) {
-    auto versions = collectKeyVersions(*heap_, stats_,
-        [&](const auto& first, const auto& second) { return keysEqual(first, second); },
+    std::optional<HeapEntry> first;
+    bool unsupportedRetract = false;
+    visitKeyVersions(*heap_, stats_,
+        [&](const auto& a, const auto& b) { return keysEqual(a, b); },
         [&](const auto& entry) {
           readers_[entry.reader_index].current_row = entry.row + 1;
           advanceReader(entry.reader_index, pool);
+        }, persistedValueKind, [&](const auto& entry, int8_t kind) {
+          if (kind == 1 || kind == 3) {
+            if (!delete_policy_.ignore_delete) unsupportedRetract = true;
+            return;
+          }
+          retainFirstKeyVersion(first, entry);
         });
-    std::optional<HeapEntry> first;
-    for (const auto& version : versions) {
-      const auto kind = persistedValueKind(version);
-      if (kind == 1 || kind == 3) {
-        if (!delete_policy_.ignore_delete) throw std::invalid_argument("First-row merge rejects DELETE/UPDATE_BEFORE");
-        continue;
-      }
-      if (!first) first = version;
+    // As before, validate and consume the complete key history before
+    // applying the first-row engine's existing delete policy.
+    if (unsupportedRetract) {
+      throw std::invalid_argument("First-row merge rejects DELETE/UPDATE_BEFORE");
     }
     if (first) {
       output_rows.push_back(copyRow(*first, pool));

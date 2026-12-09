@@ -118,19 +118,18 @@ facebook::velox::RowVectorPtr DeduplicateMergeReader::next(
   source_rows.reserve(std::min(batch_size, static_cast<uint64_t>(1024)));
 
   while (!heap_->empty() && source_rows.size() < batch_size) {
-    auto versions = collectKeyVersions(*heap_, stats_,
+    std::optional<HeapEntry> winner;
+    int8_t winnerKind = 0;
+    visitKeyVersions(*heap_, stats_,
         [&](const auto& first, const auto& second) { return keysEqual(first, second); },
         [&](const auto& entry) {
           readers_[entry.reader_index].current_row = entry.row + 1;
           advanceReader(entry.reader_index, pool);
+        }, persistedValueKind, [&](const auto& entry, int8_t kind) {
+          if (delete_policy_.ignore_delete && (kind == 1 || kind == 3)) return;
+          if (retainLatestKeyVersion(winner, entry)) winnerKind = kind;
         });
-    std::optional<HeapEntry> winner;
-    for (const auto& version : versions) {
-      const auto kind = persistedValueKind(version);
-      if (delete_policy_.ignore_delete && (kind == 1 || kind == 3)) continue;
-      winner = version;
-    }
-    if (winner && (persistedValueKind(*winner) == 0 || persistedValueKind(*winner) == 2)) {
+    if (winner && (winnerKind == 0 || winnerKind == 2)) {
       source_rows.push_back(SourceRow{winner->batch,
           static_cast<facebook::velox::vector_size_t>(winner->row)});
       stats_.output_rows++;

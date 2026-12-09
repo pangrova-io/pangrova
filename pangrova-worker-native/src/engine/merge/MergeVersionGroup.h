@@ -4,6 +4,7 @@
 #include <optional>
 #include <stdexcept>
 #include "engine/merge/DeduplicateMergeReader.h"
+#include "engine/merge/KeyVersionSelection.h"
 #include "velox/vector/DecodedVector.h"
 
 namespace pangrova::merge {
@@ -30,22 +31,10 @@ inline int8_t persistedValueKind(const HeapEntry& entry) {
 // apply the SDK merge semantics in persisted chronological sequence order.
 template <typename Heap, typename Equal, typename Advance>
 std::vector<HeapEntry> collectKeyVersions(Heap& heap, MergeStats& stats, Equal equal, Advance advance) {
-  const auto key = heap.top();
   std::vector<HeapEntry> versions;
-  do {
-    if (versions.size() == 65536) throw std::runtime_error("Native MOR exceeds 65536 versions for one primary key");
-    auto entry = heap.top();
-    heap.pop();
-    persistedValueKind(entry);
-    versions.push_back(entry);
-    ++stats.input_rows;
-    advance(entry);
-  } while (!heap.empty() && equal(key, heap.top()));
-  stats.merged_rows += versions.size() - 1;
-  std::stable_sort(versions.begin(), versions.end(), [](const auto& first, const auto& second) {
-    if (first.sequence_num != second.sequence_num) return first.sequence_num < second.sequence_num;
-    return first.reader_index < second.reader_index;
-  });
+  visitKeyVersions(heap, stats, equal, advance, persistedValueKind,
+      [&](const auto& entry, int8_t) { versions.push_back(entry); });
+  std::stable_sort(versions.begin(), versions.end(), keyVersionBefore<HeapEntry>);
   return versions;
 }
 
