@@ -55,17 +55,29 @@ public final class CatalogProjectionSql {
                 full.createdAt(), full.updatedAt());
     }
 
-    /** Inserts or updates the projected metadata of a table and reports whether a row changed. */
+    /**
+     * Inserts or updates projected table metadata and reports whether a row changed.
+     * Repeated observations refresh the timestamp but retain identical JSONB values,
+     * so PostgreSQL can reuse their existing out-of-line storage.
+     */
     public static boolean upsert(Connection connection, TableMetadata table) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO table_metadata (catalog_name, schema_name, table_name, "
-                        + "columns, partition_spec, sort_order, properties, table_created_at, "
-                        + "table_updated_at, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?) "
-                        + "ON CONFLICT (catalog_name, schema_name, table_name) DO UPDATE SET "
-                        + "columns=EXCLUDED.columns, partition_spec=EXCLUDED.partition_spec, "
-                        + "sort_order=EXCLUDED.sort_order, properties=EXCLUDED.properties, "
-                        + "table_created_at=EXCLUDED.table_created_at, table_updated_at=EXCLUDED.table_updated_at, "
-                        + "synced_at=EXCLUDED.synced_at")) {
+                """
+                INSERT INTO table_metadata (catalog_name, schema_name, table_name,
+                    columns, partition_spec, sort_order, properties, table_created_at,
+                    table_updated_at, synced_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT (catalog_name, schema_name, table_name) DO UPDATE SET
+                    columns=CASE WHEN table_metadata.columns IS NOT DISTINCT FROM EXCLUDED.columns
+                        THEN table_metadata.columns ELSE EXCLUDED.columns END,
+                    partition_spec=CASE WHEN table_metadata.partition_spec IS NOT DISTINCT FROM EXCLUDED.partition_spec
+                        THEN table_metadata.partition_spec ELSE EXCLUDED.partition_spec END,
+                    sort_order=CASE WHEN table_metadata.sort_order IS NOT DISTINCT FROM EXCLUDED.sort_order
+                        THEN table_metadata.sort_order ELSE EXCLUDED.sort_order END,
+                    properties=CASE WHEN table_metadata.properties IS NOT DISTINCT FROM EXCLUDED.properties
+                        THEN table_metadata.properties ELSE EXCLUDED.properties END,
+                    table_created_at=EXCLUDED.table_created_at, table_updated_at=EXCLUDED.table_updated_at,
+                    synced_at=EXCLUDED.synced_at
+                """)) {
             statement.setString(1, table.catalog());
             statement.setString(2, table.schema());
             statement.setString(3, table.table());
