@@ -1,6 +1,7 @@
 #include "engine/resource/oss/OssScopedArtifactStorage.h"
 #include "engine/resource/oss/OssProviderSession.h"
-#include "engine/resource/PreparedArtifactPayload.h"
+#include "engine/resource/RetainedPoolBuffer.h"
+#include "engine/resource/oss/OssVersionedPutBody.h"
 
 #include <stdexcept>
 #include <utility>
@@ -31,14 +32,17 @@ class OssScopedArtifactStorage final : public ScopedArtifactStorage {
 
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint) override {
-    // The same original task-owned payload is retained until the joined
-    // OSS provider call returns. No second allocation or detached write.
+    // Inspect the exact original stream for OSS Content-MD5 using one
+    // bounded task window. Release that scratch before the joined provider
+    // PUT; its read callback directly consumes the same opened source.
     using Pool = facebook::velox::memory::MemoryPool;
-    auto owner = prepareArtifactPayload(source, draft,
-        pool ? pool->shared_from_this() : std::shared_ptr<Pool>{}, checkpoint);
+    auto body = withRetainedPoolScratch(pool ? pool->shared_from_this() : std::shared_ptr<Pool>{},
+        OssVersionedPutBody::kWindowBytes, [&](std::span<char> scratch) {
+          return std::make_unique<OssVersionedPutBody>(source, draft.content(), scratch, checkpoint);
+        });
     if (checkpoint) checkpoint();
-    auto version = session_->putVersioned(draft.uri(), {owner->data(), owner->size()});
-    return ArtifactObjectRevision(provider(), draft.uri(), std::move(version), owner->size(), draft.content().sha256);
+    auto version = session_->putVersioned(draft.uri(), *body);
+    return ArtifactObjectRevision(provider(), draft.uri(), std::move(version), body->size(), draft.content().sha256);
   }
   const std::shared_ptr<const OssProviderSession> session_;
 };

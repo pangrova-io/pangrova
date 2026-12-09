@@ -34,6 +34,7 @@
 #include "velox/exec/Task.h"
 #include "engine/velox/plan/GeneratedValuesOverlayOperator.h"
 #include "engine/velox/plan/VeloxPlanConverter.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
@@ -269,10 +270,18 @@ TEST_F(GeneratedValuesOverlayExecutionTest,
     split.data_object_id = "object-1";
     const auto converter_registry =
         facebook::velox::exec::FunctionRegistrySnapshot::capture();
-    VeloxPlanConverter converter(converter_registry);
+    OperatorMemoryResource preparationOwner(pool_.get());
+    const auto baseline = pool_->usedBytes();
+    uint64_t ownerRequests = 0;
+    VeloxPlanConverter converter(converter_registry, nullptr, nullptr, [&]() -> resource::OwnerMemoryResource& {
+      ++ownerRequests;
+      return preparationOwner;
+    });
     auto read_context = readContext(binding);
     auto converted = converter.convert(overlayPlan(), {split},
                                        {{binding.plan_node_id(), binding}}, read_context);
+    EXPECT_GT(ownerRequests, 0);
+    EXPECT_EQ(pool_->usedBytes(), baseline);
     auto overlay =
         std::dynamic_pointer_cast<const GeneratedValuesOverlayNode>(converted);
     ASSERT_NE(overlay, nullptr);

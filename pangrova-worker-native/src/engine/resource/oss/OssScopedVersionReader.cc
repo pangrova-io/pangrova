@@ -3,6 +3,7 @@
 #include "engine/resource/oss/OssProviderSession.h"
 #include "engine/resource/oss/OssSdkMultipartClient.h"
 #include "engine/resource/oss/OssPutReceipt.h"
+#include "engine/resource/oss/OssVersionedPutBody.h"
 #include "engine/resource/oss/WorkerOssTrust.h"
 
 #include "engine/resource/ExactObjectRoute.h"
@@ -12,13 +13,13 @@
 
 #include <alibabacloud/oss/OssClient.h>
 #include <curl/curl.h>
-#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -453,31 +454,11 @@ std::unique_ptr<OssSdkMultipartClient> openScopedOssMultipartClient(
   return std::make_unique<OssSdkMultipartClient>(std::move(configuration), route.bucket, std::move(key), std::string(uri));
 }
 
-std::string OssProviderSession::putVersioned(std::string_view uri, std::span<const char> body) const {
-  constexpr uint64_t kMaximumVersionedPutBytes = 64ULL * 1024 * 1024;
-  if (body.empty() || body.size() > kMaximumVersionedPutBytes) {
-    throw std::invalid_argument("Scoped OSS artifact PUT exceeds bounded Native payload");
-  }
+std::string OssProviderSession::putVersioned(std::string_view uri, OssVersionedPutBody& body) const {
+  if (body.started()) throw std::invalid_argument("Scoped OSS artifact PUT body already consumed");
   const auto size = body.size();
   const auto objectKey = requireObjectKey(uri);
-  // Compute Content-MD5 for the PUT (base64 of MD5 digest).
-  std::array<unsigned char, EVP_MAX_MD_SIZE> md5digest{};
-  unsigned int md5len = 0;
-  if (EVP_Digest(body.data(), body.size(), md5digest.data(), &md5len, EVP_md5(), nullptr) != 1) {
-    throw std::runtime_error("Cannot compute OSS artifact Content-MD5");
-  }
-  static constexpr char kBase64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string contentMd5;
-  contentMd5.reserve(((md5len + 2) / 3) * 4);
-  for (unsigned int i = 0; i < md5len; i += 3) {
-    const unsigned b = (static_cast<unsigned>(md5digest[i]) << 16)
-        | (i + 1 < md5len ? static_cast<unsigned>(md5digest[i + 1]) << 8 : 0)
-        | (i + 2 < md5len ? static_cast<unsigned>(md5digest[i + 2]) : 0);
-    contentMd5.push_back(kBase64[(b >> 18) & 0x3f]);
-    contentMd5.push_back(kBase64[(b >> 12) & 0x3f]);
-    contentMd5.push_back(i + 1 < md5len ? kBase64[(b >> 6) & 0x3f] : '=');
-    contentMd5.push_back(i + 2 < md5len ? kBase64[b & 0x3f] : '=');
-  }
+  const auto& contentMd5 = body.contentMd5();
 
   // Versioned OSS writes acknowledge a new immutable provider generation.
   // Unlike S3 conditional create, forbid-overwrite is not effective on a
@@ -537,22 +518,23 @@ std::string OssProviderSession::putVersioned(std::string_view uri, std::span<con
   opt(CURLOPT_HTTP_CONTENT_DECODING, 0L);
   opt(CURLOPT_CUSTOMREQUEST, "PUT");
   opt(CURLOPT_UPLOAD, 1L);
+  opt(CURLOPT_UPLOAD_BUFFERSIZE, static_cast<long>(OssVersionedPutBody::kWindowBytes));
   opt(CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(size));
 
   struct ReadCtx {
-    const char* data;
-    size_t remaining;
-  } readCtx{body.data(), body.size()};
+    OssVersionedPutBody& body;
+    std::exception_ptr failure;
+  } readCtx{body, {}};
   opt(CURLOPT_READDATA, &readCtx);
   opt(CURLOPT_READFUNCTION, +[](char* buffer, size_t size, size_t nmemb, void* ctx) noexcept -> size_t {
     auto& r = *static_cast<ReadCtx*>(ctx);
-    if (size != 1) return CURL_READFUNC_ABORT;
-    const auto available = std::min(nmemb, r.remaining);
-    if (available == 0) return 0;
-    std::memcpy(buffer, r.data, available);
-    r.data += available;
-    r.remaining -= available;
-    return available;
+    if (size != 1 || r.failure) return CURL_READFUNC_ABORT;
+    try {
+      return r.body.read({buffer, nmemb});
+    } catch (...) {
+      r.failure = std::current_exception();
+      return CURL_READFUNC_ABORT;
+    }
   });
 
   opt(CURLOPT_HTTPHEADER, headers.get());
@@ -568,13 +550,14 @@ std::string OssProviderSession::putVersioned(std::string_view uri, std::span<con
   opt(CURLOPT_TIMEOUT_MS, 60000L);
 
   const auto result = curl_easy_perform(curl.get());
+  if (readCtx.failure) std::rethrow_exception(readCtx.failure);
   if (result != CURLE_OK) {
     throw std::runtime_error("OSS artifact PUT transport failed");
   }
   long httpCode = 0;
   curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &httpCode);
   const auto version = transfer.version();
-  if (httpCode != 200 || !transfer.admitted() || readCtx.remaining != 0
+  if (httpCode != 200 || !transfer.admitted() || !body.complete()
       || !boundedExactObjectField(version, 1024)) {
     throw std::runtime_error("OSS artifact PUT lacks an authoritative version");
   }

@@ -4,7 +4,6 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -15,62 +14,6 @@
 #include "vector/diskann/DiskAnnIndexCache.h"
 
 namespace pangrova::artifact {
-namespace {
-
-struct ExactCandidate {
-  uint64_t position;
-  double distance;
-};
-
-bool better(const ExactCandidate& left, const ExactCandidate& right) {
-  return left.distance == right.distance ? left.position < right.position
-                                        : left.distance < right.distance;
-}
-
-double rescore(
-    std::ifstream& input,
-    uint64_t node,
-    std::span<const float> query,
-    pangrova::resource::OwnerVector<float>& scratch) {
-  const auto row_bytes = query.size() * sizeof(float);
-  if (row_bytes == 0 || node >
-          static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) / row_bytes) {
-    throw std::runtime_error("ANN full-precision rescore offset overflows");
-  }
-  input.clear();
-  input.seekg(static_cast<std::streamoff>(node * row_bytes));
-  // Reuse the owner-charged full-precision buffer directly. No heap byte
-  // vector and no second copy per candidate. The companion is canonical
-  // little-endian IEEE FLOAT32 even on a different host byte order.
-  static_assert(sizeof(float) == sizeof(uint32_t) && std::numeric_limits<float>::is_iec559);
-  const size_t vector_bytes = scratch.size() * sizeof(float);
-  input.read(reinterpret_cast<char*>(scratch.data()),
-             static_cast<std::streamsize>(vector_bytes));
-  if (input.gcount() != static_cast<std::streamsize>(vector_bytes)) {
-    throw std::runtime_error("ANN raw vector is truncated or non-finite");
-  }
-  if constexpr (std::endian::native != std::endian::little) {
-    auto* raw = reinterpret_cast<unsigned char*>(scratch.data());
-    for (size_t index = 0; index < scratch.size(); ++index) {
-      const auto* word = raw + index * sizeof(float);
-      const uint32_t bits = static_cast<uint32_t>(word[0]) |
-          (static_cast<uint32_t>(word[1]) << 8) |
-          (static_cast<uint32_t>(word[2]) << 16) |
-          (static_cast<uint32_t>(word[3]) << 24);
-      scratch[index] = std::bit_cast<float>(bits);
-    }
-  }
-  if (std::any_of(scratch.begin(), scratch.end(), [](float v) { return !std::isfinite(v); })) {
-    throw std::runtime_error("ANN raw vector is truncated or non-finite");
-  }
-  const double result = vector::l2Distance(query.data(), scratch.data(), query.size());
-  if (!std::isfinite(result)) {
-    throw std::runtime_error("ANN exact distance is non-finite");
-  }
-  return result;
-}
-
-}  // namespace
 
 std::vector<float> ArtifactVectorSearch::boundQuery(
     const protocol::v2::CapabilityInvocation& invocation) {
@@ -144,7 +87,7 @@ struct ArtifactVectorSearch::State {
     auto materialize = [&](size_t ordinal) {
       checkpoint();
       auto lease = resource::ImmutableArtifactCache::instance().materialize(
-          *roles[ordinal], remaining_read_bytes - downloaded, task_budget);
+          *roles[ordinal], remaining_read_bytes - downloaded, task_budget, {}, {}, {}, &resource);
       if (lease.downloaded_bytes > remaining_read_bytes - downloaded) {
         throw std::runtime_error("ANN immutable read grant exceeded");
       }
@@ -296,13 +239,10 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
   if (usage.expanded >= work.max_expanded) {
     throw std::runtime_error("ANN graph exploration grant exhausted");
   }
-  std::ifstream raw(state_->raw.local_path, std::ios::binary);
-  if (!raw) {
-    throw std::runtime_error("Cannot open the pinned ANN raw-vector object");
-  }
+  ExactVectorReadCursor raw(state_->raw.local_path, state_->raw.size_bytes, query.size());
   pangrova::resource::OwnerVector<float> scratch(query.size(), &state_->resource);
-  pangrova::resource::OwnerVector<ExactCandidate> heap(&state_->resource);
-  heap.reserve(static_cast<size_t>(std::min(work.output_limit, state_->eligible_count)));
+  vector::AllocatedVectorTopKHeap<resource::OwnerAllocator<vector::ScoredRow>> heap(
+      static_cast<size_t>(std::min(work.output_limit, state_->eligible_count)), &state_->resource);
   auto stats = state_->index->traverse(query.data(), work.max_expanded - usage.expanded,
       state_->resource, checkpoint, [&](int64_t node, float) {
         if (!state_->eligible.at(static_cast<size_t>(node))) {
@@ -312,16 +252,10 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
           throw std::runtime_error("ANN exact-rescore grant exhausted");
         }
         ++usage.rescored;
-        ExactCandidate candidate{state_->row_locators.positionForNode(static_cast<size_t>(node)),
-            rescore(raw, static_cast<uint64_t>(node), query, scratch)};
-        if (heap.size() < work.output_limit) {
-          heap.push_back(candidate);
-          std::push_heap(heap.begin(), heap.end(), better);
-        } else if (better(candidate, heap.front())) {
-          std::pop_heap(heap.begin(), heap.end(), better);
-          heap.back() = candidate;
-          std::push_heap(heap.begin(), heap.end(), better);
-        }
+        raw.read(static_cast<uint64_t>(node), scratch);
+        const auto position = state_->row_locators.positionForNode(static_cast<size_t>(node));
+        heap.push(static_cast<int64_t>(position),
+            ExactVectorReadCursor::score(query, scratch, vector::DistanceMetric::L2));
       });
   usage.expanded += stats.expanded;
   const auto wanted = static_cast<size_t>(
@@ -331,9 +265,8 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::search(
     // nearer eligible rows outside the bounded graph walk.
     usage.candidate_shortfall += wanted - heap.size();
   }
-  std::sort(heap.begin(), heap.end(), better);
-  for (const auto& candidate : heap) {
-    output.push_back(candidate.position);
+  for (const auto& candidate : heap.drainSorted()) {
+    output.push_back(static_cast<uint64_t>(candidate.rowId));
   }
   return output;
 }

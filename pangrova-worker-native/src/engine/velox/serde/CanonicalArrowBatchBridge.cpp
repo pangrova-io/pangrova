@@ -120,20 +120,24 @@ void validateArrowExportTypes(const facebook::velox::RowVectorPtr& vector) {
   validateExportType(vector->type());
 }
 
+void exportCanonicalArrowCData(const facebook::velox::VectorPtr& normalized,
+    facebook::velox::memory::MemoryPool* pool, columnar::ArrowCData& data) {
+  ArrowOptions arrow_opts;
+  // Transport schema is fixed by the logical types, not per-batch encodings.
+  arrow_opts.flattenDictionary = true;
+  arrow_opts.flattenConstant = true;
+  facebook::velox::exportToArrow(normalized, data.array, pool, arrow_opts);
+  facebook::velox::exportToArrow(normalized, data.schema, arrow_opts);
+  reconcileExportedNullCounts(data.array);
+}
+
 // Exports a Velox RowVector to an Arrow RecordBatch via Arrow C Data Interface.
 // Physical encodings are normalized so every batch has one logical wire schema.
 std::shared_ptr<arrow::RecordBatch> exportArrowRecordBatch(
     const facebook::velox::RowVectorPtr& vector,
     facebook::velox::memory::MemoryPool* pool) {
   columnar::ArrowCData data;
-  ArrowOptions arrow_opts;
-  // Transport schema is fixed by the logical types, not per-batch encodings.
-  arrow_opts.flattenDictionary = true;
-  arrow_opts.flattenConstant = true;
-  auto normalized = normalizeScalarArrowEncodings(vector, pool);
-  facebook::velox::exportToArrow(normalized, data.array, pool, arrow_opts);
-  facebook::velox::exportToArrow(normalized, data.schema, arrow_opts);
-  reconcileExportedNullCounts(data.array);
+  exportCanonicalArrowCData(normalizeScalarArrowEncodings(vector, pool), pool, data);
 
   auto result = arrow::ImportRecordBatch(&data.array, &data.schema);
   VELOX_CHECK(

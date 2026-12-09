@@ -2,6 +2,7 @@
 #include "OrdinaryOssReadFixture.h"
 #include "engine/resource/oss/OssScopedVersionReader.h"
 #include "engine/resource/oss/OssProviderSession.h"
+#include "engine/resource/oss/OssVersionedPutBody.h"
 #include "engine/resource/ScopedVersionReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/ExactObjectRoute.h"
@@ -16,6 +17,7 @@
 #include <charconv>
 #include <future>
 #include <iostream>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -145,8 +147,17 @@ int main(int argc, char** argv) {
     requireQualifiedOssArtifactRoute(authority, uri, task.worker_local_storage_bindings(0), "tenant");
     auto session = openScopedOssProviderSession(task.worker_local_storage_bindings(0), argv[2]);
     const std::array<char, 4> original{'o', 'l', 'd', '!'}, newer{'n', 'e', 'w', '!'};
-    const auto version1 = session->putVersioned(uri, original);
-    const auto version2 = session->putVersioned(uri, newer);
+    auto put = [&](const auto& bytes) {
+      std::string value(bytes.data(), bytes.size());
+      std::istringstream source(value, std::ios::binary);
+      FileContentDigest digest;
+      digest.append(value);
+      std::array<char, OssVersionedPutBody::kWindowBytes> scratch{};
+      OssVersionedPutBody body(source, digest.finish(), scratch, [] {});
+      return session->putVersioned(uri, body);
+    };
+    const auto version1 = put(original);
+    const auto version2 = put(newer);
     if (version1 != "ack-original" || version2 != "ack-new") return 64;
     auto retain = [&](const auto& data, const auto& version) {
       FileContentDigest digest;

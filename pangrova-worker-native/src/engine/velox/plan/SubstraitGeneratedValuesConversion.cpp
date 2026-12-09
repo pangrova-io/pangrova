@@ -324,14 +324,15 @@ VeloxPlanConverter::convertGeneratedValuesOverlay(
     ordered_sources.push_back(source_id);
   }
   std::sort(ordered_sources.begin(), ordered_sources.end());
+  auto* scratchOwner = preparation_scratch_owner_ ? &preparation_scratch_owner_() : nullptr;
   for (const auto& source_id : ordered_sources) {
     checkpoint();
     const auto& bundle = bundles.at(source_id);
     auto values_object = resource::ImmutableArtifactCache::instance().materialize(
-        *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget);
+        *bundle.values, remaining_read_bytes, artifact_build_context_->read_budget, {}, {}, {}, scratchOwner);
     remaining_read_bytes -= bundle.values->size_bytes();
     auto locator_object = resource::ImmutableArtifactCache::instance().materialize(
-        *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget);
+        *bundle.locators, remaining_read_bytes, artifact_build_context_->read_budget, {}, {}, {}, scratchOwner);
     remaining_read_bytes -= bundle.locators->size_bytes();
     // Preserve the original complete canonical payload validation, but
     // discard its bounded scratch before sharing the immutable source plan.

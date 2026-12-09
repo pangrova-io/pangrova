@@ -31,15 +31,6 @@ namespace pangrova::lance {
 
 namespace {
 
-struct ExportedBatch {
-  ArrowArray array{};
-  ArrowSchema schema{};
-  ~ExportedBatch() {
-    if (array.release) array.release(&array);
-    if (schema.release) schema.release(&schema);
-  }
-};
-
 struct ReturnedFragment {
   LanceCBuffer value{};
   ~ReturnedFragment() { lance_ffi_buffer_free(value); }
@@ -143,7 +134,7 @@ void LanceBatchWriter::exportSchemaToArrow() {
   auto emptyVector =
       facebook::velox::BaseVector::create(output_type_, 0, pool_.get());
 
-  ExportedBatch exported;
+  columnar::ArrowCData exported;
   ArrowOptions options;
   options.flattenDictionary = true;
   options.flattenConstant = true;
@@ -196,18 +187,10 @@ void LanceBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& batch) {
 
   facebook::velox::LazyVector::ensureLoadedRows(
       batch, facebook::velox::SelectivityVector(batch->size()));
-  auto normalized = write::prepareWriteArrowExport(batch);
-
-  ExportedBatch exported;
-
-  // Use the same recursive write normalization as the physical Lance writer
-  // and Java DML stream. Top-level Arrow flatten flags alone do not normalize
-  // every nested Velox encoding.
-  ArrowOptions arrowOpts;
-  arrowOpts.flattenDictionary = true;
-  arrowOpts.flattenConstant = true;
-  facebook::velox::exportToArrow(normalized, exported.array, pool_.get(), arrowOpts);
-  facebook::velox::exportToArrow(normalized, exported.schema, arrowOpts);
+  columnar::ArrowCData exported;
+  // Use the same canonical C Data transport as the physical Lance writer
+  // and Java DML stream, after recursively normalizing write encodings.
+  write::exportWriteArrowCData(batch, pool_.get(), exported);
 
   // lance_ffi_writer_write_batch takes ownership of arrowArray data.
   // The FFI clears its ownership slot on both success and failure.

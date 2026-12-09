@@ -16,6 +16,41 @@
 
 namespace pangrova::artifact {
 
+ExactVectorReadCursor::ExactVectorReadCursor(const std::string& path, uint64_t rawBytes, size_t rowElements)
+    : input_(path, std::ios::binary), raw_bytes_(rawBytes), row_bytes_(rowElements * sizeof(float)) {
+  if (!input_ || rowElements == 0 || rowElements > 65'536 || raw_bytes_ == 0 ||
+      raw_bytes_ % row_bytes_ != 0 ||
+      raw_bytes_ > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) ||
+      std::filesystem::file_size(path) != raw_bytes_) {
+    throw std::runtime_error("ANN raw vector object has an invalid exact extent");
+  }
+}
+
+void ExactVectorReadCursor::read(uint64_t firstNode, std::span<float> rows) {
+  const auto bytes = rows.size_bytes();
+  if (rows.empty() || bytes % row_bytes_ != 0 ||
+      firstNode >= raw_bytes_ / row_bytes_ || bytes > raw_bytes_ - firstNode * row_bytes_) {
+    throw std::runtime_error("ANN full-precision rescore range differs from its exact object");
+  }
+  const auto offset = firstNode * row_bytes_;
+  if (offset != next_offset_) input_.seekg(static_cast<std::streamoff>(offset));
+  if (!input_ || !vector::ann::readLittleEndianArray<float>(input_, rows)) {
+    throw std::runtime_error("ANN full-precision rescore could not read its exact candidate vectors");
+  }
+  next_offset_ = offset + bytes;
+}
+
+double ExactVectorReadCursor::score(std::span<const float> query, std::span<const float> row,
+    vector::DistanceMetric metric) {
+  if (query.empty() || query.size() != row.size() ||
+      !std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value); })) {
+    throw std::runtime_error("ANN full-precision rescore read an invalid candidate vector");
+  }
+  const double distance = vector::metricDistance(metric, query.data(), row.data(), query.size());
+  if (!std::isfinite(distance)) throw std::runtime_error("ANN exact distance is non-finite");
+  return distance;
+}
+
 namespace {
 
 constexpr uint64_t kRescoreReadBytes = 64 * 1024;
@@ -95,31 +130,22 @@ resource::OwnerVector<vector::ScoredRow> selectOwned(
     largest_run = std::max(largest_run, end - begin);
     begin = end;
   }
-  std::ifstream input(raw_path, std::ios::binary);
-  if (!input) throw std::runtime_error("Cannot open cached ANN raw vectors");
+  ExactVectorReadCursor input(raw_path, row_locators.size() * row_bytes, query.size());
   resource::OwnerVector<float> values(largest_run * query.size(), &owner);
   vector::AllocatedVectorTopKHeap<resource::OwnerAllocator<vector::ScoredRow>> top(
       static_cast<size_t>(std::min<uint64_t>(limit, nodes.size())), &owner);
   for (size_t begin = 0; begin < nodes.size();) {
     checkpoint();
     const size_t end = endOfRun(nodes, begin, max_rows);
-    const uint64_t offset = static_cast<uint64_t>(nodes[begin]) * row_bytes;
     auto run = std::span<float>(values).first((end - begin) * query.size());
-    input.seekg(static_cast<std::streamoff>(offset));
-    if (!input || !vector::ann::readLittleEndianArray<float>(input, run)) {
-      throw std::runtime_error("ANN full-precision rescore could not read its exact candidate vectors");
-    }
+    input.read(static_cast<uint64_t>(nodes[begin]), run);
     for (size_t i = begin; i < end; ++i) {
       checkpoint();
       const auto row = run.subspan((i - begin) * query.size(), query.size());
-      if (!std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value); })) {
-        throw std::runtime_error("ANN full-precision rescore read a non-finite candidate vector");
-      }
       const auto physical_position = row_locators.positionForNode(static_cast<size_t>(nodes[i]));
       // The canonical physical locator, not graph insertion order, ranks
       // equal exact distances for every supported ANN producer.
-      top.push(static_cast<int64_t>(physical_position), vector::metricDistance(
-          metric, query.data(), row.data(), query.size()));
+      top.push(static_cast<int64_t>(physical_position), ExactVectorReadCursor::score(query, row, metric));
     }
     begin = end;
   }

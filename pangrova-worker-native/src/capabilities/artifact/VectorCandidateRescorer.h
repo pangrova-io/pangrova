@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <fstream>
 #include <span>
 #include <string>
 
@@ -15,6 +17,23 @@
 namespace pangrova::artifact {
 
 class RowLocatorIndex;
+
+// Shared opened raw-vector cursor for the filtered single-row and ordinary
+// grouped candidate paths. The caller supplies its existing task-owned
+// scratch; an adjacent physical run does not reopen or reseek its file.
+class ExactVectorReadCursor final {
+ public:
+  ExactVectorReadCursor(const std::string& path, uint64_t rawBytes, size_t rowElements);
+  void read(uint64_t firstNode, std::span<float> rows);
+  static double score(std::span<const float> query, std::span<const float> row,
+      vector::DistanceMetric metric);
+
+ private:
+  std::ifstream input_;
+  const uint64_t raw_bytes_;
+  const uint64_t row_bytes_;
+  uint64_t next_offset_ = 0;
+};
 
 /**
  * Exact rescoring of a discovered candidate set for one immutable source

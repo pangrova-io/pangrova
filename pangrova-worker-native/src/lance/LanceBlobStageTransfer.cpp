@@ -6,6 +6,7 @@
 #include "lance/LanceBlobInputSchema.h"
 #include "lance/LanceBlobInputRetention.h"
 #include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/memory/ArrowMemoryResource.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/WorkerStorageAuthority.h"
 #include <arrow/c/bridge.h>
@@ -359,12 +360,13 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   files.reserve(request.allocation().maximum_objects());
   uint64_t remaining = request.input_object_bytes();
   const auto cancelled = [&] { return readBudget->stopped() || stopped(); };
+  memory::ArrowMemoryResource scratch(*pool);
   for (int group = 0; group < request.winners_size(); ++group) {
     const auto& winner = request.winners(group);
     const auto authority = winner.issued_task().storage_authority().SerializeAsString();
     for (const auto& input : winner.objects()) {
       auto lease = resource::ImmutableArtifactCache::instance().materialize(input, remaining, readBudget,
-          storage, authority, cancelled);
+          storage, authority, cancelled, &scratch);
       files.push_back({lease.local_path, lease.size_bytes, input.checksum().digest(),
           input.row_count(), 0, input.row_count()});
       remaining -= input.size_bytes();

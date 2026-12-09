@@ -7,6 +7,7 @@ set(_oss_map "${_oss_work}/probe-link.map")
 add_executable(pangrova_oss_range_probe EXCLUDE_FROM_ALL
   "${_oss_tools}/stable_range.cc"
   "${_oss_fixture}/oss/OssScopedVersionReader.cc"
+  "${_oss_fixture}/oss/OssSdkMultipartClient.cc"
   "${_oss_fixture}/oss/OssSdkLease.cc"
   "${_oss_fixture}/oss/OssSdkSigner.cc"
   "${_oss_fixture}/ExactObjectRoute.cpp"

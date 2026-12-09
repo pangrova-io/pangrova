@@ -11,7 +11,6 @@
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
 #include <velox/vector/LazyVector.h>
-#include <velox/vector/arrow/Bridge.h>
 
 #include "engine/columnar/CanonicalBatchStream.h"
 #include "engine/executor/driver/PlanExecutionDriver.h"
@@ -175,19 +174,9 @@ std::shared_ptr<arrow::RecordBatch> exportWriteBatch(
     facebook::velox::memory::MemoryPool* pool) {
   facebook::velox::LazyVector::ensureLoadedRows(
       batch, facebook::velox::SelectivityVector(batch->size()));
-  auto normalized = write::prepareWriteArrowExport(batch);
-  ArrowArray array{};
-  ArrowSchema schema{};
-  auto release = folly::makeGuard([&] {
-    if (array.release) array.release(&array);
-    if (schema.release) schema.release(&schema);
-  });
-  ArrowOptions options;
-  options.flattenDictionary = true;
-  options.flattenConstant = true;
-  facebook::velox::exportToArrow(normalized, array, pool, options);
-  facebook::velox::exportToArrow(normalized, schema, options);
-  auto imported = arrow::ImportRecordBatch(&array, &schema);
+  columnar::ArrowCData data;
+  write::exportWriteArrowCData(batch, pool, data);
+  auto imported = arrow::ImportRecordBatch(&data.array, &data.schema);
   if (!imported.ok()) {
     throw std::runtime_error("Write Arrow import failed: " + imported.status().ToString());
   }

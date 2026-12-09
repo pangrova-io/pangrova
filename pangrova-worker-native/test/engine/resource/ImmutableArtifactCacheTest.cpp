@@ -9,6 +9,7 @@
 
 #include "TestTempDirectory.h"
 #include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/memory/ArrowMemoryResource.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 
 namespace pangrova::resource::test {
@@ -90,6 +91,42 @@ TEST(ImmutableArtifactCacheTest, RestoresAndVerifiesWarmObjectAfterRestart) {
   auto warm = ImmutableArtifactCache::instance().materialize(object, 0);
   EXPECT_EQ(warm.downloaded_bytes, 0u);
   EXPECT_EQ(warm.size_bytes, contents.size());
+}
+
+TEST(ImmutableArtifactCacheTest, ColdAndRestartWarmVerificationChargeOnlyOneTaskWindow) {
+  CacheTestDirectory directory;
+  constexpr int64_t window = 8 * 1024 * 1024;
+  const std::string contents(window + 17, 'm');
+  auto object = createObject(directory.path() / "remote.bin", contents);
+  auto& cache = ImmutableArtifactCache::instance();
+  const auto root = (directory.path() / "cache").string();
+  arrow::ProxyMemoryPool coldPool(arrow::default_memory_pool());
+  memory::ArrowMemoryResource coldOwner(coldPool);
+  cache.configure(root, 2 * contents.size());
+  auto cold = cache.materialize(object, contents.size(), nullptr, {}, {}, {}, &coldOwner);
+  EXPECT_EQ(cold.downloaded_bytes, contents.size());
+  EXPECT_EQ(coldPool.max_memory(), window);
+  EXPECT_EQ(coldPool.bytes_allocated(), 0);
+
+  arrow::ProxyMemoryPool hitPool(arrow::default_memory_pool());
+  memory::ArrowMemoryResource hitOwner(hitPool);
+  auto hit = cache.materialize(object, 0, nullptr, {}, {}, {}, &hitOwner);
+  EXPECT_EQ(hit.downloaded_bytes, 0);
+  EXPECT_EQ(hitPool.max_memory(), 0);
+  cold = {};
+  hit = {};
+  cache.shutdown();
+
+  arrow::ProxyMemoryPool warmPool(arrow::default_memory_pool());
+  memory::ArrowMemoryResource warmOwner(warmPool);
+  cache.configure(root, 2 * contents.size());
+  auto warm = cache.materialize(object, 0, nullptr, {}, {}, {}, &warmOwner);
+  EXPECT_EQ(warm.downloaded_bytes, 0);
+  EXPECT_EQ(warmPool.max_memory(), window);
+  EXPECT_EQ(warmPool.bytes_allocated(), 0);
+  std::ifstream input(warm.local_path, std::ios::binary);
+  const std::string reopened{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  EXPECT_EQ(reopened, contents);
 }
 
 TEST(ImmutableArtifactCacheTest, ReplacesCorruptWarmObjectFromCanonicalSource) {

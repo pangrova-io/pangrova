@@ -416,6 +416,14 @@ ArtifactRetrievalPlanner::prepare(
     const std::function<void()>& checkpoint) {
   pangrova::plan::validateSubstraitVersion(plan);
   auto preparation = std::make_shared<ArtifactRetrievalPreparation>();
+  // The existing pre-execution task owner also covers actual cold/warm
+  // artifact materialization. The cache does not retain this owner or charge
+  // any scratch to a verified hit or a joined follower.
+  const auto materialize = [&](const proto::ArtifactObject& object, uint64_t remaining) {
+    auto* owner = scratchOwner ? &scratchOwner() : nullptr;
+    return resource::ImmutableArtifactCache::instance().materialize(
+        object, remaining, task_budget, {}, {}, {}, owner);
+  };
 
   std::vector<proto::RetrievalSourceDetail> details;
   for (const auto& relation : plan.relations()) {
@@ -526,8 +534,7 @@ ArtifactRetrievalPlanner::prepare(
       auto bm25_artifacts = buildBm25Artifacts(artifact);
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto corpus_file = resource::ImmutableArtifactCache::instance().materialize(
-          *bm25_artifacts.corpus_stats, remaining, task_budget);
+      auto corpus_file = materialize(*bm25_artifacts.corpus_stats, remaining);
       preparation->downloaded_bytes += corpus_file.downloaded_bytes;
       auto corpus_stats = text::bm25::Bm25CorpusStatsCache::instance().getOrLoad(
           corpus_file.local_path);
@@ -552,13 +559,11 @@ ArtifactRetrievalPlanner::prepare(
         const auto& bundle = bundle_it->second;
         remaining = max_object_store_read_bytes -
             std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-        auto postings = resource::ImmutableArtifactCache::instance().materialize(
-            *bundle.postings, remaining, task_budget);
+        auto postings = materialize(*bundle.postings, remaining);
         preparation->downloaded_bytes += postings.downloaded_bytes;
         remaining = max_object_store_read_bytes -
             std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-        auto locators = resource::ImmutableArtifactCache::instance().materialize(
-            *bundle.locators, remaining, task_budget);
+        auto locators = materialize(*bundle.locators, remaining);
         preparation->downloaded_bytes += locators.downloaded_bytes;
 
         auto segment = text::bm25::Bm25SegmentCache::instance().getOrLoad(
@@ -667,18 +672,15 @@ ArtifactRetrievalPlanner::prepare(
       checkpoint();
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto graph = resource::ImmutableArtifactCache::instance().materialize(
-          *bundle.graph, remaining, task_budget);
+      auto graph = materialize(*bundle.graph, remaining);
       preparation->downloaded_bytes += graph.downloaded_bytes;
       remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto vectors = resource::ImmutableArtifactCache::instance().materialize(
-          *bundle.vectors, remaining, task_budget);
+      auto vectors = materialize(*bundle.vectors, remaining);
       preparation->downloaded_bytes += vectors.downloaded_bytes;
       remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto locators = resource::ImmutableArtifactCache::instance().materialize(
-          *bundle.locators, remaining, task_budget);
+      auto locators = materialize(*bundle.locators, remaining);
       preparation->downloaded_bytes += locators.downloaded_bytes;
 
       int64_t node_count = 0;

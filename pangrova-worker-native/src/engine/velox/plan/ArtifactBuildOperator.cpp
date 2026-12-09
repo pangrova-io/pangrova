@@ -832,6 +832,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
   leases.reserve(config_.input_objects.size());
   input_paths.reserve(config_.input_objects.size());
   uint64_t downloaded_bytes = 0;
+  OperatorMemoryResource cacheScratch(operatorCtx_->pool());
   for (const auto& input : config_.input_objects) {
     VELOX_USER_CHECK(
         input.object_role() == "BM25_STATS_SHARD" &&
@@ -842,7 +843,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
         std::min(config_.task.max_object_store_read_bytes, downloaded_bytes);
     auto materialized =
         resource::ImmutableArtifactCache::instance().materialize(input,
-            remaining, config_.task.read_budget, {}, {}, [this] { return taskStopped(); });
+            remaining, config_.task.read_budget, {}, {}, [this] { return taskStopped(); }, &cacheScratch);
     downloaded_bytes += materialized.downloaded_bytes;
     input_paths.push_back(materialized.local_path);
     leases.push_back(std::move(materialized));

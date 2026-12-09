@@ -222,6 +222,26 @@ TEST_F(ArtifactVectorSearchTest, UnfilteredExactRankUsesCanonicalPhysicalTies) {
   }
 }
 
+TEST_F(ArtifactVectorSearchTest, FilteredAndUnfilteredShareExactPhysicalTieOrdering) {
+  auto search = source();
+  const auto retained = pool_->usedBytes();
+  for (const uint64_t position : {3, 9, 23, 17}) search->addEligible(position);
+  const std::array<float, 4> midpoint{1.5f, 0, 0, 0};
+  for (int replay = 0; replay < 2; ++replay) {
+    VectorSearchUsage usage;
+    {
+      auto filtered = search->search(midpoint, {4, 4, 4}, usage, [] {});
+      auto unfiltered = search->searchUnfiltered(midpoint, 4, 4, 4, [] {});
+      EXPECT_EQ(std::vector<uint64_t>(filtered.begin(), filtered.end()),
+                (std::vector<uint64_t>{9, 23, 3, 17}));
+      EXPECT_EQ(filtered, unfiltered);
+    }
+    EXPECT_EQ(usage.expanded, 4);
+    EXPECT_EQ(usage.rescored, 4);
+    EXPECT_EQ(pool_->usedBytes(), retained);
+  }
+}
+
 TEST_F(ArtifactVectorSearchTest, UnfilteredLocatorDomainRetainsOnlyOrdinalToPhysicalMapping) {
   auto tracked = source();
   const auto trackedBytes = pool_->usedBytes();

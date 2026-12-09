@@ -1,5 +1,7 @@
 #pragma once
 
+#include "engine/velox/serde/CanonicalArrowBatchBridge.h"
+
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -13,6 +15,13 @@ inline facebook::velox::VectorPtr prepareWriteArrowExport(
   facebook::velox::VectorPtr normalized = batch;
   facebook::velox::BaseVector::flattenVector(normalized);
   return normalized;
+}
+
+// Keep the recursive DML normalization while sharing the canonical C Data
+// transport (including nested validity counts) with all other batch egress.
+inline void exportWriteArrowCData(const facebook::velox::RowVectorPtr& batch,
+    facebook::velox::memory::MemoryPool* pool, columnar::ArrowCData& output) {
+  velox::exportCanonicalArrowCData(prepareWriteArrowExport(batch), pool, output);
 }
 
 }  // namespace pangrova::write

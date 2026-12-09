@@ -15,6 +15,7 @@
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "engine/columnar/ColumnarImportLayout.h"
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/memory/ArrowMemoryResource.h"
 #include "engine/observability/ColumnarReadMetrics.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -183,6 +184,8 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
     const auto& detail = node_->detail();
     const auto& context = node_->context();
     auto& cache = resource::ImmutableArtifactCache::instance();
+    pool_ = std::make_shared<memory::ColumnarMemoryPool>(operatorCtx_->pool()->shared_from_this());
+    memory::ArrowMemoryResource scratch(*pool_);
     uint64_t remaining = context.max_object_bytes;
     std::vector<resource::TabularRangeFile> objects;
     for (const auto& range : detail.object_ranges()) {
@@ -191,14 +194,13 @@ class TrainingReadOperator final : public facebook::velox::exec::Operator {
       auto materialized = cache.materialize(object, remaining, context.read_budget,
           context.storage_binding, detail.has_storage_authority() ?
               detail.storage_authority().SerializeAsString() : std::string{},
-          [this] { return stopped(); });
+          [this] { return stopped(); }, &scratch);
       remaining -= object.size_bytes();
       require(materialized.size_bytes == object.size_bytes());
       objects.push_back({materialized.local_path, object.size_bytes(),
           object.checksum().digest(), object.row_count(), range.start_row(), range.stop_row()});
       leases_.push_back(std::move(materialized));
     }
-    pool_ = std::make_shared<memory::ColumnarMemoryPool>(operatorCtx_->pool()->shared_from_this());
     const auto fields = velox::schema::fields(detail.source_schema());
     std::vector<int> required;
     for (size_t column = 0; column < fields.size(); ++column) {

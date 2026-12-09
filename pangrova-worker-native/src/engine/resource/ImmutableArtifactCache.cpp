@@ -6,6 +6,7 @@
 #include "engine/resource/ArtifactCacheBookkeeping.h"
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/OwnerMemoryResource.h"
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/ScopedArtifactStorage.h"
@@ -50,14 +51,14 @@ std::string toHex(std::string_view bytes) {
 }
 
 std::string inspectLocal(const std::filesystem::path& path, uint64_t expected,
-    const std::function<void()>& checkpoint) {
+    OwnerMemoryResource& scratch_owner, const std::function<void()>& checkpoint) {
   checkpoint();
   std::ifstream input(path, std::ios::binary);
   if (!input) {
     throw resource::FileContentError("Cannot open cached artifact: " + path.string());
   }
-  std::string buffer(kIoChunkBytes, '\0');
-  auto identity = resource::inspectFileContent(input, {buffer.data(), buffer.size()}, checkpoint);
+  OwnerVector<char> buffer(std::min<uint64_t>(kIoChunkBytes, expected), &scratch_owner);
+  auto identity = resource::inspectFileContent(input, buffer, checkpoint);
   if (identity.size != expected) {
     throw resource::FileContentError("Cached artifact size mismatch: " + path.string());
   }
@@ -245,7 +246,11 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     std::shared_ptr<resource::TaskObjectReadBudget> task_budget,
     const std::string& storage_binding,
     const std::string& storage_authority,
-    std::function<bool()> cancelled) {
+    std::function<bool()> cancelled,
+    OwnerMemoryResource* scratch_owner) {
+  // Only the synchronous load leader allocates a transfer/verification
+  // window. Neither a verified cache hit nor a follower owns this scratch.
+  auto& scratch = scratch_owner ? *scratch_owner : standaloneHeapResource();
   // The predicate belongs to this caller, never the coalesced load leader.
   const auto stopped = [&] {
     return (task_budget && task_budget->stopped()) || (cancelled && cancelled());
@@ -417,7 +422,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
     if (std::filesystem::exists(final_path)) {
       try {
         valid_local_object =
-            inspectLocal(final_path, object.size_bytes(), requireLive) == expected_digest;
+            inspectLocal(final_path, object.size_bytes(), scratch, requireLive) == expected_digest;
       } catch (const resource::FileContentError&) {
         valid_local_object = false;
       }
@@ -476,22 +481,22 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
         throw std::runtime_error(
             "Cannot create artifact cache temporary file: " + temp_path.string());
       }
-      std::string buffer(
-          std::min<uint64_t>(kIoChunkBytes, object.size_bytes()), '\0');
-      const auto consume = [&](std::string_view bytes) {
-        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        if (!output) throw std::runtime_error("Failed writing artifact cache object");
-      };
-      if (versioned) {
-        versioned_storage->copyVersionedFile(*original_revision, {buffer.data(), buffer.size()},
-            *task_budget, consume, requireLive);
-      } else {
-        resource::copyExactFileRanges({expected_digest, object.size_bytes()},
-            {buffer.data(), buffer.size()},
-            [&](uint64_t offset, std::span<char> window) {
-              return input->pread(offset, window.size(), window.data());
-            }, consume, requireLive);
-      }
+      {
+        OwnerVector<char> buffer(std::min<uint64_t>(kIoChunkBytes, object.size_bytes()), &scratch);
+        const auto consume = [&](std::string_view bytes) {
+          output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+          if (!output) throw std::runtime_error("Failed writing artifact cache object");
+        };
+        if (versioned) {
+          versioned_storage->copyVersionedFile(*original_revision, buffer,
+              *task_budget, consume, requireLive);
+        } else {
+          resource::copyExactFileRanges({expected_digest, object.size_bytes()}, buffer,
+              [&](uint64_t offset, std::span<char> window) {
+                return input->pread(offset, window.size(), window.data());
+              }, consume, requireLive);
+        }
+      } // Release the copy window before a possible independent reopen.
       output.flush();
       if (!output) throw std::runtime_error("Failed flushing artifact cache object");
       output.close();
@@ -501,7 +506,7 @@ MaterializedArtifact ImmutableArtifactCache::materialize(
       std::filesystem::rename(temp_path, final_path, rename_error);
       if (rename_error) {
         if (!std::filesystem::exists(final_path) ||
-            inspectLocal(final_path, object.size_bytes(), requireLive) != expected_digest) {
+            inspectLocal(final_path, object.size_bytes(), scratch, requireLive) != expected_digest) {
           throw std::runtime_error(
               "Failed to atomically publish artifact cache object: " +
               rename_error.message());

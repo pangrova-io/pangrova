@@ -14,6 +14,7 @@ namespace pangrova::resource {
 class OssSdkSigner;
 class OssSdkMultipartClient;
 class OssScopedVersionReader;
+class OssVersionedPutBody;
 
 // One immutable, explicitly configured OSS provider session. Existing task
 // and publication proofs remain with the caller. All source and artifact
@@ -30,7 +31,7 @@ class OssProviderSession final : public std::enable_shared_from_this<OssProvider
   // session independently validates its canonical warehouse membership.
   std::unique_ptr<ScopedObjectVersionReader> openVersion(
       std::string_view uri, std::string version, uint64_t size) const;
-  std::string putVersioned(std::string_view uri, std::span<const char> body) const;
+  std::string putVersioned(std::string_view uri, OssVersionedPutBody& body) const;
 
   const std::string& bucket() const noexcept { return route_.bucket; }
   const std::string& workerCaBundle() const noexcept { return workerCaBundle_; }

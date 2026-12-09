@@ -20,7 +20,6 @@
 #include "lance_c_ffi.h"
 #include "engine/observability/PangrovaLog.h"
 #include "velox/common/memory/MemoryPool.h"
-#include "velox/vector/arrow/Bridge.h"
 #include "engine/write/PhysicalWriteArrowExport.h"
 #include "engine/write/WriteArrowExport.h"
 
@@ -32,15 +31,6 @@ std::runtime_error ffiError(const char* operation) {
   return std::runtime_error(std::string(operation) + ": " +
       (diagnostic ? diagnostic : "missing FFI diagnostic"));
 }
-
-struct ExportedBatch {
-  ArrowArray array{};
-  ArrowSchema schema{};
-  ~ExportedBatch() {
-    if (array.release) array.release(&array);
-    if (schema.release) schema.release(&schema);
-  }
-};
 
 struct ReturnedFragment {
   LanceCBuffer value{};
@@ -169,19 +159,14 @@ void LancePhysicalBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& b
       facebook::velox::BaseVector::countNulls(batch->nulls(), batch->size()) != 0) {
     throw std::invalid_argument("Physical write batch differs from its complete output schema");
   }
-  auto normalized = write::prepareWriteArrowExport(batch);
-  ExportedBatch source;
-  ArrowOptions options;
-  options.flattenDictionary = true;
-  options.flattenConstant = true;
-  facebook::velox::exportToArrow(normalized, source.array, pool_.get(), options);
-  facebook::velox::exportToArrow(normalized, source.schema, options);
+  columnar::ArrowCData source;
+  write::exportWriteArrowCData(batch, pool_.get(), source);
   auto imported = arrow::ImportRecordBatch(&source.array, &source.schema);
   if (!imported.ok()) {
     throw std::runtime_error("Physical write C Data import failed: " + imported.status().ToString());
   }
   auto rebound = write::bindPhysicalWriteMetadata(**imported, *physical_schema_);
-  ExportedBatch output;
+  columnar::ArrowCData output;
   auto exported = arrow::ExportRecordBatch(*rebound, &output.array, &output.schema);
   if (!exported.ok()) {
     throw std::runtime_error("Physical write C Data export failed: " + exported.ToString());
