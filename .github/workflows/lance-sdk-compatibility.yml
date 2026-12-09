@@ -5,6 +5,11 @@ on:
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
       - 'pangrova-worker-native/filesystem-transport/**'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputReader.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputLimits.h'
+      - 'pangrova-worker-native/src/engine/memory/ArrowBufferOwnership.h'
+      - 'pangrova-worker-native/src/engine/resource/VerifiedTabularRangeReader.*'
+      - 'pangrova-worker-native/src/engine/resource/FileContentIdentity.*'
       - 'pangrova-worker-native/bin/build-lance-ffi.sh'
       - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
@@ -20,6 +25,11 @@ on:
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
       - 'pangrova-worker-native/filesystem-transport/**'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputReader.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputLimits.h'
+      - 'pangrova-worker-native/src/engine/memory/ArrowBufferOwnership.h'
+      - 'pangrova-worker-native/src/engine/resource/VerifiedTabularRangeReader.*'
+      - 'pangrova-worker-native/src/engine/resource/FileContentIdentity.*'
       - 'pangrova-worker-native/bin/build-lance-ffi.sh'
       - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
@@ -94,6 +104,18 @@ jobs:
           "$pinned" -m pip check
           "$pinned" "$fixture/ordinary_sequence_sdk.py" "$work/official-sequence" | tee "$work/official-sequence.log"
           "$pinned" "$fixture/ordinary_managed_blob_sdk.py" "$work/official-media" | tee "$work/official-media.log"
+          src=pangrova-worker-native/src
+          arrow_include="$("$pinned" -c 'import pyarrow; print(pyarrow.get_include())')"
+          arrow_lib="$("$pinned" -c 'import pyarrow; print(pyarrow.get_library_dirs()[0])')"
+          test -f "$arrow_lib/libarrow.so.2000"
+          "${CXX:-c++}" -std=c++20 -O2 -fPIC -shared -Wall -Wextra -Werror \
+            -Wno-unused-parameter -isystem "$arrow_include" -I "$src" \
+            "$fixture/native_managed_blob_stream.cc" "$src/lance/LanceBlobInputReader.cpp" \
+            "$src/engine/resource/VerifiedTabularRangeReader.cpp" \
+            "$src/engine/resource/FileContentIdentity.cpp" "$arrow_lib/libarrow.so.2000" \
+            -lcrypto -Wl,-rpath,"$arrow_lib" -o "$work/native-managed-blob-stream.so"
+          "$pinned" "$fixture/native_managed_blob_stream.py" "$work/native-managed-media" \
+            "$work/native-managed-blob-stream.so" | tee "$work/native-managed-media.log"
       - name: Verify repository-pinned Rust toolchain
         working-directory: pangrova-worker-native/lance-ffi
         run: |

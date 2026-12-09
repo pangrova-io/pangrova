@@ -111,14 +111,27 @@ final class PaimonCompaction {
         var ignoreEmpty = Options.fromMap(table.options())
                 .getOptional(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT).orElse(true);
         boolean noDataChange;
-        try (var io = new IOManagerImpl(tempDir);
-             var writer = table.newWrite(commitUser).withIgnorePreviousFiles(false);
-             var commit = openCompactionCommit(table, commitUser, ignoreEmpty)) {
-            writer.withIOManager(io);
-            for (var key : planned) {
-                writer.compact(key.partition(), key.bucket(), true);
+        // The SDK's append spill threshold is a resource hint, but spilling
+        // does not release the per-bucket resource containers.
+        // Prepare and close one finite SDK writer window at a time; keep the
+        // one original commit user and publish the complete effect atomically.
+        int writerWindow = Math.max(1, table.coreOptions().writeMaxWritersToSpill());
+        var groups = planned.iterator();
+        var messages = new ArrayList<CommitMessage>();
+        try (var commit = openCompactionCommit(table, commitUser, ignoreEmpty)) {
+            while (groups.hasNext()) {
+                try (var io = new IOManagerImpl(tempDir);
+                     var writer = table.newWrite(commitUser).withIgnorePreviousFiles(false)) {
+                    writer.withIOManager(io);
+                    int opened = 0;
+                    while (groups.hasNext() && opened < writerWindow) {
+                        opened++;
+                        var key = groups.next();
+                        writer.compact(key.partition(), key.bucket(), true);
+                    }
+                    messages.addAll(writer.prepareCommit());
+                }
             }
-            var messages = writer.prepareCommit();
             noDataChange = messages.stream().allMatch(
                     message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
             publish(commit, messages, before, planned.size(), noDataChange, controlled);
