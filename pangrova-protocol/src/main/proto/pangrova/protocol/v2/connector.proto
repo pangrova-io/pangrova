@@ -263,6 +263,10 @@ message ScanPartitionDetail {
   Checksum physical_schema_sha256 = 4;
   // Private exact modern read contract; legacy ABI readers must reject it.
   LancePartitionReadReceipts exact_read_receipts = 6;
+  // Manifest-only logical visibility evidence for partition enumeration.
+  // Absence means unproved, including external deletion carriers. This
+  // does not replace physical_rows or authorize a physical read range.
+  optional uint64 visible_rows = 7;
 }
 
 // Source-relative path is supplied by the format-selected partition. The

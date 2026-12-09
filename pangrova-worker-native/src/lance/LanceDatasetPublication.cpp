@@ -646,6 +646,12 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     throw std::runtime_error("Dataset partition result violates the bounded manifest contract");
   }
   validateKnownFields(result);
+  const bool visibility = result.partitions_size() != 0 && result.partitions(0).has_visible_rows();
+  for (const auto& part : result.partitions()) {
+    require(part.has_visible_rows() == visibility &&
+        (!visibility || part.visible_rows() <= part.physical_rows()),
+        "Partition listing requires consistent bounded logical visibility");
+  }
   require(result.has_retained_manifest() == retained &&
       (!retained || canonical(result.retained_manifest()) == canonical(request.retained_manifest())),
       "Partition listing differs from its joined original manifest receipt");

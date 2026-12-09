@@ -48,13 +48,18 @@ final class NativeDatasetScanPages {
             DatasetScanPartitionsResult page, OptionalLong after) {
         var result = new ArrayList<NativeDatasetScanPage.Partition>();
         long previous = after.orElse(-1);
+        boolean visibility = page.getPartitionsCount() != 0 && page.getPartitions(0).hasVisibleRows();
         for (var partition : page.getPartitionsList()) {
             if (partition.getPartitionId() <= previous || partition.getPhysicalRows() < 0
+                    || partition.hasVisibleRows() != visibility
                     || !page.getManifestSha256().equals(partition.getManifestSha256())
                     || !page.getPhysicalSchemaSha256().equals(partition.getPhysicalSchemaSha256())) {
                 throw new IllegalArgumentException("Native scan partitions are duplicated or inconsistent");
             }
-            result.add(new NativeDatasetScanPage.Partition(partition.getPartitionId(), partition.getPhysicalRows()));
+            var visible = partition.hasVisibleRows()
+                    ? OptionalLong.of(partition.getVisibleRows()) : OptionalLong.empty();
+            result.add(new NativeDatasetScanPage.Partition(partition.getPartitionId(), partition.getPhysicalRows(),
+                    visible));
             previous = partition.getPartitionId();
         }
         return result;

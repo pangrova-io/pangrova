@@ -2315,6 +2315,8 @@ file {
     field { name: "manifest_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "manifestSha256" }
     field { name: "physical_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "physicalSchemaSha256" }
     field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
+    field { name: "visible_rows" number: 7 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "visibleRows" proto3_optional: true }
+    oneof_decl { name: "_visible_rows" }
   }
   message_type {
     name: "LanceReadObjectReceipt"

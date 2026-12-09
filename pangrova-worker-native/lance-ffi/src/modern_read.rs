@@ -194,6 +194,7 @@ pub(crate) struct SnapshotReadSession {
     manifest_object: ExactObject,
     objects: AcceptedObjects,
     stable_rows: OnceCell<StableRowScope>,
+    manifest_inline_visibility: bool,
     index_inventory: OnceCell<Vec<IndexMetadata>>,
     row_budget: u64,
     membership: ReadMembership,
@@ -226,6 +227,7 @@ mod index_query;
 pub(crate) struct ManifestPartition {
     pub(crate) partition_id: u64,
     pub(crate) physical_rows: u64,
+    pub(crate) visible_rows: Option<u64>,
 }
 
 pub(crate) struct ManifestPartitionPage {
@@ -454,7 +456,9 @@ impl SnapshotReadSession {
         // Admission is exact manifest metadata, not a whole-table row index.
         // Only an explicit stable-ID lookup below lazily builds that separately
         // bounded index. Ordinary Native reads qualify one partition at a time.
+        let manifest_inline_visibility = crate::row_visibility::manifest_has_inline_visibility(&manifest);
         Ok(Arc::new(Self {
+            manifest_inline_visibility,
             manifest,
             manifest_object: input.manifest,
             objects,
@@ -706,6 +710,7 @@ impl SnapshotReadSession {
             page_size,
         )
         .map_err(invalid)?;
+        let metadata = MetadataReadBudget::new(self.metadata_budget);
         let partitions = page
             .iter()
             .map(|fragment| {
@@ -715,6 +720,10 @@ impl SnapshotReadSession {
                         .physical_rows
                         .ok_or_else(|| invalid("Accepted partition lacks physical rows"))?
                         as u64,
+                    visible_rows: self.manifest_inline_visibility.then(|| {
+                        crate::row_visibility::manifest_partition_visible_rows(
+                            fragment, self.manifest.version, &metadata)
+                    }).transpose()?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -956,8 +965,9 @@ impl SnapshotReadSession {
         Ok((*schema_identity, selected))
     }
 
-    /// Enumerate physical fragment coordinates only. This does not open a
-    /// descriptor, data carrier, index or payload, or qualify any row reader.
+    /// Enumerate physical coordinates and, where proved by the manifest alone,
+    /// visible rows. This never opens external deletion or data carriers, an
+    /// index or payload, and does not qualify a row reader.
     pub(crate) async fn retained_partition_page(
         input: SnapshotReadInput, after: Option<u64>, page_size: usize, metadata_budget: u64,
     ) -> Result<ManifestPartitionPage> {

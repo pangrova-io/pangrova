@@ -142,6 +142,46 @@ pub(crate) fn read_manifest_inline_deletion(
     decode_bitmap(bytes, expected, physical_rows)
 }
 
+/// Every partition page must choose the same evidence mode. Never report
+/// some partitions as visible and others as physical for the same snapshot.
+/// Manifest-only enumeration can prove inline, but not external carriers.
+pub(crate) fn manifest_has_inline_visibility(manifest: &Manifest) -> bool {
+    use lance_table::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS};
+    let mask = FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS;
+    let mut expected = 0;
+    for fragment in manifest.fragments.iter() {
+        if !fragment.overlays.is_empty() {
+            return false;
+        }
+        if let Some(deletion) = &fragment.deletion_file {
+            if !deletion.is_inline() {
+                return false;
+            }
+            expected = mask;
+        }
+    }
+    manifest.reader_feature_flags & mask == expected
+        && manifest.writer_feature_flags & mask == expected
+}
+
+/// Independently decode the original manifest-owned inline deletion vector
+/// for one page entry. The complete snapshot must have selected this mode
+/// before any entry is emitted; no data object is opened or inferred.
+pub(crate) fn manifest_partition_visible_rows(
+    fragment: &Fragment,
+    manifest_version: u64,
+    metadata: &MetadataReadBudget,
+) -> Result<u64> {
+    let physical = fragment.physical_rows
+        .ok_or_else(|| invalid("Accepted partition lacks physical rows"))? as u64;
+    let deleted = match &fragment.deletion_file {
+        None => 0,
+        Some(deletion) => read_manifest_inline_deletion(deletion, physical, manifest_version, metadata)?.len() as u64,
+    };
+    physical.checked_sub(deleted)
+        .ok_or_else(|| invalid("Visible partition rows exceed their physical bounds"))
+}
+
 /// The upstream writer emits one non-null UInt32 Arrow IPC batch, optionally
 /// ZSTD buffer compression. Bound official FlatBuffer metadata and decoded
 /// buffer sizes BEFORE invoking Arrow's decompressor, not after allocation.

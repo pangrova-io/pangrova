@@ -177,6 +177,16 @@ fn official_row_delete_preserves_parent_and_reopens_inline_visibility() {
             manifest: ExactObject::new(sdk.inner.clone(), receipt, 1 << 20).unwrap(),
             dataset_root, bases: HashMap::new(), objects: HashMap::new(),
         }).await.unwrap();
+        let first_page = current.partition_page(None, 1).unwrap();
+        assert_eq!(first_page.partitions, vec![ManifestPartition {
+            partition_id: 0, physical_rows: 4, visible_rows: Some(3),
+        }]);
+        assert_eq!(first_page.next_partition_id, Some(0));
+        let final_page = current.partition_page(Some(0), 1).unwrap();
+        assert_eq!(final_page.partitions, vec![ManifestPartition {
+            partition_id: 2, physical_rows: 4, visible_rows: Some(4),
+        }]);
+        assert!(final_page.next_partition_id.is_none());
         let mut partition = current.partition(0, 4, digest, schema_sha256).unwrap();
         partition.set_projection(&[ROW_POSITION]).unwrap();
         assert!(partition.required_objects().unwrap().is_empty());
@@ -1355,6 +1365,7 @@ fn native_private_semantic_membership_reads_actual_blob_snapshot() {
                 assert_eq!(page.partitions.len(), 1);
                 assert_eq!(page.partitions[0].partition_id, number(&entry["fragment"]));
                 assert_eq!(page.partitions[0].physical_rows, number(&entry["rows"]));
+                assert_eq!(page.partitions[0].visible_rows, Some(number(&entry["rows"])));
                 if i + 1 == page.total_partitions { assert!(page.next_partition_id.is_none()); }
                 else { assert_eq!(page.next_partition_id, Some(page.partitions[0].partition_id)); }
                 after = page.next_partition_id;
@@ -1790,10 +1801,7 @@ fn accepted_manifest_pages_follow_official_partition_order_without_reading_rows(
                 .as_array()
                 .unwrap()
                 .iter()
-                .map(|fragment| ManifestPartition {
-                    partition_id: number(&fragment["id"]),
-                    physical_rows: number(&fragment["rows"]),
-                })
+                .map(|fragment| (number(&fragment["id"]), number(&fragment["rows"])))
                 .collect::<Vec<_>>();
             let mut seen = Vec::new();
             let mut after = None;
@@ -1808,7 +1816,24 @@ fn accepted_manifest_pages_follow_official_partition_order_without_reading_rows(
                 assert_eq!(seen.last().unwrap().partition_id, next);
                 after = Some(next);
             }
-            assert_eq!(seen, expected);
+            let coordinates: Vec<_> = seen.iter().map(|p| (p.partition_id, p.physical_rows)).collect();
+            assert_eq!(coordinates, expected);
+            let selected_id = number(&fixture["fragments"][0]["id"]);
+            let selected_rows = fixture["rows"].as_array().unwrap().len() as u64;
+            // The actual official fixture can use inline or external
+            // deletion storage. If manifest-only proof is possible, compare
+            // every reported page against its independent SDK row oracle.
+            let mode = seen.first().map(|p| p.visible_rows.is_some()).unwrap_or(false);
+            for partition in seen {
+                assert_eq!(partition.visible_rows.is_some(), mode);
+                if mode {
+                    assert_eq!(partition.visible_rows, Some(if partition.partition_id == selected_id {
+                        selected_rows
+                    } else {
+                        partition.physical_rows
+                    }));
+                }
+            }
             assert!(session.stable_rows.get().is_none());
         }
     });

@@ -110,6 +110,7 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         partition_id: entry.partition_id, physical_rows: entry.physical_rows,
         manifest_sha256: manifest.clone(), physical_schema_sha256: reference.physical_schema_sha256.clone(),
         accepted_snapshot: Some(reference.clone()), exact_read_receipts: None,
+        visible_rows: entry.visible_rows,
     }).collect();
     Ok(Page {
         version: page.version, manifest_sha256: manifest, physical_schema_sha256: reference.physical_schema_sha256.clone(),
@@ -136,6 +137,9 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
         request.has_cursor.then_some(request.after_partition_id),
         request.page_size as usize,
     )?;
+    let manifest_inline_visibility =
+        crate::row_visibility::manifest_has_inline_visibility(dataset.manifest());
+    let metadata = crate::exact_object::MetadataReadBudget::new(crate::physical_file::METADATA_BUDGET);
     let partitions: Result<Vec<_>, String> = selected
         .iter()
         .map(|fragment| {
@@ -149,6 +153,10 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
                 physical_schema_sha256: Some(checksum(&schema)),
                 accepted_snapshot: Some(reference.clone()),
                 exact_read_receipts: None,
+                visible_rows: manifest_inline_visibility.then(|| {
+                    crate::row_visibility::manifest_partition_visible_rows(
+                        fragment, dataset.manifest().version, &metadata)
+                }).transpose().map_err(|error| error.to_string())?,
             })
         })
         .collect();
