@@ -3,6 +3,7 @@ package org.pangrova.worker.task;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ProcessIncarnationStore;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -26,6 +27,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.OptionalInt;
 import java.util.UUID;
@@ -42,19 +44,24 @@ import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.worker.task.report.TaskStatusReporter;
 import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.pangrova.worker.execution.CompositeTaskExecutor;
 import org.pangrova.worker.execution.NativeTaskExecutor;
 import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.worker.resource.memory.RootMemoryPool;
 import org.pangrova.worker.resource.tenant.TenantResourceTracker;
 import org.pangrova.worker.resource.spill.SpillManager;
 import org.pangrova.worker.resource.thread.ThreadBudgetTracker;
 import org.pangrova.worker.task.memory.MemoryRefs;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 
 /** Receipt publication contract only; not an actual Native executor qualification. */
 class CompactionTerminalPublicationTest {
@@ -200,6 +207,134 @@ class CompactionTerminalPublicationTest {
             assertThat(reports).hasSize(3);
         } finally {
             monitor.shutdownNow();
+        }
+    }
+
+    @Test
+    void normalQueuedCompactionCancellationReleasesResourcesBeforeNextStage() throws Exception {
+        var firstInput = Files.writeString(root.resolve("queue-first"), "first");
+        var cancelledInput = Files.writeString(root.resolve("queue-cancelled"), "cancelled");
+        var nextInput = Files.writeString(root.resolve("queue-next"), "next");
+        var resource = new QueueStageResources(root, firstInput);
+        var reports = new CopyOnWriteArrayList<TaskStatusReport>();
+        var tenants = new TenantResourceTracker();
+        var node = new RootMemoryPool("queue", 64L * 1024 * 1024)
+                .createNodePool("queue-worker", 64L * 1024 * 1024);
+        var arbitrator = new MemoryArbitrator(64L * 1024 * 1024, 0, tenants);
+        var resourceManager = new ResourceManager(arbitrator, new ThreadBudgetTracker(8, 4, 2), new SpillManager());
+        var backend = new WorkerCompactionTaskBackend(resource, 1, 1);
+        var executor = new CompositeTaskExecutor(new NativeTaskExecutor(), java.util.List.of(backend));
+        var incarnation = ProcessIncarnationStore.open(root.resolve("queue-incarnation"));
+        var deps = new TaskManagerContext(reports::add, executor, new MemoryRefs(resourceManager, node, null),
+                new TransportRefs(null, null, null), Executors.newFixedThreadPool(2));
+        var manager = new TaskManager(deps, "ordinary-queue-worker", 0.0, incarnation,
+                TaskLifecycleMetrics.disabled());
+        manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
+        manager.requireControlEpochHandshake();
+        manager.observeControlEpoch(1);
+        try {
+            var actualWorker = manager.workerExecutionIdentity();
+            var identity = WorkerExecutionIdentity.newBuilder()
+                    .setAdmissionDomainId(actualWorker.admissionDomainId())
+                    .setIncarnationId(actualWorker.incarnationId()).build();
+            var first = queueRequest(work(firstInput), identity);
+            var cancelled = queueRequest(work(cancelledInput), identity);
+            var next = queueRequest(work(nextInput), identity);
+            String firstId = manager.submitTask(SubmitTaskRequest.from(first));
+            assertThat(resource.firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
+            String cancelledId = manager.submitTask(SubmitTaskRequest.from(cancelled));
+            assertThat(manager.cancelTask(cancelledId).isSuccess()).isTrue();
+            await().atMost(Duration.ofSeconds(10)).until(() ->
+                    manager.tasks.get(cancelledId).resourcesReleased());
+            assertThat(node.getUsedBytes()).isEqualTo(first.getResourceGrant().getJvmHeapBytes());
+            assertThat(arbitrator.getUsedMemory()).isEqualTo(node.getUsedBytes());
+            assertThat(tenants.getMemoryUsage("tenant")).isEqualTo(node.getUsedBytes());
+            String nextId = manager.submitTask(SubmitTaskRequest.from(next));
+            resource.finishFirst.countDown();
+            await().atMost(Duration.ofSeconds(10)).until(() -> manager.tasks.get(firstId).resourcesReleased()
+                    && manager.tasks.get(nextId).resourcesReleased());
+            await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+                requireReports(reports, first);
+                requireReports(reports, next);
+            });
+            assertThat(resource.joined).containsExactlyInAnyOrder(firstInput, nextInput);
+            assertThat(Files.readString(root.resolve(first.getAttempt().getTaskId()))).isEqualTo("first");
+            assertThat(Files.readString(root.resolve(next.getAttempt().getTaskId()))).isEqualTo("next");
+            assertThat(root.resolve(cancelled.getAttempt().getTaskId())).doesNotExist();
+            assertThat(node.getUsedBytes()).isZero();
+            assertThat(arbitrator.getUsedMemory()).isZero();
+            assertThat(tenants.getMemoryUsage("tenant")).isZero();
+        } finally {
+            resource.finishFirst.countDown();
+            incarnation.closeAfterDrain(manager::close);
+        }
+    }
+
+    private static TaskRequest queueRequest(CompactionStageCodec.Work work, WorkerExecutionIdentity identity) {
+        var original = request(work);
+        return original.toBuilder().setAttempt(original.getAttempt().toBuilder()
+                .setTaskId("compact-" + work.attempt().attemptId()).setWorkerExecutionIdentity(identity)).build();
+    }
+
+    private static void requireReports(java.util.List<TaskStatusReport> reports, TaskRequest request) {
+        var terminal = reports.stream().filter(report -> report.canonicalStatus() != null
+                && report.canonicalStatus().getAttempt().equals(request.getAttempt())).toList();
+        var stage = terminal.stream().filter(report -> report.canonicalStatus().hasCompactionStageReceipt())
+                .findFirst().orElseThrow(() -> new AssertionError("Ordinary stage report not yet observed"));
+        assertThat(CompactionStageCodec.requireStageReport(request, stage.canonicalStatus()).outputBytes())
+                .isPositive();
+        var drain = terminal.stream().filter(report -> report.canonicalStatus().getExecutionDrainState()
+                == ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).findFirst()
+                .orElseThrow(() -> new AssertionError("Ordinary stage drain not yet observed"));
+        assertThat(drain.reportSequence()).isGreaterThan(stage.reportSequence());
+    }
+
+    private static final class QueueStageResources implements CompactionWorkerResources {
+        private final Path root;
+        private final Path firstInput;
+        private final CountDownLatch firstEntered = new CountDownLatch(1);
+        private final CountDownLatch finishFirst = new CountDownLatch(1);
+        private final java.util.Set<Path> joined = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+        private QueueStageResources(Path root, Path firstInput) {
+            this.root = root;
+            this.firstInput = firstInput;
+        }
+
+        @Override public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
+            return work.equals(CompactionStageCodec.decodeTask(request));
+        }
+
+        @Override public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
+            var input = Path.of(work.attempt().plan().table().location());
+            var output = root.resolve(request.getAttempt().getTaskId());
+            return new Lease() {
+                @Override public void requireActive() { }
+                @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
+                    active.run();
+                    if (firstInput.equals(input)) awaitFirst();
+                    try {
+                        Files.copy(input, output);
+                        active.run();
+                        return new CompactionStage.Receipt(attempt.identity(),
+                                Sha256Digests.sha256Hex(Files.readAllBytes(output)), output.toString(),
+                                1, Files.size(output));
+                    } catch (IOException failure) {
+                        throw new java.io.UncheckedIOException(failure);
+                    }
+                }
+                @Override public void close() { joined.add(input); }
+            };
+        }
+
+        private void awaitFirst() {
+            firstEntered.countDown();
+            try {
+                assertThat(finishFirst.await(15, TimeUnit.SECONDS)).isTrue();
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(failure);
+            }
         }
     }
 
