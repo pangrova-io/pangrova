@@ -78,6 +78,8 @@ public final class IcebergCompactionExecutor {
      * accept on a 2 GiB heap; the official SDK offers no bounded or streaming commit contract.
      */
     public static final int MAX_COMPACTION_SOURCE_FILES = 1_500_000;
+    // Independent finite inventory bound for repartitioning fan-out; not an output heap measurement.
+    private static final int MAX_EVOLVED_OUTPUT_FILES = MAX_COMPACTION_SOURCE_FILES;
     public static final String COMPACTION_RUN = "pangrova.compaction.run-id";
     public static final String RECLUSTER_RUN = "pangrova.recluster.run-id";
     public static final String RECLUSTER_GENERATION = "pangrova.recluster.generation";
@@ -314,11 +316,17 @@ public final class IcebergCompactionExecutor {
         long totalBytesRewritten = 0L;
 
         long groupCount = 0;
+        boolean evolved = false;
         try (var groups = rewriteGroups(table, baseSnapshot.snapshotId(), targetFileSizeBytes)) {
             for (RewriteFileGroup group : groups) {
                 groupCount++;
-                boolean mergeable = isMergeableGroup(table, group);
-                if (mergeable) {
+                if (output.stagedPathPrefix() == null && IcebergCompactionPartitionEvolution.accepts(table, group)) {
+                    var files = IcebergCompactionPartitionEvolution.rewrite(table, group.fileScanTasks(),
+                            output.targetBytes(), output.format(), MAX_EVOLVED_OUTPUT_FILES - newDataFiles.size());
+                    for (var task : group.fileScanTasks()) oldDataFiles.add(task.file());
+                    newDataFiles.addAll(files);
+                    evolved = true;
+                } else if (isMergeableGroup(table, group)) {
                     rewriteGroup(table, group.fileScanTasks(), output, oldDataFiles, oldDeleteFiles, newDataFiles);
                 } else {
                     // Mixed partition specs cannot share one output file without the
@@ -339,6 +347,9 @@ public final class IcebergCompactionExecutor {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
 
+        if (evolved && newDataFiles.size() > MAX_EVOLVED_OUTPUT_FILES) {
+            throw new IllegalStateException("Iceberg evolved partition output exceeds its bounded commit inventory");
+        }
         oldDeleteFiles = IcebergCompactionDeleteCoverage.covered(table, baseSnapshot, oldDataFiles, oldDeleteFiles);
         commitRewrite(table, baseSnapshot, oldDataFiles, oldDeleteFiles, newDataFiles, runId);
 
