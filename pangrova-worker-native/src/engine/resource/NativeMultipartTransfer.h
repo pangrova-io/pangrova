@@ -100,6 +100,16 @@ class NativeMultipartTransfer final {
       std::span<char> scratch, ScopedArtifactStorage& independent, TaskObjectReadBudget& readBudget,
       NativeMultipartJournal& journal, const std::function<void()>& checkpoint);
 
+  // Composes the joined original upload and independently measured readback
+  // into one ordinary immutable writer result. No unverified version may
+  // reach the reporting boundary.
+  static ArtifactObjectRevision publishVerified(
+      std::istream& source, const ArtifactObjectDraft& draft, uint32_t ordinal,
+      std::span<char> partBuffer, const ScopedMultipartTransport& transport,
+      ScopedArtifactStorage& independent, TaskObjectReadBudget& readBudget,
+      const NativeMultipartJournalFactory& journals, const std::string& encryption,
+      const std::string& kmsKey, const std::function<void()>& checkpoint);
+
   // Cancellation is an explicit joined original abort, not a replacement upload.
   // Unknown in-flight operations are deliberately left for owner recovery.
   static void abortKnown(const ArtifactObjectDraft& draft, uint32_t ordinal,

@@ -202,6 +202,28 @@ NativeMultipartReadback NativeMultipartTransfer::verifyOriginal(const ArtifactOb
   return expected;
 }
 
+ArtifactObjectRevision NativeMultipartTransfer::publishVerified(
+    std::istream& source, const ArtifactObjectDraft& draft, uint32_t ordinal,
+    std::span<char> partBuffer, const ScopedMultipartTransport& transport,
+    ScopedArtifactStorage& independent, TaskObjectReadBudget& readBudget,
+    const NativeMultipartJournalFactory& journals, const std::string& encryption,
+    const std::string& kmsKey, const std::function<void()>& checkpoint) {
+  if (!checkpoint || partBuffer.size() != kPartBytes || encryption.empty() ||
+      !draft.uri().starts_with(artifactObjectProviderScheme(independent.provider()))) {
+    throw std::invalid_argument("Multipart publication requires its original provider and live task allocation");
+  }
+  auto journal = journals.create(ordinal);
+  if (!journal) throw std::logic_error("Multipart publication has no original ordinal control");
+  auto completion = upload(source, draft, ordinal, partBuffer, transport, *journal, encryption, kmsKey, checkpoint);
+  auto readback = verifyOriginal(draft, ordinal, partBuffer, independent, readBudget, *journal, checkpoint);
+  if (readback.versionId != completion.versionId || readback.target != completion.upload.target ||
+      readback.sha256 != draft.content().sha256) {
+    throw std::logic_error("Multipart publication differs from its original completion and readback");
+  }
+  return ArtifactObjectRevision(readback.provider, readback.target.uri, readback.versionId,
+      readback.target.size, readback.sha256);
+}
+
 void NativeMultipartTransfer::abortKnown(const ArtifactObjectDraft& draft, uint32_t ordinal,
     const ScopedMultipartTransport& transport, NativeMultipartJournal& journal,
     const std::function<void()>& checkpoint) {

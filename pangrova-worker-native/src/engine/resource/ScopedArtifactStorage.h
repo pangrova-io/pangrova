@@ -18,6 +18,7 @@
 namespace facebook::velox::memory { class MemoryPool; }
 
 namespace pangrova::resource {
+class ScopedMultipartTransport;
 
 // Scoped, version-aware artifact owner SPI. Native task identity and root
 // membership are resolved before construction; credentials stay in Worker
@@ -108,5 +109,11 @@ class ScopedArtifactStorage {
 // rejected at the factory boundary.
 std::unique_ptr<ScopedArtifactStorage> openScopedArtifactStorage(
     ArtifactObjectProvider provider, const std::string& binding);
+
+// Same scoped provider factory, with explicit original multipart transport
+// selection. An unsupported provider must never fall back to single PUT.
+std::unique_ptr<ScopedMultipartTransport> openScopedMultipartTransport(
+    ArtifactObjectProvider provider, const std::string& binding, std::string_view uri,
+    const std::string& workerCaBundle = {});
 
 }  // namespace pangrova::resource
