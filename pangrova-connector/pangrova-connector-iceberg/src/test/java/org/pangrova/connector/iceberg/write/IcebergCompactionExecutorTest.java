@@ -11,6 +11,7 @@ import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
@@ -421,7 +422,8 @@ class IcebergCompactionExecutorTest {
             var task = iterator.next();
             assertThat(iterator.hasNext()).isFalse();
             try (var output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), task.file().partition(),
-                    1024L * 1024, SortOrder.unsorted(), table.location() + "/data/row-transfer-")) {
+                    1024L * 1024, SortOrder.unsorted(), table.location() + "/data/row-transfer-",
+                    FileFormat.PARQUET)) {
                 var transfer = IcebergCompactionRows.transfer(table, task,
                         IcebergCompactionExecutor.deletedPositions(table, task), output, checkpoints::incrementAndGet);
                 assertThat(transfer).isEqualTo(new IcebergCompactionRows.Transfer(physicalRows, 2));

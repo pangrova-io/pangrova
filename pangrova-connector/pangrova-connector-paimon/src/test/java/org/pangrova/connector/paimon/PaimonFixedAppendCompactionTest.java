@@ -64,10 +64,10 @@ class PaimonFixedAppendCompactionTest {
                     () -> directory.resolve("stage"), () -> {});
             var plan = maintenance.plan(run, identity, budget, () -> {});
             var scope = new HashSet<String>();
-            var effects = stagePages(maintenance, plan, scope);
+            var staged = stagePages(maintenance, plan, scope);
             assertThat(scope).containsExactlyInAnyOrder("east:0", "east:1", "west:0", "west:1");
             assertThat(table.snapshotManager().latestSnapshot().id()).isEqualTo(parent.id());
-            publishAndCheck(table, parent, original, effects, io, expectedRows);
+            publishAndCheck(table, parent, original, staged, io, expectedRows);
         }
     }
 
@@ -143,10 +143,10 @@ class PaimonFixedAppendCompactionTest {
         }
     }
 
-    private List<PaimonCompactionStageMessage.Encoded> stagePages(PaimonCompactionMaintenance maintenance,
-            CompactionPlan plan, Set<String> scope) throws Exception {
+    private List<PaimonCompactionStageMessage.Verified> stagePages(
+            PaimonCompactionMaintenance maintenance, CompactionPlan plan, Set<String> scope) throws Exception {
         var cursor = CompactionPlanPage.Cursor.start(plan);
-        var effects = new ArrayList<PaimonCompactionStageMessage.Encoded>();
+        var staged = new ArrayList<PaimonCompactionStageMessage.Verified>();
         while (true) {
             var page = maintenance.nextPage(cursor, () -> {});
             assertThat(page.groups()).hasSize(1);
@@ -156,26 +156,33 @@ class PaimonFixedAppendCompactionTest {
             var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
             var receipt = maintenance.stage(attempt, () -> {});
             var restored = maintenance.verifyStagedPage(page, List.of(attempt), List.of(receipt), () -> {}).get(0);
-            assertThat(restored.removed()).hasSize(3);
-            assertThat(restored.produced()).hasSize(1);
-            var output = restored.produced().get(0);
+            var effect = restored.effect();
+            assertThat(effect.removed()).hasSize(3);
+            assertThat(effect.produced()).hasSize(1);
+            var output = effect.produced().get(0);
             assertThat(output.bucket()).isEqualTo(group.scope().bucket().orElseThrow());
             assertThat(output.totalBuckets()).isEqualTo(2);
-            assertThat(restored.removed()).allMatch(file -> file.partition().equals(output.partition())
+            assertThat(effect.removed()).allMatch(file -> file.partition().equals(output.partition())
                     && file.bucket() == output.bucket() && file.totalBuckets() == output.totalBuckets());
             scope.add(output.partition().getString(0) + ":" + output.bucket());
-            effects.add(restored);
-            if (page.next().isEmpty()) return List.copyOf(effects);
+            staged.add(restored);
+            if (page.next().isEmpty()) return List.copyOf(staged);
             cursor = page.next().orElseThrow();
         }
     }
 
     private void publishAndCheck(FileStoreTable table, Snapshot parent, PaimonManifestClosure.Selection original,
-            List<PaimonCompactionStageMessage.Encoded> effects, LocalFileIO io, Set<String> expected)
+            List<PaimonCompactionStageMessage.Verified> staged, LocalFileIO io, Set<String> expected)
             throws Exception {
         var messages = new ArrayList<CommitMessage>();
-        for (var effect : effects) {
-            messages.add(PaimonCommitMessageCodec.decode(effect.wire()));
+        var effects = new ArrayList<PaimonCompactionStageMessage.FileEffect>();
+        for (var verified : staged) {
+            // The verified SDK message is published as-is; its recorded length must still
+            // match the canonical wire re-encoded from that same message.
+            assertThat(PaimonCommitMessageCodec.encode(verified.message()).length)
+                    .isEqualTo(verified.wireBytes());
+            messages.add(verified.message());
+            effects.add(verified.effect());
         }
         // Only this local SDK fixture commits; the authoritative production gate is unchanged.
         try (var commit = table.newCommit("fixed-append-fixture")) {

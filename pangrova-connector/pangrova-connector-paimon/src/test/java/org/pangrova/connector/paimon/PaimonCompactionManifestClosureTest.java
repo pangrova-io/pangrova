@@ -31,6 +31,7 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.common.crypto.Sha256Digests;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
