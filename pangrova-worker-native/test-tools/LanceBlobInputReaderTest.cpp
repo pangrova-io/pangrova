@@ -12,6 +12,7 @@
 #include <arrow/c/abi.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/writer.h>
+#include <arrow/util/bit_util.h>
 
 #include <algorithm>
 #include <array>
@@ -278,6 +279,66 @@ void runVectorProjection() {
 
 // A normal small slice of a larger task batch must not allocate offsets for
 // unselected rows or copy the original media payload, even with two NULL masks.
+// Alternating ordinary null vectors in a full, admitted batch must not
+// allocate one temporary child array for every run. Child validity remains
+// exact even when both the child and the parent are sliced.
+template <typename ArrowType>
+void runSparseVectorProjection() {
+  using Value = typename ArrowType::c_type;
+  constexpr int64_t rows = 4096, dimension = 8, prefix = 3;
+  auto* base = arrow::default_memory_pool();
+  arrow::NumericBuilder<ArrowType> values(base);
+  for (int64_t i = 0; i < prefix; ++i) checked(values.Append(static_cast<Value>(-1)));
+  arrow::Int32Builder offsets(base);
+  checked(offsets.Append(0));
+  auto validity = checked(arrow::AllocateBitmap(rows, base));
+  std::fill_n(validity->mutable_data(), validity->size(), 0);
+  for (int64_t row = 0; row < rows; ++row) {
+    if (row % 2 == 0) {
+      arrow::bit_util::SetBit(validity->mutable_data(), row);
+      for (int64_t element = 0; element < dimension; ++element) {
+        if (element == 3 && row % 7 == 0) {
+          checked(values.AppendNull());
+        } else {
+          checked(values.Append(static_cast<Value>(row) + static_cast<Value>(element) / 16));
+        }
+      }
+    }
+    checked(offsets.Append(static_cast<int32_t>(values.length() - prefix)));
+  }
+  auto child = checked(values.Finish())->Slice(prefix);
+  auto list = checked(arrow::ListArray::FromArrays(*checked(offsets.Finish()), *child, base,
+      validity, rows / 2));
+  auto physical = checked(physicalBatch(0, rows)->AddColumn(2,
+      arrow::field("embedding", list->type()), list))->Slice(1, rows - 2);
+  auto logical = checked(logicalSchema()->AddField(2, arrow::field("embedding",
+      arrow::fixed_size_list(arrow::field("item", child->type()), dimension))));
+  pangrova::lance::LanceBlobInputProjection projection(physical->schema(), logical);
+  arrow::ProxyMemoryPool pool(base);
+  {
+    auto projected = checked(projection.bind(physical, &pool));
+    auto fixed = std::static_pointer_cast<arrow::FixedSizeListArray>(projected->column(2));
+    auto elements = std::static_pointer_cast<arrow::NumericArray<ArrowType>>(fixed->values());
+    require(elements->length() == (rows - 2) * dimension, "fixed vector child slots");
+    for (int64_t outputRow = 0; outputRow < rows - 2; ++outputRow) {
+      const int64_t row = outputRow + 1;
+      require(fixed->IsNull(outputRow) == (row % 2 != 0), "sparse parent validity");
+      for (int64_t element = 0; element < dimension; ++element) {
+        const auto ordinal = outputRow * dimension + element;
+        const bool null = row % 2 != 0 || (element == 3 && row % 7 == 0);
+        require(elements->IsNull(ordinal) == null, "sparse child validity");
+        if (!null) {
+          require(elements->Value(ordinal) ==
+              static_cast<Value>(row) + static_cast<Value>(element) / 16,
+              "sliced sparse vector child value");
+        }
+      }
+    }
+    require(pool.num_allocations() < 32, "sparse vector must use bounded Arrow allocations");
+  }
+  require(pool.bytes_allocated() == 0, "sparse vector releases task Arrow allocation");
+}
+
 void runVisibleOffsetWindow() {
   constexpr int64_t baseRows = 65'536;
   constexpr int64_t count = 31;
@@ -517,6 +578,8 @@ int main() {
     run();
     runPhysicalProjection();
     runVectorProjection();
+    runSparseVectorProjection<arrow::FloatType>();
+    runSparseVectorProjection<arrow::DoubleType>();
     runVisibleOffsetWindow();
     runStageLifetime();
     std::cout << "Managed Blob frozen IPC schema, physical input, retained original versions, ordered Arrow replay and local stage lifetime passed\n";

@@ -4,7 +4,7 @@
 #include "lance/LanceBlobInputLimits.h"
 
 #include <arrow/array.h>
-#include <arrow/array/concatenate.h>
+#include <arrow/array/builder_primitive.h>
 #include <arrow/buffer.h>
 #include <arrow/type.h>
 #include <arrow/util/byte_size.h>
@@ -143,6 +143,32 @@ arrow::Status bindRepeatedWindow(const std::shared_ptr<arrow::ArrayData>& from,
   return arrow::Status::OK();
 }
 
+template <typename ArrowType>
+arrow::Result<std::shared_ptr<arrow::Array>> bindSparseFixedVectorValues(
+    const arrow::ListArray& list, int64_t dimension, arrow::MemoryPool* pool) {
+  const auto& source = static_cast<const arrow::NumericArray<ArrowType>&>(*list.values());
+  arrow::NumericBuilder<ArrowType> builder(pool);
+  // Reserve the final child once. Consecutive valid rows already reference a
+  // contiguous interval of the source child; Arrow can append its values and
+  // exact validity bitmap directly, including a non-zero child slice offset.
+  ARROW_RETURN_NOT_OK(builder.Reserve(list.length() * dimension));
+  for (int64_t start = 0; start < list.length();) {
+    const bool isNull = list.IsNull(start);
+    int64_t end = start + 1;
+    while (end < list.length() && list.IsNull(end) == isNull) ++end;
+    const auto length = (end - start) * dimension;
+    if (isNull) {
+      ARROW_RETURN_NOT_OK(builder.AppendNulls(length));
+    } else {
+      const auto offset = list.value_offset(start);
+      ARROW_RETURN_NOT_OK(builder.AppendValues(source.raw_values() + offset, length,
+          source.null_bitmap_data(), source.offset() + offset));
+    }
+    start = end;
+  }
+  return builder.Finish();
+}
+
 arrow::Result<std::shared_ptr<arrow::ArrayData>> bindFixedVector(
     const std::shared_ptr<arrow::ArrayData>& from,
     const std::shared_ptr<arrow::DataType>& to, arrow::MemoryPool* pool) {
@@ -166,23 +192,12 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> bindFixedVector(
     values = list.values()->Slice(list.length() == 0 ? 0 : list.value_offset(0), valueCount);
   } else {
     // A null parent may have zero child slots in Velox. Restore its fixed
-    // number of slots without changing any visible element. Group runs to
-    // avoid a per-row Arrow array allocation.
-    arrow::ArrayVector runs;
-    for (int64_t start = 0; start < list.length();) {
-      const bool isNull = list.IsNull(start);
-      int64_t end = start + 1;
-      while (end < list.length() && list.IsNull(end) == isNull) ++end;
-      const auto length = (end - start) * dimension;
-      if (isNull) {
-        ARROW_ASSIGN_OR_RAISE(auto padding, arrow::MakeArrayOfNull(target.value_type(), length, pool));
-        runs.push_back(std::move(padding));
-      } else {
-        runs.push_back(list.values()->Slice(list.value_offset(start), length));
-      }
-      start = end;
+    // number of slots without a per-run temporary Array or a second child copy.
+    if (target.value_type()->id() == arrow::Type::FLOAT) {
+      ARROW_ASSIGN_OR_RAISE(values, bindSparseFixedVectorValues<arrow::FloatType>(list, dimension, pool));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(values, bindSparseFixedVectorValues<arrow::DoubleType>(list, dimension, pool));
     }
-    ARROW_ASSIGN_OR_RAISE(values, arrow::Concatenate(runs, pool));
   }
   ARROW_ASSIGN_OR_RAISE(auto validity, visibleValidity(*from, pool));
   ARROW_ASSIGN_OR_RAISE(auto result, arrow::FixedSizeListArray::FromArrays(
