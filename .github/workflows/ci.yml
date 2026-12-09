@@ -383,7 +383,8 @@ jobs:
                        NativeAiFailureProjectionRegistrationTest \
                        WorkerMembershipAdmissionE2ETest \
                        'CopySourceReadHttpE2ETest#privateTicketStagesExactVersionAndRestartsFromManagedBytes' \
-                       IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest IndependentMaterializedDatasetE2ETest \
+                       IndependentDatasetSnapshotE2ETest IndependentPhysicalDatasetE2ETest \
+                       IndependentLancePartitionDatasetE2ETest IndependentMaterializedDatasetE2ETest \
                        IndependentManagedBlobPublicationE2ETest \
                        IndependentStageStoragePilotE2ETest \
                        LocalGovernedFileSqlE2ETest; do

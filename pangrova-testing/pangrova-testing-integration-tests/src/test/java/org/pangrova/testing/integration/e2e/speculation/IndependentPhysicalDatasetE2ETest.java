@@ -269,33 +269,62 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
             IndependentDatasetSnapshotE2ETest.Api api, String pagePath, String manifest,
             DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows, List<Long> confirmed, boolean project)
             throws Exception {
+        var page = readAndObservePage(processes, api, pagePath, manifest, checkpoint, maxRows, List.of("id"), project);
+        confirmed.addAll(page.ids());
+        return page.checkpoint();
+    }
+
+    /** Values and position come only from a complete actual Flight page whose read has physically drained. */
+    record ObservedPage(String readId, DatasetPhysicalSplitPlan.Checkpoint checkpoint,
+            List<String> columns, List<List<Long>> rows) {
+        List<Long> ids() {
+            int ordinal = columns.indexOf("id");
+            return rows.stream().map(row -> row.get(ordinal)).toList();
+        }
+    }
+
+    /** Same actual admitted read lifecycle for each requested numeric projection. */
+    static ObservedPage readAndObservePage(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, String pagePath, String manifest,
+            DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows, List<String> columns, boolean project)
+            throws Exception {
         var request = (com.fasterxml.jackson.databind.node.ObjectNode) request(manifest, checkpoint.token(), maxRows);
-        if (project) request.putArray("columns").add("id");
+        if (project) {
+            var projection = request.putArray("columns");
+            columns.forEach(projection::add);
+        }
         var receipt = api.json("POST", pagePath, request);
         var read = receipt.path("read");
         var scope = receipt.path("scope");
         assertThat(read.path("manifestSha256").asText()).isEqualTo(manifest);
         assertThat(scope.path("checkpointToken").asText()).isEqualTo(checkpoint.token());
         assertThat(scope.path("maxRows").asInt()).isEqualTo(maxRows);
-        assertThat(scope.path("columns")).isEqualTo(JsonMapperFactory.shared().valueToTree(List.of("id")));
+        assertThat(scope.path("columns")).isEqualTo(JsonMapperFactory.shared().valueToTree(columns));
         assertThat(scope.path("schemaSha256").asText()).matches("[0-9a-f]{64}");
         var endpoint = JsonMapperFactory.shared().treeToValue(read.path("resultEndpoint"), ResultEndpoint.class);
         assertThat(endpoint.protocol()).isEqualTo(ResultProtocol.GRPC_TLS.value());
-        var pending = new ArrayList<Long>();
+        var pending = new ArrayList<List<Long>>();
+        var expected = new ArrayList<String>();
+        expected.add(PHYSICAL_ROW_POSITION_COLUMN);
+        expected.addAll(columns);
         long position = checkpoint.confirmedPosition();
         try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build();
              var stream = client.openResult(endpoint, read.path("admissionDeadlineEpochMs").asLong())) {
-            assertThat(stream.columns()).extracting(column -> column.name())
-                    .containsExactly(PHYSICAL_ROW_POSITION_COLUMN, "id");
+            assertThat(stream.columns()).extracting(column -> column.name()).containsExactlyElementsOf(expected);
             while (stream.next()) {
                 long next = ((Number) stream.value(0)).longValue();
                 assertThat(next).isGreaterThan(position);
                 position = next;
-                pending.add(((Number) stream.value(1)).longValue());
+                var values = new ArrayList<Long>();
+                for (int index = 0; index < columns.size(); index++) {
+                    values.add(((Number) stream.value(index + 1)).longValue());
+                }
+                pending.add(List.copyOf(values));
                 assertThat(pending.size()).isLessThanOrEqualTo(maxRows);
             }
         }
         String readId = read.path("readId").asText();
+        assertThat(readId).isNotBlank();
         await("Native physical page query finished").atMost(Duration.ofSeconds(30)).untilAsserted(() ->
                 assertThat(processes.status(readId).state()).isEqualTo("FINISHED"));
         assertThat(api.request("DELETE", "/v1/training-datasets/reads/" + readId, null).statusCode()).isEqualTo(204);
@@ -303,9 +332,9 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                 assertThat(IndependentPaimonDatasetSnapshotE2ETest.readState(processes.metadataDataSource(),
                         ProcessSecurityAuthority.TENANT, readId)).isEqualTo("DRAINED"));
         // Application confirms only the fully consumed, terminal-success page; no dispatch ACK advances it.
-        confirmed.addAll(pending);
-        return new DatasetPhysicalSplitPlan.Checkpoint(checkpoint.planSha256(), checkpoint.memberId(),
-                position, pending.size() < maxRows);
+        return new ObservedPage(readId, new DatasetPhysicalSplitPlan.Checkpoint(
+                checkpoint.planSha256(), checkpoint.memberId(), position, pending.size() < maxRows),
+                List.copyOf(columns), List.copyOf(pending));
     }
 
     private static void assertSealed(DataSource source, String plan, String manifest) throws Exception {
