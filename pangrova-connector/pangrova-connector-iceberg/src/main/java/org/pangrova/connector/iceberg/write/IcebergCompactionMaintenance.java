@@ -83,9 +83,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         }
         // Establish that the configured SDK policy can honor the exact
         // Worker resource admission before issuing any physical group.
-        limits.forAdmission(budget);
         var snapshot = metadata.currentSnapshot().snapshotId();
-        var fingerprint = planFingerprint(identity, snapshot);
+        var fingerprint = planFingerprint(identity, snapshot, budget);
         return new CompactionPlan(run, admittedTable, source, fingerprint, budget);
     }
 
@@ -261,7 +260,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         }
     }
 
-    private static long requireSnapshot(CompactionPlan plan, Table table) {
+    private long requireSnapshot(CompactionPlan plan, Table table) {
         var metadata = metadata(table);
         if (metadata.currentSnapshot() == null) {
             throw new IllegalStateException("Iceberg table has no current snapshot");
@@ -269,6 +268,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         long snapshot = metadata.currentSnapshot().snapshotId();
         if (!IcebergTableIdentity.currentVersion(metadata).token().equals(plan.source().token())) {
             throw new IllegalStateException("Iceberg table version differs from the admitted plan");
+        }
+        if (!plan.fingerprint().equals(planFingerprint(plan.table(), snapshot, plan.budget()))) {
+            throw new IllegalStateException("Iceberg compaction policy differs from the original plan");
         }
         return snapshot;
     }
@@ -281,11 +283,17 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         return identity;
     }
 
-    private static String planFingerprint(TableIdentity identity, long snapshot) {
+    private String planFingerprint(TableIdentity identity, long snapshot, CompactionPlan.Budget budget) {
+        var admitted = limits.forAdmission(budget);
         var digest = Sha256Digests.sha256();
         for (String part : new String[] {
-            "pangrova-iceberg-compaction-plan-v1", identity.formatTableUuid(), identity.location(),
-            identity.schemaFingerprint(), Long.toString(snapshot)
+            "pangrova-iceberg-compaction-plan-v2", identity.formatTableUuid(), identity.location(),
+            identity.schemaFingerprint(), Long.toString(snapshot),
+            Integer.toString(admitted.maxInputFiles()), Long.toString(admitted.maxInputBytes()),
+            Integer.toString(admitted.maxOutputFiles()), Long.toString(admitted.maxOutputBytes()),
+            Long.toString(admitted.targetFileBytes()), Integer.toString(window.partitions()),
+            Integer.toString(window.files()), Long.toString(window.metadataBytes()),
+            Long.toString(window.maxSortInputBytes())
         }) {
             Sha256Digests.updateUtf8Frame(digest, part);
         }
@@ -516,7 +524,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             return evidence.finish().replay(previous.summary());
         }
 
-        long snapshot = currentSnapshot.snapshotId();
+        long snapshot = requireSnapshot(plan, table);
 
         // Decode all input files from all groups across all pages
         // Use file path as key to deduplicate DataFile objects across multiple settlements
@@ -590,12 +598,13 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 var parent = candidate.parentId();
                 if (!DataOperations.REPLACE.equals(candidate.operation()) || parent == null
                         || metadata.snapshot(parent) == null
-                        || !plan.fingerprint().equals(planFingerprint(plan.table(), parent))) {
+                        || !IcebergTableIdentity.matchesRetainedVersion(
+                                metadata, metadata.snapshot(parent), plan.source())) {
                     throw new IllegalStateException("Iceberg REPLACE differs from its original admitted snapshot");
                 }
                 return candidate;
             }
-            if (plan.fingerprint().equals(planFingerprint(plan.table(), candidate.snapshotId()))) {
+            if (IcebergTableIdentity.matchesRetainedVersion(metadata, candidate, plan.source())) {
                 break;
             }
         }

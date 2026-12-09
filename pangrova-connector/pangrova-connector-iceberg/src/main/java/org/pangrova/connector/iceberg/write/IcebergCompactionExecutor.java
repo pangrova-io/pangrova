@@ -362,7 +362,8 @@ public final class IcebergCompactionExecutor {
     }
 
     /** Same Iceberg table setting and fallback used by the official BinPack planner. */
-    private static long configuredTarget(Table table) {
+    /** Official table-level target shared by local and distributed SDK maintenance. */
+    public static long configuredTarget(Table table) {
         return PropertyUtil.propertyAsLong(table.properties(),
                 TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, DEFAULT_TARGET_FILE_SIZE_BYTES);
     }

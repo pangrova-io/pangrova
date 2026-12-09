@@ -218,12 +218,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 java.util.OptionalLong.empty()).isPresent()) {
             return Optional.empty();
         }
-        // Validate the selected target now; subsequent phases resolve fresh SDK metadata.
-        writeTable(session, handle);
+        // Use the same official table policy as ordinary SDK COMPACT. The
+        // effective policy is part of the immutable distributed plan identity.
+        var selected = writeTable(session, handle);
         var limits = new IcebergCompactionDataStage.Limits(
                 IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
                 IcebergCompactionExecutor.MAX_COMPACTION_SOURCE_FILES, Long.MAX_VALUE,
-                IcebergCompactionExecutor.DEFAULT_TARGET_FILE_SIZE_BYTES);
+                IcebergCompactionExecutor.configuredTarget(selected));
         var window = new IcebergCompactionGroupPlanner.Window(64, 1024,
                 8L * 1024 * 1024);
         return Optional.of(new IcebergCompactionMaintenance(

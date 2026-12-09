@@ -2,13 +2,15 @@ package org.pangrova.testing.integration.catalog;
 
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.conf.Configuration;
-import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.pangrova.common.lifecycle.ProcessIncarnationStore;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
-import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
-import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.observability.noop.NoOpMetricsProvider;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.protocol.http.TaskStatusAck;
@@ -54,6 +56,8 @@ import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -70,8 +74,7 @@ import static org.awaitility.Awaitility.await;
 final class IcebergIndependentCompactionWorker implements AutoCloseable {
     static final String WORKER = "iceberg-compaction-worker";
     static final long MIB = 1024L * 1024;
-    static final IcebergCompactionDataStage.Limits LIMITS =
-            new IcebergCompactionDataStage.Limits(2, 4 * MIB, 1, 4 * MIB, 2 * MIB);
+    static final long TARGET_BYTES = 2 * MIB;
     private static final long NODE_BYTES = 64 * MIB;
     private static final Duration TRANSPORT_TIMEOUT = Duration.ofSeconds(15);
 
@@ -201,6 +204,24 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
         }
     }
 
+    /** Select the same ordinary-format maintenance factory in independent SDK catalog processes. */
+    static CompactionMaintenance maintenance(Catalog sdk, String schema, String table,
+            ConnectorMaintenanceRun run) {
+        var metadata = new IcebergMetadata(sdk, "iceberg_local");
+        var session = new ConnectorSession() {
+            @Override public String getUser() { return "alice"; }
+            @Override public Optional<String> getCatalog() { return Optional.of("iceberg_local"); }
+            @Override public Optional<String> getSchema() { return Optional.of(schema); }
+            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
+            @Override
+            public Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
+                return Optional.empty();
+            }
+        };
+        var handle = metadata.getTableHandle(session, new SchemaTableName(schema, table));
+        return metadata.compactionMaintenance(session, handle, run).orElseThrow();
+    }
+
     /** Pure local test qualification; the independent Worker has no catalog persistence credentials. */
     private record LocalResources(Path warehouse, String location, CatalogExecutionBinding catalog)
             implements CompactionWorkerResources {
@@ -217,9 +238,8 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
             if (!supports(request, work)) throw new IllegalStateException("Unqualified local Iceberg stage");
             var sdk = new HadoopCatalog(new Configuration(), warehouse.toString());
             try {
-                var table = sdk.loadTable(TableIdentifier.of(work.schemaName(), work.tableName()));
-                var window = new IcebergCompactionGroupPlanner.Window(4, 8, 1_000_000);
-                var maintenance = new IcebergCompactionMaintenance(() -> table, LIMITS, window, () -> {});
+                var maintenance = maintenance(sdk, work.schemaName(), work.tableName(),
+                        work.attempt().plan().run());
                 return new Lease() {
                     private boolean closed;
                     @Override public void requireActive() {

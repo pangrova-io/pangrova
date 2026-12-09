@@ -6,6 +6,8 @@ import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
+import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
@@ -26,8 +28,6 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
-import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
-import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -106,7 +106,8 @@ class IcebergIndependentCompactionWireTest {
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
             sdk.createNamespace(Namespace.of("compact_db"));
             var table = sdk.createTable(ID, SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("name").build(),
-                    Map.of("format-version", "2"));
+                    Map.of("format-version", "2", TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                            Long.toString(IcebergIndependentCompactionWorker.TARGET_BYTES)));
             writeFile(table, "blue", 1);
             writeFile(table, "blue", 2);
             writeFile(table, "red", 3);
@@ -133,8 +134,9 @@ class IcebergIndependentCompactionWireTest {
             var store = new JdbcTableControlMaintenanceStore(db);
             store.createRun(original);
 
-            var plan = maintenance(table).plan(run, identity, BUDGET, () -> {});
-            prepare(db, table, plan);
+            var plan = maintenance(sdk, run).plan(run, identity, BUDGET, () -> {});
+            assertConfiguredPlanIdentity(sdk, table, plan);
+            prepare(db, sdk, plan);
             var completed = new ArrayList<CompactionPageAuthority.State>();
             try (var worker = IcebergIndependentCompactionWorker.start(directory.resolve("worker"),
                     warehouse, table.location(), catalog)) {
@@ -142,6 +144,8 @@ class IcebergIndependentCompactionWireTest {
                 var cursor = CompactionPlanPage.Cursor.start(plan);
                 while (true) {
                     var page = new JdbcCompactionPageAuthority(db).planPreparation(plan).orElseThrow().page(cursor);
+                    assertThat(page.groups()).hasSize(1);
+                    assertThat(page.groups().get(0).workingSetBytes()).isEqualTo(4 * MIB);
                     var settled = executePage(db, worker, anchor, catalog, page, deadline);
                     completed.add(settled);
                     table.refresh();
@@ -163,9 +167,17 @@ class IcebergIndependentCompactionWireTest {
                     replay.append(persisted);
                 }
                 var source = replay.seal(pages).open(() -> {});
-                var publication = maintenance(reopened).publish(plan, source, () -> {});
+                var publication = maintenance(successor, run).publish(plan, source, () -> {});
                 assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(4, 2, false));
-                assertThat(maintenance(reopened).publish(plan, source, () -> {}).alreadyPublished()).isTrue();
+                assertThat(maintenance(successor, run).publish(plan, source, () -> {}).alreadyPublished()).isTrue();
+                // An ordinary later table policy update does not erase an already accepted REPLACE.
+                reopened.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                        Long.toString(8 * MIB)).commit();
+                assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
+                        .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
+                reopened.updateSpec().addField("id").commit();
+                assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
+                        .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
                 reopened.refresh();
                 assertThat(reopened.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
                 try (var rows = IcebergGenerics.read(reopened).build()) {
@@ -190,10 +202,22 @@ class IcebergIndependentCompactionWireTest {
         }
     }
 
-    private static void prepare(DataSource db, Table table, CompactionPlan plan) {
+    private static void assertConfiguredPlanIdentity(Catalog sdk, Table table, CompactionPlan plan) {
+        // A new ordinary plan with another target has a different policy identity
+        // even if its data snapshot has not changed.
+        table.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, Long.toString(MIB)).commit();
+        var smallerTarget = maintenance(sdk, plan.run()).plan(plan.run(), plan.table(), BUDGET, () -> {});
+        assertThat(smallerTarget.source()).isEqualTo(plan.source());
+        assertThat(smallerTarget.fingerprint()).isNotEqualTo(plan.fingerprint());
+        table.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
+                Long.toString(IcebergIndependentCompactionWorker.TARGET_BYTES)).commit();
+        assertThat(maintenance(sdk, plan.run()).plan(plan.run(), plan.table(), BUDGET, () -> {})).isEqualTo(plan);
+    }
+
+    private static void prepare(DataSource db, Catalog sdk, CompactionPlan plan) {
         var authority = new JdbcCompactionPageAuthority(db);
         var start = CompactionPlanPage.Cursor.start(plan);
-        try (var preparation = new CompactionPlanPreparation(plan, maintenance(table), authority)) {
+        try (var preparation = new CompactionPlanPreparation(plan, maintenance(sdk, plan.run()), authority)) {
             int visits = 0;
             while (preparation.prepareVisit(start, 1, Duration.ofSeconds(30), () -> {})) {
                 visits++;
@@ -307,9 +331,8 @@ class IcebergIndependentCompactionWireTest {
         }
     }
 
-    private static IcebergCompactionMaintenance maintenance(Table table) {
-        return new IcebergCompactionMaintenance(() -> table, IcebergIndependentCompactionWorker.LIMITS,
-                new IcebergCompactionGroupPlanner.Window(4, 8, 1_000_000), () -> {});
+    private static CompactionMaintenance maintenance(Catalog sdk, ConnectorMaintenanceRun run) {
+        return IcebergIndependentCompactionWorker.maintenance(sdk, ID.namespace().toString(), ID.name(), run);
     }
 
     private static void writeFile(Table table, String name, long id) throws IOException {
