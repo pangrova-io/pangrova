@@ -100,6 +100,33 @@ class PlanSplitSourceTypedDomainTest {
                         .containsExactly(equal(LocalTime.parse(text))));
     }
 
+    @Test
+    void directNullChecksAndTimeEqualityPreserveNecessaryTypedDomains() {
+        var factory = new JavaTypeFactoryImpl(PlannerTypeSystem.INSTANCE);
+        var rex = new RexBuilder(factory);
+        var cluster = RelOptCluster.create(new VolcanoPlanner(), rex);
+        var rowType = factory.builder().add("clock", SqlTypeName.TIME, 6).nullable(true).build();
+        var table = RelOptTableImpl.create(null, rowType, List.of("catalog", "schema", "events"), null);
+        var scan = LogicalTableScan.create(cluster, table, List.of());
+        var input = rex.makeInputRef(rowType.getFieldList().get(0).getType(), 0);
+        var isNull = rex.makeCall(SqlStdOperatorTable.IS_NULL, input);
+        var notNull = rex.makeCall(SqlStdOperatorTable.IS_NOT_NULL, input);
+        var atMidnight = rex.makeCall(SqlStdOperatorTable.EQUALS, input,
+                rex.makeTimeLiteral(new TimeString("00:00:00.000000"), 6));
+
+        assertThat(domains(scan, isNull)).containsExactly(new Domain.IsNull());
+        assertThat(domains(scan, notNull)).containsExactly(new Domain.IsNotNull());
+        assertThat(domains(scan, rex.makeCall(SqlStdOperatorTable.AND, atMidnight, notNull)))
+                .containsExactly(equal(LocalTime.MIDNIGHT));
+        assertThat(domains(scan, rex.makeCall(SqlStdOperatorTable.AND, notNull, atMidnight)))
+                .containsExactly(equal(LocalTime.MIDNIGHT));
+    }
+
+    private static java.util.Collection<Domain> domains(LogicalTableScan scan, RexNode condition) {
+        return PlanSplitSourceExtractor.extract(LogicalFilter.create(scan, condition))
+                .get(0).constraint().getDomains().values();
+    }
+
     private static Domain.Range equal(Comparable<?> value) {
         return new Domain.Range(value, value, true, true);
     }

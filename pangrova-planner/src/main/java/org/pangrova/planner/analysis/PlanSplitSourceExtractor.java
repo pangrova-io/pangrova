@@ -281,6 +281,10 @@ public final class PlanSplitSourceExtractor {
 
     private static void extractComparisonDomain(
             RexCall call, TableScan scan, Map<ColumnHandle, Domain> domains) {
+        if (call.getKind() == SqlKind.IS_NULL || call.getKind() == SqlKind.IS_NOT_NULL) {
+            extractNullDomain(call, scan, domains);
+            return;
+        }
         if (call.getOperands().size() != 2) {
             return;
         }
@@ -290,6 +294,15 @@ public final class PlanSplitSourceExtractor {
             return;
         }
         applyComparisonDomain(call, scan, domains, operands);
+    }
+
+    private static void extractNullDomain(RexCall call, TableScan scan, Map<ColumnHandle, Domain> domains) {
+        if (call.getOperands().size() != 1 || !(call.getOperands().get(0) instanceof RexInputRef ref)) {
+            return;
+        }
+        String columnName = scan.getRowType().getFieldList().get(ref.getIndex()).getName();
+        Domain domain = call.getKind() == SqlKind.IS_NULL ? new Domain.IsNull() : new Domain.IsNotNull();
+        domains.merge(new NamedColumnHandle(columnName), domain, PlanSplitSourceExtractor::intersectDomains);
     }
 
     private static void applyComparisonDomain(
@@ -375,8 +388,6 @@ public final class PlanSplitSourceExtractor {
             case GREATER_THAN_OR_EQUAL -> swapped
                     ? new Domain.Range(null, value, false, true)
                     : new Domain.Range(value, null, true, false);
-            case IS_NULL -> new Domain.IsNull();
-            case IS_NOT_NULL -> new Domain.IsNotNull();
             default -> null;
         };
     }
@@ -396,6 +407,12 @@ public final class PlanSplitSourceExtractor {
             return new Domain.Range(low, high, lowInc, highInc);
         }
         if (existing instanceof Domain.IsNull) {
+            return existing;
+        }
+        // A necessary value comparison already excludes NULL. Keep its more precise
+        // bound when the conjunction also supplies a direct IS NOT NULL condition.
+        if (incoming instanceof Domain.IsNotNull && (existing instanceof Domain.Range
+                || existing instanceof Domain.RangeUnion || existing instanceof Domain.InList)) {
             return existing;
         }
         return incoming;

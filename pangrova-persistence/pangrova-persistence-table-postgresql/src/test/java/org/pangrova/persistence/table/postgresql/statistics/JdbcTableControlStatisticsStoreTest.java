@@ -16,6 +16,9 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 
 import javax.sql.DataSource;
 import java.sql.SQLException;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.Random;
 import java.time.Instant;
 import java.util.Map;
 import java.util.Set;
@@ -78,6 +81,58 @@ class JdbcTableControlStatisticsStoreTest extends ContainerTestBase {
         assertThat(reloaded.statsVersion()).isEqualTo(1);
         assertThat(reloaded.versionToken()).isEqualTo("v2");
         assertThat(reloaded.statistics().rowCount()).isEqualTo(20);
+    }
+
+    @Test
+    void repeatedCollectionReusesWideColumnPayloadWithoutDiscardingFreshStatistics() throws SQLException {
+        // A synthetic isolated table: vacuum must not obscure physical write amplification.
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE table_control_statistics SET "
+                    + "(autovacuum_enabled=false, toast.autovacuum_enabled=false)");
+        }
+        var random = new Random(72);
+        var columns = new LinkedHashMap<String, TableStatistics.ColumnStatistics>();
+        for (int index = 0; index < 512; index++) {
+            byte[] bound = new byte[128];
+            random.nextBytes(bound);
+            var value = Base64.getEncoder().encodeToString(bound);
+            columns.put("column_" + index, new TableStatistics.ColumnStatistics(index, 10, value, value, 128.0));
+        }
+        columns.put("unknown", TableStatistics.ColumnStatistics.UNKNOWN);
+        UUID id = UUID.randomUUID();
+        var first = new TableControlStatistics(id, 0, "v1",
+                new TableStatistics(1024, 8192, 4, columns), "ANALYZE", NOW);
+        store.save(first);
+        long initialToast = toastBytes();
+        assertThat(initialToast).isGreaterThan(0);
+
+        var reader = new JdbcTableControlStatisticsStore(dataSource);
+        for (int version = 1; version <= 8; version++) {
+            var next = new TableControlStatistics(id, version, "v1",
+                    new TableStatistics(1024 + version, 8192 + version, 4 + version, columns),
+                    "ANALYZE", NOW.plusSeconds(version));
+            store.save(next);
+            assertThat(reader.find(id)).contains(next);
+        }
+        assertThat(toastBytes()).isEqualTo(initialToast);
+
+        columns.put("column_1", new TableStatistics.ColumnStatistics(8, 20, "a", "z", 12.5));
+        var changed = new TableControlStatistics(id, 9, "v2",
+                new TableStatistics(2048, 16384, 12, columns), "REFRESH", NOW.plusSeconds(9));
+        store.save(changed);
+        assertThat(reader.find(id)).contains(changed);
+        store.save(new TableControlStatistics(id, 10, "v2", TableStatistics.UNKNOWN,
+                "ANALYZE", NOW.plusSeconds(10)));
+        assertThat(reader.find(id).orElseThrow().statistics()).isEqualTo(TableStatistics.UNKNOWN);
+    }
+
+    private long toastBytes() throws SQLException {
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement();
+             var rows = statement.executeQuery("SELECT pg_relation_size(reltoastrelid) FROM pg_class "
+                     + "WHERE oid='table_control_statistics'::regclass")) {
+            assertThat(rows.next()).isTrue();
+            return rows.getLong(1);
+        }
     }
 
     @Test
