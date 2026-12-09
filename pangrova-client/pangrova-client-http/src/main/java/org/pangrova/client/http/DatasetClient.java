@@ -20,8 +20,10 @@ import java.io.IOException;
 import java.nio.channels.WritableByteChannel;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.function.BiFunction;
@@ -80,6 +82,37 @@ public final class DatasetClient {
     /** Discovers one contiguous immutable prefix without acquiring a read lease or object location. */
     public DatasetPage nextPage(DatasetRangeRequest request) {
         return nextPage(request, transport::page);
+    }
+
+    /**
+     * Lazily plans contiguous immutable metadata pages under one overall deadline.
+     * The single-consumer iterator retains only the next ordinal, opens no read
+     * lease or result stream, and never plans a later page until requested.
+     */
+    public Iterator<DatasetPage> iteratePages(DatasetRangeRequest request, Duration timeout) {
+        Objects.requireNonNull(request, "Dataset range request");
+        var observation = new QueryObservation(timeout);
+        return new Iterator<>() {
+            private long position = request.start();
+
+            @Override
+            public boolean hasNext() {
+                return position < request.stop();
+            }
+
+            @Override
+            public DatasetPage next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException("Dataset range metadata pages exhausted");
+                }
+                observation.checkActive();
+                var remaining = new DatasetRangeRequest(request.versionStatus(), position,
+                        request.stop(), request.columns());
+                var page = nextPage(remaining, observation);
+                position = page.request().stop();
+                return page;
+            }
+        };
     }
 
     DatasetPage nextPage(DatasetRangeRequest request, QueryObservation observation) {
