@@ -21,9 +21,11 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -326,7 +328,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         }
 
         // Decode all input files from all groups across all pages
-        Set<DataFile> oldDataFiles = new HashSet<>();
+        // Use file path as key to deduplicate DataFile objects across multiple settlements
+        Map<String, DataFile> oldDataFilesByPath = new HashMap<>();
         Set<DataFile> newDataFiles = new HashSet<>();
         settlements.visit(settlement -> {
             requireAuthority.run();
@@ -342,7 +345,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                     var tasks = IcebergCompactionGroupCodec.decode(table, snapshot, inputWire,
                             group.inputInventorySha256(), lenientLimits());
                     for (var task : tasks) {
-                        oldDataFiles.add(task.file());
+                        oldDataFilesByPath.putIfAbsent(task.file().location(), task.file());
                     }
                 } catch (IOException failure) {
                     throw new UncheckedIOException("Iceberg input decode for publication failed", failure);
@@ -359,6 +362,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             }
         });
         requireAuthority.run();
+
+        Set<DataFile> oldDataFiles = new HashSet<>(oldDataFilesByPath.values());
 
         if (oldDataFiles.isEmpty() && newDataFiles.isEmpty()) {
             return new Publication(0, 0, false);
