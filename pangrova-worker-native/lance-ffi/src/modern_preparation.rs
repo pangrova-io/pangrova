@@ -1220,12 +1220,17 @@ mod tests {
         /// exact frozen version, independently of the manifest proof above.
         fn rows(&self, publication: &wire::PreparedSourcePublication)
                 -> BTreeMap<i64, (u64, Option<f64>)> {
+            self.rows_at(publication.candidate.as_ref().expect("exact candidate"))
+        }
+
+        fn rows_at(&self, reference: &wire::AcceptedSourceSnapshotRef)
+                -> BTreeMap<i64, (u64, Option<f64>)> {
             use arrow_array::{Array, Float64Array, Int64Array, UInt64Array};
             use futures::StreamExt;
 
             let runtime = crate::modern_read_ffi::runtime().expect("runtime");
             runtime.block_on(async {
-                let dataset = managed::open(&self.storage, publication.candidate.as_ref().unwrap())
+                let dataset = managed::open(&self.storage, reference)
                     .await.expect("reopen original SDK version for reading");
                 let mut scanner = dataset.scan();
                 scanner.with_row_id().batch_size(2).batch_readahead(1).fragment_readahead(1);
@@ -1308,6 +1313,93 @@ mod tests {
         assert_sdk_row_ids(&fixture.snapshot(&appended), &[0, 1, 2, 3, 4], 5);
         assert_eq!(fixture.rows(&first), original_rows);
         assert_eq!(fixture.rows(&appended), extended_rows);
+    }
+
+    #[cfg(feature = "official-candidate")]
+    #[test]
+    fn ordinary_create_row_delete_reopens_survivors_and_unchanged_parent() {
+        use crate::exact_object::ExactObject;
+        use crate::modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession};
+        use object_store::{PutMode, PutOptions};
+        use std::collections::HashMap;
+
+        let fixture = OrdinaryWriterFixture::new();
+        let first = fixture.prepare("before-delete", LanceWriteOperation::Create, None,
+            &[&[10, 20, 30], &[40, 50]]);
+        let parent = first.candidate.as_ref().unwrap();
+        let before = fixture.rows_at(parent);
+        assert_visible_rows(&before,
+            &[(10, Some(10.0)), (20, None), (30, Some(30.0)), (40, Some(40.0)), (50, None)],
+            &[0, 1, 2, 3, 4]);
+        // Select logical IDs observed by scanning the actual ordinary output;
+        // neither a user key nor a fragment offset is a stable row ID.
+        let selected = [before[&30].0, before[&40].0, before[&50].0];
+        let original = fixture.snapshot(&first);
+        assert_eq!(original.fragments.len(), 2);
+
+        const BUDGET: usize = 1024 * 1024;
+        let runtime = crate::modern_read_ffi::runtime().unwrap();
+        let child = runtime.block_on(async {
+            let (store, root) = fixture.storage.ordinary_object_store(&fixture.uri).await.unwrap();
+            let exact = |relative: String| {
+                let store = store.clone();
+                let path = object_path(&root, &relative).unwrap();
+                async move {
+                    let meta = control_metadata::observe(store.as_ref(), &path, None).await.unwrap();
+                    ExactObject::new(store, meta, BUDGET).unwrap()
+                }
+            };
+            // Resolve the parent's manifest-selected files, never a directory listing.
+            let mut objects = HashMap::new();
+            for relative in managed_data_objects(&original).unwrap() {
+                let file = exact(relative).await;
+                objects.insert((None, file.location().clone()), file);
+            }
+            let source_hash: [u8; 32] = parent.manifest_sha256.as_ref().unwrap()
+                .digest.as_slice().try_into().unwrap();
+            let session = SnapshotReadSession::open(SnapshotReadInput {
+                membership: ReadMembership::CatalogV1 {
+                    id: parent.membership_id.clone(), schema_sha256: fixture.fence,
+                },
+                version: parent.version,
+                manifest_sha256: source_hash,
+                manifest: exact(parent.manifest_relative_path.clone()).await,
+                dataset_root: root.clone(), bases: HashMap::new(), objects,
+            }, 5, BUDGET as u64, BUDGET).await.unwrap();
+            session.require_complete_mutation_scope().unwrap();
+            let intent = format!("{:x}", Sha256::digest(b"delete-three"));
+            let frozen = session.prepare_row_delete(&selected, &intent, uuid::Uuid::new_v4(),
+                    original.timestamp_nanos + 1).await.unwrap()
+                .freeze_in_memory(BUDGET as u64).await.unwrap();
+            assert_eq!(frozen.source_manifest_sha256, source_hash);
+            assert_eq!(frozen.version, parent.version + 1);
+            let relative = format!("_pangrova/prepared/{intent}.manifest");
+            // Persist the original frozen bytes to fresh fixture paths. This
+            // exercises exact-version reopen, not PostgreSQL publication/CAS.
+            let child = wire::AcceptedSourceSnapshotRef {
+                version: frozen.version, membership_id: intent, manifest_relative_path: relative.clone(),
+                manifest_sha256: Some(checksum(frozen.candidate_manifest_sha256.to_vec())),
+                size_bytes: frozen.manifest_bytes.len() as u64, ..(*parent).clone()
+            };
+            for (path, bytes) in [
+                (format!("_transactions/{}", frozen.transaction_file), frozen.transaction_bytes),
+                (relative, frozen.manifest_bytes),
+            ] {
+                store.put_opts(&object_path(&root, &path).unwrap(), bytes.into(),
+                    PutOptions::from(PutMode::Create)).await.unwrap();
+            }
+            let reopened = managed::open(&fixture.storage, &child).await.unwrap();
+            let manifest = reopened.manifest();
+            assert_eq!(manifest.fragments.len(), 1, "complete fragment was removed");
+            let deletion = manifest.fragments[0].deletion_file.as_ref().expect("partial fragment");
+            assert!(deletion.is_inline());
+            assert_eq!(deletion.num_deleted_rows, Some(1));
+            assert_eq!(manifest.next_row_id, original.next_row_id);
+            child
+        });
+        let survivors = BTreeMap::from([(10, before[&10]), (20, before[&20])]);
+        assert_eq!(fixture.rows_at(&child), survivors);
+        assert_eq!(fixture.rows_at(parent), before, "the old reference must still read all original rows");
     }
 
     #[test]
