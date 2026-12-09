@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadIdentity;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ClosingReadCursor;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
@@ -9,10 +10,12 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 
 import java.time.Clock;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentNavigableMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -35,6 +38,7 @@ final class TrainingDatasetReadReconciler {
     private final AtomicBoolean polling = new AtomicBoolean();
     private String after;
     private String sweepEnd;
+    private Optional<ClosingReadCursor> closingAfter = Optional.empty();
 
     TrainingDatasetReadReconciler() {
         this(TrainingDatasetLifecycleStore.MAX_READ_LOOKUPS, LOCAL_BUDGET_NANOS, System::nanoTime);
@@ -65,8 +69,10 @@ final class TrainingDatasetReadReconciler {
             } catch (RuntimeException failure) {
                 localFailure = failure;
             }
-            RuntimeException expiryFailure = requestExpired(localReads, lifecycle, cancelRead, clock);
+            var attempted = new HashSet<ReadIdentity>();
+            RuntimeException expiryFailure = requestExpired(localReads, lifecycle, cancelRead, clock, attempted);
             localFailure = combine(localFailure, expiryFailure);
+            localFailure = combine(localFailure, replayClosing(localReads, lifecycle, cancelRead, attempted));
             try {
                 // Durable recovery is independent of local progress and local errors.
                 lifecycle.reconcileRetiredSnapshotReads(MAX_RECOVERED_READS_PER_POLL, clock.instant());
@@ -80,22 +86,41 @@ final class TrainingDatasetReadReconciler {
     }
 
     private static RuntimeException requestExpired(ConcurrentNavigableMap<String, ?> localReads,
-            TrainingDatasetLifecycleStore lifecycle, Consumer<String> cancelRead, Clock clock) {
-        RuntimeException failure = null;
+            TrainingDatasetLifecycleStore lifecycle, Consumer<String> cancelRead, Clock clock,
+            Set<ReadIdentity> attempted) {
         try {
-            for (var identity : lifecycle.requestExpiredDataReads(MAX_RECOVERED_READS_PER_POLL, clock.instant())) {
-                // Locally tracked readers already requested cancellation in their normal sweep.
-                // An owner with no local registration can still receive a cancellation attempt,
-                // but durable CLOSING remains the sole outcome until recovered drain evidence.
-                if (localReads.containsKey(identity.readId())) continue;
-                try {
-                    cancelRead.accept(identity.readId());
-                } catch (RuntimeException cancellation) {
-                    failure = combine(failure, cancellation);
-                }
-            }
+            return cancelUntracked(localReads, cancelRead, attempted,
+                    lifecycle.requestExpiredDataReads(MAX_RECOVERED_READS_PER_POLL, clock.instant()));
         } catch (RuntimeException storage) {
-            failure = combine(failure, storage);
+            return storage;
+        }
+    }
+
+    /** Observe durable intents independently of new expiry work, even after a restart or lost response. */
+    private RuntimeException replayClosing(ConcurrentNavigableMap<String, ?> localReads,
+            TrainingDatasetLifecycleStore lifecycle, Consumer<String> cancelRead, Set<ReadIdentity> attempted) {
+        try {
+            var page = lifecycle.closingDataReads(closingAfter, MAX_RECOVERED_READS_PER_POLL);
+            // A failed ordinary cancellation must not strand later keys; wrap at the finite upper key.
+            closingAfter = page.next();
+            return cancelUntracked(localReads, cancelRead, attempted, page.identities());
+        } catch (RuntimeException storage) {
+            return storage;
+        }
+    }
+
+    private static RuntimeException cancelUntracked(ConcurrentNavigableMap<String, ?> localReads,
+            Consumer<String> cancelRead, Set<ReadIdentity> attempted, List<ReadIdentity> identities) {
+        RuntimeException failure = null;
+        for (var identity : identities) {
+            // Locally tracked readers retain their existing fair local sweep. Cancellation requests
+            // never prove physical drain, and an untracked duplicate hint is simply idempotent.
+            if (localReads.containsKey(identity.readId()) || !attempted.add(identity)) continue;
+            try {
+                cancelRead.accept(identity.readId());
+            } catch (RuntimeException cancellation) {
+                failure = combine(failure, cancellation);
+            }
         }
         return failure;
     }

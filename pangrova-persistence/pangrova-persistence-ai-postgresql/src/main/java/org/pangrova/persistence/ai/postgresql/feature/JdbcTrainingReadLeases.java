@@ -6,6 +6,8 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Intent;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadLease;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadIdentity;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ClosingReadCursor;
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ClosingReadPage;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest;
 import org.pangrova.ai.control.enums.TrainingDatasetReadState;
@@ -466,6 +468,62 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         }
         if (firstFailure != null) throw firstFailure;
         return List.copyOf(closing);
+    }
+
+    // This condition and C-collated key are shared by the V299 partial covering index.
+    private static final String CLOSING_DATA_READS = """
+            SELECT tenant_id,read_id FROM training_dataset_read_leases
+            WHERE read_purpose IN ('PUBLIC','MATERIALIZED_QUALIFICATION') AND state='CLOSING'
+            """;
+    private static final String CLOSING_READ_KEY = "(tenant_id COLLATE \"C\",read_id COLLATE \"C\")";
+
+    ClosingReadPage closingDataReads(Optional<ClosingReadCursor> after, int limit) {
+        Objects.requireNonNull(after, "Dataset closing read cursor");
+        if (limit < 1 || limit > TrainingDatasetLifecycleStore.MAX_READ_LOOKUPS) {
+            throw new IllegalArgumentException("Invalid Dataset closing read batch");
+        }
+        return transaction(dataSource, connection -> {
+            var upper = after.map(ClosingReadCursor::through);
+            if (upper.isEmpty()) upper = closingReadSweepEnd(connection);
+            if (upper.isEmpty()) return new ClosingReadPage(List.of(), Optional.empty());
+            var through = upper.orElseThrow();
+            var identities = closingReadWindow(connection, after.map(ClosingReadCursor::after), through, limit);
+            var next = identities.size() == limit && !identities.get(identities.size() - 1).equals(through)
+                    ? Optional.of(new ClosingReadCursor(identities.get(identities.size() - 1), through))
+                    : Optional.<ClosingReadCursor>empty();
+            return new ClosingReadPage(identities, next);
+        });
+    }
+
+    private static Optional<ReadIdentity> closingReadSweepEnd(Connection connection) throws SQLException {
+        try (var query = connection.prepareStatement(CLOSING_DATA_READS
+                + " ORDER BY tenant_id COLLATE \"C\" DESC,read_id COLLATE \"C\" DESC LIMIT 1");
+                var rows = query.executeQuery()) {
+            return rows.next() ? Optional.of(new ReadIdentity(rows.getString(1), rows.getString(2)))
+                    : Optional.empty();
+        }
+    }
+
+    private static List<ReadIdentity> closingReadWindow(Connection connection, Optional<ReadIdentity> after,
+            ReadIdentity through, int limit) throws SQLException {
+        var sql = CLOSING_DATA_READS + " AND " + CLOSING_READ_KEY + " <= (?,?)"
+                + (after.isPresent() ? " AND " + CLOSING_READ_KEY + " > (?,?)" : "")
+                + " ORDER BY tenant_id COLLATE \"C\",read_id COLLATE \"C\" LIMIT ?";
+        var identities = new ArrayList<ReadIdentity>(limit);
+        try (var query = connection.prepareStatement(sql)) {
+            int index = 1;
+            query.setString(index++, through.tenantId());
+            query.setString(index++, through.readId());
+            if (after.isPresent()) {
+                query.setString(index++, after.orElseThrow().tenantId());
+                query.setString(index++, after.orElseThrow().readId());
+            }
+            query.setInt(index, limit);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) identities.add(new ReadIdentity(rows.getString(1), rows.getString(2)));
+            }
+        }
+        return List.copyOf(identities);
     }
 
     private boolean closeExpired(ReadRequest request, Instant now) {

@@ -254,7 +254,38 @@ class TrainingDatasetReadReconcilerTest {
         assertEquals(TrainingDatasetReadState.CLOSING, store.leases.get("first-expired").state());
         assertEquals(TrainingDatasetReadState.CLOSING, store.leases.get("second-expired").state());
         poll();
-        assertEquals(2, cancelled.size());
+        assertEquals(List.of("first-expired", "second-expired", "first-expired", "second-expired"), cancelled);
+        // Only independently observed terminal drain removes durable close work.
+        store.leases.put("first-expired", lease(first.request, TrainingDatasetReadState.DRAINED));
+        store.leases.put("second-expired", lease(second.request, TrainingDatasetReadState.DRAINED));
+        poll();
+        assertEquals(4, cancelled.size());
+    }
+
+    @Test
+    void persistedClosingReadsContinueAcrossPagesAndRetryAfterOrdinaryCancellationFailure() {
+        for (int i = 0; i < 40; i++) {
+            add(String.format(java.util.Locale.ROOT, "closing-%02d", i),
+                    TrainingDatasetReadStrategy.SNAPSHOT, NOW.plusSeconds(60), TrainingDatasetReadState.CLOSING);
+        }
+        pending.clear();
+        cancelFailures.put("closing-00", new IllegalStateException("temporary cancellation transport failure"));
+        assertThrows(IllegalStateException.class, this::poll);
+        assertEquals(31, cancelled.size());
+        assertEquals("closing-01", cancelled.get(0));
+        assertEquals("closing-31", cancelled.get(30));
+        poll();
+        assertEquals(39, cancelled.size());
+        assertEquals("closing-39", cancelled.get(38));
+
+        // A new sweep reopens the original durable intent even without the old local registration.
+        cancelFailures.clear();
+        poll();
+        assertEquals("closing-00", cancelled.get(39));
+        assertEquals(3, store.recoveryCalls);
+        assertTrue(pending.isEmpty());
+        assertEquals(40, store.leases.values().stream()
+                .filter(value -> value.state() == TrainingDatasetReadState.CLOSING).count());
     }
 
     /**
@@ -332,6 +363,30 @@ class TrainingDatasetReadReconcilerTest {
                             }
                             expired = List.of();
                             yield closed;
+                        }
+                        case "closingDataReads" -> {
+                            assertEquals(32, args[1]);
+                            @SuppressWarnings("unchecked")
+                            var cursor = (Optional<TrainingDatasetLifecycleStore.ClosingReadCursor>) args[0];
+                            var closing = leases.values().stream().filter(read ->
+                                    read.state() == TrainingDatasetReadState.CLOSING)
+                                    .map(read -> TrainingDatasetLifecycleStore.ReadIdentity.of(read.request()))
+                                    .sorted(java.util.Comparator.comparing(
+                                            TrainingDatasetLifecycleStore.ReadIdentity::readId)).toList();
+                            if (closing.isEmpty()) {
+                                yield new TrainingDatasetLifecycleStore.ClosingReadPage(
+                                        List.of(), Optional.empty());
+                            }
+                            var through = cursor.map(TrainingDatasetLifecycleStore.ClosingReadCursor::through)
+                                    .orElse(closing.get(closing.size() - 1));
+                            var page = closing.stream().filter(read -> read.readId().compareTo(through.readId()) <= 0
+                                    && cursor.map(value -> read.readId().compareTo(value.after().readId()) > 0)
+                                            .orElse(true)).limit(32).toList();
+                            var next = page.size() == 32 && !page.get(page.size() - 1).equals(through)
+                                    ? Optional.of(new TrainingDatasetLifecycleStore.ClosingReadCursor(
+                                            page.get(page.size() - 1), through))
+                                    : Optional.<TrainingDatasetLifecycleStore.ClosingReadCursor>empty();
+                            yield new TrainingDatasetLifecycleStore.ClosingReadPage(page, next);
                         }
                         case "reconcileRetiredSnapshotReads" -> {
                             assertEquals(32, args[0]);

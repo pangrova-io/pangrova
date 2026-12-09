@@ -9,6 +9,7 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.operation.CleanOrphanFilesResult;
 import org.apache.paimon.operation.LocalOrphanFilesClean;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.TimeUtils;
@@ -104,11 +105,18 @@ final class PaimonProcedureExecutor {
         }
         boolean dryRun = parseBooleanArgument(args, "3", "dry_run");
         Table table = loadFreshTableByName(tableName);
+        if (!(table instanceof FileStoreTable fileStoreTable)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Expire snapshots requires a Paimon file store table: " + tableName);
+        }
         long startMs = System.currentTimeMillis();
         int expiredCount;
         try {
+            // The explicit procedure chooses the retention window, not permission to
+            // exceed the table's SDK-configured physical maintenance work per run.
+            int maxDeletes = fileStoreTable.coreOptions().snapshotExpireLimit();
             if (dryRun) {
-                expiredCount = estimateExpiredSnapshots(table, retainMax);
+                expiredCount = estimateExpiredSnapshots(fileStoreTable, retainMax, maxDeletes);
                 LOG.info("event=procedure_expire_snapshots_dry_run table={} retain_max={} "
                         + "retain_min={} wouldExpire={}", tableName, retainMax, retainMin, expiredCount);
                 return List.of(TypedRow.builder()
@@ -121,12 +129,12 @@ final class PaimonProcedureExecutor {
                         .putLong("duration_ms", System.currentTimeMillis() - startMs)
                         .build());
             }
-            org.apache.paimon.options.ExpireConfig expireConfig =
-                    org.apache.paimon.options.ExpireConfig.builder()
-                            .snapshotRetainMax(retainMax)
-                            .snapshotRetainMin(retainMin)
-                            .build();
-            expiredCount = table.newExpireSnapshots()
+            ExpireConfig expireConfig = ExpireConfig.builder()
+                    .snapshotRetainMax(retainMax)
+                    .snapshotRetainMin(retainMin)
+                    .snapshotMaxDeletes(maxDeletes)
+                    .build();
+            expiredCount = fileStoreTable.newExpireSnapshots()
                     .config(expireConfig)
                     .expire();
             LOG.info("event=procedure_expire_snapshots_executed table={} retain_max={} "
@@ -148,10 +156,11 @@ final class PaimonProcedureExecutor {
                 .build());
     }
 
-    /** Counts snapshots beyond the retained window without expiring anything. */
-    private static int estimateExpiredSnapshots(Table table, int retainMax) throws Exception {
-        long snapshots = ((FileStoreTable) table).snapshotManager().snapshotCount();
-        return (int) Math.max(0L, snapshots - retainMax);
+    /** Estimates count-window candidates for this bounded invocation; the SDK applies retained consumers. */
+    private static int estimateExpiredSnapshots(FileStoreTable table, int retainMax, int maxDeletes)
+            throws Exception {
+        long snapshots = table.snapshotManager().snapshotCount();
+        return (int) Math.max(0L, Math.min(maxDeletes, snapshots - retainMax));
     }
 
     private List<TypedRow> executeCreateTagProcedure(String tableName, Map<String, String> args) {

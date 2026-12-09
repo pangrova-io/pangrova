@@ -804,6 +804,11 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public ClosingReadPage closingDataReads(Optional<ClosingReadCursor> after, int limit) {
+        return reads.closingDataReads(after, limit);
+    }
+
+    @Override
     public Optional<ReadLease> findRead(String tenantId, String readId) {
         return reads.find(tenantId, readId);
     }

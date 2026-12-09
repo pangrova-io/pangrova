@@ -45,6 +45,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -232,6 +233,11 @@ final class DatasetMaterializedOutputFixture {
         assertThat(restarted.requestExpiredDataReads(1, now.plusSeconds(25)))
                 .containsExactly(TrainingDatasetLifecycleStore.ReadIdentity.of(second));
         assertThat(restarted.requestExpiredDataReads(1, now.plusSeconds(25))).isEmpty();
+        var replay = restarted.closingDataReads(Optional.empty(), 32);
+        assertThat(replay.identities()).containsExactly(TrainingDatasetLifecycleStore.ReadIdentity.of(first),
+                TrainingDatasetLifecycleStore.ReadIdentity.of(second),
+                TrainingDatasetLifecycleStore.ReadIdentity.of(request));
+        assertThat(replay.next()).isEmpty();
         assertThat(restarted.findReadByExecution(first.readId()).orElseThrow().state())
                 .isEqualTo(TrainingDatasetReadState.CLOSING);
         assertThat(restarted.findReadByExecution(second.readId()).orElseThrow().state())

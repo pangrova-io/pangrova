@@ -1,11 +1,13 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -84,6 +86,54 @@ class PaimonMaintenanceSafetyTest {
         assertThat(row.getString("dry_run")).isEqualTo("true");
         assertThat(row.getLong("expired_snapshots")).isEqualTo(before - 1);
         assertThat(snapshotCount()).isEqualTo(before);
+    }
+
+    @Test
+    void expireSnapshotsUsesConfiguredPerRunBudgetAndPreservesTaggedRows() throws Exception {
+        catalog.alterTable(tableId,
+                SchemaChange.setOption(CoreOptions.SNAPSHOT_EXPIRE_LIMIT.key(), "2"), false);
+        for (int i = 0; i < 7; i++) {
+            commitData(i);
+        }
+        FileStoreTable table = (FileStoreTable) catalog.getTable(tableId);
+        long originalSnapshot = table.snapshotManager().earliestSnapshotId();
+        table.createTag("retained", originalSnapshot, null);
+        long originalCount = snapshotCount();
+        assertThat(originalCount).isGreaterThanOrEqualTo(7L);
+        assertThat(table.coreOptions().snapshotExpireLimit()).isEqualTo(2);
+
+        for (long remaining = originalCount; remaining > 1; remaining -= 2) {
+            long expected = Math.min(2L, remaining - 1);
+            var preview = metadata.executeProcedure(null, "expire_snapshots",
+                    Map.of("arg0", "db.safety", "retain_max", "1", "dry_run", "true")).get(0);
+            assertThat(preview.getLong("expired_snapshots")).isEqualTo(expected);
+            assertThat(snapshotCount()).isEqualTo(remaining);
+            var expired = metadata.executeProcedure(null, "expire_snapshots",
+                    Map.of("arg0", "db.safety", "retain_max", "1")).get(0);
+            assertThat(expired.getLong("expired_snapshots")).isEqualTo(expected);
+            assertThat(snapshotCount()).isEqualTo(remaining - expected);
+        }
+
+        FileStoreTable reopened = (FileStoreTable) catalog.getTable(tableId);
+        assertThat(reopened.snapshotManager().snapshotExists(originalSnapshot)).isFalse();
+        var read = reopened.copy(Map.of(CoreOptions.SCAN_TAG_NAME.key(), "retained")).newReadBuilder();
+        try (var rows = read.newRead().createReader(read.newScan().plan()).toCloseableIterator()) {
+            assertThat(rows.hasNext()).isTrue();
+            assertThat(rows.next().getLong(0)).isEqualTo(0L);
+            assertThat(rows.hasNext()).isFalse();
+        }
+        assertThat(reopened.tagManager().getOrThrow("retained").getTagTimeRetained()).isNull();
+        var current = reopened.newReadBuilder();
+        var currentIds = new java.util.ArrayList<Long>();
+        try (var rows = current.newRead().createReader(current.newScan().plan()).toCloseableIterator()) {
+            while (rows.hasNext()) {
+                currentIds.add(rows.next().getLong(0));
+            }
+        }
+        assertThat(currentIds).containsExactlyInAnyOrder(0L, 1L, 2L, 3L, 4L, 5L, 6L);
+        assertThat(metadata.executeProcedure(null, "expire_snapshots",
+                Map.of("arg0", "db.safety", "retain_max", "1")).get(0)
+                .getLong("expired_snapshots")).isZero();
     }
 
     @Test

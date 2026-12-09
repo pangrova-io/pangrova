@@ -119,6 +119,53 @@ class JdbcDatasetReadBatchLookupTest extends ContainerTestBase {
                 assertThat(read.state()).isEqualTo(TrainingDatasetReadState.CLOSING));
         assertThat(restarted.findReadByExecution(first.readId()).orElseThrow().state())
                 .isEqualTo(TrainingDatasetReadState.DRAINED);
+        verifyClosingReplay(db, anchors, restarted, expected, identity);
+    }
+
+    /** Actual bounded keyset reads after commit/restart; close observation itself never drains a lease. */
+    private static void verifyClosingReplay(DataSource db, JdbcExecutionAnchorStore anchors,
+            JdbcTrainingDatasetLifecycleStore restarted, Map<ReadIdentity, ReadLease> expected, ReadIdentity drained) {
+        var closing = expected.keySet().stream().filter(key -> !key.equals(drained))
+                .sorted(java.util.Comparator.comparing(ReadIdentity::tenantId).thenComparing(ReadIdentity::readId))
+                .toList();
+        var replayed = new ArrayList<ReadIdentity>();
+        Optional<TrainingDatasetLifecycleStore.ClosingReadCursor> cursor = Optional.empty();
+        ReadIdentity later;
+        var first = restarted.closingDataReads(cursor, 32);
+        assertThat(first.identities()).containsExactlyElementsOf(closing.subList(0, 32));
+        replayed.addAll(first.identities());
+        cursor = first.next();
+
+        // Freeze the upper key for this sweep. A new ordinary reader closes after the first page.
+        var prior = expected.values().stream()
+                .filter(read -> read.request().key().id().tenantId().equals("tenant-b")).findFirst()
+                .orElseThrow().request();
+        String laterId = "tenant-b-zzz-later";
+        var anchor = anchors.tryAcquire(laterId, "coordinator", "instance", Duration.ofMinutes(5)).orElseThrow();
+        var request = ReadRequest.snapshot(prior.key(), prior.manifestSha256(), prior.principal(), laterId,
+                prior.columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                NOW.plusSeconds(60));
+        var intent = restarted.find(prior.key()).orElseThrow().intent().orElseThrow();
+        assertThat(restarted.prepareRead(request, intent, NOW).state()).isEqualTo(TrainingDatasetReadState.PREPARING);
+        later = ReadIdentity.of(request);
+        assertThat(restarted.requestClose(later.tenantId(), later.readId(), request.principal(), NOW)
+                .orElseThrow().state()).isEqualTo(TrainingDatasetReadState.CLOSING);
+
+        while (cursor.isPresent()) {
+            // A new JDBC store instance must continue the same finite logical sweep.
+            var page = store(db).closingDataReads(cursor, 32);
+            assertThat(page.identities()).hasSizeLessThanOrEqualTo(32);
+            replayed.addAll(page.identities());
+            cursor = page.next();
+        }
+        assertThat(replayed).containsExactlyElementsOf(closing).doesNotContain(later, drained);
+        var nextSweep = store(db).closingDataReads(Optional.empty(), 256);
+        var all = new ArrayList<>(closing);
+        all.add(later);
+        assertThat(nextSweep.identities()).containsExactlyElementsOf(all);
+        assertThat(nextSweep.next()).isEmpty();
+        assertThat(restarted.findReads(all).values()).allSatisfy(read ->
+                assertThat(read.state()).isEqualTo(TrainingDatasetReadState.CLOSING));
     }
 
     private record Cohort(Definition definition, Intent intent, String manifest) { }

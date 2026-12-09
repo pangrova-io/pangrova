@@ -637,6 +637,46 @@ public interface TrainingDatasetLifecycleStore {
      */
     List<ReadIdentity> requestExpiredDataReads(int limit, Instant now);
 
+    /** Keyset over one finite sweep of durable close intents (not Worker drain receipts). */
+    record ClosingReadCursor(ReadIdentity after, ReadIdentity through) {
+        public ClosingReadCursor {
+            Objects.requireNonNull(after);
+            Objects.requireNonNull(through);
+            if (compare(after, through) >= 0) {
+                throw new IllegalArgumentException("Invalid closing Dataset read cursor");
+            }
+        }
+
+        private static int compare(ReadIdentity left, ReadIdentity right) {
+            int byTenant = org.pangrova.common.text.Utf8Order.compareUnsigned(left.tenantId(), right.tenantId());
+            return byTenant == 0
+                    ? org.pangrova.common.text.Utf8Order.compareUnsigned(left.readId(), right.readId())
+                    : byTenant;
+        }
+    }
+
+    record ClosingReadPage(List<ReadIdentity> identities, Optional<ClosingReadCursor> next) {
+        public ClosingReadPage {
+            identities = List.copyOf(identities);
+            Objects.requireNonNull(next);
+            if (identities.size() > MAX_READ_LOOKUPS || next.isPresent() && (identities.isEmpty()
+                    || !next.orElseThrow().after().equals(identities.get(identities.size() - 1)))) {
+                throw new IllegalArgumentException("Invalid closing Dataset read page");
+            }
+            for (int i = 1; i < identities.size(); i++) {
+                if (ClosingReadCursor.compare(identities.get(i - 1), identities.get(i)) >= 0) {
+                    throw new IllegalArgumentException("Unordered closing Dataset read page");
+                }
+            }
+        }
+    }
+
+    /**
+     * Reopen bounded durable CLOSING intents, including one whose cancel request lost acknowledgement.
+     * No state transition, read permission, cancellation acknowledgement or drain authority is returned.
+     */
+    ClosingReadPage closingDataReads(Optional<ClosingReadCursor> after, int limit);
+
     /** Internal recovered-drain lookup of the server-generated globally unique execution ID. */
     Optional<ReadLease> findReadByExecution(String readId);
 
