@@ -1,4 +1,5 @@
 #include "engine/columnar/ColumnarImportLayout.h"
+#include "engine/columnar/ArrowCData.h"
 
 #include "TestMemoryHelper.h"
 #include <arrow/api.h>
@@ -75,11 +76,10 @@ void expectDictionaryImport(const std::shared_ptr<arrow::DataType>& indexType) {
 
   // This is the actual Velox bridge used by LanceBatchReader, after the
   // shared physical import layout has normalized the Arrow index width.
-  ArrowArray exportedArray{};
-  ArrowSchema exportedSchema{};
-  ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exportedArray, &exportedSchema).ok());
+  ArrowCData exported;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
   auto row = std::dynamic_pointer_cast<facebook::velox::RowVector>(
-      facebook::velox::importFromArrowAsOwner(exportedSchema, exportedArray, task.get()));
+      facebook::velox::importFromArrowAsOwner(exported.schema, exported.array, task.get()));
   ASSERT_NE(row, nullptr);
   facebook::velox::DecodedVector decoded(*row->childAt(0));
   EXPECT_EQ(decoded.valueAt<facebook::velox::StringView>(0).str(), "river");
@@ -95,6 +95,64 @@ TEST(ColumnarImportLayoutTest, NarrowDictionaryIndicesImportAsOrdinaryNativeLabe
   expectDictionaryImport<arrow::UInt32Builder>(arrow::uint32());
   expectDictionaryImport<arrow::Int64Builder>(arrow::int64());
   expectDictionaryImport<arrow::UInt64Builder>(arrow::uint64());
+}
+
+TEST(ColumnarImportLayoutTest, LargeListImportsOnlyVisibleLogicalSequenceWithNulls) {
+  auto values = std::make_shared<arrow::StringBuilder>();
+  auto element = arrow::field("token", arrow::utf8(), true,
+      arrow::key_value_metadata({"logical"}, {"token-sequence"}));
+  auto type = arrow::large_list(element);
+  arrow::LargeListBuilder builder(arrow::default_memory_pool(), values, type);
+  ASSERT_TRUE(builder.Append().ok());
+  ASSERT_TRUE(values->Append("prefix").ok());
+  ASSERT_TRUE(values->Append("prefix-2").ok());
+  ASSERT_TRUE(builder.AppendNull().ok());
+  ASSERT_TRUE(builder.Append().ok());
+  ASSERT_TRUE(values->Append("lake").ok());
+  ASSERT_TRUE(values->AppendNull().ok());
+  ASSERT_TRUE(values->Append("river").ok());
+  ASSERT_TRUE(builder.Append().ok());
+  ASSERT_TRUE(builder.Append().ok());
+  ASSERT_TRUE(values->Append("suffix").ok());
+  auto full = std::static_pointer_cast<arrow::LargeListArray>(builder.Finish().ValueOrDie());
+  auto input = arrow::RecordBatch::Make(arrow::schema({arrow::field("sequence", type, true,
+      arrow::key_value_metadata({"source"}, {"large-list-fixture"}))}), 3, {full->Slice(1, 3)});
+  auto task = pangrova::test::testLeafPool("large-list-import");
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(task);
+  ColumnarImportUsage usage;
+  auto normalized = normalizeImportLayout(*input, pool, usage).ValueOrDie();
+  ASSERT_TRUE(normalized->ValidateFull().ok());
+  auto actual = std::static_pointer_cast<arrow::ListArray>(normalized->column(0));
+  ASSERT_EQ(actual->type_id(), arrow::Type::LIST);
+  EXPECT_TRUE(actual->type()->field(0)->Equals(*element, true));
+  EXPECT_EQ(normalized->schema()->field(0)->metadata()->Get("source").ValueOrDie(), "large-list-fixture");
+  EXPECT_EQ(actual->value_offset(0), 0);
+  EXPECT_TRUE(actual->IsNull(0));
+  EXPECT_EQ(actual->value_length(1), 3);
+  EXPECT_EQ(actual->value_length(2), 0);
+  auto visible = std::static_pointer_cast<arrow::StringArray>(actual->values());
+  ASSERT_EQ(visible->length(), 3);
+  EXPECT_EQ(visible->GetString(0), "lake");
+  EXPECT_TRUE(visible->IsNull(1));
+  EXPECT_EQ(visible->GetString(2), "river");
+  EXPECT_EQ(visible->data()->buffers.at(2), full->values()->data()->buffers.at(2));
+  EXPECT_EQ(usage.allocatedOffsetBytes, actual->data()->buffers.at(1)->capacity());
+
+  ArrowCData exported;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
+  auto row = std::dynamic_pointer_cast<facebook::velox::RowVector>(
+      facebook::velox::importFromArrowAsOwner(exported.schema, exported.array, task.get()));
+  ASSERT_NE(row, nullptr);
+  auto arrays = row->childAt(0)->as<facebook::velox::ArrayVector>();
+  ASSERT_NE(arrays, nullptr);
+  EXPECT_TRUE(arrays->isNullAt(0));
+  ASSERT_EQ(arrays->sizeAt(1), 3);
+  EXPECT_EQ(arrays->sizeAt(2), 0);
+  facebook::velox::DecodedVector decoded(*arrays->elements());
+  const auto start = arrays->offsetAt(1);
+  EXPECT_EQ(decoded.valueAt<facebook::velox::StringView>(start).str(), "lake");
+  EXPECT_TRUE(decoded.isNullAt(start + 1));
+  EXPECT_EQ(decoded.valueAt<facebook::velox::StringView>(start + 2).str(), "river");
 }
 
 std::shared_ptr<arrow::Array> fixedVectors() {
