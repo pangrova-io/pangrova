@@ -234,7 +234,16 @@ public final class AstToSqlNodeConverter {
         JoinType calciteJoinType = mapJoinType(join.joinType());
         SqlNode right = convertTableRef(join.right());
         SqlNode condition = join.condition().map(this::convertExpression).orElse(null);
-        JoinConditionType condType = condition != null ? JoinConditionType.ON : JoinConditionType.NONE;
+        JoinConditionType condType;
+        if (condition != null) {
+            condType = JoinConditionType.ON;
+        } else if (!join.usingColumns().isEmpty()) {
+            condType = JoinConditionType.USING;
+            condition = new SqlNodeList(join.usingColumns().stream()
+                    .map(column -> (SqlNode) new SqlIdentifier(column, POS)).toList(), POS);
+        } else {
+            condType = JoinConditionType.NONE;
+        }
         return new SqlJoin(POS, left, SqlLiteral.createBoolean(false, POS),
                 calciteJoinType.symbol(POS), right, condType.symbol(POS), condition);
     }
