@@ -218,15 +218,14 @@ final class OssHttpFixture implements AutoCloseable {
                 sendVersioning(exchange);
                 return;
             }
-            String key = exchange.getRequestURI().getRawPath();
+            String key = exchange.getRequestURI().getPath();
             String query = exchange.getRequestURI().getRawQuery();
             if ((filePlaneMode || blobMultipartMode) && serveFileControl(exchange, key, query)) return;
             if ("PUT".equals(exchange.getRequestMethod())) {
                 put(exchange, key);
                 return;
             }
-            String version = query != null && query.startsWith("versionId=")
-                    ? query.substring("versionId=".length()) : null;
+            String version = queryValue(query, "versionId");
             if (versionedMode && version != null && "DELETE".equals(exchange.getRequestMethod())) {
                 exactDelete(exchange, key, version);
                 return;
@@ -240,6 +239,18 @@ final class OssHttpFixture implements AutoCloseable {
             }
             serveStored(exchange, object, version);
         }
+    }
+
+    /** SDK header and presigned exact-version requests may have different query ordering. */
+    private static String queryValue(String query, String name) {
+        if (query == null) return null;
+        for (String component : query.split("&")) {
+            String[] pair = component.split("=", 2);
+            if (pair[0].equals(name) && pair.length == 2) {
+                return java.net.URLDecoder.decode(pair[1], StandardCharsets.UTF_8);
+            }
+        }
+        return null;
     }
 
     private void recordExactGet(HttpExchange exchange, String version) {

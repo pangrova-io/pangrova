@@ -4,6 +4,25 @@ import com.google.protobuf.ByteString;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.generation.api.enums.GenerationOutputScope;
+import org.pangrova.generation.api.execution.GenerationExecutionOwner;
+import org.pangrova.generation.api.output.GenerationOutput;
+import org.pangrova.generation.api.page.GenerationLease;
+import org.pangrova.generation.api.page.GenerationPageCompletion;
+import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
+import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.State;
+import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal.Verification;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.ArtifactWorkReport;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.ResourceUsage;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
@@ -74,6 +93,9 @@ class PostgresGenerationMultipartJournalTest {
             @Override public Completion complete(String target, String upload, List<Part> parts) {
                 return new Completion("fixture-version", "fixture-final-etag");
             }
+            @Override public Verification readback(String target, Completion completion, Draft draft) {
+                return verification(target, completion, draft, draft.sha256());
+            }
             @Override public void abort(String target, String upload) { }
         });
     }
@@ -83,6 +105,7 @@ class PostgresGenerationMultipartJournalTest {
         String initiate(String target) throws Exception;
         Part upload(String target, String upload, int number, long size) throws Exception;
         Completion complete(String target, String upload, List<Part> parts) throws Exception;
+        Verification readback(String target, Completion completion, Draft draft) throws Exception;
         void abort(String target, String upload) throws Exception;
     }
 
@@ -137,6 +160,12 @@ class PostgresGenerationMultipartJournalTest {
         var complete = stores.multipart(source).load(lease, 0, now);
         assertThat(complete.completion()).contains(completion);
         assertThat(reopened.recordCompletion(lease, 0, upload, completion, now)).isEqualTo(complete);
+        assertThat(complete.verification()).isEmpty();
+        var observed = provider.readback(target, completion, draft);
+        var verified = reopened.recordVerified(lease, 0, observed, now);
+        assertThat(verified.verification()).contains(observed);
+        assertThat(stores.multipart(source).load(lease, 0, now)).isEqualTo(verified);
+        assertThat(reopened.recordVerified(lease, 0, observed, now)).isEqualTo(verified);
 
         var other = journal.reserve(lease, new Draft(1, draft.sha256(), SIZE), now);
         journal.beginInitiation(lease, 1, now);
@@ -149,6 +178,55 @@ class PostgresGenerationMultipartJournalTest {
 
         assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().completedPages()).isZero();
         assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.RUNNING);
+        adopt(builds, job, lease, now, verified, 1);
+    }
+
+    static Verification verification(String target, Completion completion, Draft draft, String observedSha256) {
+        return new Verification(new ExactObjectRevision(StorageType.OSS, "c".repeat(64),
+                java.net.URI.create(target).getRawPath().substring(1), completion.versionId(),
+                draft.sizeBytes()), observedSha256);
+    }
+
+    /** Positive metadata adoption, separate from the actual Native report producer qualification. */
+    static void adopt(PostgresGenerationJobStore builds, GenerationJob job, GenerationLease lease,
+            Instant now, State verified, long rowCount) {
+        var original = verified.verification().orElseThrow().revision();
+        var draft = verified.draft();
+        var output = new GenerationOutput("ordinary-output", verified.targetUri(), "TABULAR_DATA", lease.pageId(),
+                draft.ordinal(), GenerationOutputScope.WORK_UNIT, draft.sizeBytes(), rowCount,
+                draft.sha256(), "", "", java.util.Optional.of(original));
+        var work = ArtifactWorkReport.newBuilder().setJobId(KEY.executionId()).setPageId(lease.pageId())
+                .setFencingToken(lease.fencingToken()).setSourceId(job.sourceId()).setSourceSnapshot(job.sourceSnapshot())
+                .setStagingGeneration(job.stagingGeneration())
+                .setTabularOutputSchemaSha256(ByteString.copyFrom(HexFormat.of().parseHex(job.schemaSha256())))
+                .setUsage(ResourceUsage.newBuilder().setSpillBytes(draft.sizeBytes())
+                        .setObjectStoreWriteBytes(draft.sizeBytes()))
+                .addOutputs(ArtifactObject.newBuilder().setObjectId(output.objectId())
+                        .setOpaqueUri(output.opaqueUri()).setObjectRole(output.objectRole())
+                        .setSourceObjectId(output.sourceObjectId()).setOrdinal(output.ordinal())
+                        .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
+                        .setSizeBytes(output.sizeBytes()).setRowCount(output.rowCount())
+                        .setChecksum(checksum(output.checksumSha256()))
+                        .setExactRevision(ObjectRevisionCodec.encode(original)));
+        work.setReportChecksum(checksum(Sha256Digests.sha256Hex(work.build().toByteArray())));
+        var owner = GenerationExecutionOwner.from(lease.executionAnchor());
+        byte[] report = TaskReport.newBuilder().setState(TaskState.TASK_STATE_FINISHED)
+                .setAttempt(TaskAttemptId.newBuilder().setQueryOrJobId(KEY.executionId())
+                        .setStageId(lease.stageId()).setPartitionId(lease.partitionId())
+                        .setAttemptId(lease.attemptId()).setFencingToken(lease.fencingToken())
+                        .setControlEpoch(lease.ownerEpoch())
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                                .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())))
+                .setArtifactWork(work).build().toByteArray();
+        var completion = new GenerationPageCompletion(KEY.tenantId(), KEY.jobId(), lease.pageId(),
+                lease.fencingToken(), lease.ownerEpoch(), report, Sha256Digests.sha256Hex(report),
+                List.of(output), now, owner);
+        assertThat(builds.completePage(completion)).isTrue();
+        assertThat(builds.completePage(completion)).isTrue();
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().completedPages()).isEqualTo(1);
+        assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+        assertThat(builds.loadCompleteOutputs(KEY.tenantId(), KEY.jobId())).containsExactly(output);
     }
 
     private static io.substrait.proto.NamedStruct schema() {

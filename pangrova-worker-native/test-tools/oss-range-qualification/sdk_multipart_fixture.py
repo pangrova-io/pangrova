@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 from loopback_tls import server
 
 
-def run(probe):
+def run(probe, range_readback=False):
     bucket, key = "test-bucket", "native/component-multipart.bin"
     upload_id = "component-original-upload"
     abort_key, abort_upload_id = "native/component-aborted.bin", "component-aborted-upload"
@@ -49,8 +49,8 @@ def run(probe):
                     assert self.rfile.read(2) == b"\r\n"
             return self.rfile.read(int(self.headers.get("Content-Length", "0")))
 
-        def reply(self, payload=b"", **headers):
-            self.send_response(200)
+        def reply(self, payload=b"", status=200, **headers):
+            self.send_response(status)
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Content-Type", "application/xml")
             self.send_header("Connection", "close")
@@ -61,6 +61,19 @@ def run(probe):
                 self.wfile.write(payload)
 
         def do_GET(self):
+            if range_readback and self.headers.get("Range"):
+                target = urllib.parse.urlsplit(self.path)
+                params = dict(urllib.parse.parse_qsl(target.query, keep_blank_values=True))
+                assert urllib.parse.unquote(target.path) == "/" + bucket + "/" + key
+                assert params.get("versionId") == version and len(completed) == 1
+                assert params.get("x-oss-signature-version") == "OSS4-HMAC-SHA256" and params.get("x-oss-signature")
+                first, last = map(int, self.headers["Range"].removeprefix("bytes=").split("-"))
+                total = len(completed[0])
+                assert (first, last) in ((0, len(expected[0]) - 1), (len(expected[0]), total - 1))
+                operations.append(f"exact-range-{first}")
+                self.reply(completed[0][first:last + 1], status=206,
+                           Content_Range=f"bytes {first}-{last}/{total}", x_oss_version_id=version)
+                return
             path, params = self.scope()
             if "versioning" in params:
                 assert path.rstrip("/") == "/" + bucket
@@ -134,7 +147,8 @@ def run(probe):
         result = subprocess.run([probe, f"https://127.0.0.1:{port}", ca, str(receipt)],
                                 check=True, capture_output=True, text=True, timeout=90)
         assert receipt.read_text().splitlines() == [upload_id, parts[1][1]]
-    assert operations == ["versioning", "initiate", "part-1", "part-2", "complete", "exact-get",
+    reads = ["exact-range-0", f"exact-range-{len(expected[0])}"] if range_readback else ["exact-get"]
+    assert operations == ["versioning", "initiate", "part-1", "part-2", "complete", *reads,
                           "versioning", "initiate-abort", "abort"]
     assert completed == [b"".join(expected)]
     assert result.stdout.strip() == f"OSS_MULTIPART_COMPONENT {version} {sum(map(len, expected))}"
@@ -142,6 +156,6 @@ def run(probe):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: sdk_multipart_fixture.py PROBE")
-    run(sys.argv[1])
+    if len(sys.argv) not in (2, 3) or (len(sys.argv) == 3 and sys.argv[2] != "range-readback"):
+        raise SystemExit("Usage: sdk_multipart_fixture.py PROBE [range-readback]")
+    run(sys.argv[1], len(sys.argv) == 3)

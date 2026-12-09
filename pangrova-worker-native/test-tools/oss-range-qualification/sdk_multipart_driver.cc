@@ -1,18 +1,15 @@
 // Actual SDK provider calls, with a component-only recorded owner for the
 // normal resume sequencing. PostgreSQL journal qualification is separate.
+#include "engine/resource/ScopedArtifactStorage.h"
 #include "engine/resource/oss/OssProviderSession.h"
 #include "engine/resource/oss/OssSdkMultipartClient.h"
 
-#include <alibabacloud/oss/OssClient.h>
-
-#include <array>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 
 using namespace pangrova::resource;
-namespace sdk = AlibabaCloud::OSS;
 namespace {
 
 class RecordingJournal final : public NativeMultipartJournal {
@@ -56,6 +53,10 @@ class RecordingJournal final : public NativeMultipartJournal {
     advance(NativeMultipartPhase::COMPLETING, NativeMultipartPhase::COMPLETED);
     state_->completion = original;
   }
+  void recordVerified(const NativeMultipartReadback& original) override {
+    if (state_->phase != NativeMultipartPhase::COMPLETED) throw std::logic_error("Readback preceded completion");
+    state_->verification = original;
+  }
   void beginAbort() override { advance(NativeMultipartPhase::UPLOADING, NativeMultipartPhase::ABORTING); }
   void recordAbort(const NativeMultipartUploadReceipt& original) override {
     if (state_->upload != original) throw std::logic_error("Unexpected original abort");
@@ -71,6 +72,24 @@ class RecordingJournal final : public NativeMultipartJournal {
   std::optional<NativeMultipartState> state_;
   std::vector<NativeMultipartPartReceipt> parts_;
   uint32_t ordinal_ = 0;
+};
+
+// The common storage path uses a freshly scoped real OSS exact version reader.
+// This qualification wrapper has no write interface; it cannot manufacture an ACK.
+class ReadbackStorage final : public ScopedArtifactStorage {
+ public:
+  explicit ReadbackStorage(std::shared_ptr<const OssProviderSession> session) : session_(std::move(session)) {}
+  ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::OSS; }
+
+ private:
+  std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(const ArtifactObjectRevision& original) override {
+    return session_->openVersion(original.uri(), original.version(), original.size());
+  }
+  ArtifactObjectRevision putPreparedVersion(std::istream&, const ArtifactObjectDraft&,
+      facebook::velox::memory::MemoryPool*, const std::function<void()>&) override {
+    throw std::logic_error("Readback fixture does not write");
+  }
+  std::shared_ptr<const OssProviderSession> session_;
 };
 
 struct StopAfterPart {};
@@ -137,30 +156,17 @@ int main(int argc, char** argv) {
       version = completion.versionId;
     }
     {
-      OssSdkLease lease;
-      sdk::ClientConfiguration config;
-      config.verifySSL = true;
-      config.caFile = argv[2];
-      config.isPathStyle = true;
-      config.signatureVersion = sdk::SignatureVersionType::V4;
-      sdk::OssClient reader(argv[1], "fixture", "fixture", config);
-      reader.SetRegion("cn-hangzhou");
-      sdk::GetObjectRequest request(bucket, key);
-      request.setVersionId(version);
-      auto result = reader.GetObject(request);
-      if (!result.isSuccess() || !result.result().Content()) return 6;
-      auto input = result.result().Content();
-      std::array<char, 64 * 1024> data{};
-      uint64_t offset = 0;
-      while (input->read(data.data(), data.size()) || input->gcount() > 0) {
-        auto n = static_cast<size_t>(input->gcount());
-        for (size_t i = 0; i < n; ++i) {
-          if (data[i] != (offset + i < firstSize ? 'a' : 'b')) return 7;
-        }
-        offset += n;
-      }
-      if (offset != draft.content().size) return 8;
-      std::cout << "OSS_MULTIPART_COMPONENT " << version << " " << offset << "\n";
+      ReadbackStorage independent(openScopedOssProviderSession(storage, argv[2]));
+      auto budget = std::make_shared<TaskObjectReadBudget>(draft.content().size);
+      auto observed = NativeMultipartTransfer::verifyOriginal(
+          draft, 0, partBuffer, independent, *budget, journal, checkpoint);
+      auto replay = NativeMultipartTransfer::verifyOriginal(
+          draft, 0, partBuffer, independent, *budget, journal, checkpoint);
+      const auto counters = budget->snapshot();
+      if (observed != replay || observed.versionId != version || observed.sha256 != identity.sha256
+          || counters.payload_calls != 2 || counters.requested_bytes != identity.size
+          || counters.returned_bytes != identity.size) return 8;
+      std::cout << "OSS_MULTIPART_COMPONENT " << version << " " << identity.size << "\n";
     }
 
     rewindFileContent(source);

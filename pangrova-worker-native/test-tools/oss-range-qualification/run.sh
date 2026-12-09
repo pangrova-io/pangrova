@@ -90,7 +90,7 @@ done
     -o "$cache/oss-sdk-multipart-driver-probe"
 export PYTHONDONTWRITEBYTECODE=1
 python3 "$here/sdk_multipart_fixture.py" "$cache/oss-sdk-multipart-probe"
-python3 "$here/sdk_multipart_fixture.py" "$cache/oss-sdk-multipart-driver-probe"
+python3 "$here/sdk_multipart_fixture.py" "$cache/oss-sdk-multipart-driver-probe" range-readback
 "$cache/oss-range-probe" 1 /dev/null deadline-context
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" deadline-narrow
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"

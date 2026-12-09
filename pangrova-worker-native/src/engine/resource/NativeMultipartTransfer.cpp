@@ -1,4 +1,5 @@
 #include "engine/resource/NativeMultipartTransfer.h"
+#include "engine/resource/ScopedArtifactStorage.h"
 
 #include <algorithm>
 #include <istream>
@@ -96,6 +97,11 @@ void requireDraft(const NativeMultipartState& state, const ArtifactObjectDraft& 
     if (state.acknowledgedParts != count) throw std::logic_error("Multipart completion has incomplete parts");
     requireOriginalCompletion(*state.completion, *state.upload);
   }
+  if (state.verification && (!state.completion
+      || state.verification->target != target || state.verification->sha256 != state.sha256
+      || state.verification->versionId != state.completion->versionId)) {
+    throw std::logic_error("Multipart readback differs from original completed draft");
+  }
 }
 }  // namespace
 
@@ -165,6 +171,35 @@ NativeMultipartCompletionReceipt NativeMultipartTransfer::upload(
   requireOriginalCompletion(receipt, upload);
   journal.recordCompletion(receipt);
   return receipt;
+}
+
+NativeMultipartReadback NativeMultipartTransfer::verifyOriginal(const ArtifactObjectDraft& draft, uint32_t ordinal,
+    std::span<char> scratch, ScopedArtifactStorage& independent, TaskObjectReadBudget& readBudget,
+    NativeMultipartJournal& journal, const std::function<void()>& checkpoint) {
+  if (!checkpoint || ordinal >= 1024 || scratch.empty() || scratch.size() > kExactReadRangeBytes) {
+    throw std::invalid_argument("Multipart readback requires an independent exact reader and task grant");
+  }
+  checkpoint();
+  const auto state = journal.load(ordinal);
+  requireDraft(state, draft);
+  if (state.phase != NativeMultipartPhase::COMPLETED) {
+    throw std::runtime_error("Multipart readback requires the already durable original COMPLETE acknowledgement");
+  }
+  const auto provider = independent.provider();
+  const ArtifactObjectRevision original(provider, draft.uri(), state.completion->versionId,
+      draft.content().size, draft.content().sha256);
+  const NativeMultipartReadback expected{provider, state.target, original.version(), original.sha256()};
+  if (state.verification) {
+    if (*state.verification != expected) throw std::logic_error("Multipart readback differs from original provider");
+    return *state.verification;
+  }
+  // The shared file reader measures every joined range and verifies the
+  // complete actual SHA-256 against the original draft. Only a successful
+  // whole-file comparison may produce the independently verified identity.
+  independent.copyVersionedFile(original, scratch, readBudget,
+      [](std::string_view) {}, checkpoint);
+  journal.recordVerified(expected);
+  return expected;
 }
 
 void NativeMultipartTransfer::abortKnown(const ArtifactObjectDraft& draft, uint32_t ordinal,

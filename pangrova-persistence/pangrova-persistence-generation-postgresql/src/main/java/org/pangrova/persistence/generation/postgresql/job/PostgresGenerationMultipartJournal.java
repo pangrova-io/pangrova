@@ -1,6 +1,9 @@
 package org.pangrova.persistence.generation.postgresql.job;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.enums.GenerationPageKind;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
@@ -16,6 +19,7 @@ import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -79,7 +83,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                 setInstant(insert, index, now);
                 insert.executeUpdate();
             }
-            return new State(draft, target, Phase.RESERVED, Optional.empty(), 0, Optional.empty());
+            return new State(draft, target, Phase.RESERVED, Optional.empty(), 0, Optional.empty(), Optional.empty());
         });
     }
 
@@ -208,6 +212,38 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     }
 
     @Override
+    public State recordVerified(GenerationLease lease, int ordinal, Verification original, Instant now) {
+        Objects.requireNonNull(original);
+        return current(lease, now, (connection, context) -> {
+            var state = requireState(connection, lease, ordinal);
+            requirePhase(state, Phase.COMPLETED);
+            var expected = context.contract().multipartRevision(state.targetUri(),
+                    state.completion().orElseThrow().versionId(), state.draft().sizeBytes());
+            if (!expected.equals(original.revision())
+                    || !Sha256Digests.equalSha256(state.draft().sha256(), original.observedSha256())) {
+                throw new IllegalStateException("Multipart exact readback differs from original completed draft");
+            }
+            if (state.verification().filter(original::equals).isPresent()) return state;
+            try (var update = connection.prepareStatement("""
+                    UPDATE artifact_multipart_transfers SET readback_provider=?,readback_scope_sha256=?,
+                        readback_object_key=?,readback_sha256=?,readback_at=?,updated_at=?
+                    WHERE
+                    """ + IDENTITY)) {
+                update.setString(1, original.revision().provider().name());
+                update.setString(2, original.revision().scopeSha256());
+                update.setString(3, original.revision().objectKey());
+                update.setString(4, original.observedSha256());
+                setInstant(update, 5, now);
+                setInstant(update, 6, now);
+                identity(update, 7, lease, ordinal);
+                if (update.executeUpdate() != 1) throw new IllegalStateException("Multipart readback row disappeared");
+            }
+            return new State(state.draft(), state.targetUri(), state.phase(), state.uploadId(),
+                    state.acknowledgedParts(), state.completion(), Optional.of(original));
+        });
+    }
+
+    @Override
     public State beginAbort(GenerationLease lease, int ordinal, Instant now) {
         return phase(lease, ordinal, now, Phase.UPLOADING, Phase.ABORTING);
     }
@@ -239,7 +275,8 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
 
     private static State update(Connection connection, GenerationLease lease, State previous, Phase phase,
             Optional<String> upload, int count, Optional<Completion> completion, Instant now) throws SQLException {
-        var state = new State(previous.draft(), previous.targetUri(), phase, upload, count, completion);
+        var state = new State(previous.draft(), previous.targetUri(), phase, upload, count,
+                completion, Optional.empty());
         try (var statement = connection.prepareStatement(
                 "UPDATE artifact_multipart_transfers SET phase=?,upload_id=?,acknowledged_parts=?,"
                         + "version_id=?,completion_etag=?,updated_at=? WHERE " + IDENTITY)) {
@@ -264,7 +301,8 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
         try (var select = connection.prepareStatement("""
                 SELECT target_uri,content_sha256,size_bytes,phase,upload_id,acknowledged_parts,
                     version_id,completion_etag,attempt_id,owner_epoch,execution_owner_id,
-                    execution_owner_incarnation,execution_owner_token
+                    execution_owner_incarnation,execution_owner_token,readback_provider,readback_scope_sha256,
+                    readback_object_key,readback_sha256
                 FROM artifact_multipart_transfers WHERE
                 """ + IDENTITY)) {
             identity(select, 1, lease, ordinal);
@@ -281,7 +319,55 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                         : Optional.of(new Completion(version, row.getString(8)));
                 return Optional.of(new State(new Draft(ordinal, row.getString(2), row.getLong(3)),
                         row.getString(1), Phase.valueOf(row.getString(4)), Optional.ofNullable(row.getString(5)),
-                        row.getInt(6), completion));
+                        row.getInt(6), completion, readback(row)));
+            }
+        }
+    }
+
+    private static Optional<Verification> readback(ResultSet row) throws SQLException {
+        String provider = row.getString("readback_provider");
+        if (provider == null) return Optional.empty();
+        return Optional.of(new Verification(new ExactObjectRevision(StorageType.valueOf(provider),
+                row.getString("readback_scope_sha256"), row.getString("readback_object_key"),
+                row.getString("version_id"), row.getLong("size_bytes")), row.getString("readback_sha256")));
+    }
+
+    /**
+     * The existing page-completion transaction already holds current job and
+     * page locks and validated the original ordered output report. Consume
+     * any private multipart evidence for that same attempt, never another.
+     */
+    static void requireVerifiedOutputs(Connection connection, PostgresGenerationJobStoreMappings.PageRow page,
+            List<GenerationOutput> outputs) throws SQLException {
+        try (var select = connection.prepareStatement("""
+                SELECT object_ordinal,target_uri,content_sha256,size_bytes,phase,version_id,
+                    readback_provider,readback_scope_sha256,readback_object_key,readback_sha256
+                FROM artifact_multipart_transfers
+                WHERE tenant_id=? AND job_id=? AND page_id=? AND fencing_token=?
+                ORDER BY object_ordinal
+                """)) {
+            select.setString(1, page.tenantId());
+            select.setString(2, page.jobId());
+            select.setString(3, page.pageId());
+            select.setLong(4, page.fencingToken());
+            try (var rows = select.executeQuery()) {
+                while (rows.next()) {
+                    int ordinal = rows.getInt("object_ordinal");
+                    var phase = Phase.valueOf(rows.getString("phase"));
+                    if (phase == Phase.ABORTED && ordinal >= outputs.size()) continue;
+                    var verified = readback(rows);
+                    if (phase != Phase.COMPLETED || verified.isEmpty() || ordinal >= outputs.size()) {
+                        throw new IllegalStateException("Multipart page has unresolved original output evidence");
+                    }
+                    var output = outputs.get(ordinal);
+                    var expected = verified.orElseThrow();
+                    if (output.ordinal() != ordinal || !output.opaqueUri().equals(rows.getString("target_uri"))
+                            || !output.exactRevision().filter(expected.revision()::equals).isPresent()
+                            || !Sha256Digests.equalSha256(rows.getString("content_sha256"), output.checksumSha256())
+                            || !Sha256Digests.equalSha256(expected.observedSha256(), output.checksumSha256())) {
+                        throw new IllegalStateException("Multipart page differs from its verified original output");
+                    }
+                }
             }
         }
     }

@@ -166,6 +166,17 @@ public final class TabularOutputCohortContract {
         }
     }
 
+    /** Projects only the expected typed identity of an already issued multipart target. */
+    public ExactObjectRevision multipartRevision(String uri, String originalVersion, long sizeBytes) {
+        var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).orElseThrow();
+        if (authority.getExactRevisionScopeSha256().size() != 32 || !ownsObject(uri)) {
+            throw invalid("Multipart readback differs from its frozen versioned storage scope");
+        }
+        return new ExactObjectRevision(provider,
+                HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()),
+                absoluteStorageUri(uri).getRawPath().substring(1), originalVersion, sizeBytes);
+    }
+
     /** One successful work page commits exactly one complete ordinal-dense cohort, never a partial report. */
     public void requireOutputs(String workUnitId, List<GenerationOutput> outputs) {
         if (outputs.isEmpty() || outputs.size() > MAX_CHUNKS_PER_PAGE) {

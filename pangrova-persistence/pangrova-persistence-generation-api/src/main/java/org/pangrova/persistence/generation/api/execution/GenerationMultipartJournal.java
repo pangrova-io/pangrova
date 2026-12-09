@@ -2,6 +2,7 @@ package org.pangrova.persistence.generation.api.execution;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.generation.api.page.GenerationLease;
 
 import java.nio.charset.StandardCharsets;
@@ -62,14 +63,26 @@ public interface GenerationMultipartJournal {
         }
     }
 
+    /** Independent exact-version data read, after the original complete receipt has been retained. */
+    record Verification(ExactObjectRevision revision, String observedSha256) {
+        public Verification {
+            Objects.requireNonNull(revision);
+            if (!Sha256Digests.isSha256Hex(observedSha256)) {
+                throw new IllegalArgumentException("Original multipart readback lacks its measured digest");
+            }
+            observedSha256 = observedSha256.toLowerCase(java.util.Locale.ROOT);
+        }
+    }
+
     record State(Draft draft, String targetUri, Phase phase, Optional<String> uploadId,
-            int acknowledgedParts, Optional<Completion> completion) {
+            int acknowledgedParts, Optional<Completion> completion, Optional<Verification> verification) {
         public State {
             Objects.requireNonNull(draft);
             Objects.requireNonNull(targetUri);
             Objects.requireNonNull(phase);
             Objects.requireNonNull(uploadId);
             Objects.requireNonNull(completion);
+            Objects.requireNonNull(verification);
             uploadId.ifPresent(GenerationMultipartJournal::requireReceipt);
             boolean beforeUpload = phase == Phase.RESERVED || phase == Phase.INITIATING;
             if (targetUri.isBlank() || beforeUpload != uploadId.isEmpty()
@@ -78,6 +91,15 @@ public interface GenerationMultipartJournal {
                     || completion.isPresent() != (phase == Phase.COMPLETED)
                     || (phase == Phase.COMPLETED && acknowledgedParts != draft.partCount())) {
                 throw new IllegalArgumentException("Invalid multipart journal cursor");
+            }
+            verification.ifPresent(value -> requireVerification(draft, completion, value));
+        }
+
+        private static void requireVerification(Draft draft, Optional<Completion> completion, Verification value) {
+            if (completion.isEmpty() || !value.revision().versionId().equals(completion.orElseThrow().versionId())
+                    || value.revision().sizeBytes() != draft.sizeBytes()
+                    || !Sha256Digests.equalSha256(draft.sha256(), value.observedSha256())) {
+                throw new IllegalArgumentException("Invalid original multipart readback");
             }
         }
     }
@@ -99,6 +121,8 @@ public interface GenerationMultipartJournal {
     State beginCompletion(GenerationLease lease, int ordinal, Instant now);
 
     State recordCompletion(GenerationLease lease, int ordinal, String uploadId, Completion original, Instant now);
+
+    State recordVerified(GenerationLease lease, int ordinal, Verification original, Instant now);
 
     State beginAbort(GenerationLease lease, int ordinal, Instant now);
 

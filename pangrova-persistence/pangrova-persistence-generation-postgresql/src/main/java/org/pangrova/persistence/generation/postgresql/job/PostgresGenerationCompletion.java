@@ -125,6 +125,7 @@ final class PostgresGenerationCompletion {
             var report = reportIdentity(job, page, completion);
             admitted = cohort.orElseThrow().admitReportEvidence(completion.reportBytes(), completion.reportSha256(),
                     report, completion.outputs());
+            PostgresGenerationMultipartJournal.requireVerifiedOutputs(connection, page, admitted);
             requireManifestBudget(connection, job, completion.outputs().size());
         } else {
             PostgresGenerationJobStoreTransitions.validateOutputCoverage(
