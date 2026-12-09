@@ -3,7 +3,7 @@ package org.pangrova.planner.adaptivequery;
 import java.util.Objects;
 
 import org.pangrova.planner.api.adaptivequery.SkewResult;
-import org.pangrova.shuffle.api.SkewDetector;
+import org.pangrova.shuffle.api.statistics.SkewDetector;
 
 /** Adapts configured shuffle skew detection to planner decisions. */
 public final class SkewJoinHandler {

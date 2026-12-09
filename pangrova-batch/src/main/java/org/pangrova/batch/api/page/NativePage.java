@@ -1,6 +1,6 @@
 package org.pangrova.batch.api.page;
 
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 
 import static org.pangrova.common.validation.Preconditions.checkArgument;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;

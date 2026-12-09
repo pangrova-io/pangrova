@@ -1,10 +1,10 @@
-package org.pangrova.shuffle.api;
+package org.pangrova.shuffle.api.statistics;
 
 import java.util.Map;
 
-import org.pangrova.shuffle.api.SkewDetector.SkewDetectionConfig;
-import org.pangrova.shuffle.api.SkewDetector.SkewDetectionResult;
-import org.pangrova.shuffle.api.SkewDetector.SkewedPartition;
+import org.pangrova.shuffle.api.statistics.SkewDetector.SkewDetectionConfig;
+import org.pangrova.shuffle.api.statistics.SkewDetector.SkewDetectionResult;
+import org.pangrova.shuffle.api.statistics.SkewDetector.SkewedPartition;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;

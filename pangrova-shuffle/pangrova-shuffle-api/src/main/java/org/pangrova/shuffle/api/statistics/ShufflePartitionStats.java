@@ -1,4 +1,4 @@
-package org.pangrova.shuffle.api;
+package org.pangrova.shuffle.api.statistics;
 
 /**
  * Partition-level shuffle statistics for AQE (Adaptive Query Execution).

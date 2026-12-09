@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.pangrova.planner.analysis.PangrovaPlanner;
 import org.pangrova.planner.analysis.PlanResult;
 import org.pangrova.planner.statistics.StatisticsCollector;
-import org.pangrova.shuffle.api.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
 import org.apache.calcite.rel.RelNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;

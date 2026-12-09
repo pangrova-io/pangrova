@@ -12,7 +12,7 @@ import org.pangrova.connector.iceberg.write.IcebergDeleteWriter;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 import org.pangrova.batch.codec.ConnectorBinaryPageCodec;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.batch.api.page.NativePage;

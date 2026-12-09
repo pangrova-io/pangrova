@@ -8,7 +8,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import java.util.Map;
 
 import org.pangrova.planner.statistics.StatisticsCollector;
-import org.pangrova.shuffle.api.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 

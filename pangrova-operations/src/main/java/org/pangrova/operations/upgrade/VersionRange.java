@@ -1,6 +1,6 @@
 package org.pangrova.operations.upgrade;
 
-import org.pangrova.operations.enums.VersionComparison;
+import org.pangrova.operations.upgrade.enums.VersionComparison;
 
 import java.util.ArrayList;
 import java.util.List;

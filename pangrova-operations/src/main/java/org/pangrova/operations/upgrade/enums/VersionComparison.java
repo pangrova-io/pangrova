@@ -1,4 +1,4 @@
-package org.pangrova.operations.enums;
+package org.pangrova.operations.upgrade.enums;
 
 import org.pangrova.common.api.annotation.Internal;
 

@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Optional;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.shuffle.api.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
 
 /**
  * SPI callback invoked after a shuffle stage completes with actual partition

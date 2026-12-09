@@ -1,4 +1,4 @@
-package org.pangrova.batch.api.enums;
+package org.pangrova.batch.api.block.enums;
 
 import org.pangrova.common.api.annotation.Experimental;
 

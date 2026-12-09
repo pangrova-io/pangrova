@@ -1,4 +1,4 @@
-package org.pangrova.shuffle.api;
+package org.pangrova.shuffle.api.statistics;
 
 import java.util.List;
 import java.util.Map;

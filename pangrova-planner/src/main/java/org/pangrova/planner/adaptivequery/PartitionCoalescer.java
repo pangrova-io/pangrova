@@ -9,7 +9,7 @@ import java.util.Map;
 import java.util.function.IntToLongFunction;
 
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
-import org.pangrova.shuffle.api.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
 
 /**
  * Forms adjacent partition ranges under a byte budget.

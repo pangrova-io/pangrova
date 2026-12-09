@@ -272,8 +272,9 @@ artifacts:
     path: pangrova-batch
     mainPackages:
       - org.pangrova.batch.api.block
-      - org.pangrova.batch.api.enums
+      - org.pangrova.batch.api.block.enums
       - org.pangrova.batch.api.page
+      - org.pangrova.batch.api.page.enums
       - org.pangrova.batch.api.reader
       - org.pangrova.batch.arrow
       - org.pangrova.batch.codec
@@ -289,8 +290,8 @@ artifacts:
         - pangrova-types
     exportedPackages:
       - org.pangrova.batch.api.block
-      - org.pangrova.batch.api.enums
       - org.pangrova.batch.api.page
+      - org.pangrova.batch.api.page.enums
       - org.pangrova.batch.api.reader
       - org.pangrova.batch.arrow
       - org.pangrova.batch.codec
@@ -2375,6 +2376,7 @@ artifacts:
       - org.pangrova.operations.recovery
       - org.pangrova.operations.scaling
       - org.pangrova.operations.upgrade
+      - org.pangrova.operations.upgrade.enums
     pomDependencies:
       pangrova-common: compile
       pangrova-observability-api: compile
@@ -4744,6 +4746,7 @@ artifacts:
       - org.pangrova.shuffle.api.exception
       - org.pangrova.shuffle.api.identity
       - org.pangrova.shuffle.api.spool
+      - org.pangrova.shuffle.api.statistics
       - org.pangrova.shuffle.api.worker
     pomDependencies:
       pangrova-common: compile
@@ -4761,6 +4764,7 @@ artifacts:
       - org.pangrova.shuffle.api.exception
       - org.pangrova.shuffle.api.identity
       - org.pangrova.shuffle.api.spool
+      - org.pangrova.shuffle.api.statistics
       - org.pangrova.shuffle.api.worker
     providers:
       {}
