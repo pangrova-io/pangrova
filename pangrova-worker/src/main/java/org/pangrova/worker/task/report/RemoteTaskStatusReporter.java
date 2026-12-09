@@ -22,6 +22,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.concurrency.BackoffStrategy;
 import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.protocol.constants.TerminalReportDeliveryPolicy;
@@ -357,6 +358,7 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
                         .uri(URI.create(url))
                         .header("Content-Type", TaskStatusWire.MEDIA_TYPE)
                         .header("Accept", TaskStatusWire.MEDIA_TYPE)
+                        .header(ApiVersion.HEADER_NAME, String.valueOf(ApiVersion.CURRENT))
                         .POST(body);
 
         if (internalAuthSecret != null) {

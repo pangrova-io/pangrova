@@ -477,7 +477,7 @@ as the generic `*_REQUEST_FAILED`.
 |--------|-------------|
 | `Authorization: Bearer <jwt-token>` | JWT authentication |
 | `Authorization: Basic <base64(user:password)>` | Base64-encoded UTF-8 credentials for password authentication; use TLS |
-| `X-Pangrova-Api-Version` | Clients send their API version. The response advertises the server’s current version. |
+| `X-Pangrova-Api-Version` | Client's REST contract version. Send `2`. An omitted header is served at the current version; a value outside the supported range, or a non-integer, is rejected with HTTP 422 and `API_VERSION_UNSUPPORTED`. The response always advertises the server's current version. |
 | `X-Pangrova-Request-Id` | Client-generated request ID. The Coordinator does not read it today; only `Idempotency-Key` deduplicates retries. |
 | `Idempotency-Key` | Deduplicates retried `POST /v1/query/submit` requests |
 

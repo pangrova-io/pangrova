@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
@@ -133,6 +134,7 @@ public final class PaimonStageControlClient implements AutoCloseable {
     private PaimonStageMessages.Frame post(byte[] bytes) throws IOException {
         if (closing) throw new IllegalStateException("Stage control transport is closed");
         var request = HttpRequest.newBuilder(endpoint).timeout(TIMEOUT).header("Content-Type", "application/json")
+                .header(ApiVersion.HEADER_NAME, Integer.toString(ApiVersion.CURRENT))
                 .header("Authorization", "Bearer " + peerCredential)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
         var buffer = new PaimonStageMessages.FrameBuffer(PaimonStageExchange.MAX_REPLY_BYTES);

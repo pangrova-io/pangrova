@@ -14,8 +14,9 @@ package org.pangrova.common.client.constants;
  *   <li>Server reads the header and compares to its own {@link #CURRENT}.</li>
  *   <li>If the client version is outside [{@link #MIN_SUPPORTED}, {@link #CURRENT}], the server
  *       rejects the request with HTTP 422 and error code {@code API_VERSION_UNSUPPORTED}.</li>
- *   <li>If the header is absent (legacy client), the server logs a warning and allows the
- *       request through (graceful migration).</li>
+ *   <li>If the header is absent, the server serves the request at {@link #CURRENT} and records
+ *       the omission once per process. Pangrova keeps no backward-compatible REST version, so
+ *       an out-of-range value — not an omitted header — is the compatibility failure case.</li>
  * </ul>
  *
  * <p>The server also exposes a {@code /v1/server/info} endpoint that returns the current

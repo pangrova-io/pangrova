@@ -991,8 +991,12 @@ Arrow Flight (data plane):
 
 **Query API (Coordinator REST, v2)**
 
-Version-checked REST requests send `X-Pangrova-Api-Version: 2`. The Coordinator
-accepts version 2 only. Query submission, live state, cancellation, and result
+Version-checked REST requests send `X-Pangrova-Api-Version: 2`. A request that
+omits the header is served at the current version and the omission is recorded
+once per Coordinator process; a value outside the supported range is rejected
+with HTTP 422 and `API_VERSION_UNSUPPORTED`. Pangrova keeps no
+backward-compatible REST version, so the rejected value is the compatibility
+signal. Query submission, live state, cancellation, and result
 retrieval share the explicit result-disposition contract.
 
 Submit query `POST /v1/query/submit`
