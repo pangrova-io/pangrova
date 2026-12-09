@@ -341,6 +341,36 @@ class JdbcPrivilegeMutationRepositoryTest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void modelAuthorityDelegatesAndCascadeRemovesOnlyItsChain() {
+        var model = new PrivilegeScope(MODEL, "ranker", null, null);
+        grants.addGrant(PrivilegeGrant.of("owners", Privilege.OWNER, "MODEL", "ranker", null, null, null));
+        repository.apply(actor("admin"),
+                command(GRANT, Set.of(Privilege.USAGE_MODEL), model, Set.of("delegator"), true, RESTRICT));
+        repository.apply(actor("alice"),
+                command(GRANT, Set.of(Privilege.USAGE_MODEL), model, Set.of("reader"), false, RESTRICT));
+        assertThat(grants.listGrantsForRoles(Set.of("reader"))).singleElement()
+                .satisfies(grant -> {
+                    assertThat(grant.privilege()).isEqualTo(Privilege.USAGE_MODEL);
+                    assertThat(grant.objectType()).isEqualTo("MODEL");
+                    assertThat(grant.coversModel("ranker")).isTrue();
+                    assertThat(grant.coversModel("embed")).isFalse();
+                });
+        repository.apply(actor("admin"),
+                command(REVOKE, Set.of(Privilege.USAGE_MODEL), model, Set.of("delegator"), false, CASCADE));
+        assertThat(grants.listGrantsForRoles(Set.of("reader"))).isEmpty();
+        assertThat(grants.listGrantsForRoles(Set.of("delegator"))).isEmpty();
+    }
+
+    @Test
+    void tableAuthorityCannotGrantModelUsage() {
+        repository.apply(actor("admin"), grant("delegator", true));
+        assertThatThrownBy(() -> repository.apply(actor("alice"), command(GRANT,
+                Set.of(Privilege.USAGE_MODEL), new PrivilegeScope(MODEL, "ranker", null, null),
+                Set.of("reader"), false, RESTRICT))).isInstanceOf(AuthorizationDeniedException.class);
+        assertThat(grants.listGrantsForRoles(Set.of("reader"))).isEmpty();
+    }
+
     private int receipts() {
         try (var connection = source.getConnection(); var query = connection.createStatement();
                 var result = query.executeQuery("SELECT count(*) FROM security_privilege_mutations")) {

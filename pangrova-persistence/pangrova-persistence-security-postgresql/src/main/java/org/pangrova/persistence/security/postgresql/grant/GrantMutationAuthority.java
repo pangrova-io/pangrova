@@ -27,11 +27,17 @@ final class GrantMutationAuthority {
                 while (rows.next()) roles.add(rows.getString(1));
             }
         }
-        try (var query = connection.prepareStatement("SELECT a.role_name, a.group_name FROM pangrova_group_roles a "
-                + "JOIN pangrova_roles r ON r.role_name=a.role_name")) {
-            try (var rows = query.executeQuery()) {
-                while (rows.next()) {
-                    if (actor.groups().contains(rows.getString(2))) roles.add(rows.getString(1));
+        if (!actor.groups().isEmpty()) {
+            try (var query = connection.prepareStatement("SELECT a.role_name FROM pangrova_group_roles a "
+                    + "JOIN pangrova_roles r ON r.role_name=a.role_name WHERE a.group_name = ANY (?)")) {
+                java.sql.Array groups = connection.createArrayOf("text", actor.groups().toArray(String[]::new));
+                try {
+                    query.setArray(1, groups);
+                    try (var rows = query.executeQuery()) {
+                        while (rows.next()) roles.add(rows.getString(1));
+                    }
+                } finally {
+                    groups.free();
                 }
             }
         }
@@ -43,8 +49,9 @@ final class GrantMutationAuthority {
         return grants.stream().filter(grant -> covers(grant, scope))
                 .filter(grant -> grant.privilege().implies(privilege))
                 .filter(grant -> grant.withGrantOption() || grant.privilege() == Privilege.OWNER)
-                .sorted(java.util.Comparator.comparing((PrivilegeGrant g) -> g.privilege() != Privilege.OWNER)
-                        .thenComparingLong(g -> Long.parseLong(g.id())))
+                // Ownership wins; otherwise the earliest issued grant, which the reader orders for us.
+                .sorted(java.util.Comparator.comparing(
+                        (PrivilegeGrant grant) -> grant.privilege() != Privilege.OWNER))
                 .findFirst().orElseThrow(() -> new AuthorizationDeniedException(
                         "Current OWNER or " + privilege + " WITH GRANT OPTION is required on " + scope));
     }
