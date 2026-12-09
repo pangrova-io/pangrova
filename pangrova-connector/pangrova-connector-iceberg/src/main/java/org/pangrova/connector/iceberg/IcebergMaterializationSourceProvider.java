@@ -9,11 +9,14 @@ import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -66,6 +69,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
 
     private static final String CONNECTOR_ID = "iceberg";
     private static final String STRATEGY_VERSION = "iceberg-append-v2";
+    private static final DateTimeFormatter SQL_TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSSSSS", Locale.ROOT);
 
     private final Catalog catalog;
     private final String catalogName;
@@ -589,6 +593,7 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             case INTEGER -> ((Number) value).longValue() + "";
             case LONG -> ((Number) value).longValue() + "";
             case DATE -> "DATE '" + LocalDate.ofEpochDay(((Number) value).longValue()) + "'";
+            case TIME -> timePartitionLiteral(((Number) value).longValue());
             case STRING -> "'" + value.toString().replace("'", "''") + "'";
             case BOOLEAN -> ((Boolean) value) ? "TRUE" : "FALSE";
             case DECIMAL -> decimalPartitionLiteral((BigDecimal) value, source);
@@ -597,6 +602,11 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                     "Iceberg partition type " + field.type() + " of " + source.canonicalName()
                             + " cannot be expressed as a SQL literal");
         };
+    }
+
+    /** Iceberg identity TIME values use microseconds from midnight, not milliseconds or instants. */
+    private static String timePartitionLiteral(long micros) {
+        return "TIME '" + LocalTime.ofNanoOfDay(Math.multiplyExact(micros, 1_000L)).format(SQL_TIME) + "'";
     }
 
     private static String decimalPartitionLiteral(BigDecimal value, SourceRef source) {

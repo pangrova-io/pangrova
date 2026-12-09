@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Set;
@@ -27,6 +28,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.data.Record;
@@ -147,6 +149,90 @@ class IcebergExactMaterializationRefreshTest {
             provider.unpin(to);
         }
     }
+
+    @Test
+    void timeIdentityPartitionReplacementKeepsExactMicrosecondsNullAndUnchangedRows() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "event_time", Types.TimeType.get()),
+                    Types.NestedField.required(3, "amount", Types.LongType.get()));
+            var spec = PartitionSpec.builderFor(schema).identity("event_time").build();
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), schema, spec,
+                    Map.of("format-version", "2"));
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.PARTITION_REPLACE)).isTrue();
+            var updated = LocalTime.of(12, 34, 56, 123_456_000);
+            var stable = LocalTime.of(12, 34, 56, 123_457_000);
+            var late = LocalTime.of(23, 59, 59, 999_999_000);
+            var previous = writeTime(table, new TimeRow(1, updated, 4));
+            var unchanged = writeTime(table, new TimeRow(2, stable, 7));
+            var missing = writeTime(table, new TimeRow(3, null, 9));
+            var midnight = writeTime(table, new TimeRow(4, LocalTime.MIDNIGHT, 11));
+            table.newAppend().appendFile(previous).appendFile(unchanged).appendFile(missing)
+                    .appendFile(midnight).commit();
+            long before = table.currentSnapshot().snapshotId();
+            var from = pin(provider, table, before, "before-time");
+            table.newOverwrite().deleteFile(previous).deleteFile(missing).deleteFile(midnight)
+                    .addFile(writeTime(table, new TimeRow(1, updated, 6))).commit();
+            table.newAppend().appendFile(writeTime(table, new TimeRow(5, late, 13))).commit();
+            long target = table.currentSnapshot().snapshotId();
+            var to = pin(provider, table, target, "target-time");
+
+            var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            assertThat(plan.changedPartitions()).containsExactlyInAnyOrder(
+                    timePartition("TIME '12:34:56.123456'"), timePartition(null),
+                    timePartition("TIME '00:00:00.000000'"), timePartition("TIME '23:59:59.999999'"));
+            var reopened = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(reopened.verify(from, to, plan).complete()).isTrue();
+            Set<LocalTime> changed = plan.changedPartitions().stream().flatMap(partition -> partition.values().stream())
+                    .map(PartitionValue::literal).map(literal -> literal == null ? null
+                            : LocalTime.parse(literal.substring(6, literal.length() - 1)))
+                    .collect(java.util.stream.Collectors.toSet());
+            var incremental = new ArrayList<>(readTime(table, before).stream()
+                    .filter(row -> !changed.contains(row.time())).toList());
+            incremental.addAll(readTime(table, target).stream().filter(row -> changed.contains(row.time())).toList());
+            assertThat(incremental).containsExactlyInAnyOrderElementsOf(readTime(table, target));
+            assertThat(incremental).containsExactlyInAnyOrder(
+                    new TimeRow(1, updated, 6), new TimeRow(2, stable, 7), new TimeRow(5, late, 13));
+            provider.unpin(from);
+            provider.unpin(to);
+        }
+    }
+
+    private static PartitionChange timePartition(String literal) {
+        return new PartitionChange(List.of(new PartitionValue("event_time", literal)));
+    }
+
+    private static DataFile writeTime(Table table, TimeRow row) throws IOException {
+        var schema = table.schema();
+        var record = GenericRecord.create(schema);
+        record.setField("id", row.id());
+        record.setField("event_time", row.time());
+        record.setField("amount", row.amount());
+        var partition = new PartitionKey(table.spec(), schema);
+        partition.partition(new InternalRecordWrapper(schema.asStruct()).wrap(record));
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+        var writer = Parquet.writeData(output).schema(schema).withSpec(table.spec()).withPartition(partition)
+                .createWriterFunc(GenericParquetWriter::create).build();
+        try (writer) {
+            writer.write(record);
+        }
+        return writer.toDataFile();
+    }
+
+    private static List<TimeRow> readTime(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<TimeRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                result.add(new TimeRow(((Number) row.getField("id")).longValue(),
+                        (LocalTime) row.getField("event_time"), ((Number) row.getField("amount")).longValue()));
+            }
+        }
+        return result;
+    }
+
+    private record TimeRow(long id, LocalTime time, long amount) {}
 
     @ParameterizedTest
     @CsvSource({"1,1", "2,1000"})
