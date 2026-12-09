@@ -4559,6 +4559,7 @@ artifacts:
         - pangrova-transport-http
         - pangrova-types
       test:
+        - pangrova-ai-api
         - pangrova-ai-control
         - pangrova-cache-api
         - pangrova-client-http
