@@ -55,7 +55,7 @@ class CdcTypedJsonPublicationIntegrationTest {
     }
 
     static void verifyPaimonTypedJsonPublication(PGSimpleDataSource db, Path warehouse) throws Exception {
-        verifyPaimonTypedJsonPublication(db, warehouse, typedJsonBatch());
+        verifyPaimonTypedJsonPublication(db, warehouse, typedJsonBatch(), Optional.empty());
     }
 
     @Test
@@ -64,11 +64,18 @@ class CdcTypedJsonPublicationIntegrationTest {
     }
 
     static void verifyPaimonDebeziumPublication(PGSimpleDataSource db, Path warehouse) throws Exception {
-        verifyPaimonTypedJsonPublication(db, warehouse, debeziumBatch());
+        verifyPaimonTypedJsonPublication(db, warehouse, debeziumBatch(), Optional.empty());
+    }
+
+    static void verifyPaimonKafkaPublication(PGSimpleDataSource db, Path warehouse, String bootstrap) throws Exception {
+        var batch = debeziumBatch();
+        var broker = KafkaPublicationSource.produce(bootstrap, batch.payloads());
+        verifyPaimonTypedJsonPublication(db, warehouse, batch, Optional.of(broker));
     }
 
     private static void verifyPaimonTypedJsonPublication(PGSimpleDataSource db, Path warehouse,
-            CdcCheckpointPublicationIntegrationTest.RangeFixture batch) throws Exception {
+            CdcCheckpointPublicationIntegrationTest.RangeFixture batch, Optional<KafkaPublicationSource> broker)
+            throws Exception {
         var options = new org.apache.paimon.options.Options();
         options.setString("warehouse", warehouse.toUri().toString());
         options.setString("metastore", "jdbc");
@@ -102,7 +109,7 @@ class CdcTypedJsonPublicationIntegrationTest {
             var sinks = new PaimonPageSinkProvider(peer, warehouse.resolve("typed-spill").toString());
             var publication = verifyRangeMode(db, metadata, reopened, sinks, new PaimonOutputHandleCodec(),
                     "INSERT", batch, () -> currentPaimonTable(catalog, id).latestSnapshot().orElseThrow().id(),
-                    OptionalInt.empty()).orElseThrow();
+                    OptionalInt.empty(), broker).orElseThrow();
             try (var observer = org.apache.paimon.catalog.CatalogFactory.createCatalog(context)) {
                 var independent = currentPaimonTable(observer, id);
                 var prior = independent.copy(Map.of("scan.snapshot-id", Long.toString(original))).newReadBuilder();
@@ -165,7 +172,7 @@ class CdcTypedJsonPublicationIntegrationTest {
     }
 
     static void verifyIcebergTypedJsonPublication(PGSimpleDataSource db, Path warehouse) throws Exception {
-        verifyIcebergTypedJsonPublication(db, warehouse, typedJsonBatch());
+        verifyIcebergTypedJsonPublication(db, warehouse, typedJsonBatch(), Optional.empty());
     }
 
     @Test
@@ -174,11 +181,18 @@ class CdcTypedJsonPublicationIntegrationTest {
     }
 
     static void verifyIcebergDebeziumPublication(PGSimpleDataSource db, Path warehouse) throws Exception {
-        verifyIcebergTypedJsonPublication(db, warehouse, debeziumBatch());
+        verifyIcebergTypedJsonPublication(db, warehouse, debeziumBatch(), Optional.empty());
+    }
+
+    static void verifyIcebergKafkaPublication(PGSimpleDataSource db, Path warehouse, String bootstrap) throws Exception {
+        var batch = debeziumBatch();
+        var broker = KafkaPublicationSource.produce(bootstrap, batch.payloads());
+        verifyIcebergTypedJsonPublication(db, warehouse, batch, Optional.of(broker));
     }
 
     private static void verifyIcebergTypedJsonPublication(PGSimpleDataSource db, Path warehouse,
-            CdcCheckpointPublicationIntegrationTest.RangeFixture batch) throws Exception {
+            CdcCheckpointPublicationIntegrationTest.RangeFixture batch, Optional<KafkaPublicationSource> broker)
+            throws Exception {
         var name = "cdc-typed-" + UUID.randomUUID();
         try (var catalog = openCatalog(db, warehouse, name); var peer = openCatalog(db, warehouse, name)) {
             catalog.createNamespace(Namespace.of("raw"));
@@ -208,7 +222,7 @@ class CdcTypedJsonPublicationIntegrationTest {
                     new IcebergOutputHandleCodec(), "INSERT", batch, () -> {
                         table.refresh();
                         return table.currentSnapshot().snapshotId();
-                    }, OptionalInt.empty()).orElseThrow();
+                    }, OptionalInt.empty(), broker).orElseThrow();
             try (var observer = openCatalog(db, warehouse, name)) {
                 var independent = observer.loadTable(id);
                 try (var rows = IcebergGenerics.read(independent).useSnapshot(original).build()) {
