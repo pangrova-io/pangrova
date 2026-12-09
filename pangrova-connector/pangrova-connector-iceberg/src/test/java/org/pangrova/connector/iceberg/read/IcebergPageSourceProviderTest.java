@@ -165,6 +165,57 @@ class IcebergPageSourceProviderTest {
     }
 
     @Test
+    void selectedParquetRangesRespectAbsolutePositionDeletesWithoutDuplicatingRows() throws IOException {
+        createNamespace("db");
+        var table = catalog.createTable(TableIdentifier.of("db", "range_rows"), TEST_SCHEMA);
+        var output = table.io().newOutputFile(table.location() + "/data/range-data.parquet");
+        DataWriter<Record> writer = Parquet.writeData(output).schema(TEST_SCHEMA)
+                .createWriterFunc(GenericParquetWriter::create)
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES, "4096")
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_CHECK_MIN_RECORD_COUNT, "20")
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_CHECK_MAX_RECORD_COUNT, "100")
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_TRACK_UNCOMPRESSED, "true")
+                .withSpec(table.spec()).build();
+        int rowCount = 3072;
+        try (writer) {
+            for (int i = 0; i < rowCount; i++) {
+                var row = GenericRecord.create(TEST_SCHEMA);
+                row.setField("id", (long) i);
+                row.setField("name", "payload-" + i + "-" + "content".repeat(30));
+                row.setField("amount", (double) i);
+                writer.write(row);
+            }
+        }
+        var data = writer.toDataFile();
+        assertThat(data.splitOffsets()).hasSizeGreaterThan(2);
+        table.newAppend().appendFile(data).commit();
+        var delete = IcebergDeleteWriter.buildPositionDeleteFile(table, data.path().toString(),
+                List.of(0L, (long) rowCount - 1));
+        table.newRowDelta().addDeletes(delete).commit();
+        table.refresh();
+        var task = table.newScan().planFiles().iterator().next();
+        var committedDelete = task.deletes().get(0);
+        var descriptor = new IcebergDeleteFile(committedDelete.path().toString(), "POSITION", List.of(),
+                committedDelete.recordCount(), committedDelete.dataSequenceNumber());
+        var original = IcebergSplit.builder(data.path().toString(), 0, data.fileSizeInBytes(), "PARQUET")
+                .tableName("db.range_rows").snapshotId(table.currentSnapshot().snapshotId())
+                .deleteFiles(List.of(descriptor)).build();
+        var offsets = data.splitOffsets();
+        long boundary = offsets.get(offsets.size() / 2);
+        var ranges = List.of(original.withRange(0, boundary),
+                original.withRange(boundary, data.fileSizeInBytes() - boundary));
+        var expected = java.util.stream.LongStream.range(1, rowCount - 1).boxed().toList();
+        var observed = new ArrayList<Long>();
+        for (var range : ranges) {
+            var rows = flattenRows(drainPages("db", "range_rows", table, range,
+                    List.of(allColumnHandles().get(0))));
+            assertThat(rows).isNotEmpty().hasSizeLessThan(rowCount - 2);
+            observed.addAll(rows.stream().map(row -> row.getLong("id")).toList());
+        }
+        assertThat(observed).containsExactlyElementsOf(expected);
+    }
+
+    @Test
     void singleRowFile() throws IOException {
         Table table = createTableWithData("db", "single", 1);
         IcebergSplit split = firstSplit(table);

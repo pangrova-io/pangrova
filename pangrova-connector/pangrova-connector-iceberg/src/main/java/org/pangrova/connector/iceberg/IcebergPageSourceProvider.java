@@ -18,6 +18,7 @@ import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.Record;
@@ -81,7 +82,8 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
         // IDs and physical types from the immutable handle, while borrowing only catalog FileIO.
         var selectedSchema = IcebergTableHandleFactory.parseSchema(icebergHandle);
         CloseableIterable<Record> records = IcebergParquetReader.open(
-                sdkTable.io().newInputFile(icebergSplit.filePath()), selectedSchema, projected);
+                sdkTable.io().newInputFile(icebergSplit.filePath()), selectedSchema, projected,
+                icebergSplit.fileOffset(), icebergSplit.fileLength(), !deletedPositions.isEmpty());
 
         if (!deletedPositions.isEmpty()) {
             records = CloseableIterable.filter(
@@ -185,16 +187,20 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
     private static final class DeletePositionFilter
             implements java.util.function.Predicate<Record> {
         private final java.util.Set<Long> deletedPositions;
-        private long currentPosition;
 
         DeletePositionFilter(java.util.Set<Long> deletedPositions) {
             this.deletedPositions = deletedPositions;
-            this.currentPosition = 0;
         }
 
         @Override
         public boolean test(Record record) {
-            return !deletedPositions.contains(currentPosition++);
+            // The official SDK supplies an absolute position for the selected Parquet row group.
+            // Starting a local counter at zero would apply deletes to the wrong rows after a split.
+            Object observed = record.getField(MetadataColumns.ROW_POSITION.name());
+            if (!(observed instanceof Long position)) {
+                throw new IllegalStateException("Iceberg SDK row position is unavailable");
+            }
+            return !deletedPositions.contains(position);
         }
     }
 

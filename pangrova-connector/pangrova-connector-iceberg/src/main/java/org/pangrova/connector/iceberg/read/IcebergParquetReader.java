@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg.read;
 
 import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.io.CloseableIterable;
@@ -25,8 +26,17 @@ public final class IcebergParquetReader {
     public static CloseableIterable<Record> open(
             InputFile inputFile,
             Schema selectedSchema,
-            List<IcebergColumnHandle> projectedColumns) {
-        return openParquetFile(inputFile, buildProjectedSchema(selectedSchema, projectedColumns));
+            List<IcebergColumnHandle> projectedColumns,
+            long offset,
+            long length,
+            boolean positionDeletes) {
+        var schema = buildProjectedSchema(selectedSchema, projectedColumns);
+        if (positionDeletes) {
+            var fields = new java.util.ArrayList<>(schema.columns());
+            fields.add(MetadataColumns.ROW_POSITION);
+            schema = new Schema(fields);
+        }
+        return openParquetFile(inputFile, schema, offset, length);
     }
 
     static Schema buildProjectedSchema(
@@ -46,8 +56,11 @@ public final class IcebergParquetReader {
 
     private static CloseableIterable<Record> openParquetFile(
             InputFile inputFile,
-            Schema projectedSchema) {
+            Schema projectedSchema,
+            long offset,
+            long length) {
         return Parquet.read(inputFile)
+                .split(offset, length)
                 .project(projectedSchema)
                 .createReaderFunc(
                         fileSchema -> GenericParquetReaders.buildReader(
