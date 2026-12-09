@@ -49,6 +49,7 @@ public class IcebergPageSource implements ConnectorPageSource {
     private final CloseableIterable<Record> records;
     private final List<IcebergColumnHandle> projectedColumns;
     private final List<String> columnNames;
+    private final List<Type> projectedTypes;
     private final PageOutputFormat preferredFormat;
     private CloseableIterator<Record> iterator;
     private boolean finished;
@@ -61,8 +62,9 @@ public class IcebergPageSource implements ConnectorPageSource {
         this.records = records;
         this.projectedColumns = List.copyOf(projectedColumns);
         this.columnNames = this.projectedColumns.stream().map(IcebergColumnHandle::name).toList();
-        this.preferredFormat = !columnNames.isEmpty() && this.projectedColumns.stream()
-                .map(column -> selectedSchema.findField(column.fieldId()).type())
+        this.projectedTypes = this.projectedColumns.stream()
+                .map(column -> selectedSchema.findField(column.fieldId()).type()).toList();
+        this.preferredFormat = !columnNames.isEmpty() && projectedTypes.stream()
                 .map(IcebergPageSource::canonicalValueClass).allMatch(ConnectorBinaryPageCodec::supportsRawClass)
                 ? PageOutputFormat.NATIVE : PageOutputFormat.ROW;
         this.finished = false;
@@ -166,7 +168,8 @@ public class IcebergPageSource implements ConnectorPageSource {
     private TypedRow extractRow(Record record) {
         TypedRow.Builder builder = TypedRow.builder();
         for (int i = 0; i < projectedColumns.size(); i++) {
-            builder.putRaw(projectedColumns.get(i).name(), record.get(i));
+            builder.put(projectedColumns.get(i).name(),
+                    IcebergReadValues.convert(projectedTypes.get(i), record.get(i)));
         }
         return builder.build();
     }

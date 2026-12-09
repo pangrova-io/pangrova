@@ -379,6 +379,90 @@ class IcebergPageSourceProviderTest {
         });
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = org.apache.iceberg.FileFormat.class,
+            names = {"PARQUET", "ORC"})
+    void selectedNestedValuesAreDetachedIntoTypedRows(org.apache.iceberg.FileFormat format) throws IOException {
+        createNamespace("db");
+        String name = "nested_" + format.name().toLowerCase(java.util.Locale.ROOT);
+        var child = Types.StructType.of(
+                Types.NestedField.optional(3, "label", Types.StringType.get()),
+                Types.NestedField.optional(4, "payload", Types.BinaryType.get()));
+        var element = Types.StructType.of(
+                Types.NestedField.optional(7, "name", Types.StringType.get()),
+                Types.NestedField.optional(8, "score", Types.IntegerType.get()));
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "detail", child),
+                Types.NestedField.optional(5, "items", Types.ListType.ofOptional(6, element)),
+                Types.NestedField.optional(9, "media", Types.MapType.ofOptional(10, 11,
+                        Types.StringType.get(), Types.BinaryType.get())));
+        var table = catalog.createTable(TableIdentifier.of("db", name), schema);
+        var writerSchema = table.schema();
+        var output = table.io().newOutputFile(table.location() + "/data/item." + format.name().toLowerCase(
+                java.util.Locale.ROOT));
+        DataWriter<Record> writer = switch (format) {
+            case PARQUET -> Parquet.writeData(output).schema(writerSchema)
+                    .createWriterFunc(GenericParquetWriter::create).withSpec(table.spec()).build();
+            case ORC -> org.apache.iceberg.orc.ORC.writeData(output).schema(writerSchema)
+                    .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                    .withSpec(table.spec()).build();
+            default -> throw new AssertionError(format);
+        };
+        try (writer) {
+            var row = GenericRecord.create(writerSchema);
+            row.setField("id", 7L);
+            var detail = GenericRecord.create(writerSchema.findField("detail").type().asStructType());
+            detail.setField("label", "rgb");
+            detail.setField("payload", java.nio.ByteBuffer.wrap(new byte[]{1, 2, 3}));
+            row.setField("detail", detail);
+            var item = GenericRecord.create(writerSchema.findField("items").type().asListType().elementType().asStructType());
+            item.setField("name", "frame");
+            item.setField("score", 42);
+            row.setField("items", java.util.Arrays.asList(item, null));
+            var media = new java.util.LinkedHashMap<String, java.nio.ByteBuffer>();
+            media.put("depth", java.nio.ByteBuffer.wrap(new byte[]{4, 5}));
+            media.put("missing", null);
+            row.setField("media", media);
+            writer.write(row);
+            var second = GenericRecord.create(writerSchema);
+            second.setField("id", 9L);
+            writer.write(second);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", name)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, firstSplit(table), selected.handle(),
+                List.of(columns.get("media"), columns.get("detail"), columns.get("items"), columns.get("id")), NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.getNextNativePage()).isNull();
+            while (!source.isFinished()) {
+                var page = source.getNextPage();
+                if (page != null) rows.addAll(page.rows());
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).getLong("id")).isEqualTo(7L);
+        var detail = (org.pangrova.types.value.ColumnValue.RowValue) rows.get(0).get("detail");
+        assertThat(detail.fields().get(0)).isEqualTo("rgb");
+        assertThat((byte[]) detail.fields().get(1)).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        var items = (org.pangrova.types.value.ColumnValue.ArrayValue) rows.get(0).get("items");
+        assertThat(items.elements()).isEqualTo(java.util.Arrays.asList(List.of("frame", 42), null));
+        var media = (org.pangrova.types.value.ColumnValue.MapValue) rows.get(0).get("media");
+        assertThat(media.entries()).hasSize(2);
+        assertThat((byte[]) media.entries().get("depth")).containsExactly((byte) 4, (byte) 5);
+        assertThat(media.entries().get("missing")).isNull();
+        assertThat(rows.get(1).getLong("id")).isEqualTo(9L);
+        assertThat(rows.get(1).getRaw("detail")).isNull();
+        assertThat(rows.get(1).getRaw("items")).isNull();
+        assertThat(rows.get(1).getRaw("media")).isNull();
+    }
+
     @Test
     void singleRowFile() throws IOException {
         Table table = createTableWithData("db", "single", 1);
