@@ -7,6 +7,7 @@ import org.pangrova.protocol.v2.LanceBlobReadResult;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -371,6 +372,89 @@ class RetainedBlobTransferTest {
             allow.countDown();
             stream.close();
             executor.shutdownNow();
+        }
+        assertThat(releases).hasValue(1);
+    }
+
+    @Test
+    void seekableChannelReadsOrdinaryOutOfOrderWindowsWithinItsOriginalFetchBudget() throws Exception {
+        var ranges = new ArrayList<String>();
+        var fetched = new AtomicLong();
+        var releases = new AtomicInteger();
+        var reader = (RetainedBlobTransfer.RangeReader) (offset, length) -> {
+            ranges.add(offset + ":" + length);
+            fetched.addAndGet(length);
+            return page(offset, length);
+        };
+        try (var channel = RetainedBlobTransfer.openChannel(PAYLOAD.length, 1, 6, 2, reader,
+                () -> {}, releases::incrementAndGet)) {
+            assertThat(channel.size()).isEqualTo(6);
+            assertThat(channel.position()).isZero();
+            channel.position(3);
+            assertThat(ranges).isEmpty();
+            var first = ByteBuffer.allocate(2);
+            assertThat(channel.read(first)).isEqualTo(2);
+            assertThat(first.array()).containsExactly(4, 5);
+            // Rewind inside the retained page without an extra SDK range.
+            channel.position(4);
+            var one = ByteBuffer.allocate(1);
+            assertThat(channel.read(one)).isOne();
+            assertThat(one.array()).containsExactly(5);
+            assertThat(ranges).containsExactly("4:2");
+
+            channel.position(0);
+            first.clear();
+            assertThat(channel.read(first)).isEqualTo(2);
+            assertThat(first.array()).containsExactly(1, 2);
+            channel.position(5);
+            one.clear();
+            assertThat(channel.read(one)).isOne();
+            assertThat(one.array()).containsExactly(6);
+            one.clear();
+            assertThat(channel.read(one)).isEqualTo(-1);
+            assertThat(releases).hasValue(0);
+
+            // An ordinary re-fetch spends the remaining original byte grant;
+            // a subsequent read inside that same retained page is local.
+            channel.position(3);
+            one.clear();
+            assertThat(channel.read(one)).isOne();
+            assertThat(one.array()).containsExactly(4);
+            channel.position(3);
+            one.clear();
+            assertThat(channel.read(one)).isOne();
+            assertThat(one.array()).containsExactly(4);
+            assertThat(ranges).containsExactly("4:2", "1:2", "6:1", "4:1");
+            assertThat(fetched).hasValue(6);
+            channel.position(channel.size() + 11);
+            one.clear();
+            assertThat(channel.read(one)).isEqualTo(-1);
+            assertThat(channel.isOpen()).isTrue();
+            channel.position(3);
+            assertThat(channel.read(one)).isOne();
+            assertThat(one.array()).containsExactly(4);
+            assertThat(fetched).hasValue(6);
+            assertThat(releases).hasValue(0);
+        }
+        assertThat(releases).hasValue(1);
+    }
+
+    @Test
+    void seekableEmptyTailVerifiesActualEofOnceAndReleasesOnClose() throws Exception {
+        var ranges = new ArrayList<String>();
+        var releases = new AtomicInteger();
+        try (var channel = RetainedBlobTransfer.openChannel(PAYLOAD.length, PAYLOAD.length, 0, 3,
+                (offset, length) -> {
+                    ranges.add(offset + ":" + length);
+                    return page(offset, length);
+                }, () -> {}, releases::incrementAndGet)) {
+            assertThat(channel.read(ByteBuffer.allocate(0))).isZero();
+            assertThat(ranges).isEmpty();
+            assertThat(channel.read(ByteBuffer.allocate(1))).isEqualTo(-1);
+            channel.position(0);
+            assertThat(channel.read(ByteBuffer.allocate(1))).isEqualTo(-1);
+            assertThat(ranges).containsExactly("7:0");
+            assertThat(releases).hasValue(0);
         }
         assertThat(releases).hasValue(1);
     }

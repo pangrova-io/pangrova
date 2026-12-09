@@ -2,6 +2,7 @@ package org.pangrova.streaming.format.debezium;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.streaming.api.cdc.CdcRow;
+import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 import org.pangrova.streaming.format.json.CdcRowParser;
 
 import java.io.IOException;
@@ -37,6 +38,9 @@ final class DebeziumLogicalRows {
         if (temporal != null) {
             return temporal;
         }
+        if (name.isEmpty() && "bytes".equals(schema.path("type").asText())) {
+            return binary(value);
+        }
         return switch (schema.path("type").asText("")) {
             case "struct" -> value.isObject() ? struct(value, schema) : CdcRowParser.decodeValue(value);
             case "array" -> value.isArray() ? array(value, schema.path("items")) : CdcRowParser.decodeValue(value);
@@ -44,6 +48,13 @@ final class DebeziumLogicalRows {
                 ? stringMap(value, schema.path("values")) : CdcRowParser.decodeValue(value);
             default -> CdcRowParser.decodeValue(value);
         };
+    }
+
+    private static byte[] binary(JsonNode value) throws IOException {
+        if (!value.isBinary() && !value.isTextual()) {
+            throw new CdcRecordConversionException("Binary source column has no encoded bytes", null);
+        }
+        return value.binaryValue();
     }
 
     private Map<String, Object> struct(JsonNode object, JsonNode schema) throws IOException {

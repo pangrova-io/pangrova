@@ -16,6 +16,7 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 
+import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
@@ -190,6 +191,12 @@ public final class PaimonRowConverter {
 
     private static byte[] toBytes(Object value) {
         if (value instanceof byte[] bytes) {
+            return bytes;
+        }
+        if (value instanceof ByteBuffer buffer) {
+            var view = buffer.duplicate();
+            byte[] bytes = new byte[view.remaining()];
+            view.get(bytes);
             return bytes;
         }
         return value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);

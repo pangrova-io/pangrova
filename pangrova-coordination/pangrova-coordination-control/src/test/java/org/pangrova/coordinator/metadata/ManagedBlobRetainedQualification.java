@@ -14,6 +14,7 @@ import org.pangrova.protocol.v2.ScanPartitionDetail;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.security.DigestOutputStream;
 import java.util.HexFormat;
 import java.util.List;
@@ -73,6 +74,10 @@ public final class ManagedBlobRetainedQualification {
         long middleOffset = WINDOW_BYTES - 13;
         var middle = readResumedRange(cell, session, middleOffset, 2L * WINDOW_BYTES + 31, 4099);
         var seek = readAfterSkip(cell, session, 2L * WINDOW_BYTES + 11, WINDOW_BYTES / 2 + 7);
+        var random = readRandomRange(cell, session, seek.offset(), seek.bytes());
+        if (!random.equals(seek)) {
+            throw new IllegalStateException("Independent seekable Blob range differs from the original bytes");
+        }
 
         var digest = Sha256Digests.sha256();
         long prefixSize = Math.min(cell.size(), WINDOW_BYTES);
@@ -137,6 +142,50 @@ public final class ManagedBlobRetainedQualification {
             copied = stream.transferTo(sink);
         }
         if (copied != bytes) throw new IllegalStateException("Retained seek-after-skip extent differs");
+        return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static RangeRead readRandomRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+            long offset, long bytes) throws IOException {
+        var digest = Sha256Digests.sha256();
+        long copied = 0;
+        try (var channel = cell.openChannel(session, 0, cell.size(), WINDOW_BYTES)) {
+            // An ordinary media decoder reads a header, rewinds in the cached
+            // window, visits another offset, then reads the selected payload.
+            var header = ByteBuffer.allocate(17);
+            channel.position(offset);
+            if (channel.read(header) != header.capacity()) {
+                throw new IllegalStateException("Retained random media header differs");
+            }
+            var rewind = ByteBuffer.allocate(4);
+            channel.position(offset + 3);
+            if (channel.read(rewind) != rewind.capacity()) {
+                throw new IllegalStateException("Retained random media rewind differs");
+            }
+            for (int index = 0; index < rewind.capacity(); index++) {
+                if (rewind.array()[index] != header.array()[index + 3]) {
+                    throw new IllegalStateException("Retained cached rewind differs from the original header");
+                }
+            }
+            channel.position(0);
+            if (channel.read(ByteBuffer.allocate(1)) != 1) {
+                throw new IllegalStateException("Retained random media prefix differs");
+            }
+            channel.position(offset);
+            var buffer = ByteBuffer.allocate(4096);
+            while (copied < bytes) {
+                buffer.clear();
+                buffer.limit((int) Math.min(buffer.capacity(), bytes - copied));
+                int count = channel.read(buffer);
+                if (count <= 0) throw new IllegalStateException("Retained random media extent differs");
+                digest.update(buffer.array(), 0, count);
+                copied += count;
+            }
+            channel.position(channel.size());
+            if (channel.read(ByteBuffer.allocate(1)) != -1) {
+                throw new IllegalStateException("Retained random media EOF differs");
+            }
+        }
         return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
     }
 
