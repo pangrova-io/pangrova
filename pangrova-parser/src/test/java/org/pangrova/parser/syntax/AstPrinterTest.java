@@ -203,6 +203,44 @@ class AstPrinterTest {
         assertRoundTrip("SELECT ROW(\"Spec ID\" => id, \"snap\"\"id\" => 1, \"select\" => NULL) FROM t");
     }
 
+    @Test
+    void recursiveCteWithColumnListRoundTrips() {
+        assertRoundTrip("WITH RECURSIVE roots(id) AS (SELECT 1 UNION ALL SELECT 2) SELECT * FROM roots");
+    }
+
+    @Test
+    void cteDepthFirstSearchRetainsSortAndSequence() {
+        assertRoundTrip("WITH RECURSIVE roots(id) AS (SELECT 1 UNION ALL SELECT 2) "
+                + "SEARCH DEPTH FIRST BY id DESC NULLS LAST SET visit_order SELECT * FROM roots");
+    }
+
+    @Test
+    void cteBreadthFirstWithCycleRetainsMarkersAndPath() {
+        assertRoundTrip("WITH RECURSIVE roots(id) AS (SELECT 1 UNION ALL SELECT 2) "
+                + "SEARCH BREADTH FIRST BY id SET visit_order "
+                + "CYCLE id SET cycle_mark TO 1 DEFAULT 0 USING path_col SELECT * FROM roots");
+    }
+
+    @Test
+    void multipleCteDefinitionsPreserveColumnLists() {
+        assertRoundTrip("WITH a(id) AS (SELECT 1), b(id) AS (SELECT 2) SELECT * FROM a, b");
+    }
+
+    @Test
+    void bernoulliSampleRetainsRepeatableSeedAndAlias() {
+        assertRoundTrip("SELECT * FROM orders TABLESAMPLE BERNOULLI(10) REPEATABLE(42) AS sampled");
+    }
+
+    @Test
+    void systemSampleRetainsPercentage() {
+        assertRoundTrip("SELECT * FROM orders TABLESAMPLE SYSTEM(25)");
+    }
+
+    @Test
+    void nullSortOrderingRoundTrips() {
+        assertRoundTrip("SELECT * FROM t ORDER BY id DESC NULLS LAST");
+    }
+
     // ── Helper: parse → print → parse round-trip ──
 
     private void assertRoundTrip(String sql) {

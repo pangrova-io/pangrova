@@ -244,8 +244,8 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         List<String> cycleColumns = ctx.columnNameList().identifier().stream()
                 .map(this::extractIdentifierText).toList();
         String cycleMarkColumn = extractIdentifierText(ctx.identifier().get(0));
-        LiteralValue cycleValue = (LiteralValue) visit(ctx.literal().get(0));
-        LiteralValue noCycleValue = (LiteralValue) visit(ctx.literal().get(1));
+        LiteralValue cycleValue = ((Literal) visit(ctx.literal().get(0))).value();
+        LiteralValue noCycleValue = ((Literal) visit(ctx.literal().get(1))).value();
         String pathColumn = extractIdentifierText(ctx.identifier().get(1));
         return new CteQuery.CycleClause(cycleColumns, cycleMarkColumn, cycleValue, noCycleValue, pathColumn);
     }

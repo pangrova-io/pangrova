@@ -192,14 +192,39 @@ public final class AstPrinter {
     }
 
     private String printCteQuery(CteQuery cte) {
-        var sb = new StringBuilder("WITH ");
+        var sb = new StringBuilder(cte.recursive() ? "WITH RECURSIVE " : "WITH ");
         for (int i = 0; i < cte.ctes().size(); i++) {
             if (i > 0) sb.append(", ");
-            var def = cte.ctes().get(i);
-            sb.append(quote(def.name())).append(" AS (").append(print(def.query())).append(')');
+            appendCteDefinition(sb, cte.ctes().get(i));
         }
         sb.append(' ').append(print(cte.body()));
         return sb.toString();
+    }
+
+    private void appendCteDefinition(StringBuilder sb, CteQuery.CteDefinition definition) {
+        sb.append(quote(definition.name()));
+        if (!definition.columnList().isEmpty()) {
+            sb.append('(').append(joinIdentifiers(definition.columnList())).append(')');
+        }
+        sb.append(" AS (").append(print(definition.query())).append(')');
+        definition.searchClause().ifPresent(search -> {
+            String prefix = switch (search.order()) {
+                case DEPTH_FIRST -> " SEARCH DEPTH FIRST BY ";
+                case BREADTH_FIRST -> " SEARCH BREADTH FIRST BY ";
+            };
+            sb.append(prefix).append(joinSortItems(search.orderBy())).append(" SET ")
+                    .append(quote(search.sequenceColumn()));
+        });
+        definition.cycleClause().ifPresent(cycle -> sb.append(" CYCLE ")
+                .append(joinIdentifiers(cycle.cycleColumns()))
+                .append(" SET ").append(quote(cycle.cycleMarkColumn()))
+                .append(" TO ").append(printLiteralValue(cycle.cycleValue()))
+                .append(" DEFAULT ").append(printLiteralValue(cycle.noCycleValue()))
+                .append(" USING ").append(quote(cycle.pathColumn())));
+    }
+
+    private String joinIdentifiers(List<String> identifiers) {
+        return identifiers.stream().map(this::quote).collect(Collectors.joining(", "));
     }
 
     private String setOpText(SetOperatorType op) {
@@ -284,9 +309,13 @@ public final class AstPrinter {
     }
 
     String printLiteral(Literal lit) {
-        var handler = literalDispatch.get(lit.value().getClass());
-        if (handler != null) return handler.apply(lit.value());
-        throw new IllegalArgumentException("Unknown literal type: " + lit.value().getClass());
+        return printLiteralValue(lit.value());
+    }
+
+    private String printLiteralValue(LiteralValue value) {
+        var handler = literalDispatch.get(value.getClass());
+        if (handler != null) return handler.apply(value);
+        throw new IllegalArgumentException("Unknown literal type: " + value.getClass());
     }
 
     String printId(Identifier id) {
@@ -530,6 +559,11 @@ public final class AstPrinter {
         }
         var sb = new StringBuilder(printId(ref.name()));
         ref.timeTravelSpec().ifPresent(tt -> sb.append(" ").append(printTimeTravel(tt)));
+        ref.tableSample().ifPresent(sample -> {
+            sb.append(" TABLESAMPLE ").append(sample.method().name()).append('(')
+                    .append(printExpr(sample.percentage())).append(')');
+            sample.seed().ifPresent(seed -> sb.append(" REPEATABLE(").append(printExpr(seed)).append(')'));
+        });
         ref.alias().ifPresent(a -> sb.append(" AS ").append(quote(a)));
         return sb.toString();
     }
@@ -548,8 +582,10 @@ public final class AstPrinter {
     }
 
     private String printSort(SortItem item) {
-        String s = printExpr(item.expression());
-        return item.direction().map(d -> s + " " + d.name()).orElse(s);
+        var sb = new StringBuilder(printExpr(item.expression()));
+        item.direction().ifPresent(direction -> sb.append(' ').append(direction.name()));
+        item.nullOrdering().ifPresent(ordering -> sb.append(" NULLS ").append(ordering.name()));
+        return sb.toString();
     }
 
     String joinExprs(List<Expression> exprs) {
