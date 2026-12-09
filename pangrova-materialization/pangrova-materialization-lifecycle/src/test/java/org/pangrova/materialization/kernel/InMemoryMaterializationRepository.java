@@ -1,6 +1,7 @@
 package org.pangrova.materialization.kernel;
 
 import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
+import org.pangrova.execution.api.identity.QueryId;
 import org.pangrova.materialization.api.enums.GcState;
 import org.pangrova.materialization.api.enums.GcDecision;
 
@@ -84,6 +85,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private final Map<AttemptId, List<SourcePin>> pinsByAttempt = new HashMap<>();
     private final Map<AttemptId, MaterializationWriteCapability> capabilities = new HashMap<>();
     private final List<GcLedgerEntry> gcLedger = new ArrayList<>();
+    private final List<Integer> queryRenewalBatchSizes = new ArrayList<>();
     private long gcRevision;
     private Optional<GenerationId> gcLast = Optional.empty();
     private Optional<GenerationId> gcUpper = Optional.empty();
@@ -1093,6 +1095,20 @@ public final class InMemoryMaterializationRepository implements MaterializationR
             }
             return renewed;
         });
+    }
+
+    @Override
+    public void renewQueryReaderPins(List<QueryId> queries, Instant expiresAt, Instant heartbeatAt) {
+        if (queries.isEmpty() || queries.size() > MaterializationRepository.MAX_QUERY_RENEWAL_BATCH) {
+            throw new IllegalArgumentException("Query reader renewal requires a nonempty bounded batch");
+        }
+        var batch = List.copyOf(queries);
+        queryRenewalBatchSizes.add(batch.size());
+        for (QueryId query : batch) renewReaderPins(ReaderId.query(query), expiresAt, heartbeatAt);
+    }
+
+    public List<Integer> queryRenewalBatchSizes() {
+        return List.copyOf(queryRenewalBatchSizes);
     }
 
     @Override

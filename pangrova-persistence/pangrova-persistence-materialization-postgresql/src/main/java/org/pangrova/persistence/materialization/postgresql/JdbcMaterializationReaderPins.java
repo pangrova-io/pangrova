@@ -6,8 +6,11 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.util.List;
 import java.util.UUID;
 import javax.sql.DataSource;
+import org.pangrova.execution.api.identity.QueryId;
+import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.GcLedgerEntry;
 import org.pangrova.materialization.api.domain.GenerationId;
@@ -157,6 +160,31 @@ final class JdbcMaterializationReaderPins {
             statement.executeUpdate();
         } catch (SQLException failure) {
             throw MaterializationException.repositoryFailure("renewReaderPins failed", failure);
+        }
+    }
+
+    void renewQueryReaderPins(List<QueryId> queries, Instant expiresAt, Instant heartbeatAt) {
+        if (queries.isEmpty() || queries.size() > MaterializationRepository.MAX_QUERY_RENEWAL_BATCH) {
+            throw new IllegalArgumentException("Query reader renewal requires a nonempty bounded batch");
+        }
+        var batch = List.copyOf(queries);
+        try (Connection connection = dataSource.getConnection();
+                PreparedStatement statement = connection.prepareStatement("""
+                        UPDATE materialization.reader_pins
+                        SET heartbeat_at=GREATEST(heartbeat_at, ?), expires_at=GREATEST(expires_at, ?)
+                        WHERE reader_kind='QUERY' AND reader_id=ANY(?)
+                        """)) {
+            var ids = connection.createArrayOf("varchar", batch.stream().map(QueryId::id).toArray(String[]::new));
+            try {
+                setInstant(statement, 1, heartbeatAt);
+                setInstant(statement, 2, expiresAt);
+                statement.setArray(3, ids);
+                statement.executeUpdate();
+            } finally {
+                ids.free();
+            }
+        } catch (SQLException failure) {
+            throw MaterializationException.repositoryFailure("renewQueryReaderPins failed", failure);
         }
     }
 
