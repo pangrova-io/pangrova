@@ -59,6 +59,9 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     // still complete and publish its real byte count after cancellation.
     void startCall();
     void completeCall(uint64_t bytes);
+    // One whole-file prospective allowance, consumed exactly once by its
+    // already admitted read owner after the original write completes.
+    void requireUnusedPayloadReservation(const TaskObjectReadBudget& owner, uint64_t bytes) const;
 
    private:
     friend class TaskObjectReadBudget;

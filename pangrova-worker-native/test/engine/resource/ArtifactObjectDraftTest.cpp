@@ -176,6 +176,39 @@ TEST(ArtifactObjectDraftTest, ReadsOriginalProviderVersionWithBoundedCommonBudge
   }
 }
 
+TEST(ArtifactObjectDraftTest, ReadsOriginalVersionThroughProspectiveReservationWithoutSecondDebit) {
+  const std::string bytes = "ordinary version with prospective verification";
+  std::istringstream source(bytes);
+  std::array<char, 7> window{};
+  const auto draft = ArtifactObjectDraft::inspect(source, "oss://warehouse/generation", "TABULAR_DATA", window);
+  rewindFileContent(source);
+  auto budget = std::make_shared<TaskObjectReadBudget>(bytes.size());
+  RecordingArtifactStorage storage(ArtifactObjectProvider::OSS);
+  std::string output;
+  {
+    auto reservation = budget->begin(bytes.size());
+    EXPECT_EQ(budget->requestedBytes(), bytes.size());
+    const auto original = storage.putVersionedFile(source, draft, nullptr, [&] {
+      EXPECT_EQ(budget->activeReads(), 1U);
+      EXPECT_EQ(budget->requestedBytes(), bytes.size());
+    });
+    storage.copyReservedVersionedFile(original, window, *budget, reservation,
+        [&](std::string_view part) {
+          EXPECT_EQ(budget->requestedBytes(), bytes.size());
+          output.append(part);
+        }, [] {});
+    EXPECT_EQ(budget->activeReads(), 1U);
+  }
+  EXPECT_EQ(output, bytes);
+  EXPECT_EQ(storage.opens(), 1);
+  const auto counters = budget->snapshot();
+  EXPECT_EQ(counters.requested_bytes, bytes.size());
+  EXPECT_EQ(counters.returned_bytes, bytes.size());
+  EXPECT_EQ(counters.payload_calls, (bytes.size() + window.size() - 1) / window.size());
+  EXPECT_EQ(counters.failed_calls, 0U);
+  EXPECT_EQ(budget->activeReads(), 0U);
+}
+
 TEST(ArtifactObjectDraftTest, LoadsPreparedPayloadWithOriginalContentIdentity) {
   const std::string bytes("ordinary payload with binary\0suffix", 35);
   std::array<char, 5> scratch{};

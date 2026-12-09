@@ -103,24 +103,31 @@ void requireDraft(const NativeMultipartState& state, const ArtifactObjectDraft& 
     throw std::logic_error("Multipart readback differs from original completed draft");
   }
 }
-}  // namespace
 
-NativeMultipartCompletionReceipt NativeMultipartTransfer::upload(
-    std::istream& source, const ArtifactObjectDraft& draft, uint32_t ordinal,
-    std::span<char> partBuffer, const ScopedMultipartTransport& transport,
-    NativeMultipartJournal& journal, const std::string& encryption, const std::string& kmsKey,
-    const std::function<void()>& checkpoint) {
-  const auto count = partCount(draft.content().size);
-  if (!checkpoint || partBuffer.size() != kPartBytes || ordinal >= 1024) {
+
+void requireUploadRequest(const ArtifactObjectDraft& draft, uint32_t ordinal,
+    std::span<char> partBuffer, const std::function<void()>& checkpoint) {
+  (void)partCount(draft.content().size);
+  if (!checkpoint || partBuffer.size() != NativeMultipartTransfer::kPartBytes || ordinal >= 1024) {
     throw std::invalid_argument("Multipart requires its task-owned bounded part and live owner");
   }
-  checkpoint();
-  auto state = journal.reserve(draft, ordinal);
-  requireDraft(state, draft);
-  if (state.phase == NativeMultipartPhase::COMPLETED) return *state.completion;
-  if (state.phase != NativeMultipartPhase::RESERVED && state.phase != NativeMultipartPhase::UPLOADING) {
+}
+
+void requirePublishablePhase(const NativeMultipartState& state) {
+  if (state.phase != NativeMultipartPhase::COMPLETED && state.phase != NativeMultipartPhase::RESERVED &&
+      state.phase != NativeMultipartPhase::UPLOADING) {
     throw std::runtime_error("Multipart has unresolved original provider evidence");
   }
+}
+
+NativeMultipartCompletionReceipt uploadReserved(std::istream& source, const ArtifactObjectDraft& draft,
+    std::span<char> partBuffer, const ScopedMultipartTransport& transport, NativeMultipartJournal& journal,
+    const NativeMultipartState& state, const std::string& encryption, const std::string& kmsKey,
+    const std::function<void()>& checkpoint) {
+  const auto count = partCount(draft.content().size);
+  requireDraft(state, draft);
+  requirePublishablePhase(state);
+  if (state.phase == NativeMultipartPhase::COMPLETED) return *state.completion;
 
   // Reuse the original opened spool, including previously ACKed part windows.
   // Only complete digest verification permits the provider's completion.
@@ -173,9 +180,10 @@ NativeMultipartCompletionReceipt NativeMultipartTransfer::upload(
   return receipt;
 }
 
-NativeMultipartReadback NativeMultipartTransfer::verifyOriginal(const ArtifactObjectDraft& draft, uint32_t ordinal,
+NativeMultipartReadback verifyReserved(const ArtifactObjectDraft& draft, uint32_t ordinal,
     std::span<char> scratch, ScopedArtifactStorage& independent, TaskObjectReadBudget& readBudget,
-    NativeMultipartJournal& journal, const std::function<void()>& checkpoint) {
+    TaskObjectReadBudget::Attempt* reserved, NativeMultipartJournal& journal,
+    const std::function<void()>& checkpoint) {
   if (!checkpoint || ordinal >= 1024 || scratch.empty() || scratch.size() > kExactReadRangeBytes) {
     throw std::invalid_argument("Multipart readback requires an independent exact reader and task grant");
   }
@@ -196,10 +204,34 @@ NativeMultipartReadback NativeMultipartTransfer::verifyOriginal(const ArtifactOb
   // The shared file reader measures every joined range and verifies the
   // complete actual SHA-256 against the original draft. Only a successful
   // whole-file comparison may produce the independently verified identity.
-  independent.copyVersionedFile(original, scratch, readBudget,
-      [](std::string_view) {}, checkpoint);
+  if (reserved) {
+    independent.copyReservedVersionedFile(original, scratch, readBudget, *reserved,
+        [](std::string_view) {}, checkpoint);
+  } else {
+    independent.copyVersionedFile(original, scratch, readBudget,
+        [](std::string_view) {}, checkpoint);
+  }
   journal.recordVerified(expected);
   return expected;
+}
+
+}  // namespace
+
+NativeMultipartCompletionReceipt NativeMultipartTransfer::upload(
+    std::istream& source, const ArtifactObjectDraft& draft, uint32_t ordinal,
+    std::span<char> partBuffer, const ScopedMultipartTransport& transport,
+    NativeMultipartJournal& journal, const std::string& encryption, const std::string& kmsKey,
+    const std::function<void()>& checkpoint) {
+  requireUploadRequest(draft, ordinal, partBuffer, checkpoint);
+  checkpoint();
+  auto state = journal.reserve(draft, ordinal);
+  return uploadReserved(source, draft, partBuffer, transport, journal, state, encryption, kmsKey, checkpoint);
+}
+
+NativeMultipartReadback NativeMultipartTransfer::verifyOriginal(const ArtifactObjectDraft& draft, uint32_t ordinal,
+    std::span<char> scratch, ScopedArtifactStorage& independent, TaskObjectReadBudget& readBudget,
+    NativeMultipartJournal& journal, const std::function<void()>& checkpoint) {
+  return verifyReserved(draft, ordinal, scratch, independent, readBudget, nullptr, journal, checkpoint);
 }
 
 ArtifactObjectRevision NativeMultipartTransfer::publishVerified(
@@ -214,8 +246,20 @@ ArtifactObjectRevision NativeMultipartTransfer::publishVerified(
   }
   auto journal = journals.create(ordinal);
   if (!journal) throw std::logic_error("Multipart publication has no original ordinal control");
-  auto completion = upload(source, draft, ordinal, partBuffer, transport, *journal, encryption, kmsKey, checkpoint);
-  auto readback = verifyOriginal(draft, ordinal, partBuffer, independent, readBudget, *journal, checkpoint);
+  requireUploadRequest(draft, ordinal, partBuffer, checkpoint);
+  checkpoint();
+  const auto state = journal->reserve(draft, ordinal);
+  requireDraft(state, draft);
+  requirePublishablePhase(state);
+  // Reserve the whole independent output read before initiating any new
+  // provider operation. The same task Attempt owns all later exact ranges.
+  // A previously verified durable result requires neither a second debit nor I/O.
+  std::optional<TaskObjectReadBudget::Attempt> reserved;
+  if (!state.verification) reserved.emplace(readBudget.begin(draft.content().size));
+  auto completion = uploadReserved(source, draft, partBuffer, transport, *journal, state,
+      encryption, kmsKey, checkpoint);
+  auto readback = verifyReserved(draft, ordinal, partBuffer, independent, readBudget,
+      reserved ? &*reserved : nullptr, *journal, checkpoint);
   if (readback.versionId != completion.versionId || readback.target != completion.upload.target ||
       readback.sha256 != draft.content().sha256) {
     throw std::logic_error("Multipart publication differs from its original completion and readback");

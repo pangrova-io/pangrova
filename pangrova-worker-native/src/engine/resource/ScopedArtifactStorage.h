@@ -71,20 +71,15 @@ class ScopedArtifactStorage {
   void copyVersionedFile(const ArtifactObjectRevision& original, std::span<char> scratch,
       TaskObjectReadBudget& budget, const std::function<void(std::string_view)>& consume,
       const std::function<void()>& checkpoint) {
-    if (original.provider() != provider() || scratch.empty() || scratch.size() > kExactReadRangeBytes) {
-      throw std::invalid_argument("Invalid scoped artifact materialization");
-    }
-    // Open lazily after whole-file budget admission and its first entered
-    // operation. One immutable provider reader survives every joined window
-    // and caller consumption, rather than rebuilding it per range.
-    std::unique_ptr<ScopedObjectVersionReader> reader;
-    copyAdmittedFileRanges({original.sha256(), original.size()}, scratch, budget,
-        [&](uint64_t offset, std::span<char> window) -> std::string_view {
-          requireExactReadRange(original.size(), offset, window.size());
-          if (!reader) reader = requireOriginalReader(original);
-          reader->readRange(offset, window.size(), window.data());
-          return {window.data(), window.size()};
-        }, consume, checkpoint);
+    copyVersioned(original, scratch, budget, nullptr, consume, checkpoint);
+  }
+
+  // Consume the output readback allowance already reserved by the same
+  // task before its original provider publication.
+  void copyReservedVersionedFile(const ArtifactObjectRevision& original, std::span<char> scratch,
+      TaskObjectReadBudget& budget, TaskObjectReadBudget::Attempt& reserved,
+      const std::function<void(std::string_view)>& consume, const std::function<void()>& checkpoint) {
+    copyVersioned(original, scratch, budget, &reserved, consume, checkpoint);
   }
 
  protected:
@@ -97,6 +92,29 @@ class ScopedArtifactStorage {
       facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint) = 0;
 
  private:
+  void copyVersioned(const ArtifactObjectRevision& original, std::span<char> scratch,
+      TaskObjectReadBudget& budget, TaskObjectReadBudget::Attempt* reserved,
+      const std::function<void(std::string_view)>& consume, const std::function<void()>& checkpoint) {
+    if (original.provider() != provider() || scratch.empty() || scratch.size() > kExactReadRangeBytes) {
+      throw std::invalid_argument("Invalid scoped artifact materialization");
+    }
+    // Open lazily after whole-file budget admission and its first entered
+    // operation. One immutable provider reader survives every joined window.
+    std::unique_ptr<ScopedObjectVersionReader> reader;
+    const auto read = [&](uint64_t offset, std::span<char> window) -> std::string_view {
+      requireExactReadRange(original.size(), offset, window.size());
+      if (!reader) reader = requireOriginalReader(original);
+      reader->readRange(offset, window.size(), window.data());
+      return {window.data(), window.size()};
+    };
+    if (reserved) {
+      copyReservedFileRanges({original.sha256(), original.size()}, scratch, budget, *reserved,
+          read, consume, checkpoint);
+    } else {
+      copyAdmittedFileRanges({original.sha256(), original.size()}, scratch, budget, read, consume, checkpoint);
+    }
+  }
+
   std::unique_ptr<ScopedObjectVersionReader> requireOriginalReader(const ArtifactObjectRevision& original) {
     auto reader = openOriginalVersion(original);
     if (!reader) throw std::logic_error("Scoped artifact has no original version reader");
