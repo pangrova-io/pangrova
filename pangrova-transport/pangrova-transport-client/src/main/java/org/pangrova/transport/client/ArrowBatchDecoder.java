@@ -39,7 +39,6 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.ExtensionTypeRegistry;
 import org.apache.arrow.vector.types.pojo.Schema;
-import org.apache.arrow.vector.util.DictionaryUtility;
 import org.apache.arrow.vector.util.Text;
 
 import java.io.ByteArrayInputStream;
@@ -49,7 +48,6 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.time.DateTimeException;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -112,7 +110,7 @@ public final class ArrowBatchDecoder {
 
     private static ResultBatch readAllBatches(ArrowStreamReader reader, int maxRows) throws IOException {
         VectorSchemaRoot root = reader.getVectorSchemaRoot();
-        List<ColumnDescriptor> columns = buildColumns(root.getSchema(), reader);
+        List<ColumnDescriptor> columns = buildColumns(ResultSchemaIdentity.capture(root.getSchema(), reader).logical());
         if (columns.isEmpty()) {
             return ResultBatch.EMPTY;
         }
@@ -378,16 +376,8 @@ public final class ArrowBatchDecoder {
         return result;
     }
 
-    static List<ColumnDescriptor> buildColumns(Schema schema, DictionaryProvider dictionaries) {
-        List<Field> fields = schema.getFields();
-        List<ColumnDescriptor> columns = new ArrayList<>(fields.size());
-        var usedDictionaries = new HashSet<Long>();
-        for (Field field : fields) {
-            // Arrow Flight/IPC exposes memory-format integer indexes. The official
-            // schema conversion restores the logical dictionary value type.
-            columns.add(toDescriptor(DictionaryUtility.toMessageFormat(field, dictionaries, usedDictionaries)));
-        }
-        return columns;
+    static List<ColumnDescriptor> buildColumns(Schema schema) {
+        return schema.getFields().stream().map(ArrowBatchDecoder::toDescriptor).toList();
     }
 
     private static ColumnDescriptor toDescriptor(Field field) {

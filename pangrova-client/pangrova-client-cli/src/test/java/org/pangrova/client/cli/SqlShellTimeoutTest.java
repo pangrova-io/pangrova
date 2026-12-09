@@ -476,6 +476,11 @@ class SqlShellTimeoutTest {
     private static DetachableResultCursor emptyCursor() {
         return new DetachableResultCursor() {
             @Override
+            public org.pangrova.transport.client.ResultSchemaIdentity schemaIdentity() {
+                throw new AssertionError("SQL timeout fixture does not inspect schema identity");
+            }
+
+            @Override
             public List<ColumnDescriptor> columns() {
                 return List.of(new ColumnDescriptor("value", Types.INTEGER, "INTEGER", 10, 0, true, Optional.empty()));
             }

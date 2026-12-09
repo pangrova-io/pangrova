@@ -9,6 +9,9 @@ package org.pangrova.transport.client;
  */
 public interface DetachableResultCursor extends ResultCursor {
 
+    /** Exact logical result schema, independent of transport dictionary encoding. */
+    ResultSchemaIdentity schemaIdentity();
+
     /** Detaches this stream and closes the cursor; the returned authority resumes it later. */
     DetachedResult detach();
 }

@@ -4,6 +4,7 @@ import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.transport.client.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.ResultSchemaIdentity;
 
 import java.util.List;
 import java.util.Objects;
@@ -20,6 +21,7 @@ public final class DatasetLogicalRangeCursor implements ResultCursor {
     private final DatasetRangeRequest request;
     private final QueryObservation observation;
     private final List<ColumnDescriptor> columns;
+    private final ResultSchemaIdentity schemaIdentity;
     private DatasetReadCursor page;
     private long position;
     private boolean onRow;
@@ -33,6 +35,7 @@ public final class DatasetLogicalRangeCursor implements ResultCursor {
         position = request.start();
         page = openNextPage();
         columns = List.copyOf(page.columns());
+        schemaIdentity = page.schemaIdentity();
     }
 
     /** Original immutable logical range, not a read lease or consumption receipt. */
@@ -40,6 +43,8 @@ public final class DatasetLogicalRangeCursor implements ResultCursor {
 
     @Override
     public List<ColumnDescriptor> columns() { return columns; }
+
+    public ResultSchemaIdentity schemaIdentity() { return schemaIdentity; }
 
     /** Returns the immutable global ordinal only while positioned on a delivered row. */
     public long ordinal() {
@@ -73,8 +78,8 @@ public final class DatasetLogicalRangeCursor implements ResultCursor {
                     return false;
                 }
                 page = openNextPage();
-                if (!columns.equals(page.columns())) {
-                    throw DatasetReadWire.invalid("Dataset logical range column metadata differs between pages");
+                if (!schemaIdentity.equals(page.schemaIdentity())) {
+                    throw DatasetReadWire.invalid("Dataset logical range schema differs between pages");
                 }
             }
         } catch (RuntimeException | Error failure) {

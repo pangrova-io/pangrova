@@ -381,6 +381,7 @@ public final class FlightResultFetcher implements AutoCloseable {
         private final FlightStream stream;
         private VectorSchemaRoot root;
         private List<ColumnDescriptor> columns;
+        private ResultSchemaIdentity schemaIdentity;
         private TransportException readFailure;
         private int row = -1;
         private boolean exhausted;
@@ -410,7 +411,8 @@ public final class FlightResultFetcher implements AutoCloseable {
                         + detail(endpoint), -1, null);
             }
             if (readColumnDescriptors) {
-                columns = List.copyOf(ArrowBatchDecoder.buildColumns(root.getSchema(), stream.getDictionaryProvider()));
+                schemaIdentity = ResultSchemaIdentity.capture(root.getSchema(), stream.getDictionaryProvider());
+                columns = ArrowBatchDecoder.buildColumns(schemaIdentity.logical());
             }
         }
 
@@ -475,6 +477,11 @@ public final class FlightResultFetcher implements AutoCloseable {
         @Override
         public List<ColumnDescriptor> columns() {
             return columns;
+        }
+
+        @Override
+        public ResultSchemaIdentity schemaIdentity() {
+            return schemaIdentity;
         }
 
         @Override

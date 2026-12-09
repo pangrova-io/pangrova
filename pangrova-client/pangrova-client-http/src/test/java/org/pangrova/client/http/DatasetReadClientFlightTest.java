@@ -14,11 +14,12 @@ import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
-import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
@@ -41,7 +42,6 @@ import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.transport.client.ColumnDescriptor;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -147,7 +147,7 @@ class DatasetReadClientFlightTest {
                 assertThat(fixture.statusCalls).hasValue(1);
                 assertThat(fixture.closeCalls).hasValue(1);
             }
-            assertIpcPayload(bytes.toByteArray(), 1);
+            DatasetReadFlightTestData.assertIpcPayload(bytes.toByteArray(), 1, COLUMNS);
             assertThat(fixture.openRequests).containsExactly(expectedRange(request));
             assertThat(fixture.flightCalls).hasValue(1);
         }
@@ -166,42 +166,18 @@ class DatasetReadClientFlightTest {
                 assertThat(fixture.closeCalls).hasValue(1);
             }
             assertThat(published.rowCount()).isNull();
-            assertIpcPayload(bytes.toByteArray(), 1);
+            DatasetReadFlightTestData.assertIpcPayload(bytes.toByteArray(), 1, COLUMNS);
             assertThat(fixture.openPaths).containsExactly(
                     "/v1/training-datasets/lake/training/samples/versions/7/open-snapshot");
             assertThat(fixture.flightCalls).hasValue(1);
         }
     }
 
-    private static void assertIpcPayload(byte[] bytes, int pages) throws IOException {
-        try (var allocator = new RootAllocator(16L * 1024 * 1024);
-                var reader = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
-            var values = new ArrayList<Long>();
-            var payloads = new ArrayList<byte[]>();
-            while (reader.loadNextBatch()) {
-                var root = reader.getVectorSchemaRoot();
-                var ids = (BigIntVector) root.getVector(0);
-                var binary = (VarBinaryVector) root.getVector(1);
-                for (int row = 0; row < root.getRowCount(); row++) {
-                    values.add(ids.get(row));
-                    payloads.add(binary.get(row));
-                }
-            }
-            assertThat(reader.getVectorSchemaRoot().getSchema().getFields())
-                    .extracting(org.apache.arrow.vector.types.pojo.Field::getName).containsExactlyElementsOf(COLUMNS);
-            assertThat(values).hasSize(pages * 3);
-            for (int offset = 0; offset < values.size(); offset += 3) {
-                assertThat(values.subList(offset, offset + 3)).containsExactly(41L, 42L, 43L);
-                assertThat(payloads.get(offset)).containsExactly(1);
-                assertThat(payloads.get(offset + 1)).isNull();
-                assertThat(payloads.get(offset + 2)).containsExactly(3);
-            }
-        }
-    }
-
-    @Test
-    void logicalRangeStreamsTwoActualFlightPagesInImmutableOrdinalOrder() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void logicalRangeStreamsTwoActualFlightPagesInImmutableOrdinalOrder(boolean dictionaryPages) throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.dictionaryPages = dictionaryPages;
             var request = logicalRange();
             try (var cursor = rest.trainingDatasets().openLogicalRange(request, TIMEOUT)) {
                 assertThat(cursor.range()).isEqualTo(request);
@@ -209,9 +185,15 @@ class DatasetReadClientFlightTest {
                 assertThat(fixture.plannedRequests).hasSize(1);
                 var ordinals = new ArrayList<Long>();
                 var values = new ArrayList<Long>();
+                var schema = cursor.schemaIdentity();
+                assertThat(schema).isNotNull();
                 while (cursor.next()) {
                     ordinals.add(cursor.ordinal());
                     values.add((Long) cursor.value(0));
+                    assertThat(cursor.schemaIdentity()).isSameAs(schema);
+                    int number = Math.toIntExact((cursor.ordinal() - START) % 3);
+                    if (number == 1) assertThat(cursor.value(1)).isNull();
+                    else assertThat((byte[]) cursor.value(1)).containsExactly((byte) (number + 1));
                 }
                 assertThat(ordinals).containsExactly(100L, 101L, 102L, 103L, 104L, 105L);
                 assertThat(values).containsExactly(41L, 42L, 43L, 41L, 42L, 43L);
@@ -240,7 +222,7 @@ class DatasetReadClientFlightTest {
                 assertThat(rest.trainingDatasets().exportLogicalRangeArrowIpc(request, output, TIMEOUT)).isEqualTo(6);
                 assertThat(output.isOpen()).isTrue();
             }
-            assertIpcPayload(bytes.toByteArray(), 2);
+            DatasetReadFlightTestData.assertIpcPayload(bytes.toByteArray(), 2, COLUMNS);
             var remainder = new DatasetRangeRequest(request.versionStatus(), STOP, request.stop(), COLUMNS);
             assertThat(fixture.plannedRequests).containsExactly(expectedRange(request), expectedRange(remainder));
             assertThat(fixture.flightCalls).hasValue(2);
@@ -570,6 +552,7 @@ class DatasetReadClientFlightTest {
         private volatile boolean terminalFailure;
         private volatile boolean holdOpen;
         private volatile boolean wrongSchema;
+        private volatile boolean dictionaryPages;
         private volatile boolean wrongLiveIdentity;
         private volatile boolean closeFailure;
         private volatile boolean nonAcknowledgingClose;
@@ -715,9 +698,16 @@ class DatasetReadClientFlightTest {
                 var read = active.get();
                 assertThat(read).isNotNull();
                 assertThat(new String(ticket.getBytes(), StandardCharsets.UTF_8)).isEqualTo(read.id);
-                flightCalls.incrementAndGet();
+                int page = flightCalls.incrementAndGet();
                 listener.setOnCancelHandler(cancelled::countDown);
-                writer.execute(() -> produce(read, listener));
+                writer.execute(() -> {
+                    if (dictionaryPages) {
+                        DatasetReadFlightTestData.produceDictionary(
+                                allocator, rows, listener, page, () -> read.sent.set(true));
+                    } else {
+                        produce(read, listener);
+                    }
+                });
             }
 
             private void produce(Read read, FlightProducer.ServerStreamListener listener) {

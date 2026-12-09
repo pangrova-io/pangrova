@@ -14,7 +14,7 @@ import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.transport.client.FlightResultFetcher;
-import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.DetachableResultCursor;
 
 import java.io.IOException;
 import java.nio.channels.WritableByteChannel;
@@ -49,7 +49,7 @@ public final class DatasetClient {
     }
 
     /** The REST owner owns result transport and exact admitting-origin query observation. */
-    record ReadAccess(BiFunction<ResultEndpoint, Long, ResultCursor> open,
+    record ReadAccess(BiFunction<ResultEndpoint, Long, DetachableResultCursor> open,
             BiFunction<String, EndpointSelector.Selection, QueryObservation.StatusReader> status,
             IpcExporter ipc, IpcSequenceFactory sequences) {}
 
@@ -221,13 +221,14 @@ public final class DatasetClient {
             String path, Object payload, Function<JsonNode, DatasetReadWire.Opened> decoder,
             QueryObservation observation) {
         var admission = admit(status, path, payload, decoder, observation);
-        ResultCursor source = null;
+        DetachableResultCursor source = null;
         try {
             source = reads.open().apply(admission.endpoint(), admission.deadlineEpochMillis());
             return new DatasetReadCursor(status, range, admission.readId(), admission.expires(), columns, source,
                     admission.observation(), admission.status(), admission.release());
         } catch (RuntimeException | Error failure) {
-            ResourceCloser.closeAll(failure, ResourceCloser.present(source, ResultCursor::close), admission.release());
+            ResourceCloser.closeAll(failure, ResourceCloser.present(source, DetachableResultCursor::close),
+                    admission.release());
             throw failure;
         }
     }
