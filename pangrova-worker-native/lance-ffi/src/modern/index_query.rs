@@ -164,6 +164,56 @@ impl AcceptedScalarQuery {
 }
 
 impl SnapshotReadSession {
+    /// Select the single complete segment for this requested field, not
+    /// the first segment in the dataset. Other independent field indexes
+    /// remain ordinary declarations and are never granted read receipts.
+    /// Keep both passes bounded by the original immutable metadata pages.
+    async fn select_single_field_segment(
+        &self,
+        manifest_sha256: [u8; 32],
+        field_id: i32,
+    ) -> Result<(usize, &IndexMetadata)> {
+        let mut selected = None;
+        let mut offset = 0;
+        loop {
+            let page = self.index_inventory_page(
+                manifest_sha256, offset, MAX_INDEX_PAGE_SEGMENTS,
+            ).await?;
+            for (relative, segment) in page.segments.iter().enumerate() {
+                if !segment.fields.contains(&field_id) {
+                    continue;
+                }
+                if segment.fields.as_slice() != [field_id] || selected.is_some() {
+                    return Err(invalid("Selected scalar field does not have one unambiguous segment"));
+                }
+                selected = Some((offset + relative, segment));
+            }
+            let Some(next) = page.next_offset else { break; };
+            offset = next;
+        }
+        let (ordinal, segment) = selected
+            .ok_or_else(|| invalid("Selected scalar field has no complete index segment"))?;
+
+        // The key field can be independent of the other dataset indexes,
+        // but the requested logical index itself must still have exactly
+        // one contributor. Do not query a subset of similarly named
+        // or physically aliased segments.
+        offset = 0;
+        loop {
+            let page = self.index_inventory_page(
+                manifest_sha256, offset, MAX_INDEX_PAGE_SEGMENTS,
+            ).await?;
+            if page.segments.iter().enumerate().any(|(relative, other)|
+                offset + relative != ordinal && (other.name == segment.name || other.uuid == segment.uuid))
+            {
+                return Err(invalid("Selected scalar logical index has more than one segment contributor"));
+            }
+            let Some(next) = page.next_offset else { break; };
+            offset = next;
+        }
+        Ok((ordinal, segment))
+    }
+
     /// Shared positive authority for exact integer scalar operations. The
     /// selected immutable single segment must cover the entire ordinary
     /// snapshot, and all its actual declared receipts must be admitted.
@@ -181,13 +231,8 @@ impl SnapshotReadSession {
         {
             return Err(invalid("Selected scalar query requires its bounded ordinary snapshot"));
         }
-        let declaration = self.index_inventory_page(manifest_sha256, 0, 1).await?;
-        if declaration.total_segments != 1 {
-            return Err(invalid("Selected scalar query requires one complete index segment"));
-        }
-        let segment = &declaration.segments[0];
-        if segment.fields.as_slice() != [field_id]
-            || segment.base_id.is_some()
+        let (segment_offset, segment) = self.select_single_field_segment(manifest_sha256, field_id).await?;
+        if segment.base_id.is_some()
             || segment.dataset_version > self.manifest.version
         {
             return Err(invalid("Selected index differs from the accepted scalar field"));
@@ -234,7 +279,7 @@ impl SnapshotReadSession {
             return Err(invalid("Selected scalar segment does not cover the whole snapshot"));
         }
 
-        let index_page = self.index_file_page(manifest_sha256, 0, 0, MAX_INDEX_FILE_PAGE).await?
+        let index_page = self.index_file_page(manifest_sha256, segment_offset, 0, MAX_INDEX_FILE_PAGE).await?
             .ok_or_else(|| invalid("Selected scalar index file declarations are unavailable"))?;
         if index_page.next_offset.is_some() || index_page.files.is_empty() {
             return Err(invalid("Selected scalar query exceeds its bounded index file inventory"));

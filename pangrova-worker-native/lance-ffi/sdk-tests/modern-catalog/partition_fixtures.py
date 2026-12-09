@@ -126,6 +126,9 @@ def generate(root: Path) -> None:
     indexed.create_scalar_index("category", "BITMAP")
     second = snapshot_entry(root, "two-indices", indexed, directory,
                             ["key", "category", "payload"], include_lineage=False, include_rows=False)
+    # The independent official pre-index flat oracle also applies to this
+    # historical two-index snapshot: only metadata and index objects changed.
+    second["index_match_rows"] = index_match_rows
     assert before["version"] < first["version"] < second["version"]
     (root / "index-inventory-fixtures.json").write_text(
         json.dumps([before, first, second], indent=2) + "\n")

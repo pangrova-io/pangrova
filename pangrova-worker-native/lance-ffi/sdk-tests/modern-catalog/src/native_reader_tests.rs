@@ -1951,80 +1951,95 @@ fn exact_selected_sdk_scalar_count_consumes_real_index_receipts() {
         let fixtures: Value = serde_json::from_slice(
             &std::fs::read(root.join("index-inventory-fixtures.json")).unwrap(),
         ).unwrap();
-        let fixture = &fixtures[1];
-        let digest = hash(&fixture["manifest"]["sha256"]);
-        let directory = root.join(fixture["root"].as_str().unwrap());
-        let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
-        let declarations = open(input(&root, fixture, &store).await).await.unwrap();
-        let page = declarations.index_inventory_page(digest, 0, 1).await.unwrap();
-        let segment = &page.segments[0];
-        let field_id = segment.fields[0];
-        assert_eq!(page.total_segments, 1);
-        assert_eq!(segment.name, "key_idx");
-        let mut accepted = input(&root, fixture, &store).await;
-        // Test-only observations of actual SDK-declared file locations;
-        // the production query consumes already accepted original receipts.
-        for file in segment.files.as_ref().unwrap() {
-            let location = Path::from_absolute_path(directory.join("_indices")
-                .join(segment.uuid.to_string()).join(&file.path)).unwrap();
-            let observed = observe(store.as_ref(), &location, None).await.unwrap();
-            assert_eq!(observed.size, file.size_bytes);
-            let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
-            assert!(accepted.objects.insert((None, location), exact).is_none());
-        }
-        let exact = open(accepted).await.unwrap();
-        // Compare actual direct selected segment results with the independent
-        // official flat scanner row-address oracle, including duplicates.
-        for key in [42, 123, 456] {
-            let mut expected = fixture["index_match_rows"].as_array().unwrap().iter()
-                .filter(|row| row["key"].as_i64() == Some(key))
-                .map(|row| number(&row["_rowaddr"])).collect::<Vec<_>>();
-            expected.sort_unstable();
-            assert_eq!(exact.count_indexed_i64(digest, field_id, key).await.unwrap(),
-                expected.len() as u64);
-            let selected = exact.indexed_i64_addresses(digest, field_id, key).await.unwrap();
-            assert_eq!(selected.version, number(&fixture["version"]));
-            assert_eq!(selected.manifest_sha256, digest);
-            assert_eq!(selected.segment_uuid, segment.uuid);
-            let mut actual = Vec::new();
-            let mut offset = 0;
-            loop {
-                let page = selected.page(digest, offset, 1).unwrap();
-                assert_eq!(page.total_matches, expected.len());
-                assert!(page.addresses.len() <= 1);
-                actual.extend_from_slice(page.addresses);
-                let Some(next) = page.next_offset else { break };
-                offset = next;
+        for fixture_index in [1, 2] {
+            let fixture = &fixtures[fixture_index];
+            let digest = hash(&fixture["manifest"]["sha256"]);
+            let directory = root.join(fixture["root"].as_str().unwrap());
+            let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+            let declarations = open(input(&root, fixture, &store).await).await.unwrap();
+            let page = declarations.index_inventory_page(digest, 0, fixture_index).await.unwrap();
+            assert_eq!(page.total_segments, fixture_index);
+            let segment = page.segments.iter().find(|item| item.name == "key_idx").unwrap();
+            let field_id = segment.fields[0];
+            if fixture_index == 2 {
+                assert!(page.segments.iter().any(|item| item.name == "category_idx"
+                    && !item.fields.contains(&field_id)));
             }
-            assert_eq!(actual, expected);
-            let mut expected_payloads = fixture["index_match_rows"].as_array().unwrap().iter()
-                .filter(|row| row["key"].as_i64() == Some(key))
-                .map(|row| (number(&row["_rowaddr"]), row["payload"].as_i64().unwrap()))
-                .collect::<Vec<_>>();
-            expected_payloads.sort_unstable();
-            let mut projected = Vec::new();
-            let mut offset = 0;
-            loop {
-                let page = selected.read_page(digest, offset, 1, &["payload", "key"])
-                    .await.unwrap();
-                assert_eq!(page.version, number(&fixture["version"]));
-                assert_eq!(page.manifest_sha256, digest);
-                assert_eq!(page.segment_uuid, segment.uuid);
-                assert_eq!(page.total_matches, expected.len());
-                assert_eq!(page.batch.num_rows(), 1);
-                assert_eq!(page.batch.schema().field(0).name(), "payload");
-                assert_eq!(page.batch.schema().field(1).name(), "key");
-                let payload = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-                let matched = page.batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-                let actual_addr = page.batch.column(2).as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap();
-                assert_eq!(matched.value(0), key);
-                projected.push((actual_addr.value(0), payload.value(0)));
-                let Some(next) = page.next_offset else { break };
-                offset = next;
+            let mut accepted = input(&root, fixture, &store).await;
+            // Test-only observations of actual SDK-declared file locations;
+            // the production query consumes already accepted original receipts.
+            for file in segment.files.as_ref().unwrap() {
+                let location = Path::from_absolute_path(directory.join("_indices")
+                    .join(segment.uuid.to_string()).join(&file.path)).unwrap();
+                let observed = observe(store.as_ref(), &location, None).await.unwrap();
+                assert_eq!(observed.size, file.size_bytes);
+                let exact = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
+                assert!(accepted.objects.insert((None, location), exact).is_none());
             }
-            assert_eq!(projected, expected_payloads);
+            // The unrelated category index is deliberately not part of this
+            // original key-only SDK receipt scope, even in the two-index manifest.
+            if fixture_index == 2 {
+                let category = page.segments.iter().find(|item| item.name == "category_idx").unwrap();
+                assert!(category.files.as_ref().unwrap().iter().all(|file| {
+                    let location = Path::from_absolute_path(directory.join("_indices")
+                        .join(category.uuid.to_string()).join(&file.path)).unwrap();
+                    !accepted.objects.contains_key(&(None, location))
+                }));
+            }
+            let exact = open(accepted).await.unwrap();
+            // Compare actual direct selected segment results with the independent
+            // official flat scanner row-address oracle, including duplicates.
+            for key in [42, 123, 456] {
+                let mut expected = fixture["index_match_rows"].as_array().unwrap().iter()
+                    .filter(|row| row["key"].as_i64() == Some(key))
+                    .map(|row| number(&row["_rowaddr"])).collect::<Vec<_>>();
+                expected.sort_unstable();
+                assert_eq!(exact.count_indexed_i64(digest, field_id, key).await.unwrap(),
+                    expected.len() as u64);
+                let selected = exact.indexed_i64_addresses(digest, field_id, key).await.unwrap();
+                assert_eq!(selected.version, number(&fixture["version"]));
+                assert_eq!(selected.manifest_sha256, digest);
+                assert_eq!(selected.segment_uuid, segment.uuid);
+                let mut actual = Vec::new();
+                let mut offset = 0;
+                loop {
+                    let page = selected.page(digest, offset, 1).unwrap();
+                    assert_eq!(page.total_matches, expected.len());
+                    assert!(page.addresses.len() <= 1);
+                    actual.extend_from_slice(page.addresses);
+                    let Some(next) = page.next_offset else { break };
+                    offset = next;
+                }
+                assert_eq!(actual, expected);
+                let mut expected_payloads = fixture["index_match_rows"].as_array().unwrap().iter()
+                    .filter(|row| row["key"].as_i64() == Some(key))
+                    .map(|row| (number(&row["_rowaddr"]), row["payload"].as_i64().unwrap()))
+                    .collect::<Vec<_>>();
+                expected_payloads.sort_unstable();
+                let mut projected = Vec::new();
+                let mut offset = 0;
+                loop {
+                    let page = selected.read_page(digest, offset, 1, &["payload", "key"])
+                        .await.unwrap();
+                    assert_eq!(page.version, number(&fixture["version"]));
+                    assert_eq!(page.manifest_sha256, digest);
+                    assert_eq!(page.segment_uuid, segment.uuid);
+                    assert_eq!(page.total_matches, expected.len());
+                    assert_eq!(page.batch.num_rows(), 1);
+                    assert_eq!(page.batch.schema().field(0).name(), "payload");
+                    assert_eq!(page.batch.schema().field(1).name(), "key");
+                    let payload = page.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                    let matched = page.batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                    let actual_addr = page.batch.column(2).as_any().downcast_ref::<arrow_array::UInt64Array>().unwrap();
+                    assert_eq!(matched.value(0), key);
+                    projected.push((actual_addr.value(0), payload.value(0)));
+                    let Some(next) = page.next_offset else { break };
+                    offset = next;
+                }
+                assert_eq!(projected, expected_payloads);
+            }
+            assert!(exact.stable_rows.get().is_none());
         }
-        assert!(exact.stable_rows.get().is_none());
     });
 }
 
