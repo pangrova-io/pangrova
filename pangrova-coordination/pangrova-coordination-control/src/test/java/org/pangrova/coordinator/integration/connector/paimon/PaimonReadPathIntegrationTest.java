@@ -89,7 +89,7 @@ class PaimonReadPathIntegrationTest {
         catalog = buildCatalog();
         catalog.createDatabase(DATABASE, false);
         testTable = createTableWithData();
-        org.pangrova.connector.paimon.PaimonSplitRegistry registry = new org.pangrova.connector.paimon.PaimonSplitRegistry();
+        PaimonSplitRegistry registry = new PaimonSplitRegistry();
         metadata = new PaimonMetadata(catalog, CATALOG_NAME, registry);
         metadata.beginQuery(QUERY.authority());
         splitManager = new PaimonSplitManager(catalog, registry);
@@ -274,6 +274,102 @@ class PaimonReadPathIntegrationTest {
         assertThat(row).isNotNull();
         assertThat(row.getRaw("name")).isEqualTo("updated_0");
         assertThat(row.getRaw("amount")).isEqualTo(99.0);
+    }
+
+    @Test
+    void reorderedProjectionReadsOnlySelectedValuesThroughNativePageCodec() {
+        var expected = readAllRows(allColumnHandles()).stream()
+                .map(row -> List.of(row.getRaw("amount"), row.getRaw("name"))).toList();
+        var values = new ArrayList<List<Object>>();
+        var all = allColumnHandles();
+        var projected = List.of(all.get(2), all.get(1));
+        for (ConnectorSplit split : drainSplits()) {
+            var source = pageSourceProvider.createPageSource(
+                    TX, SESSION, split, createTestTableHandle(), projected, NO_FILTER);
+            try {
+                assertThat(source.preferredFormat())
+                        .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.NATIVE);
+                while (!source.isFinished()) {
+                    var next = source.getNextNativePage();
+                    if (next == null) continue;
+                    try (next) {
+                        assertThat(next.getColumnCount()).isEqualTo(2);
+                        var page = org.pangrova.batch.codec.ConnectorBinaryPageCodec.toPage(next);
+                        assertThat(page.columns()).containsExactly("amount", "name");
+                        values.addAll(page.rows().stream()
+                                .map(row -> List.of(row.getRaw("amount"), row.getRaw("name"))).toList());
+                    }
+                }
+            } finally {
+                source.close();
+            }
+        }
+        assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    void emptyProjectionCountsPrimaryKeyMergedRowsWithoutConsumingNativePage() {
+        long count = 0;
+        for (ConnectorSplit split : drainSplits()) {
+            var source = pageSourceProvider.createPageSource(
+                    TX, SESSION, split, createTestTableHandle(), List.of(), NO_FILTER);
+            try {
+                assertThat(source.preferredFormat())
+                        .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+                assertThat(source.getNextNativePage()).isNull();
+                assertThat(source.isFinished()).isFalse();
+                for (Page page : drainSource(source)) {
+                    assertThat(page.columns()).isEmpty();
+                    count += page.getPositionCount();
+                }
+            } finally {
+                source.close();
+            }
+        }
+        assertThat(count).isEqualTo(ROW_COUNT);
+    }
+
+    @Test
+    void selectedHistoricalSchemaProjectsOriginalColumnAfterAdditiveEvolution() throws Exception {
+        var id = Identifier.create(DATABASE, "historical_projection");
+        catalog.createTable(id, Schema.newBuilder()
+                .column("id", DataTypes.BIGINT()).column("label", DataTypes.STRING())
+                .primaryKey("id").option("bucket", "1").build(), false);
+        var table = catalog.getTable(id);
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            writer.write(GenericRow.of(7L, BinaryString.fromString("selected-original")));
+            commit.commit(writer.prepareCommit());
+        }
+        catalog.alterTable(id, List.of(org.apache.paimon.schema.SchemaChange.addColumn(
+                "later_field", DataTypes.STRING())), false);
+        var current = (PaimonTableHandle) metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, "historical_projection"));
+        var binding = metadata.bindRead(SESSION, current.withTimeTravelSnapshot("1"));
+        var handle = binding.handle();
+        var columns = metadata.getColumnHandles(SESSION, handle);
+        assertThat(columns).containsOnlyKeys("id", "label");
+        var splitSource = splitManager.getSplits(TX, SESSION, handle, NO_FILTER, NO_CONSTRAINT);
+        var values = new ArrayList<String>();
+        try {
+            while (!splitSource.isFinished()) {
+                for (ConnectorSplit split : splitSource.getNextBatch(10)) {
+                    var source = pageSourceProvider.createPageSource(
+                            TX, SESSION, split, handle, List.of(columns.get("label")), NO_FILTER);
+                    try {
+                        for (Page page : drainSource(source)) {
+                            assertThat(page.columns()).containsExactly("label");
+                            for (var row : page.rows()) values.add(row.getString("label"));
+                        }
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splitSource.close();
+        }
+        assertThat(values).containsExactly("selected-original");
     }
 
     @Test

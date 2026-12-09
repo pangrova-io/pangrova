@@ -56,6 +56,42 @@ class PaimonMaterializationSourceProviderTest {
     Path warehouse;
 
     @Test
+    void ownedSdkReaderReturnsTheSelectedPhysicalRowWidth() throws Exception {
+        try (var catalog = catalog(); var registry = new PaimonSplitRegistry()) {
+            createTable(catalog, true);
+            commit(catalog, 1);
+            var session = new ReadSession();
+            registry.beginQuery(session);
+            var table = catalog.getTable(Identifier.create("db", "items"));
+            var splits = table.newReadBuilder().newScan().plan().splits();
+            assertThat(splits).isNotEmpty();
+            var values = new java.util.ArrayList<String>();
+            for (var split : splits) {
+                try (var lease = registry.claim(session, registry.register(session, table, split))) {
+                    var opened = lease.openReader(new int[]{1});
+                    assertThat(opened.rowType().getFieldNames()).containsExactly("value");
+                    org.apache.paimon.reader.RecordReader.RecordIterator<
+                            org.apache.paimon.data.InternalRow> batch;
+                    while ((batch = opened.reader().readBatch()) != null) {
+                        try {
+                            org.apache.paimon.data.InternalRow row;
+                            while ((row = batch.next()) != null) {
+                                assertThat(row.getFieldCount()).isOne();
+                                values.add(row.getString(0).toString());
+                            }
+                        } finally {
+                            batch.releaseBatch();
+                        }
+                    }
+                }
+            }
+            assertThat(values).containsExactly("val-1");
+            session.closed = true;
+            registry.releaseQuery(session);
+        }
+    }
+
+    @Test
     void pinsAreOwnerScopedAndSurviveCatalogRestart() throws Exception {
         try (Catalog catalog = catalog()) {
             createTable(catalog, false);
@@ -447,8 +483,9 @@ class PaimonMaterializationSourceProviderTest {
                             while (!reader.isFinished()) {
                                 var page = reader.getNextPage();
                                 if (page == null) break;
-                                for (var row : page.rows()) result.add(new Row(row.getLong("id"),
-                                        row.getString("value")));
+                                for (var row : page.rows()) {
+                                    result.add(new Row(row.getLong("id"), row.getString("value")));
+                                }
                             }
                         } finally {
                             reader.close();
@@ -468,6 +505,7 @@ class PaimonMaterializationSourceProviderTest {
     private static final class ReadSession implements ConnectorSession, ConnectorQueryAuthority {
         private int operations;
         private boolean closed;
+
         @Override public String queryId() { return "retained-tag-sdk"; }
         @Override public boolean isClosed() { return closed; }
         @Override public void requireDrained() { assertThat(operations).isZero(); }
