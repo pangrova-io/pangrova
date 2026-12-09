@@ -3,19 +3,23 @@
 #include "engine/resource/PreparedArtifactPayload.h"
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "engine/resource/TaskBudgetFileRanges.h"
+#include "engine/resource/local/LocalArtifactPublication.h"
 
 #include <array>
 #include <algorithm>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <sstream>
 #include <streambuf>
 #include <thread>
+#include <vector>
 
 #include <sys/resource.h>
 
@@ -818,15 +822,114 @@ void preparedArtifactOwnership(const std::filesystem::path& path) {
                "1026 liveness checks, normal task stop after three windows releases allocation, unchanged limits\n";
 }
 
+
+void ordinaryLocalArtifactPublication(const std::filesystem::path& directory) {
+  constexpr size_t window = 64 * 1024;
+  constexpr size_t windows = 256;
+  constexpr size_t bytes = windows * window;
+  const auto original = directory / "publication-source.bin";
+  const auto staging = directory / "publication";
+  const std::string block(window, 'p');
+  {
+    std::ofstream output(original, std::ios::binary);
+    for (size_t i = 0; i < windows; ++i) output.write(block.data(), block.size());
+    output.close();
+    require(static_cast<bool>(output), "Cannot prepare ordinary local artifact");
+  }
+  std::ifstream source(original, std::ios::binary);
+  std::vector<char> scratch(window);
+  const auto draft = ArtifactObjectDraft::inspect(source, staging.string(), "member", scratch);
+  const std::filesystem::path target(draft.uri());
+  require(draft.content().size == bytes && hex(draft.content().sha256) ==
+      "40fea11d72cd8d9146e0d0c2a80f40befaf10e6096623ca58eb8a2996a0f9bc8",
+      "Ordinary original differs from independent exact identity");
+
+  struct OrdinaryTaskStopped {};
+  size_t checkpoints = 0;
+  bool stopped = false;
+  try {
+    publishLocalArtifact(source, target, draft.content(), scratch, [&] {
+      require(!std::filesystem::exists(target), "Unconfirmed local draft became visible");
+      if (++checkpoints == 8) throw OrdinaryTaskStopped{};
+    });
+  } catch (const OrdinaryTaskStopped&) {
+    stopped = true;
+  }
+  require(stopped && checkpoints == 8 && !std::filesystem::exists(target) &&
+      std::filesystem::is_empty(staging), "Stopped local task published data or retained its private draft");
+
+  // Both legitimate equivalent publishers finish their own exact content
+  // before competing to publish the immutable name. Neither replaces it.
+  std::barrier ready(2);
+  std::array<std::exception_ptr, 2> failure;
+  std::array<size_t, 2> progress{};
+  std::array<std::jthread, 2> writers;
+  for (size_t i = 0; i < writers.size(); ++i) {
+    writers[i] = std::jthread([&, i] {
+      bool joined = false;
+      try {
+        std::ifstream reopened(original, std::ios::binary);
+        std::vector<char> buffer(window);
+        publishLocalArtifact(reopened, target, draft.content(), buffer, [&] {
+          const auto count = ++progress[i];
+          if (count < 2 * windows + 4) {
+            require(!std::filesystem::exists(target), "Unsealed local artifact became visible");
+          }
+          if (count == 2 * windows + 4) {
+            joined = true;
+            ready.arrive_and_wait();
+          }
+        });
+      } catch (...) {
+        failure[i] = std::current_exception();
+        if (!joined) ready.arrive_and_drop();
+      }
+    });
+  }
+  for (auto& writer : writers) writer.join();
+  for (const auto& error : failure) {
+    if (error) std::rethrow_exception(error);
+  }
+  require(std::filesystem::file_size(target) == bytes &&
+      std::filesystem::hard_link_count(target) == 1 &&
+      std::distance(std::filesystem::directory_iterator(staging),
+          std::filesystem::directory_iterator()) == 1,
+      "Equivalent publishers left more than one final object or a private draft");
+  std::ifstream observed(target, std::ios::binary);
+  require(inspectFileContent(observed, scratch) == draft.content(),
+      "Independently reopened local winner differs from original identity");
+  observed.close();
+
+  // An independent regular replay observes the same physical object, not
+  // a replacement write; a retained observer can still read all its bytes.
+  const auto retained = staging / "retained-observation";
+  std::filesystem::create_hard_link(target, retained);
+  std::ifstream retry(original, std::ios::binary);
+  publishLocalArtifact(retry, target, draft.content(), scratch);
+  require(std::filesystem::equivalent(target, retained),
+      "An ordinary equivalent replay replaced the actual winner inode");
+  std::filesystem::remove(retained);
+  require(std::filesystem::hard_link_count(target) == 1,
+      "Ordinary replay left an extra private draft");
+  std::cout << "PASS 16 MiB ordinary local artifact: stopped after three windows with no final object/draft; "
+               "two independent joined publishers, one exact final inode, SHA-256="
+            << hex(draft.content().sha256) << ", bounded 64 KiB windows, independent reopen and replay\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc != 2 && (argc != 3 || (std::string_view(argv[2]) != "whole-verification" &&
-      std::string_view(argv[2]) != "prepared-upload"))) return 2;
+      std::string_view(argv[2]) != "prepared-upload" &&
+      std::string_view(argv[2]) != "local-publication"))) return 2;
   try {
     const std::filesystem::path directory(argv[1]);
     if (argc == 3 && std::string_view(argv[2]) == "prepared-upload") {
       preparedArtifactOwnership(directory / "prepared.bin");
+      return 0;
+    }
+    if (argc == 3 && std::string_view(argv[2]) == "local-publication") {
+      ordinaryLocalArtifactPublication(directory);
       return 0;
     }
     wholeFileVerification(directory / "whole.bin");
@@ -839,6 +942,7 @@ int main(int argc, char** argv) {
     sequentialPreparedParts(directory / "large.bin");
     finalRangePublicationCheckpoint(directory / "final-range.bin");
     preparedArtifactOwnership(directory / "prepared.bin");
+    ordinaryLocalArtifactPublication(directory);
     std::cout << "PASS source identity, bounded exact copy, clean EOF, normal I/O failure, rotation and returned range\n";
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << '\n';

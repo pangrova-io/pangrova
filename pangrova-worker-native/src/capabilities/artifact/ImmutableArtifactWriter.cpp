@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -14,6 +15,7 @@
 #include "engine/resource/ArtifactObjectDraft.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "engine/resource/ScopedArtifactStorage.h"
+#include "engine/resource/local/LocalArtifactPublication.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/FileSystems.h"
 
@@ -107,6 +109,16 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
   if (!fs) {
     throw std::runtime_error(
         "No registered filesystem for artifact URI: " + object.uri());
+  }
+  // The pinned local provider is one registered singleton for both absolute
+  // paths and file: URIs. Resolve by that owner rather than by a format or
+  // provider-name string; the SDK itself removes the local URI scheme.
+  if (facebook::velox::filesystems::isPathSupportedByRegisteredFileSystems("/") &&
+      fs == facebook::velox::filesystems::getFileSystem("/", nullptr)) {
+    std::string buffer(kIoChunkBytes, '\0');
+    resource::publishLocalArtifact(input, std::filesystem::path(fs->extractPath(object.uri())),
+        draft.content(), {buffer.data(), buffer.size()}, checkpoint);
+    return object;
   }
   if (fs->exists(object.uri())) {
     verifyExisting(fs, object, checkpoint);

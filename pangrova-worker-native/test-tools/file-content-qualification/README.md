@@ -54,9 +54,21 @@ does not treat a stopped task as a provider-create retry. The separate hosted
 Velox writer test exercises ordinary local publication and existing-object
 verification with the same checkpoint.
 
-This does not make the generic unversioned filesystem output atomic: a failed
-or stopped final-path write can leave an unconfirmed partial target. That
-target is neither a successful receipt nor automatically safe to remove or
-overwrite. Provider-specific exclusive atomic publication, physical recovery
-and the original version-aware multipart receipt remain separate
-qualifications.
+The registered local filesystem uses a private same-directory draft, flushes
+and closes it only after the exact original is verified, and publishes its
+immutable final name with an exclusive POSIX hard link. Ordinary cancellation
+retires only that task's private draft. An existing or concurrently published
+winner is reopened and checked against the exact identity, never replaced.
+The actual 16 MiB component verifies cancellation after three 64 KiB windows,
+two independent equivalent publishers, one final inode, exact SHA-256 and
+independent replay. Run `./run.sh local-publication` for this component.
+The existing hosted Velox writer test also covers retry after cancellation
+and ordinary file: aliases. This is not a power-loss or crash-orphan
+qualification: an unjoined process crash can leave a private draft, which
+requires separately authorized lifecycle recovery.
+
+This does not make other generic unversioned filesystem output atomic: a
+failed or stopped final-path write can leave an unconfirmed partial target.
+That target is neither a successful receipt nor automatically safe to remove
+or overwrite. Remote exclusive atomic publication, physical recovery and the
+original version-aware multipart receipt remain separate qualifications.

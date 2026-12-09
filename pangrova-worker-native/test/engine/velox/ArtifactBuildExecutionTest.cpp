@@ -783,6 +783,20 @@ TEST_F(ArtifactBuildExecutionTest, ImmutableLocalArtifactsCheckTaskLivenessAcros
     EXPECT_EQ(checks, 13U);
   }
   EXPECT_EQ(std::filesystem::file_size(stored.uri()), kBytes);
+  const auto stopped_staging = directory.path() / "stopped-objects";
+  ASSERT_TRUE(std::filesystem::is_directory(stopped_staging));
+  EXPECT_TRUE(std::filesystem::is_empty(stopped_staging));
+  const auto recovered = artifact::ImmutableArtifactWriter::putFile(
+      path, stopped_staging.string(), "RAW_VECTORS");
+  EXPECT_EQ(recovered.sha256(), stored.sha256());
+  EXPECT_EQ(std::filesystem::file_size(recovered.uri()), kBytes);
+  // The registered SDK local provider resolves ordinary file: aliases to
+  // the same physical immutable winner.
+  const auto alias = artifact::ImmutableArtifactWriter::putFile(
+      path, "file:" + stopped_staging.string(), "RAW_VECTORS");
+  EXPECT_EQ(alias.sha256(), stored.sha256());
+  EXPECT_EQ(alias.sizeBytes(), kBytes);
+  EXPECT_EQ(std::filesystem::file_size(recovered.uri()), kBytes);
   EXPECT_EQ(artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS").sha256(),
             stored.sha256());
 }
