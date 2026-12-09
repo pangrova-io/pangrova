@@ -27,7 +27,6 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
-import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -876,16 +875,8 @@ public final class ControlledTableMaintenance {
 
         // Seal the exact sequence of durable outcomes returned by advance, not an inventory
         // retained in coordinator heap. Publication replays and verifies that whole sequence.
-        var cursor = Optional.of(CompactionPlanPage.Cursor.start(plan));
-        var statistics = Optional.of(CompactionWorkStatistics.empty());
         var settlements = new CompactionSettlementReplay(plan);
-        while (cursor.isPresent()) {
-            var state = execution.advance(cursor.orElseThrow(), requireLease);
-            var page = state.issued().page();
-            settlements.append(state);
-            statistics = accumulateCompactionStatistics(statistics, state);
-            cursor = page.next();
-        }
+        var statistics = execution.advancePlan(plan, requireLease, settlements::append);
 
         // The connector still owns atomic publication and its transaction-size constraints.
         requireLease.run();
@@ -902,17 +893,6 @@ public final class ControlledTableMaintenance {
                 .putLong("published_output_files", publication.outputFilesPublished())
                 .putString("already_published", Boolean.toString(publication.alreadyPublished()))
                 .build());
-    }
-
-    private static Optional<CompactionWorkStatistics> accumulateCompactionStatistics(
-            Optional<CompactionWorkStatistics> previous, CompactionPageAuthority.State settled) {
-        try {
-            return previous.map(total -> total.plus(settled.workStatistics().orElseThrow()));
-        } catch (ArithmeticException overflow) {
-            // Measurements may become unrepresentable even with valid individual receipts.
-            // Preserve publication evidence and never report unknown staging statistics as zero.
-            return Optional.empty();
-        }
     }
 
     private QuerySession systemContext(QualifiedTableName ref) {

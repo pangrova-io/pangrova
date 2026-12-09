@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -29,6 +30,23 @@ public interface CompactionMaintenance {
 
     /** Returns one repeatable, bounded metadata page from the exact admitted plan. */
     CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable requireAuthority);
+
+    /**
+     * Optional synchronous traversal of the exact original metadata plan. A provider
+     * may walk its immutable SDK selection once instead of reopening it for every
+     * page. The visitor consumes each bounded page before the next is produced.
+     * This is not durable preparation, admission, staging or publication authority.
+     * Callers still issue and settle each page under their existing control authority.
+     */
+    default Optional<PlanPageSource> planPages(CompactionPlan plan, Runnable requireAuthority) {
+        return Optional.empty();
+    }
+
+    /** The provider releases its traversal resources on completion or visitor failure. */
+    @FunctionalInterface
+    interface PlanPageSource {
+        void visit(Consumer<CompactionPlanPage> visitor);
+    }
 
     /** Stages only one group's exact input on an admitted Worker; does not commit or delete source data. */
     CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive);

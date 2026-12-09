@@ -57,6 +57,22 @@ class CompactionPageExecutionTest {
     }
 
     @Test
+    void synchronousPlanWithoutTraversalKeepsOriginalPointCursorRecovery() {
+        var fixture = new Fixture();
+        var first = new ArrayList<CompactionPageAuthority.State>();
+        var statistics = fixture.execution().advancePlan(PLAN, fixture::requireAuthority, first::add);
+        assertThat(statistics).contains(new CompactionWorkStatistics(2, 3, 6, 1500, 64, 3, 768));
+        assertThat(fixture.planReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(3);
+        var replay = new ArrayList<CompactionPageAuthority.State>();
+        assertThat(fixture.execution().advancePlan(PLAN, fixture::requireAuthority, replay::add))
+                .isEqualTo(statistics);
+        assertThat(replay).containsExactlyElementsOf(first);
+        assertThat(fixture.planReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(3);
+    }
+
+    @Test
     void deferredVisitYieldsOneIssuedPageAndResumesOnlyWhenItsOriginalReceiptsAreAvailable() {
         var fixture = new Fixture();
         var pending = CompactionPageExecution.withDeferredStages(fixture, fixture,

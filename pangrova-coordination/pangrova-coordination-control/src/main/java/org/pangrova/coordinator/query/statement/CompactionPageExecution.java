@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
@@ -11,6 +12,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 /**
@@ -71,11 +73,20 @@ public final class CompactionPageExecution {
      */
     public Optional<CompactionPageAuthority.State> advanceAvailable(
             CompactionPlanPage.Cursor requested, Runnable requireAuthority) {
+        return advanceAvailable(requested, Optional.empty(), requireAuthority);
+    }
+
+    private Optional<CompactionPageAuthority.State> advanceAvailable(CompactionPlanPage.Cursor requested,
+            Optional<CompactionPlanPage> prepared, Runnable requireAuthority) {
         Objects.requireNonNull(requested, "requested cursor");
         Objects.requireNonNull(requireAuthority, "authority fence").run();
-        var state = authority.load(requested).orElseGet(() -> issue(requested, requireAuthority));
+        var state = authority.load(requested).orElseGet(() -> issue(requested,
+                prepared.orElseGet(() -> connector.nextPage(requested, requireAuthority)), requireAuthority));
         var issued = state.issued();
         requireCursor(requested, issued.page());
+        if (prepared.isPresent() && !prepared.orElseThrow().equals(issued.page())) {
+            throw new IllegalStateException("Compaction traversal page differs from its original durable issuance");
+        }
         requireAuthority.run();
         if (state.settled().isPresent()) return Optional.of(state);
 
@@ -92,6 +103,64 @@ public final class CompactionPageExecution {
         }
         requireAuthority.run();
         return Optional.of(settled);
+    }
+
+    /**
+     * Synchronous controlled maintenance can consume a provider's complete
+     * metadata traversal once. Each visited page still uses the same durable
+     * issue, stage and settlement operation. Other providers retain the
+     * original point-cursor recovery path; asynchronous Worker visits do not
+     * use this method. No prior page inventory is retained here.
+     */
+    public Optional<CompactionWorkStatistics> advancePlan(CompactionPlan plan, Runnable requireAuthority,
+            Consumer<CompactionPageAuthority.State> onSettled) {
+        Objects.requireNonNull(plan, "plan");
+        Objects.requireNonNull(requireAuthority, "authority fence").run();
+        Objects.requireNonNull(onSettled, "settlement observer");
+        var sequence = new SynchronousSequence(plan, onSettled);
+        var source = connector.planPages(plan, requireAuthority);
+        if (source.isPresent()) {
+            source.orElseThrow().visit(page -> {
+                sequence.requireNext(page.cursor());
+                var state = advanceAvailable(page.cursor(), Optional.of(page), requireAuthority).orElseThrow(() ->
+                        new IllegalStateException("Synchronous compaction did not return a complete settlement"));
+                sequence.accept(state);
+            });
+        } else {
+            while (sequence.next.isPresent()) {
+                sequence.accept(advance(sequence.next.orElseThrow(), requireAuthority));
+            }
+        }
+        requireAuthority.run();
+        if (sequence.next.isPresent()) {
+            throw new IllegalStateException("Compaction traversal ended before its exact terminal page");
+        }
+        return sequence.statistics;
+    }
+
+    private static final class SynchronousSequence {
+        private final Consumer<CompactionPageAuthority.State> onSettled;
+        private Optional<CompactionPlanPage.Cursor> next;
+        private Optional<CompactionWorkStatistics> statistics = Optional.of(CompactionWorkStatistics.empty());
+
+        private SynchronousSequence(CompactionPlan plan, Consumer<CompactionPageAuthority.State> onSettled) {
+            this.next = Optional.of(CompactionPlanPage.Cursor.start(plan));
+            this.onSettled = onSettled;
+        }
+
+        private void requireNext(CompactionPlanPage.Cursor requested) {
+            if (!next.equals(Optional.of(requested))) {
+                throw new IllegalStateException("Compaction traversal differs from its original cursor sequence");
+            }
+        }
+
+        private void accept(CompactionPageAuthority.State state) {
+            var page = state.issued().page();
+            requireNext(page.cursor());
+            onSettled.accept(state);
+            statistics = accumulateStatistics(statistics, state);
+            next = page.next();
+        }
     }
 
     /**
@@ -200,8 +269,8 @@ public final class CompactionPageExecution {
         }
     }
 
-    private CompactionPageAuthority.State issue(CompactionPlanPage.Cursor requested, Runnable requireAuthority) {
-        var page = connector.nextPage(requested, requireAuthority);
+    private CompactionPageAuthority.State issue(CompactionPlanPage.Cursor requested,
+            CompactionPlanPage page, Runnable requireAuthority) {
         requireCursor(requested, page);
         requireAuthority.run();
         var state = authority.issue(page);

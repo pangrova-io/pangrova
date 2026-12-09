@@ -34,6 +34,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -100,15 +102,33 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                 != cursor.ordinal()) {
             throw new IllegalArgumentException("Iceberg cursor differs from its original plan position");
         }
-        var collected = new ArrayList<CompactionPlan.Group>();
-        boolean hasMore = planGroups(table, snapshot, cursor, collected);
-        Optional<CompactionPlanPage.Cursor> next = Optional.empty();
-        if (hasMore) {
-            long nextOrdinal = cursor.ordinal() + collected.size();
-            String token = continuationToken(plan.fingerprint(), nextOrdinal);
-            next = Optional.of(new CompactionPlanPage.Cursor(plan, nextOrdinal, Optional.of(token)));
-        }
-        return new CompactionPlanPage(cursor, collected, next);
+        var result = new ArrayList<CompactionPlanPage>(1);
+        planGroups(table, snapshot, cursor, page -> {
+            result.add(page);
+            return false;
+        }, requireAuthority);
+        return result.get(0);
+    }
+
+    @Override
+    public Optional<PlanPageSource> planPages(CompactionPlan plan, Runnable requireAuthority) {
+        return Optional.of(visitor -> visitOriginalPages(plan, visitor, requireAuthority));
+    }
+
+    private void visitOriginalPages(CompactionPlan plan, Consumer<CompactionPlanPage> visitor,
+            Runnable requireAuthority) {
+        requireAuthority.run();
+        var table = readTable();
+        requireIdentity(plan, table);
+        long snapshot = requireSnapshot(plan, table);
+        planGroups(table, snapshot, CompactionPlanPage.Cursor.start(plan), page -> {
+            requireAuthority.run();
+            visitor.accept(page);
+            requireAuthority.run();
+            return true;
+        }, requireAuthority);
+        requireSnapshot(plan, table);
+        requireAuthority.run();
     }
 
     @Override
@@ -229,42 +249,47 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         return ordinal;
     }
 
-    private boolean planGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
-            List<CompactionPlan.Group> collected) {
+    private void planGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
+            Predicate<CompactionPlanPage> receiver, Runnable checkpoint) {
         var budget = cursor.plan().budget();
         var admitted = limits.forAdmission(budget);
-        // The neutral reference is Base64: floor(bound / 4) * 3 is the
-        // maximum raw group metadata that can be represented within it.
+        // Base64 must fit the neutral per-reference limit before paging.
         int maxGroupWire = Math.min(IcebergCompactionGroupCodec.MAX_WIRE_BYTES,
                 budget.maxReferenceBytesPerGroup() / 4 * 3);
-        var page = new PageGroups(table, snapshot, cursor, collected, admitted.targetFileBytes());
+        var pages = new PageGroups(table, snapshot, cursor, receiver, admitted.targetFileBytes());
         try {
-            IcebergCompactionGroupPlanner.plan(table, snapshot, admitted, window, maxGroupWire, page::accept);
+            IcebergCompactionGroupPlanner.plan(table, snapshot, admitted, window, maxGroupWire, pages::accept);
+            checkpoint.run();
+            pages.finish();
+            checkpoint.run();
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction planning failed", failure);
         }
-        return page.finish();
     }
 
-    /** One lookahead group distinguishes a terminal reference from one requiring a continuation. */
+    /**
+     * Shared canonical page boundary for both point lookup and one traversal.
+     * Owns one bounded page and one lookahead group, never a page queue.
+     */
     private final class PageGroups {
         private final Table table;
         private final long snapshot;
-        private final CompactionPlanPage.Cursor cursor;
-        private final List<CompactionPlan.Group> collected;
+        private final Predicate<CompactionPlanPage> receiver;
+        private final List<CompactionPlan.Group> collected = new ArrayList<>();
         private final String layout;
         private final long targetFileBytes;
+        private CompactionPlanPage.Cursor cursor;
         private long ordinal;
         private long usedBytes;
         private CompactionPlan.Group pending;
-        private boolean hasMore;
+        private boolean stopped;
 
         private PageGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
-                List<CompactionPlan.Group> collected, long targetFileBytes) {
+                Predicate<CompactionPlanPage> receiver, long targetFileBytes) {
             this.table = table;
             this.snapshot = snapshot;
             this.cursor = cursor;
-            this.collected = collected;
+            this.receiver = receiver;
             this.layout = layoutFingerprint(table);
             this.targetFileBytes = targetFileBytes;
             this.usedBytes = cursor.token().map(String::length).orElse(0);
@@ -272,25 +297,51 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
 
         private void accept(IcebergCompactionGroupPlanner.Group plannerGroup) {
             long current = ordinal++;
-            if (current < cursor.ordinal() || hasMore) return;
+            if (current < cursor.ordinal() || stopped) return;
             if (pending != null) {
-                boolean accepted = append(pending, true);
-                pending = null;
-                if (!accepted || collected.size() == cursor.plan().budget().maxGroupsPerPage()) {
-                    hasMore = true;
-                    return;
+                if (!append(pending, true)) {
+                    emitNext(pending.ordinal());
+                    if (stopped) return;
+                    append(pending, true);
+                }
+                if (collected.size() == cursor.plan().budget().maxGroupsPerPage()) {
+                    emitNext(current);
+                    if (stopped) return;
                 }
             }
             pending = toSpiGroup(current, table, snapshot, plannerGroup, layout, targetFileBytes);
         }
 
-        private boolean finish() {
-            return hasMore || (pending != null && !append(pending, false));
+        private void finish() {
+            if (stopped) return;
+            if (pending != null && !append(pending, false)) {
+                emitNext(pending.ordinal());
+                if (stopped) return;
+                append(pending, false);
+            }
+            emit(Optional.empty());
+        }
+
+        private void emitNext(long nextOrdinal) {
+            var token = continuationToken(cursor.plan().fingerprint(), nextOrdinal);
+            emit(Optional.of(new CompactionPlanPage.Cursor(cursor.plan(), nextOrdinal, Optional.of(token))));
+        }
+
+        private void emit(Optional<CompactionPlanPage.Cursor> next) {
+            // CompactionPlanPage copies the current bounded group list. The
+            // visitor must finish with that page before we allocate its successor.
+            var page = new CompactionPlanPage(cursor, collected, next);
+            stopped = !receiver.test(page) || next.isEmpty();
+            if (!stopped) {
+                cursor = next.orElseThrow();
+                collected.clear();
+                usedBytes = cursor.token().map(String::length).orElse(0);
+            }
         }
 
         private boolean append(CompactionPlan.Group group, boolean following) {
-            // The SDK wire reference is Base64 and provider cursor is ASCII, so
-            // their character lengths equal the page's UTF-8 byte accounting.
+            // SDK wire reference and continuation are ASCII, so character
+            // lengths equal the page's UTF-8 byte accounting.
             int referenceBytes = group.inputReference().length();
             int nextBytes = following
                     ? continuationToken(cursor.plan().fingerprint(), group.ordinal() + 1).length() : 0;
