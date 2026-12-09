@@ -1,4 +1,4 @@
-package org.pangrova.connector.iceberg;
+package org.pangrova.connector.iceberg.schema;
 
 import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.types.Type;
@@ -17,7 +17,7 @@ import java.util.UUID;
 public final class IcebergDefaultLiterals {
     private IcebergDefaultLiterals() {}
 
-    static Literal<?> raw(Object value) {
+    public static Literal<?> raw(Object value) {
         if (value instanceof Number number) return numeric(number);
         if (value instanceof String text) return Literal.of(text);
         if (value instanceof Boolean flag) return Literal.of(flag);

@@ -56,7 +56,9 @@ public final class AiModelBindingIdentity {
         if (capability.operation() == AiOperation.EMBEDDING) {
             // The embedding catalog revision persists this exact digest, so the
             // Worker must keep producing the embedding-specific contract bytes.
-            return EmbeddingModelBindingIdentity.sha256(model);
+            return EmbeddingModelBindingIdentity.sha256(
+                    model.provider(), model.endpoint().toString(),
+                    model.secretReference(), model.properties());
         }
         MessageDigest digest = Sha256Digests.sha256();
         AiModelIdentity.update(digest, CONTRACT_VERSION);

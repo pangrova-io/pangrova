@@ -7,7 +7,6 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
 
-import org.pangrova.connector.iceberg.IcebergDefaultLiterals;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.enums.PangrovaType;

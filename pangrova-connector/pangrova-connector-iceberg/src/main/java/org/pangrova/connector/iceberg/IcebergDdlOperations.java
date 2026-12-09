@@ -9,6 +9,7 @@ import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.type.IcebergTypeMapper;
+import org.pangrova.connector.iceberg.schema.IcebergDefaultLiterals;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.types.enums.PangrovaType;
