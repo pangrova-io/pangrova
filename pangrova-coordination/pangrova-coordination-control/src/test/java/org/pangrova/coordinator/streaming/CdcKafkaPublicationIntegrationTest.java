@@ -77,4 +77,15 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
         CdcCanalBinaryPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
                 warehouse, Optional.of(KAFKA.getBootstrapServers()));
     }
+    @Test
+    void officialCanalCalendarKafkaPublishesPaimonAndRecoversCheckpoint() throws Exception {
+        CdcCanalCalendarPublicationIntegrationTest.verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
+
+    @Test
+    void officialCanalCalendarKafkaPublishesIcebergAndRecoversCheckpoint() throws Exception {
+        CdcCanalCalendarPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
 }

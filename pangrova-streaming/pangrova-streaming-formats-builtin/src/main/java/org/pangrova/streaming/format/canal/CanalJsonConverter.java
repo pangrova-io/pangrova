@@ -119,11 +119,12 @@ public final class CanalJsonConverter implements CdcRecordConverter {
         List<CdcEnvelope> envelopes = new ArrayList<>(dataArray.size());
         for (int i = 0; i < dataArray.size(); i++) {
             CdcRow after = (op == CdcOperation.DELETE)
-                    ? null : CdcRowParser.requireRow(declaredColumns.normalize(dataArray.get(i)), "after");
+                    ? null : declaredColumns.requireRow(dataArray.get(i), "after");
             CdcRow before = switch (op) {
                 case INSERT -> null;
-                case DELETE -> CdcRowParser.requireRow(declaredColumns.normalize(dataArray.get(i)), "before");
-                case UPDATE -> CdcRowParser.restoreBefore(after, declaredColumns.normalize(oldArray.get(i)));
+                case DELETE -> declaredColumns.requireRow(dataArray.get(i), "before");
+                case UPDATE -> CdcRowParser.restoreBeforeFromChangedRow(
+                        after, declaredColumns.requireRow(oldArray.get(i), "old"));
             };
             envelopes.add(new CdcEnvelope(op, tableName, before, after,
                     eventTime, 0, sourceInfo));

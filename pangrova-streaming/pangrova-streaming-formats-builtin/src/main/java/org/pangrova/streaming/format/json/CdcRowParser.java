@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
-import com.fasterxml.jackson.databind.node.BinaryNode;
 
 import org.pangrova.common.json.JsonMapperFactory;
 
@@ -62,7 +61,11 @@ public final class CdcRowParser {
 
     /** Restores the complete before row from a complete after row and source-proven changed old fields. */
     public static CdcRow restoreBefore(CdcRow after, JsonNode oldFields) {
-        CdcRow changed = requireRow(oldFields, "old");
+        return restoreBeforeFromChangedRow(after, requireRow(oldFields, "old"));
+    }
+
+    /** Restores a complete before row after source-specific types have been decoded. */
+    public static CdcRow restoreBeforeFromChangedRow(CdcRow after, CdcRow changed) {
         if (after == null || !after.columnNames().containsAll(changed.columnNames())) {
             throw new CdcRecordConversionException("CDC old fields are not part of its complete after row", null);
         }
@@ -85,7 +88,6 @@ public final class CdcRowParser {
         if (valueNode.isLong()) return valueNode.longValue();
         if (valueNode.isFloatingPointNumber() || valueNode.isBigInteger()) return valueNode.decimalValue();
         if (valueNode.isBoolean()) return valueNode.booleanValue();
-        if (valueNode instanceof BinaryNode binary) return binary.binaryValue();
         if (valueNode.isTextual()) return valueNode.textValue();
         if (valueNode.isArray()) {
             List<Object> elements = new ArrayList<>(valueNode.size());
