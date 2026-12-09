@@ -99,10 +99,10 @@ final class PaimonCompaction {
         }
 
         // Maintenance targets the captured current snapshot, not a query's historical,
-        // incremental, or latest-delta startup selection. The official hash bucket modes
-        // share physical partition/bucket identity; other SDK layouts remain separate.
+        // incremental, or latest-delta startup selection. The SDK hash and global-key
+        // bucket modes share physical partition/bucket identity; postponed layouts remain separate.
         Set<PartitionBucket> planned = switch (table.bucketMode()) {
-            case HASH_FIXED, HASH_DYNAMIC -> snapshotBuckets(compactTable, before);
+            case HASH_FIXED, HASH_DYNAMIC, KEY_DYNAMIC -> snapshotBuckets(compactTable, before);
             default -> queryBuckets(compactTable);
         };
         if (planned.isEmpty()) {
