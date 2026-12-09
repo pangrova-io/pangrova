@@ -208,6 +208,35 @@ class SeekableFileTest(unittest.TestCase):
                     self.assertEqual([request[3]["operation"] for request in coord.requests],
                                      ["head"] + ["read"] * len(fixture.ranges))
 
+    def test_single_window_immutable_read_needs_only_the_result_allocation(self):
+        window = 4 * 1024 * 1024
+        data = bytes(range(256)) * (window // 256 + 1)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "frames.bin"
+            path.write_bytes(data)
+            fixture = SparseRangeFixture(path, self.location)
+            with fixture.worker() as worker, coordinator(fixture.coordinator(worker)) as url:
+                with Client(url, allow_insecure=True) as client:
+                    files = FileClient(client, worker_origins=[worker], allow_insecure=True)
+                    with files.open_seekable(files.stat(self.location), window_bytes=window,
+                                             max_read_bytes=window) as stream:
+                        # A decoder can first inspect a header, then request a
+                        # contiguous frame within the exact same fetched window.
+                        self.assertEqual(stream.read(17), data[:17])
+                        tracemalloc.start()
+                        try:
+                            frame = stream.read(window - 17)
+                            _, peak = tracemalloc.get_traced_memory()
+                        finally:
+                            tracemalloc.stop()
+                        self.assertEqual(stream.tell(), window)
+                        self.assertEqual(fixture.ranges, [(0, window)])
+                        self.assertEqual(stream.read(256), data[window:])
+                        self.assertEqual(fixture.ranges, [(0, window), (window, window + 256)])
+                        self.assertIsInstance(frame, bytes)
+                        self.assertEqual(frame, data[17:window])
+                        self.assertLess(peak, window + 512 * 1024)
+
     def test_seek_readinto_cache_and_limits_use_exact_new_windows(self):
         data = b"ab\ncdEFGHijklmnop"
         with tempfile.TemporaryDirectory() as temp:

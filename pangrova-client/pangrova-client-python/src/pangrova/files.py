@@ -897,6 +897,16 @@ class SeekableFileReader(io.RawIOBase):
 
     def read(self, size: int = -1) -> bytes:
         count = self._bounded_count(size)
+        start = self._position
+        if count and count <= self._window_bytes - start % self._window_bytes:
+            # The exact fetch already owns this entire range. Copy once into
+            # the caller's immutable bytes instead of staging a second array.
+            self._fill_window(start)
+            offset = start - self._window_start
+            with memoryview(self._window) as window:
+                result = bytes(window[offset:offset + count])
+            self._position = start + count
+            return result
         output = bytearray(count)
         with memoryview(output) as target:
             self._copy(target)
