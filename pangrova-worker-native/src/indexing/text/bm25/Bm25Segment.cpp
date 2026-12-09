@@ -390,63 +390,79 @@ uint64_t structuralBytes(
 
 }  // namespace
 
-void Bm25SegmentBuilder::addDocument(std::string_view text) {
+Bm25SegmentBuilder::Bm25SegmentBuilder(resource::OwnerMemoryResource& owner)
+    : owner_(owner), document_lengths_(&owner),
+      postings_(0, TermHash{}, TermEqual{}, &owner) {}
+
+void Bm25SegmentBuilder::addDocument(std::string_view text, const std::function<void()>& checkpoint) {
+  checkpoint();
   if (document_lengths_.size() >= std::numeric_limits<uint32_t>::max()) {
     throw std::runtime_error("BM25 segment document count exceeds uint32 range");
   }
-  struct DocumentTerms {
-    uint32_t token_count{0};
-    uint64_t token_bytes{0};
-    std::unordered_map<std::string, uint32_t> frequencies;
-  } staged;
+  uint32_t staged_token_count = 0;
+  uint64_t staged_token_bytes = 0;
+  TermMap<uint32_t> frequencies(0, TermHash{}, TermEqual{}, &owner_);
   // Stage only distinct terms and their counts, rather than retaining every
   // token occurrence until the document finishes. Validation failures leave
   // all previously committed document ordinals and postings unchanged.
-  Bm25Analyzer::visitTokens(text, [&staged](std::string&& token) {
-    if (staged.token_count == std::numeric_limits<uint32_t>::max()) {
+  Bm25Analyzer::visitOwnedTokens(text, [&](OwnedToken&& token) {
+    if (staged_token_count == std::numeric_limits<uint32_t>::max()) {
       throw std::runtime_error("BM25 document token count exceeds uint32 range");
     }
-    ++staged.token_count;
-    // try_emplace consumes the token only when a distinct term is inserted.
-    // On a duplicate it leaves the reusable tokenizer string untouched.
-    auto [entry, inserted] = staged.frequencies.try_emplace(std::move(token), 0);
-    ++entry->second;  // The checked total token count also bounds frequency.
+    ++staged_token_count;
+    auto [entry, inserted] = frequencies.try_emplace(std::move(token), 0);
     if (inserted) {
-      staged.token_bytes =
-          checkedAdd(staged.token_bytes, entry->first.size(), "tokens");
+      staged_token_bytes = checkedAdd(staged_token_bytes, entry->first.size(), "tokens");
     }
-  });
-  const auto next_token_bytes = checkedAdd(token_bytes_, staged.token_bytes, "tokens");
+    ++entry->second;  // The checked total token count also bounds frequency.
+  }, owner_, checkpoint);
+  const auto next_token_bytes = checkedAdd(token_bytes_, staged_token_bytes, "tokens");
   const auto next_posting_count =
-      checkedAdd(posting_count_, staged.frequencies.size(), "posting count");
+      checkedAdd(posting_count_, frequencies.size(), "posting count");
 
   const uint32_t document = static_cast<uint32_t>(document_lengths_.size());
-  document_lengths_.push_back(staged.token_count);
-  for (const auto& [term, frequency] : staged.frequencies) {
-    postings_[term].push_back({document, frequency});
+  checkpoint();
+  document_lengths_.push_back(staged_token_count);
+  size_t work = 0;
+  while (!frequencies.empty()) {
+    if ((++work % 4096) == 0) checkpoint();
+    // Move the owner-backed key only for a genuinely new persistent term.
+    // The node is destroyed immediately; no second copy of its long text.
+    auto term = frequencies.extract(frequencies.begin());
+    auto entry = postings_.try_emplace(std::move(term.key()), &owner_).first;
+    entry->second.push_back({document, term.mapped()});
   }
   token_bytes_ = next_token_bytes;
   posting_count_ = next_posting_count;
 }
 
-void Bm25SegmentBuilder::write(const std::string& path) const {
-  std::vector<std::pair<std::string_view, const std::vector<Bm25Posting>*>> terms;
+void Bm25SegmentBuilder::write(const std::string& path, const std::function<void()>& checkpoint) const {
+  checkpoint();
+  size_t work = 0;
+  const auto live = [&] { if ((++work % 4096) == 0) checkpoint(); };
+  resource::OwnerVector<std::pair<std::string_view, const PostingList*>> terms(&owner_);
   terms.reserve(postings_.size());
   uint64_t term_bytes = 0;
   for (const auto& [term, postings] : postings_) {
-    terms.emplace_back(term, &postings);
+    live();
+    terms.emplace_back(std::string_view(term.data(), term.size()), &postings);
     term_bytes = checkedAdd(term_bytes, term.size(), "term bytes");
   }
-  std::sort(terms.begin(), terms.end(), [](const auto& left, const auto& right) {
+  std::sort(terms.begin(), terms.end(), [&](const auto& left, const auto& right) {
+    live();
     return left.first < right.first;
   });
   uint64_t total_length = 0;
   for (uint32_t length : document_lengths_) {
+    live();
     total_length = checkedAdd(total_length, length, "document lengths");
   }
   const uint64_t resident = structuralBytes(
       document_lengths_.size(), terms.size(), posting_count_, term_bytes);
-  std::ofstream output(path, std::ios::binary | std::ios::trunc);
+  resource::OwnerVector<char> stream_buffer(8192, &owner_);
+  std::ofstream output;
+  output.rdbuf()->pubsetbuf(stream_buffer.data(), stream_buffer.size());
+  output.open(path, std::ios::binary | std::ios::trunc);
   if (!output) {
     throw std::runtime_error("Cannot create BM25 segment: " + path);
   }
@@ -457,10 +473,12 @@ void Bm25SegmentBuilder::write(const std::string& path) const {
     writeU64(output, value);
   }
   for (uint32_t length : document_lengths_) {
+    live();
     writeU32(output, length);
   }
   uint64_t offset = 0;
   for (const auto& [term, postings] : terms) {
+    live();
     if (term.empty() || term.size() > kMaxTermBytes ||
         term.size() > std::numeric_limits<uint32_t>::max() ||
         postings->size() > std::numeric_limits<uint32_t>::max()) {
@@ -475,27 +493,45 @@ void Bm25SegmentBuilder::write(const std::string& path) const {
   for (const auto& [term, postings] : terms) {
     static_cast<void>(term);
     for (const auto& posting : *postings) {
+      live();
       writeU32(output, posting.document);
       writeU32(output, posting.term_frequency);
     }
   }
+  checkpoint();
+  output.flush();
   if (!output) {
     throw std::runtime_error("Cannot finish BM25 segment: " + path);
   }
+  output.close();
+  if (!output) {
+    throw std::runtime_error("Cannot close BM25 segment: " + path);
+  }
+  checkpoint();
 }
 
-void Bm25SegmentBuilder::writeStatistics(const std::string& path) const {
+void Bm25SegmentBuilder::writeStatistics(const std::string& path,
+    const std::function<void()>& checkpoint) const {
+  checkpoint();
+  size_t work = 0;
+  const auto live = [&] { if ((++work % 4096) == 0) checkpoint(); };
   uint64_t total_length = 0;
   for (uint32_t length : document_lengths_) {
+    live();
     total_length = checkedAdd(total_length, length, "document lengths");
   }
-  std::vector<std::pair<std::string, uint64_t>> frequencies;
+  resource::OwnerVector<std::pair<std::string_view, uint64_t>> frequencies(&owner_);
   frequencies.reserve(postings_.size());
   for (const auto& [term, postings] : postings_) {
-    frequencies.emplace_back(term, postings.size());
+    live();
+    frequencies.emplace_back(std::string_view(term.data(), term.size()), postings.size());
   }
-  Bm25CorpusStats::writeShard(
-      path, document_lengths_.size(), total_length, std::move(frequencies));
+  std::sort(frequencies.begin(), frequencies.end(), [&](const auto& left, const auto& right) {
+    live();
+    return left < right;
+  });
+  Bm25CorpusStats::writeSortedShard(
+      path, document_lengths_.size(), total_length, frequencies, owner_, checkpoint);
 }
 
 uint64_t Bm25SegmentBuilder::documentCount() const {

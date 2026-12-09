@@ -145,6 +145,9 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   resource::OwnerVector<uint64_t> row_positions_;
   resource::OwnerVector<float> vectors_;
   resource::OwnerVector<uint8_t> generated_validity_;
+  // Count the BM25 subset separately for the existing conservative admission
+  // calculation, while every allocation is also charged to input_memory_.
+  ArtifactInputMemory bm25_memory_;
   text::bm25::Bm25SegmentBuilder bm25_;
   resource::OwnerUnorderedSet<uint64_t> unique_row_positions_;
   int64_t dimension_{0};

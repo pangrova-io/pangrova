@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -29,6 +30,13 @@ class Bm25CorpusStats final {
       uint64_t document_count,
       uint64_t total_document_length,
       std::vector<std::pair<std::string, uint64_t>> document_frequencies);
+
+  // The caller retains its sorted immutable dictionary for the synchronous
+  // shard write. Borrow term strings instead of copying the vocabulary.
+  static void writeSortedShard(const std::string& path, uint64_t document_count,
+      uint64_t total_document_length,
+      std::span<const std::pair<std::string_view, uint64_t>> document_frequencies,
+      resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint);
 
   static void mergeSortedShards(
       const std::vector<std::string>& input_paths,

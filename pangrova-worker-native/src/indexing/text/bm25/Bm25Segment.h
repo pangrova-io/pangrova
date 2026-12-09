@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,15 +32,35 @@ struct Bm25SearchResult final {
 /** Incremental builder for one immutable source-object postings segment. */
 class Bm25SegmentBuilder final {
  public:
-  void addDocument(std::string_view text);
-  void write(const std::string& path) const;
-  void writeStatistics(const std::string& path) const;
+  explicit Bm25SegmentBuilder(resource::OwnerMemoryResource& owner = resource::standaloneHeapResource());
+  Bm25SegmentBuilder(const Bm25SegmentBuilder&) = delete;
+  Bm25SegmentBuilder& operator=(const Bm25SegmentBuilder&) = delete;
+  void addDocument(std::string_view text, const std::function<void()>& checkpoint = [] {});
+  void write(const std::string& path, const std::function<void()>& checkpoint = [] {}) const;
+  void writeStatistics(const std::string& path, const std::function<void()>& checkpoint = [] {}) const;
   uint64_t documentCount() const;
   uint64_t estimatedMemoryBytes() const;
 
  private:
-  std::vector<uint32_t> document_lengths_;
-  std::unordered_map<std::string, std::vector<Bm25Posting>> postings_;
+  using Term = std::basic_string<char, std::char_traits<char>, resource::OwnerAllocator<char>>;
+  struct TermHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view term) const noexcept {
+      return std::hash<std::string_view>{}(term);
+    }
+  };
+  struct TermEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+  };
+  template <typename Value>
+  using TermMap = std::unordered_map<Term, Value, TermHash, TermEqual,
+      resource::OwnerAllocator<std::pair<const Term, Value>>>;
+  using PostingList = resource::OwnerVector<Bm25Posting>;
+
+  resource::OwnerMemoryResource& owner_;
+  resource::OwnerVector<uint32_t> document_lengths_;
+  TermMap<PostingList> postings_;
   uint64_t token_bytes_{0};
   uint64_t posting_count_{0};
 };

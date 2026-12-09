@@ -8,9 +8,12 @@
 #include <string_view>
 #include <vector>
 
+#include "engine/resource/OwnerMemoryResource.h"
+
 namespace pangrova::text::bm25 {
 
 inline constexpr std::string_view kStandardAnalyzer = "standard-v1";
+using OwnedToken = std::basic_string<char, std::char_traits<char>, resource::OwnerAllocator<char>>;
 
 /** Deterministic Unicode tokenizer shared by BM25 build and retrieval. */
 class Bm25Analyzer final {
@@ -22,6 +25,13 @@ class Bm25Analyzer final {
   static void visitTokens(
       std::string_view text,
       const std::function<void(std::string&&)>& visitor,
+      std::string_view analyzer = kStandardAnalyzer);
+
+  // Live construction retains normalized bytes in the caller's task
+  // owner. It may consume a distinct token and reuse the buffer otherwise.
+  static void visitOwnedTokens(
+      std::string_view text, const std::function<void(OwnedToken&&)>& visitor,
+      resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint,
       std::string_view analyzer = kStandardAnalyzer);
 
   static std::vector<std::string> tokenize(

@@ -136,6 +136,8 @@ ArtifactBuildOperator::ArtifactBuildOperator(
       row_positions_(resource::OwnerAllocator<uint64_t>(&input_memory_)),
       vectors_(resource::OwnerAllocator<float>(&input_memory_)),
       generated_validity_(resource::OwnerAllocator<uint8_t>(&input_memory_)),
+      bm25_memory_(input_memory_, config_.task.max_input_bytes),
+      bm25_(bm25_memory_),
       unique_row_positions_(resource::OwnerAllocator<uint64_t>(&input_memory_)) {}
 
 ArtifactBuildOperator::~ArtifactBuildOperator() {
@@ -227,6 +229,9 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
       *input->childAt(config_.row_position_channel));
   if (config_.kind == ArtifactBuildKind::BM25) {
     facebook::velox::DecodedVector texts(*input->childAt(config_.text_channel));
+    const auto checkpoint = [this] {
+      if (taskStopped()) throw std::runtime_error("BM25 build cancelled or deadline expired");
+    };
     for (facebook::velox::vector_size_t row = 0; row < input->size(); ++row) {
       VELOX_USER_CHECK(!row_positions.isNullAt(row) && !texts.isNullAt(row),
                        "ArtifactBuild row position and text must be non-null");
@@ -239,12 +244,15 @@ void ArtifactBuildOperator::addInput(facebook::velox::RowVectorPtr input) {
                        "ArtifactBuild physical row position must be unique "
                        "within a source object");
       const auto value = texts.valueAt<facebook::velox::StringView>(row);
-      bm25_.addDocument(std::string_view(value.data(), value.size()));
+      bm25_.addDocument(std::string_view(value.data(), value.size()), checkpoint);
       row_positions_.push_back(row_position);
     }
     input_bytes_ += batch_bytes;
+    // Keep the original conservative estimate check against the grant
+    // not occupied by other source/locator allocations. The builder's real
+    // persistent and transient requests are now independently charged too.
     VELOX_USER_CHECK_LE(
-        bm25_.estimatedMemoryBytes(), input_memory_.availableBytes(),
+        bm25_.estimatedMemoryBytes(), input_memory_.availableBytes() + bm25_memory_.liveBytes(),
         "ArtifactBuild BM25 materialized input exceeds memory grant");
     return;
   }
@@ -592,8 +600,8 @@ void ArtifactBuildOperator::buildAndPublish() {
     const auto postings_path = (scratch.path() / "segment.bm25").string();
     const auto locators_path = (scratch.path() / "segment.locators").string();
     const auto statistics_path = (scratch.path() / "segment.stats").string();
-    bm25_.write(postings_path);
-    bm25_.writeStatistics(statistics_path);
+    bm25_.write(postings_path, artifact_output_checkpoint);
+    bm25_.writeStatistics(statistics_path, artifact_output_checkpoint);
     artifact::RowLocatorSidecar::writePhysicalRowPositions(
         locators_path, row_positions_, artifact_output_checkpoint);
     const uint64_t local_output_bytes =
@@ -631,10 +639,9 @@ void ArtifactBuildOperator::buildAndPublish() {
     const auto elapsed = std::chrono::steady_clock::now() - started;
     report.mutable_usage()->set_cpu_nanos(
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-    // BM25's own builder remains estimated; the shared locator allocations
-    // are now observed, including their reallocation/rehash overlap.
-    report.mutable_usage()->set_peak_native_memory_bytes(std::max(
-        input_memory_.peakBytes(), bm25_.estimatedMemoryBytes() + input_memory_.liveBytes()));
+    // Actual owner allocation-request peak includes the builder, staged
+    // document terms, statistics sorting and shared source locators.
+    report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
     report.mutable_usage()->set_spill_bytes(local_output_bytes);
     report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
     auto checksum_input = report.SerializeAsString();

@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/velox/plan/ArtifactInputMemory.h"
 #include "indexing/text/bm25/Bm25Analyzer.h"
 #include "indexing/text/bm25/Bm25CorpusStats.h"
 #include "indexing/text/bm25/Bm25Scoring.h"
@@ -125,6 +126,65 @@ TEST(Bm25SegmentTest, RejectedDocumentDoesNotCommitEarlierEmittedTermsOrOrdinal)
   };
   EXPECT_EQ(read(actual_segment.path()), read(reference_segment.path()));
   EXPECT_EQ(read(actual_statistics.path()), read(reference_statistics.path()));
+}
+
+TEST(Bm25SegmentTest, TaskOwnedBuilderStagesAndWritesExactSegmentAndStatistics) {
+  TestFile segment_path, statistics_path, baseline_segment, baseline_statistics;
+  constexpr size_t documents = 4096;
+  constexpr uint64_t grant = 16 * 1024 * 1024;
+  pangrova::velox::ArtifactInputMemory aggregate(resource::standaloneHeapResource(), grant);
+  pangrova::velox::ArtifactInputMemory builder_owner(aggregate, grant);
+  {
+    resource::OwnerVector<uint64_t> locators(&aggregate);
+    locators.reserve(documents);
+    Bm25SegmentBuilder builder(builder_owner);
+    Bm25SegmentBuilder baseline;
+    size_t checkpoints = 0;
+    const auto checkpoint = [&] { ++checkpoints; };
+    for (size_t doc = 0; doc < documents; ++doc) {
+      locators.push_back(doc * 2 + 1);
+      std::string text;
+      if (doc % 23 != 0) {
+        text = "Alpha alpha pangrova 世界 ordinarylongnormalizedterm" +
+            std::to_string(doc % 1024) + " topic" + std::to_string(doc % 521);
+      }
+      if (doc % 997 == 0) text += " " + std::string(8193, 'x');
+      builder.addDocument(text, checkpoint);
+      baseline.addDocument(text);
+      // The same original conservative check excludes the builder's live
+      // bytes, even though the aggregate owner now also charges them.
+      EXPECT_LE(builder.estimatedMemoryBytes(), aggregate.availableBytes() + builder_owner.liveBytes());
+    }
+    EXPECT_EQ(builder.documentCount(), documents);
+    EXPECT_EQ(builder.estimatedMemoryBytes(), baseline.estimatedMemoryBytes());
+    const auto resident = builder_owner.liveBytes();
+    EXPECT_GT(resident, 0);
+    const auto before = checkpoints;
+    builder.write(segment_path.path(), checkpoint);
+    builder.writeStatistics(statistics_path.path(), checkpoint);
+    EXPECT_GT(checkpoints, before);
+    EXPECT_EQ(builder_owner.liveBytes(), resident);
+    EXPECT_GT(builder_owner.peakBytes(), resident);
+    EXPECT_LE(aggregate.peakBytes(), grant);
+    baseline.write(baseline_segment.path());
+    baseline.writeStatistics(baseline_statistics.path());
+  }
+  EXPECT_EQ(builder_owner.liveBytes(), 0);
+  EXPECT_EQ(aggregate.liveBytes(), 0);
+  const auto read = [](const std::string& path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(input), {});
+  };
+  EXPECT_EQ(read(segment_path.path()), read(baseline_segment.path()));
+  EXPECT_EQ(read(statistics_path.path()), read(baseline_statistics.path()));
+  auto segment = Bm25Segment::load(segment_path.path(), Bm25Segment::residentBytesFromDisk(segment_path.path()));
+  auto statistics = Bm25CorpusStats::load(statistics_path.path(),
+      Bm25CorpusStats::residentBytesFromDisk(statistics_path.path()));
+  EXPECT_EQ(segment.documentCount(), documents);
+  EXPECT_EQ(statistics.documentCount(), documents);
+  const auto tokens = Bm25Analyzer::tokenize("alpha 世界 ordinarylongnormalizedterm17");
+  const auto rank = segment.search(tokens, 32, 1.2, 0.75, statistics);
+  EXPECT_EQ(rank.size(), 32);
 }
 
 TEST(Bm25SegmentTest, RepeatedTermsAndMultilingualDocumentsRetainExactFrequencies) {
