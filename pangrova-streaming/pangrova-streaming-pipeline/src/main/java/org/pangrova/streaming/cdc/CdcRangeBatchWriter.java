@@ -39,6 +39,14 @@ public interface CdcRangeBatchWriter {
         void close();
     }
 
+    /**
+     * Whether independent append rows from short source polls can share one bounded staged batch.
+     * Only an exact append allocation may opt in; mutation and generic writers keep their own boundaries.
+     */
+    default boolean coalescesShortPolls() {
+        return false;
+    }
+
     /** Whether dependent row changes from one source range must share a single staged batch. */
     default boolean requiresSingleRange() {
         return false;
