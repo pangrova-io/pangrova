@@ -47,9 +47,9 @@ final class CanalNumericColumns {
         }
         return switch (sqlType.intValue()) {
             case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT ->
-                    integral(value.textValue(), sqlType.intValue() == Types.BIGINT);
+                integral(value.textValue(), sqlType.intValue() == Types.BIGINT);
             case Types.DECIMAL, Types.NUMERIC, Types.REAL, Types.FLOAT, Types.DOUBLE ->
-                    DecimalNode.valueOf(new BigDecimal(value.textValue()));
+                DecimalNode.valueOf(new BigDecimal(value.textValue()));
             default -> value;
         };
     }
