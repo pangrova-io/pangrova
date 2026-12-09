@@ -285,29 +285,10 @@ pub(crate) async fn start(dataset: &Dataset, fragment: &Fragment, columns: Optio
         }
         scanner.with_row_address().scan_in_order(true).use_scalar_index(false);
     }
-    let accepted = dataset.schema();
     if let Some(columns) = columns {
-        // The C ABI accepts exact top-level column names, not Lance expression
-        // paths. Select the original field tree in requested order and let the
-        // official SDK resolve its field IDs against the accepted Dataset.
-        let fields = columns.iter()
-            .filter(|column| column.as_str() != crate::scan_identity::POSITION)
-            .map(|column| accepted.fields.iter().find(|field| field.name.as_str() == column.as_str())
-                .cloned().ok_or("Projected field is absent from the accepted Dataset schema"))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if fields.is_empty() {
-            scanner.empty_project().map_err(|e| e.to_string())?;
-        } else {
-            let projection = lance_core::datatypes::Schema {
-                fields,
-                metadata: accepted.metadata.clone(),
-            };
-            scanner.project_with_schema(&projection).map_err(|e| e.to_string())?;
-        }
-    } else {
-        // Even a full scan should use the actual accepted schema; an implicit
-        // name-path projection can misinterpret literal field punctuation.
-        scanner.project_with_schema(accepted).map_err(|e| e.to_string())?;
+        let projected: Vec<_> = columns.iter().filter(|column| column.as_str() != crate::scan_identity::POSITION)
+            .map(String::as_str).collect();
+        scanner.project(&projected).map_err(|e| e.to_string())?;
     }
     scanner.batch_size(8192).batch_size_bytes(IO_BUDGET).io_buffer_size(IO_BUDGET)
         .batch_readahead(1).fragment_readahead(1);
