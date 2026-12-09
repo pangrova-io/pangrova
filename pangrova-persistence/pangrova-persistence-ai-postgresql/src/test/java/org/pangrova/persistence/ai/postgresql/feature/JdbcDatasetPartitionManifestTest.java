@@ -41,6 +41,7 @@ import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -51,6 +52,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -153,7 +157,65 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
                 assertThat(member.state()).isEqualTo(TrainingDatasetPinState.PINNED));
         assertThat(reopened.find(key).orElseThrow().state()).isEqualTo(TrainingDatasetState.PUBLISHED);
         if (partitions > 0) {
+            verifyParallelPages(db, reopened, key, intent, header);
             verifyReadLifetime(db, reopened, definition, intent, manifest);
+        }
+    }
+
+    /** Independent frozen manifest readers share the same live parent row, but not with a writer. */
+    private static void verifyParallelPages(DataSource db, JdbcTrainingDatasetLifecycleStore reopened,
+            Key key, Intent intent, DatasetPhysicalManifest.Header header) throws Exception {
+        var first = reopened.page(key, intent, header.planSha256(), "", NOW).orElseThrow();
+        var second = reopened.page(key, intent, header.planSha256(), first.page().lastMemberId(), NOW)
+                .orElseThrow();
+        String selected = second.page().members().get(0).memberId();
+        var entered = new CountDownLatch(3);
+        var release = new CountDownLatch(1);
+        // The normal authorization callback is reached inside its own JDBC transaction,
+        // after acquiring the parent lifecycle row lock for each independent caller.
+        var concurrent = store(db, () -> {
+            entered.countDown();
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Concurrent frozen readers did not reach their shared owner");
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(interrupted);
+            }
+        });
+        var readers = Executors.newFixedThreadPool(3);
+        try {
+            var root = readers.submit(() -> concurrent.find(key, intent, NOW));
+            var page = readers.submit(() -> concurrent.page(key, intent, header.planSha256(), "", NOW));
+            var point = readers.submit(() -> concurrent.pageContaining(
+                    key, intent, header.planSha256(), selected, NOW));
+            // All three must hold their real PostgreSQL row locks at the same time.
+            assertThat(entered.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(org.junit.jupiter.api.Assertions.assertThrows(SQLException.class,
+                    () -> acquireExclusiveOwner(db, key)).getSQLState()).isEqualTo("55P03");
+            release.countDown();
+            assertThat(root.get(10, TimeUnit.SECONDS)).contains(header);
+            assertThat(page.get(10, TimeUnit.SECONDS)).contains(first);
+            assertThat(point.get(10, TimeUnit.SECONDS)).contains(second);
+            // The existing exclusive lifecycle owner can proceed once those reads finish.
+            acquireExclusiveOwner(db, key);
+        } finally {
+            release.countDown();
+            readers.shutdownNow();
+            assertThat(readers.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private static void acquireExclusiveOwner(DataSource db, Key key) throws SQLException {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "SELECT version FROM training_dataset_lifecycle" + JdbcTrainingDatasetLifecycleStore.WHERE_KEY
+                        + " FOR UPDATE NOWAIT")) {
+            JdbcTrainingDatasetLifecycleStore.bindKey(statement, key, 1);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isEqualTo(key.version());
+            }
         }
     }
 
@@ -203,6 +265,10 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
     }
 
     private static JdbcTrainingDatasetLifecycleStore store(DataSource db) {
+        return store(db, () -> {});
+    }
+
+    private static JdbcTrainingDatasetLifecycleStore store(DataSource db, Runnable onAuthorize) {
         var authority = new GenerationTransactionAuthority() {
             @Override
             public AuthorizedDispatch authorize(Connection connection, String tenant, String job) {
@@ -219,6 +285,7 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
                     DeferredAuthorizationScope scope) {
                 assertThat(tenant).isEqualTo("tenant-a");
                 assertThat(principal).isEqualTo("owner");
+                onAuthorize.run();
             }
         };
         return new JdbcTrainingDatasetLifecycleStore(db, (connection, job, dispatch, pages) -> {

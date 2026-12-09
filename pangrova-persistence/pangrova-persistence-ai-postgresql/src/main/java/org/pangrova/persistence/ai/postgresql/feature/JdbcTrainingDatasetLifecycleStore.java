@@ -22,6 +22,7 @@ import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.publication.GenerationManifest;
 import org.pangrova.persistence.jdbc.api.generation.GenerationJobSubmissionTransactions;
 import org.pangrova.persistence.jdbc.api.generation.GenerationTransactionAuthority;
+import org.pangrova.persistence.ai.postgresql.enums.TrainingReadLock;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
 import javax.sql.DataSource;
@@ -383,7 +384,7 @@ public final class JdbcTrainingDatasetLifecycleStore
     public DatasetPhysicalManifest.Header seal(Key key, Intent intent, DatasetPhysicalManifest.Header header,
             DatasetPhysicalManifest.Pages pages, Instant now) {
         return transaction(connection -> {
-            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.UPDATE);
             var result = JdbcDatasetPhysicalManifests.seal(connection, version, header, pages, now);
             authorize(connection, key, intent);
             return result;
@@ -396,7 +397,8 @@ public final class JdbcTrainingDatasetLifecycleStore
         // The original connector can itself borrow metadata connections. Never enter its
         // source iterator while holding a pool connection or the publication lifecycle lock.
         var selection = transaction(connection -> {
-            var version = requirePhysicalManifestOwner(connection, key, intent, clock.instant());
+            var version = requirePhysicalManifestOwner(
+                    connection, key, intent, clock.instant(), TrainingReadLock.UPDATE);
             var existing = JdbcDatasetPhysicalManifests.find(connection, key)
                     .map(header -> requirePhysicalHeader(version, header));
             return new PhysicalManifestSelection(version, existing);
@@ -502,7 +504,7 @@ public final class JdbcTrainingDatasetLifecycleStore
 
     private Version requireSamePhysicalOwner(Connection connection, Key key, Intent intent, Version selected,
             Instant now) throws SQLException {
-        var version = requirePhysicalManifestOwner(connection, key, intent, now);
+        var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.UPDATE);
         if (!version.definition().equals(selected.definition()) || !version.snapshot().equals(selected.snapshot())) {
             throw new IllegalStateException("Physical Dataset publication changed during member enumeration");
         }
@@ -526,7 +528,7 @@ public final class JdbcTrainingDatasetLifecycleStore
     @Override
     public Optional<DatasetPhysicalManifest.Header> find(Key key, Intent intent, Instant now) {
         return transaction(connection -> {
-            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.SHARE);
             return JdbcDatasetPhysicalManifests.find(connection, key)
                     .map(header -> requirePhysicalHeader(version, header));
         });
@@ -536,7 +538,7 @@ public final class JdbcTrainingDatasetLifecycleStore
     public Optional<DatasetPhysicalManifest.LocatedPage> page(Key key, Intent intent, String planSha256,
             String previousMemberId, Instant now) {
         return transaction(connection -> {
-            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.SHARE);
             var header = requirePhysicalHeader(version,
                     JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow());
             if (!Sha256Digests.equalSha256(planSha256, header.planSha256())) {
@@ -557,7 +559,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             throw new IllegalArgumentException("Invalid physical Dataset member identity");
         }
         return transaction(connection -> {
-            var version = requirePhysicalManifestOwner(connection, key, intent, now);
+            var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.SHARE);
             var header = requirePhysicalHeader(version,
                     JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow());
             if (!Sha256Digests.equalSha256(planSha256, header.planSha256())) {
@@ -579,9 +581,12 @@ public final class JdbcTrainingDatasetLifecycleStore
         return header;
     }
 
-    private Version requirePhysicalManifestOwner(Connection connection, Key key, Intent intent, Instant now)
-            throws SQLException {
-        var version = require(connection, key, true);
+    private Version requirePhysicalManifestOwner(Connection connection, Key key, Intent intent, Instant now,
+            TrainingReadLock lock) throws SQLException {
+        // Shared readers retain the exact parent barrier against source-hold changes, retirement
+        // and reclamation without serializing independent immutable page requests.
+        var version = find(connection, key, lock).orElseThrow(
+                () -> new IllegalStateException("Training Dataset lifecycle does not exist"));
         requireIntent(version, intent);
         requireUnexpired(version, now);
         authorize(connection, key, intent);
@@ -854,9 +859,16 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     private static Optional<Version> find(Connection connection, Key key, boolean lock) throws SQLException {
-        try (var statement = lock
-                ? connection.prepareStatement(SELECT_VERSION + WHERE_KEY + " FOR UPDATE")
-                : connection.prepareStatement(SELECT_VERSION + WHERE_KEY)) {
+        return find(connection, key, lock ? TrainingReadLock.UPDATE : TrainingReadLock.NONE);
+    }
+
+    private static Optional<Version> find(Connection connection, Key key, TrainingReadLock lock) throws SQLException {
+        var query = switch (lock) {
+            case NONE -> SELECT_VERSION + WHERE_KEY;
+            case UPDATE -> SELECT_VERSION + WHERE_KEY + " FOR UPDATE";
+            case SHARE -> SELECT_VERSION + WHERE_KEY + " FOR SHARE";
+        };
+        try (var statement = connection.prepareStatement(query)) {
             bindKey(statement, key, 1);
             try (var rows = statement.executeQuery()) {
                 if (!rows.next()) {

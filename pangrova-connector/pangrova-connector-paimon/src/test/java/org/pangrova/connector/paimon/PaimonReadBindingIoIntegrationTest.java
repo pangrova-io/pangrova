@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
@@ -84,6 +85,50 @@ class PaimonReadBindingIoIntegrationTest {
             assertThatThrownBy(() -> PaimonReadBinder.bind(catalog, selector))
                     .isInstanceOfSatisfying(ConnectorException.class, failure -> assertThat(failure.getErrorCode())
                             .isEqualTo(PangrovaErrorCode.CONNECTOR_SNAPSHOT_NOT_FOUND));
+        }
+    }
+
+    @Test
+    void historicalScanMatchesSdkSchemaBoundMultimodalOptionsAfterEvolution() throws Exception {
+        var io = new LocalFileIO();
+        try (var catalog = new FileSystemCatalog(io, new Path(warehouse.toString()))) {
+            catalog.createDatabase("db", false);
+            var id = Identifier.create("db", "multimodal_history");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("row-tracking.enabled", "true").option("data-evolution.enabled", "true")
+                    .build(), false);
+            var original = (FileStoreTable) catalog.getTable(id);
+            write(original, GenericRow.of(10L));
+            var snapshot = original.snapshotManager().latestSnapshot();
+            var selector = PaimonTableHandleFactory.fromTable("db", "multimodal_history", original)
+                    .withTimeTravelSnapshot(Long.toString(snapshot.id()));
+            catalog.alterTable(id, List.of(
+                    SchemaChange.addColumn("picture", DataTypes.BYTES(), "__BLOB_FIELD", null),
+                    SchemaChange.addColumn("descriptor", DataTypes.BYTES(), "__BLOB_DESCRIPTOR_FIELD", null),
+                    SchemaChange.addColumn("view", DataTypes.BYTES(), "__BLOB_VIEW_FIELD", null),
+                    SchemaChange.addColumn("embedding", DataTypes.ARRAY(DataTypes.FLOAT()),
+                            "__VECTOR_FIELD;3; embedding", null)), false);
+            var current = (FileStoreTable) catalog.getTable(id);
+            assertThat(current.options()).containsKeys(
+                    CoreOptions.BLOB_FIELD.key(), CoreOptions.BLOB_DESCRIPTOR_FIELD.key(),
+                    CoreOptions.BLOB_VIEW_FIELD.key(), CoreOptions.VECTOR_FIELD.key());
+            var official = current.copy(Map.of(CoreOptions.SCAN_SNAPSHOT_ID.key(), Long.toString(snapshot.id())));
+            var bound = PaimonReadBinder.bind(catalog, selector);
+            assertThat(bound.declaration().metadata().columns()).containsExactly("id");
+            var historical = PaimonSnapshotScanView.open(current, (PaimonTableHandle) bound.handle(), snapshot);
+            assertThat(historical.schema().id()).isEqualTo(official.schema().id()).isEqualTo(snapshot.schemaId());
+            assertThat(historical.options()).doesNotContainKeys(
+                    CoreOptions.BLOB_FIELD.key(), CoreOptions.BLOB_DESCRIPTOR_FIELD.key(),
+                    CoreOptions.BLOB_VIEW_FIELD.key(), CoreOptions.VECTOR_FIELD.key());
+            assertThat(historical.options()).isEqualTo(official.options());
+            assertThat(historical.fileIO()).isSameAs(current.fileIO());
+            var reader = historical.newReadBuilder();
+            try (var rows = reader.newRead().createReader(reader.newScan().plan()).toCloseableIterator()) {
+                assertThat(rows.hasNext()).isTrue();
+                assertThat(rows.next().getLong(0)).isEqualTo(10L);
+                assertThat(rows.hasNext()).isFalse();
+            }
         }
     }
 
