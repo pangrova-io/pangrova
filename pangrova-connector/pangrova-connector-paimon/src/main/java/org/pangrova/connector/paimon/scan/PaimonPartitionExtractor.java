@@ -80,6 +80,9 @@ public final class PaimonPartitionExtractor {
             case DOUBLE -> String.valueOf(row.getDouble(index));
             case BOOLEAN -> String.valueOf(row.getBoolean(index));
             case DATE -> String.valueOf(row.getInt(index));
+            // SDK TIME is milliseconds since midnight; the ordinary connector
+            // TIME column maps to the canonical planner TIME(6) microseconds.
+            case TIME_WITHOUT_TIME_ZONE -> Long.toString(row.getInt(index) * 1_000L);
             case TIMESTAMP_WITHOUT_TIME_ZONE -> timestampMicros(row, index, (TimestampType) field.type());
             default -> row.getString(index).toString();
         };

@@ -465,14 +465,14 @@ public final class AstToSqlNodeConverter {
         // axisList: FOR column
         SqlNodeList axisList = new SqlNodeList(
                 List.of(new SqlIdentifier(pivot.forColumn().parts(), POS)), POS);
-        // inList: pivot values
+        // Match the Calcite axis-value tuple contract even for one pivot key.
         List<SqlNode> inItems = pivot.inValues().stream().map(pv -> {
-            SqlNode val = convertExpression(pv.value());
+            SqlNodeList axisValues = new SqlNodeList(List.of(convertExpression(pv.value())), POS);
             if (pv.alias().isPresent()) {
-                return (SqlNode) SqlStdOperatorTable.AS.createCall(POS, val,
+                return (SqlNode) SqlStdOperatorTable.AS.createCall(POS, axisValues,
                         new SqlIdentifier(pv.alias().get(), POS));
             }
-            return val;
+            return (SqlNode) axisValues;
         }).toList();
         SqlNodeList inList = new SqlNodeList(inItems, POS);
         return new SqlPivot(POS, source, aggList, axisList, inList);

@@ -146,6 +146,26 @@ TEST_F(VeloxPartitionColumnInjectorTest, InjectBigintPartitionColumn) {
   EXPECT_EQ(extractValue<int64_t>(year_col, 0), 2024);
 }
 
+TEST_F(VeloxPartitionColumnInjectorTest, SdkTimePartitionsRetainCanonicalMicroseconds) {
+  auto col = makeFlatVector<int32_t>(pool(), {1, 2});
+  auto input = makeRowVector(pool(), {"id"}, {col});
+  auto output = ROW({"id", "capture_time"}, {INTEGER(), TIME_MICRO_UTC()});
+  // Matches the official Paimon TIME(3) split values converted to the
+  // existing canonical planner TIME(6) representation.
+  for (int64_t micros : {0LL, 45'296'789'000LL, 86'399'999'000LL}) {
+    auto result = injectPartitionColumns(input,
+        {{"capture_time", std::to_string(micros)}}, output, pool());
+    EXPECT_EQ(result->childAt(0), col);
+    const auto& time = result->childAt(1);
+    EXPECT_TRUE(time->type()->equivalent(*TIME_MICRO_UTC()));
+    EXPECT_TRUE(time->isConstantEncoding());
+    for (vector_size_t row = 0; row < 2; ++row) {
+      EXPECT_FALSE(time->isNullAt(row));
+      EXPECT_EQ(extractValue<int64_t>(time, row), micros);
+    }
+  }
+}
+
 TEST_F(VeloxPartitionColumnInjectorTest, InjectDoublePartitionColumn) {
   auto col = makeFlatVector<int32_t>(pool(), {1});
   auto input = makeRowVector(pool(), {"id"}, {col});

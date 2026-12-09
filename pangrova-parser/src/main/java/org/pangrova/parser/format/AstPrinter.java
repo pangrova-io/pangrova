@@ -19,6 +19,7 @@ import org.pangrova.parser.api.ast.JoinClause;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
 import org.pangrova.parser.api.ast.NamedWindow;
+import org.pangrova.parser.api.ast.PivotClause;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.RerankClause;
 import org.pangrova.parser.api.ast.RollupGroupBy;
@@ -589,9 +590,21 @@ public final class AstPrinter {
                     .append(printExpr(sample.percentage())).append(')');
             sample.seed().ifPresent(seed -> sb.append(" REPEATABLE(").append(printExpr(seed)).append(')'));
         });
+        ref.pivotClause().ifPresent(pivot -> sb.append(' ').append(printPivot(pivot)));
         ref.unpivotClause().ifPresent(unpivot -> sb.append(' ').append(printUnpivot(unpivot)));
         ref.alias().ifPresent(a -> sb.append(" AS ").append(quote(a)));
         return sb.toString();
+    }
+
+    private String printPivot(PivotClause pivot) {
+        String aggregates = pivot.aggregates().stream().map(aggregate -> printId(aggregate.function())
+                        + "(" + printExpr(aggregate.argument()) + ")"
+                        + aggregate.alias().map(alias -> " AS " + quote(alias)).orElse(""))
+                .collect(Collectors.joining(", "));
+        String values = pivot.inValues().stream().map(value -> printExpr(value.value())
+                        + value.alias().map(alias -> " AS " + quote(alias)).orElse(""))
+                .collect(Collectors.joining(", "));
+        return "PIVOT (" + aggregates + " FOR " + printId(pivot.forColumn()) + " IN (" + values + "))";
     }
 
     private String printUnpivot(UnpivotClause unpivot) {

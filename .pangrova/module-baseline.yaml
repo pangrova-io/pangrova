@@ -125,6 +125,7 @@ artifacts:
       test:
         - pangrova-ai-api
         - pangrova-common
+        - pangrova-generation-api
         - pangrova-protocol
         - pangrova-security-api
     exportedPackages:

@@ -1,9 +1,9 @@
 package org.pangrova.persistence.ai.postgresql.feature;
 
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.DatasetPhysicalPageCodec;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
-import org.pangrova.common.json.CanonicalJsonMapper;
 
 import java.io.IOException;
 import java.sql.Connection;
@@ -142,7 +142,7 @@ final class JdbcDatasetPhysicalManifests {
 
     static void insertPage(Connection connection, Key key, DatasetPhysicalManifest.Page page)
             throws SQLException, IOException {
-        String json = CanonicalJsonMapper.writeValueAsString(page.members());
+        String json = DatasetPhysicalPageCodec.writeMembers(page.members());
         try (var statement = connection.prepareStatement("""
                 INSERT INTO dataset_physical_split_pages(tenant_id,catalog_name,schema_name,dataset_name,version,
                     plan_sha256,ordinal,previous_member_id,last_member_id,member_count,page_sha256,members_json)
@@ -199,8 +199,8 @@ final class JdbcDatasetPhysicalManifests {
     }
 
     private static DatasetPhysicalManifest.Page readPage(java.sql.ResultSet rows) throws SQLException, IOException {
-        List<DatasetPhysicalManifest.Member> members = CanonicalJsonMapper.readValue(rows.getString("members_json"),
-                new com.fasterxml.jackson.core.type.TypeReference<List<DatasetPhysicalManifest.Member>>() {});
+        List<DatasetPhysicalManifest.Member> members =
+                DatasetPhysicalPageCodec.readMembers(rows.getString("members_json"));
         var page = new DatasetPhysicalManifest.Page(rows.getString("plan_sha256"), rows.getInt("ordinal"),
                 rows.getString("previous_member_id"), members, rows.getString("page_sha256"));
         if (!page.lastMemberId().equals(rows.getString("last_member_id"))

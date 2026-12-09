@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -81,6 +82,51 @@ class PaimonPhysicalSchemaIntegrationTest {
             var lsm = PaimonDataFileExtractor.extractLsmLevels(mappings, split).get(0).files().get(0);
             assertThat(lsm.columnMappings()).isEqualTo(evolution.columnMappings());
             assertThat(lsm.typePromotions()).isEqualTo(evolution.typePromotions());
+        }
+    }
+
+    @Test
+    void timePartitionsUseCanonicalMicrosecondsFromActualSdkRows() throws Exception {
+        Options options = new Options();
+        options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            var id = Identifier.create("db", "captures");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("capture_time", DataTypes.TIME(3)).partitionKeys("capture_time")
+                    .option("bucket", "1").option("bucket-key", "id")
+                    .option("file.format", "parquet").build(), false);
+            var table = (FileStoreTable) catalog.getTable(id);
+            var expected = Map.of(1L, 0, 2L, 45_296_789, 3L, 86_399_999);
+            var write = table.newBatchWriteBuilder();
+            try (var io = new IOManagerImpl(directory.resolve("spill").toString());
+                    var writer = write.newWrite(); var commit = write.newCommit()) {
+                writer.withIOManager(io);
+                for (var row : expected.entrySet()) {
+                    writer.write(GenericRow.of(row.getKey(), row.getValue()));
+                }
+                commit.commit(writer.prepareCommit());
+            }
+            var reopened = (FileStoreTable) catalog.getTable(id);
+            var builder = reopened.newReadBuilder();
+            var plan = builder.newScan().plan();
+            var partitions = new HashSet<String>();
+            for (var split : plan.splits()) {
+                var data = (DataSplit) split;
+                long micros = data.partition().getInt(0) * 1_000L;
+                var values = PaimonPartitionExtractor.extractPartitionValues(data, reopened);
+                assertThat(values).containsExactlyEntriesOf(Map.of("capture_time", Long.toString(micros)));
+                partitions.add(values.get("capture_time"));
+            }
+            assertThat(partitions).containsExactlyInAnyOrder("0", "45296789000", "86399999000");
+            try (var rows = builder.newRead().createReader(plan).toCloseableIterator()) {
+                Map<Long, Integer> values = new HashMap<>();
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    values.put(row.getLong(0), row.getInt(1));
+                }
+                assertThat(values).containsExactlyInAnyOrderEntriesOf(expected);
+            }
         }
     }
 
