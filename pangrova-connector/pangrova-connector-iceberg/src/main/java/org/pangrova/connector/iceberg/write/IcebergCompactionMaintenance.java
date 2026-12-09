@@ -2,9 +2,13 @@ package org.pangrova.connector.iceberg.write;
 
 import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.util.SnapshotUtil;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
@@ -357,25 +361,18 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             throw new IllegalStateException("Iceberg table has no current snapshot for publication");
         }
 
-        // Check if already published by looking for the run ID in snapshot summary
-        if (currentSnapshot.summary() != null
-                && plan.run().runId().toString().equals(
-                        currentSnapshot.summary().get(IcebergCompactionExecutor.COMPACTION_RUN))) {
-            long[] outputFiles = {0};
+        var evidence = new IcebergCompactionPublicationEvidence(plan);
+        if (!IcebergTableIdentity.currentVersion(metadata).token().equals(plan.source().token())) {
+            var previous = findOriginalPublication(plan, metadata, currentSnapshot, requireAuthority);
             settlements.visit(settlement -> {
                 requireAuthority.run();
-                for (var receipt : settlement.receipts()) {
-                    outputFiles[0] = Math.addExact(outputFiles[0], receipt.outputFiles());
-                }
+                evidence.accept(settlement);
             });
             requireAuthority.run();
-            return new Publication(0, outputFiles[0], true);
+            return evidence.finish().replay(previous.summary());
         }
 
         long snapshot = currentSnapshot.snapshotId();
-        if (!IcebergTableIdentity.currentVersion(metadata).token().equals(plan.source().token())) {
-            throw new IllegalStateException("Iceberg table version differs from the admitted plan");
-        }
 
         // Decode all input files from all groups across all pages
         // Use file path as key to deduplicate DataFile objects across multiple settlements
@@ -383,6 +380,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         Set<DataFile> newDataFiles = new HashSet<>();
         settlements.visit(settlement -> {
             requireAuthority.run();
+            evidence.accept(settlement);
             var page = settlement.page();
             var receipts = settlement.receipts();
             for (int i = 0; i < page.groups().size(); i++) {
@@ -414,6 +412,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         requireAuthority.run();
 
         Set<DataFile> oldDataFiles = new HashSet<>(oldDataFilesByPath.values());
+        var proof = evidence.finish();
+        proof.requireInventory(oldDataFiles.size(), newDataFiles.size());
 
         if (oldDataFiles.isEmpty() && newDataFiles.isEmpty()) {
             return new Publication(0, 0, false);
@@ -422,12 +422,41 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         // Atomic commit
         var rewrite = table.newRewrite();
         rewrite.set(IcebergCompactionExecutor.COMPACTION_RUN, plan.run().runId().toString());
+        rewrite.set(IcebergCompactionPublicationEvidence.PROPERTY, proof.sha256());
         rewrite.validateFromSnapshot(currentSnapshot.snapshotId())
                 .dataSequenceNumber(currentSnapshot.sequenceNumber());
         rewrite.rewriteFiles(oldDataFiles, Set.of(), newDataFiles, Set.of());
         rewrite.commit();
 
         return new Publication(oldDataFiles.size(), newDataFiles.size(), false);
+    }
+
+    /**
+     * Consults only the retained ancestry of this exact immutable SDK metadata.
+     * A later append is not the original publication; missing history is not
+     * a reason to infer a successful REPLACE or start another rewrite.
+     */
+    private static Snapshot findOriginalPublication(CompactionPlan plan, TableMetadata metadata,
+            Snapshot current, Runnable requireAuthority) {
+        String runId = plan.run().runId().toString();
+        for (var candidate : SnapshotUtil.ancestorsOf(current.snapshotId(), metadata::snapshot)) {
+            requireAuthority.run();
+            var summary = candidate.summary();
+            if (summary != null && runId.equals(summary.get(IcebergCompactionExecutor.COMPACTION_RUN))) {
+                var parent = candidate.parentId();
+                if (!DataOperations.REPLACE.equals(candidate.operation()) || parent == null
+                        || metadata.snapshot(parent) == null
+                        || !plan.fingerprint().equals(planFingerprint(plan.table(), parent))) {
+                    throw new IllegalStateException("Iceberg REPLACE differs from its original admitted snapshot");
+                }
+                return candidate;
+            }
+            if (plan.fingerprint().equals(planFingerprint(plan.table(), candidate.snapshotId()))) {
+                break;
+            }
+        }
+        throw new IllegalStateException(
+                "Original Iceberg compaction publication is not retained in the current history");
     }
 
     private static com.fasterxml.jackson.databind.JsonNode parseJsonNode(String json) {

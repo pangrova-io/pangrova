@@ -6,6 +6,7 @@ import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -154,6 +155,46 @@ class IcebergCompactionPaginationTest {
                 var newFiles = table.newScan().planFiles()) {
             assertThat(oldFiles).hasSize(6);
             assertThat(newFiles).hasSize(3);
+        }
+        verifyOriginalReplay(id, table, before.snapshotId(), plan, limits, window, settlements);
+    }
+
+    private void verifyOriginalReplay(TableIdentifier id, Table table, long before, CompactionPlan plan,
+            IcebergCompactionDataStage.Limits limits, IcebergCompactionGroupPlanner.Window window,
+            List<CompactionMaintenance.Settlement> settlements) throws IOException {
+        long published = table.currentSnapshot().snapshotId();
+        var summary = table.currentSnapshot().summary();
+        assertThat(summary.get(IcebergCompactionPublicationEvidence.PROPERTY)).hasSize(64);
+        assertThat(summary.get(SnapshotSummary.DELETED_FILES_PROP)).isEqualTo("6");
+        assertThat(summary.get(SnapshotSummary.ADDED_FILES_PROP)).isEqualTo("3");
+        // Reopen the independently committed metadata, not the original
+        // in-memory connector instance or any local stage result.
+        var expected = new CompactionMaintenance.Publication(6, 3, true);
+        try (var independent = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            var reopened = independent.loadTable(id);
+            var recovery = new IcebergCompactionMaintenance(() -> reopened, limits, window, () -> {});
+            assertThat(recovery.publish(plan, settlements::forEach, () -> {})).isEqualTo(expected);
+            reopened.refresh();
+            assertThat(reopened.currentSnapshot().snapshotId()).isEqualTo(published);
+        }
+
+        // A normal later APPEND must neither obscure the original REPLACE
+        // receipt nor be overwritten by replaying the earlier maintenance run.
+        writePartitionFile(table, "blue", 7);
+        table.refresh();
+        long latest = table.currentSnapshot().snapshotId();
+        assertThat(latest).isNotEqualTo(published);
+        try (var independent = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            var reopened = independent.loadTable(id);
+            var recovery = new IcebergCompactionMaintenance(() -> reopened, limits, window, () -> {});
+            assertThat(recovery.publish(plan, settlements::forEach, () -> {})).isEqualTo(expected);
+            reopened.refresh();
+            assertThat(reopened.currentSnapshot().snapshotId()).isEqualTo(latest);
+            assertThat(reopened.snapshot(published).parentId()).isEqualTo(before);
+            try (var rows = IcebergGenerics.read(reopened).build()) {
+                assertThat(rows).extracting(row -> row.getField("id"))
+                        .containsExactlyInAnyOrder(1L, 2L, 3L, 4L, 5L, 6L, 7L);
+            }
         }
     }
 

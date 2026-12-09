@@ -568,7 +568,7 @@ ArtifactRetrievalPlanner::prepare(
               "BM25 segment metadata differs from its binding");
         }
         auto row_positions = RowLocatorSidecar::readPhysicalRowPositions(
-            locators.local_path, bundle.locators->row_count());
+            locators.local_path, bundle.locators->row_count(), checkpoint);
         auto candidates = prepared_query
             ? segment->searchPhysicalRows(
                 *prepared_query, detail.exact_rescore_limit(), row_positions)

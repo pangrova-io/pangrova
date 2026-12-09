@@ -51,7 +51,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Validates that compaction materializes deletion vectors (DVs) into
  * new clean data files, removing all DV files from the table.
  *
- * <p>Uses real HadoopCatalog on local filesystem (no mocks per pangrova-rules §12).
+ * <p>Uses real HadoopCatalog on local filesystem (no mocks per pangrova-rules §12).</p>
  */
 class IcebergCompactionExecutorTest {
 
@@ -153,7 +153,7 @@ class IcebergCompactionExecutorTest {
         }
         long published = table.currentSnapshot().snapshotId();
         assertThat(maintenance.publish(plan, settlements::forEach, () -> {}))
-                .isEqualTo(new CompactionMaintenance.Publication(0, 2, true));
+                .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
         table.refresh();
         assertThat(table.currentSnapshot().snapshotId()).isEqualTo(published);
     }

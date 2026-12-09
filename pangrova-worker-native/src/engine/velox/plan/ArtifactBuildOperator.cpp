@@ -585,14 +585,17 @@ void ArtifactBuildOperator::buildAndPublish() {
       "artifact-" + toHex(sha256(config_.output.idempotency_key()));
   ScratchDirectory scratch(
       std::filesystem::path(config_.task.scratch_directory) / scratch_name);
+  const auto artifact_output_checkpoint = [this] {
+    if (taskStopped()) throw std::runtime_error("Artifact local output cancelled or deadline expired");
+  };
   if (config_.kind == ArtifactBuildKind::BM25) {
     const auto postings_path = (scratch.path() / "segment.bm25").string();
     const auto locators_path = (scratch.path() / "segment.locators").string();
     const auto statistics_path = (scratch.path() / "segment.stats").string();
     bm25_.write(postings_path);
     bm25_.writeStatistics(statistics_path);
-    artifact::RowLocatorSidecar::writePhysicalRowPositions(locators_path,
-                                                           row_positions_);
+    artifact::RowLocatorSidecar::writePhysicalRowPositions(
+        locators_path, row_positions_, artifact_output_checkpoint);
     const uint64_t local_output_bytes =
         std::filesystem::file_size(postings_path) +
         std::filesystem::file_size(locators_path) +
@@ -654,8 +657,8 @@ void ArtifactBuildOperator::buildAndPublish() {
     artifact::GeneratedValueSegment::write(
         values_path, vectors_, generated_validity_, row_positions_.size(),
         static_cast<uint32_t>(dimension_));
-    artifact::RowLocatorSidecar::writePhysicalRowPositions(locators_path,
-                                                           row_positions_);
+    artifact::RowLocatorSidecar::writePhysicalRowPositions(
+        locators_path, row_positions_, artifact_output_checkpoint);
     const uint64_t local_output_bytes =
         std::filesystem::file_size(values_path) +
         std::filesystem::file_size(locators_path);
@@ -715,9 +718,6 @@ void ArtifactBuildOperator::buildAndPublish() {
   const auto graph_path = (scratch.path() / ("segment." + algorithm)).string();
   const auto vectors_path = graph_path + ".vecs";
   const auto locators_path = (scratch.path() / "segment.locators").string();
-  const auto raw_vector_checkpoint = [this] {
-    if (taskStopped()) throw std::runtime_error("ANN raw-vector output cancelled or deadline expired");
-  };
 
   if (config_.kind == ArtifactBuildKind::DISKANN) {
     OperatorMemoryResource scratchOwner(operatorCtx_->pool());
@@ -743,7 +743,7 @@ void ArtifactBuildOperator::buildAndPublish() {
                 dimension_, config_.task.max_input_bytes, retained_input_bytes);
     VELOX_USER_CHECK(index.save(graph_path),
                      "Failed to save Native HNSW index");
-    vector::ann::writeRawVectorSidecar(vectors_path, vectors_, raw_vector_checkpoint);
+    vector::ann::writeRawVectorSidecar(vectors_path, vectors_, artifact_output_checkpoint);
   } else {
     vector::ivfpq::IvfPqIndex index(config_.ivf_pq, input_memory_);
     const vector::ivfpq::IvfPqBuildContext context{
@@ -753,10 +753,10 @@ void ArtifactBuildOperator::buildAndPublish() {
     index.build(vectors_.data(), static_cast<int64_t>(row_positions_.size()), dimension_, context);
     VELOX_USER_CHECK(index.save(graph_path),
                      "Failed to save Native IVF-PQ index");
-    vector::ann::writeRawVectorSidecar(vectors_path, vectors_, raw_vector_checkpoint);
+    vector::ann::writeRawVectorSidecar(vectors_path, vectors_, artifact_output_checkpoint);
   }
-  artifact::RowLocatorSidecar::writePhysicalRowPositions(locators_path,
-                                                         row_positions_);
+  artifact::RowLocatorSidecar::writePhysicalRowPositions(
+      locators_path, row_positions_, artifact_output_checkpoint);
 
   const uint64_t local_output_bytes = std::filesystem::file_size(graph_path) +
                                       std::filesystem::file_size(vectors_path) +

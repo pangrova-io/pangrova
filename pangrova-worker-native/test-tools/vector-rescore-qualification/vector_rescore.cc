@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -164,12 +165,104 @@ void qualification(const std::filesystem::path& directory) {
             << ", both original and already-owned locator paths and normal cancellation"
             << ", peak live owner bytes=" << owner.peak() << '\n';
 }
+void locatorQualification(const std::filesystem::path& directory) {
+  constexpr size_t rows = 1 << 20;
+  constexpr size_t entriesPerWindow = 64 * 1024 / sizeof(uint64_t);
+  constexpr size_t windows = rows / entriesPerWindow;
+  const auto file = (directory / "million.locators").string();
+  std::vector<uint64_t> positions(rows);
+  for (size_t i = 0; i < rows; ++i) positions[i] = 100000 + 3 * i;
+  size_t writeChecks = 0, readChecks = 0;
+  const auto begin = std::chrono::steady_clock::now();
+  artifact::RowLocatorSidecar::writePhysicalRowPositions(file, positions, [&] { ++writeChecks; });
+  const auto writeEnd = std::chrono::steady_clock::now();
+  require(std::filesystem::file_size(file) == 24 + positions.size() * sizeof(uint64_t) &&
+      writeChecks == windows + 3, "Million-row locator wire length or bounded write windows differ");
+  ObservedMemory orderedOwner;
+  {
+    artifact::RowLocatorIndex index(orderedOwner);
+    index.load(file, rows, artifact::RowLocatorIndex::Lookup::BIDIRECTIONAL, [&] { ++readChecks; });
+    require(index.positions().size() == positions.size() &&
+        std::equal(index.positions().begin(), index.positions().end(), positions.begin()),
+        "Million-row ordered source changed its physical membership");
+    require(orderedOwner.live() == rows * sizeof(uint64_t) && orderedOwner.peak() == orderedOwner.live(),
+        "Ordered locator loading used another owned payload");
+    for (size_t node = 0; node < rows; ++node) {
+      require(index.nodeForPosition(positions[node]) == node, "Ordered inverse locator differs");
+    }
+  }
+  const auto readEnd = std::chrono::steady_clock::now();
+  require(orderedOwner.live() == 0 && readChecks == 1 + windows * 2 + rows,
+      "Ordered locator owner or bounded read/validation checkpoints differ");
+  size_t standaloneChecks = 0;
+  const auto standalone = artifact::RowLocatorSidecar::readPhysicalRowPositions(file, rows,
+      [&] { ++standaloneChecks; });
+  require(standalone == positions && standaloneChecks == 1 + windows * 2,
+      "Ordinary BM25/generated-values row locator read differs");
+
+  // A regular cancellation during the physical read must not publish the
+  // partially filled admitted array and must release its original memory.
+  struct OrdinaryStop {};
+  ObservedMemory stoppedOwner;
+  artifact::RowLocatorIndex stopped(stoppedOwner);
+  bool cancelled = false;
+  size_t checks = 0;
+  try {
+    stopped.load(file, rows, artifact::RowLocatorIndex::Lookup::FORWARD_ONLY, [&] {
+      if (++checks == 6) throw OrdinaryStop{};
+    });
+  } catch (const OrdinaryStop&) {
+    cancelled = true;
+  }
+  require(cancelled && stopped.size() == 0 && stoppedOwner.live() == 0,
+      "Stopped locator load published a partial array or retained the original allocation");
+
+  // Same physical values, permuted in the normal graph insertion order.
+  // The compact direct inverse must preserve every original ordinal.
+  for (size_t i = 0; i < rows; ++i) positions[i] = 100000 + 3 * ((i * 4099) % rows);
+  const auto ownedDraft = (directory / "permuted.locators").string();
+  bool stoppedWrite = false;
+  checks = 0;
+  try {
+    artifact::RowLocatorSidecar::writePhysicalRowPositions(ownedDraft, positions, [&] {
+      if (++checks == 4) throw OrdinaryStop{};
+    });
+  } catch (const OrdinaryStop&) {
+    stoppedWrite = true;
+  }
+  require(stoppedWrite, "Ordinary stopped local spool claimed a complete row locator");
+  artifact::RowLocatorSidecar::writePhysicalRowPositions(ownedDraft, positions);
+  ObservedMemory permutedOwner;
+  {
+    artifact::RowLocatorIndex index(permutedOwner);
+    index.load(ownedDraft, rows, artifact::RowLocatorIndex::Lookup::BIDIRECTIONAL, [] {});
+    require(index.positions().size() == positions.size() &&
+        std::equal(index.positions().begin(), index.positions().end(), positions.begin()),
+        "Million-row permuted source changed its graph membership");
+    for (size_t node = 0; node < rows; ++node) {
+      require(index.nodeForPosition(positions[node]) == node, "Permuted inverse locator differs");
+    }
+    require(permutedOwner.live() == rows * sizeof(uint64_t) +
+        (3 * (rows - 1) + 1) * sizeof(uint32_t) && permutedOwner.peak() == permutedOwner.live(),
+        "Permuted locator loading changed original inverse allocation");
+  }
+  require(permutedOwner.live() == 0, "Permuted locator owner did not release");
+  std::cout << "PASS " << rows << " actual ordered and permuted physical row locators, "
+            << windows << " bounded 64KiB payload windows, exact inverse and cancellation/retry, "
+            << "ordered owner bytes=" << orderedOwner.peak()
+            << ", permuted owner bytes=" << permutedOwner.peak()
+            << ", local ordered write us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(writeEnd - begin).count()
+            << ", load+verify all inverse lookups us="
+            << std::chrono::duration_cast<std::chrono::microseconds>(readEnd - writeEnd).count() << '\n';
+}
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   try {
     qualification(argv[1]);
+    locatorQualification(argv[1]);
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
