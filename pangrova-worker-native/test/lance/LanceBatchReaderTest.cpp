@@ -410,6 +410,51 @@ TEST_F(LanceBatchReaderTest, ProjectionPreservesPunctuationAndRejectsDuplicates)
 }
 
 
+TEST_F(LanceBatchReaderTest, ManagedSdkProjectionUsesLiteralMediaFieldNamesAndOrder) {
+  const auto path = (tmpDir_ / "literal-media-fields.lance").string();
+  facebook::velox::test::VectorMaker maker(pool_.get());
+  auto ids = maker.flatVector<int64_t>({1, 2, 3});
+  auto labels = BaseVector::create(VARCHAR(), 3, pool_.get());
+  auto payloads = BaseVector::create(VARCHAR(), 3, pool_.get());
+  const std::array<std::string, 3> labelValues{"camera", "depth", "sound"};
+  const std::array<std::string, 3> payloadValues{"red", "near", "quiet"};
+  for (vector_size_t row = 0; row < 3; ++row) {
+    labels->asFlatVector<StringView>()->set(row, StringView(labelValues[row]));
+    payloads->asFlatVector<StringView>()->set(row, StringView(payloadValues[row]));
+  }
+  auto input = maker.rowVector({"id", "media`label", "payload,raw"}, {ids, labels, payloads});
+  const auto type = std::dynamic_pointer_cast<const RowType>(input->type());
+  const auto config = createConfig(path, "literal-media-fields", type);
+  LanceBatchWriter writer(pool_, type, config);
+  writer.writeBatch(input);
+  const auto fragment = writer.finish();
+  ASSERT_EQ(commitFragment(config, fragment), 1);
+
+  auto expected = maker.rowVector({"payload,raw", "media`label"}, {payloads, labels});
+  auto projected = std::dynamic_pointer_cast<const RowType>(expected->type());
+  PartitionedTestDatasetReader reader(pool_.get(), projected, path, 1, {"payload,raw", "media`label"});
+  vector_size_t seen = 0;
+  while (auto batch = reader.next(2)) {
+    ASSERT_EQ(*batch->type(), *projected);
+    for (vector_size_t row = 0; row < batch->size(); ++row) {
+      ASSERT_LT(seen, expected->size());
+      EXPECT_TRUE(expected->equalValueAt(batch.get(), seen++, row));
+    }
+  }
+  EXPECT_EQ(seen, expected->size());
+
+  PartitionedTestDatasetReader all(pool_.get(), type, path, 1, {});
+  seen = 0;
+  while (auto batch = all.next(2)) {
+    ASSERT_EQ(*batch->type(), *type);
+    for (vector_size_t row = 0; row < batch->size(); ++row) {
+      ASSERT_LT(seen, input->size());
+      EXPECT_TRUE(input->equalValueAt(batch.get(), seen++, row));
+    }
+  }
+  EXPECT_EQ(seen, input->size());
+}
+
 // ---------------------------------------------------------------------------
 // VECTOR payload
 // ---------------------------------------------------------------------------
