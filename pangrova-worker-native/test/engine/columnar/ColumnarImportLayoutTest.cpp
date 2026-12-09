@@ -1,4 +1,5 @@
 #include "engine/columnar/ColumnarImportLayout.h"
+#include "engine/columnar/ArrowListOffsetWindow.h"
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/columnar/ArrowCData.h"
 
@@ -540,10 +541,12 @@ class ListStorageExtension final : public arrow::ExtensionType {
 std::shared_ptr<arrow::ListArray> listStorage() {
   arrow::Int32Builder values;
   for (int32_t value : {1, 2, 3, 4, 5}) EXPECT_TRUE(values.Append(value).ok());
-  arrow::BufferBuilder offsets;
+  arrow::TypedBufferBuilder<int32_t> offsets;
   for (int32_t offset : {0, 3, 5}) EXPECT_TRUE(offsets.Append(offset).ok());
+  std::shared_ptr<arrow::Buffer> offsetBuffer;
+  EXPECT_TRUE(offsets.Finish(&offsetBuffer).ok());
   return std::make_shared<arrow::ListArray>(arrow::list(arrow::int32()), 2,
-      offsets.Finish().ValueOrDie(), values.Finish().ValueOrDie());
+      std::move(offsetBuffer), values.Finish().ValueOrDie());
 }
 
 // The data pass dispatches on the extension wrapper, so nested storage would keep its original
