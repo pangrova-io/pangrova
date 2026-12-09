@@ -153,6 +153,13 @@ arrow::Status normalizeOffsetBuffers(
   }
   int64_t width = 0;
   switch (source.type->id()) {
+    case arrow::Type::STRING_VIEW:
+    case arrow::Type::BINARY_VIEW:
+      // Each Arrow view is one fixed-size descriptor. Slice just those
+      // descriptors; their heap-buffer indices and offsets are still relative
+      // to the original variadic payload buffers retained by ArrayData::Copy.
+      width = arrow::BinaryViewType::kSize;
+      break;
     case arrow::Type::STRUCT:
     case arrow::Type::FIXED_SIZE_LIST:
     case arrow::Type::LARGE_LIST:

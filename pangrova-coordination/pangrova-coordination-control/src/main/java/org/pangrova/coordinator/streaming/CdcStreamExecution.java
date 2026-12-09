@@ -18,9 +18,9 @@ import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -146,50 +146,156 @@ public final class CdcStreamExecution {
     }
 
     /**
-     * Start disjoint append tasks without waiting for one Worker's IO on another.
-     * The original task order, not report arrival order, binds the publication fingerprint.
-     * Ordered/mutation sinks retain serial execution. No waiter owns the physical Worker.
+     * Admit disjoint append work with a bounded number of active Worker grants.
+     * Terminal arrival frees its own slot, while same-partition ranges and the
+     * final publication remain in their original plan order.
      */
     private void stageTasks(List<TaskRequest> tasks, int window, List<byte[]> fragments,
             List<RangeEvidence> eventTimes, List<CdcPreparedExecution.JoinedTask> joinedTasks) {
-        var pending = new ArrayDeque<PendingTask>(window);
+        var unissued = new ArrayList<PlannedTask>(tasks.size());
+        for (int ordinal = 0; ordinal < tasks.size(); ordinal++) {
+            var request = tasks.get(ordinal);
+            var partitions = request.getCdcIngest().getRangesList().stream()
+                    .map(range -> new TopicPartitionOffset(range.getTopic(), range.getPartition()))
+                    .collect(Collectors.toUnmodifiableSet());
+            unissued.add(new PlannedTask(ordinal, request, partitions));
+        }
+        var pending = new ArrayList<PendingTask>(window);
+        var collected = new CollectedTask[tasks.size()];
         try {
-            for (var task : tasks) {
-                var partitions = task.getCdcIngest().getRangesList().stream()
-                        .map(range -> new TopicPartitionOffset(range.getTopic(), range.getPartition()))
-                        .collect(Collectors.toUnmodifiableSet());
-                while (pending.size() >= window || pending.stream()
-                        .anyMatch(item -> !Collections.disjoint(item.partitions(), partitions))) {
-                    collect(pending.removeFirst(), fragments, eventTimes, joinedTasks);
+            while (!unissued.isEmpty() || !pending.isEmpty()) {
+                var expired = expiredWait(pending);
+                if (expired != null) {
+                    collectReady(pending, expired, collected);
+                    continue;
                 }
-                String taskId = task.getAttempt().getTaskId();
-                if (remainingWait(task).isZero()) {
-                    throw new IllegalStateException(
-                            "CDC publication deadline exhausted before dispatch: task=" + taskId);
+                if (pending.size() < window) {
+                    int eligible = nextEligible(unissued, pending);
+                    if (eligible >= 0) {
+                        dispatch(unissued.remove(eligible), pending);
+                        continue;
+                    }
                 }
-                var waiter = completions.registerWaiter(taskId);
-                pending.addLast(new PendingTask(task, partitions, waiter));
-                dispatcher.dispatch(task);
-            }
-            while (!pending.isEmpty()) {
-                collect(pending.removeFirst(), fragments, eventTimes, joinedTasks);
+                collectReady(pending, awaitReady(pending), collected);
             }
         } finally {
             // A sibling may still execute. Detach local mailboxes only; late exact
             // Worker drains must still be accepted by the durable issuance owner.
-            pending.forEach(item -> item.waiter().close());
+            pending.forEach(item -> item.waiter.close());
+        }
+        for (var task : collected) {
+            fragments.addAll(task.fragments());
+            eventTimes.addAll(task.eventTimes());
+            task.joined().ifPresent(joinedTasks::add);
         }
     }
 
-    private record PendingTask(TaskRequest request, Set<TopicPartitionOffset> partitions,
-            CdcTaskCompletionRegistry.Waiter waiter) { }
+    /** A later task may pass an earlier blocked task only when their partition sets do not intersect. */
+    private static int nextEligible(List<PlannedTask> unissued, List<PendingTask> pending) {
+        Set<TopicPartitionOffset> blocked = new HashSet<>();
+        pending.forEach(item -> blocked.addAll(item.planned.partitions()));
+        for (int index = 0; index < unissued.size(); index++) {
+            var candidate = unissued.get(index);
+            if (Collections.disjoint(blocked, candidate.partitions())) {
+                return index;
+            }
+            blocked.addAll(candidate.partitions());
+        }
+        return -1;
+    }
 
-    private void collect(PendingTask pending, List<byte[]> fragments, List<RangeEvidence> eventTimes,
-            List<CdcPreparedExecution.JoinedTask> joinedTasks) {
-        var task = pending.request();
+    private void dispatch(PlannedTask planned, List<PendingTask> pending) {
+        var task = planned.request();
+        String taskId = task.getAttempt().getTaskId();
+        if (remainingWait(task).isZero()) {
+            throw new IllegalStateException("CDC publication deadline exhausted before dispatch: task=" + taskId);
+        }
+        var waiter = completions.registerWaiter(taskId);
+        pending.add(new PendingTask(planned, waiter));
+        dispatcher.dispatch(task);
+    }
+
+    private PendingTask expiredWait(List<PendingTask> pending) {
+        long now = System.nanoTime();
+        for (var task : pending) {
+            if (task.waiting && waitBudget(task, now).isZero()) {
+                return task;
+            }
+        }
+        return null;
+    }
+
+    /** Await a genuine completion, without extending any previously started local wait budget. */
+    private PendingTask awaitReady(List<PendingTask> pending) {
+        long now = System.nanoTime();
+        PendingTask earliest = pending.get(0);
+        Duration timeout = taskTimeout;
+        for (var item : pending) {
+            item.startWaiting(now);
+            Duration remaining = waitBudget(item, now);
+            if (remaining.compareTo(timeout) <= 0) {
+                earliest = item;
+                timeout = remaining;
+            }
+        }
+        if (timeout.isZero()) {
+            // An already available exact terminal may still be collected at its deadline.
+            return earliest;
+        }
+        try {
+            var ready = completions.awaitAny(pending.stream().map(task -> task.waiter).toList(), timeout);
+            return pending.stream().filter(task -> task.waiter == ready).findFirst().orElseThrow();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while awaiting CDC task "
+                    + earliest.planned.request().getAttempt().getTaskId(), interrupted);
+        } catch (ExecutionException | TimeoutException failure) {
+            throw new IllegalStateException("CDC task did not report terminal state: task="
+                    + earliest.planned.request().getAttempt().getTaskId(), failure);
+        }
+    }
+
+    private Duration waitBudget(PendingTask pending, long now) {
+        Duration admitted = remainingWait(pending.planned.request());
+        Duration local = taskTimeout.minus(Duration.ofNanos(Math.max(0L, now - pending.firstWaitNanos)));
+        if (local.isNegative()) return Duration.ZERO;
+        return admitted.compareTo(local) < 0 ? admitted : local;
+    }
+
+    private record PlannedTask(int ordinal, TaskRequest request, Set<TopicPartitionOffset> partitions) { }
+
+    private static final class PendingTask {
+        private final PlannedTask planned;
+        private final CdcTaskCompletionRegistry.Waiter waiter;
+        private boolean waiting;
+        private long firstWaitNanos;
+
+        private PendingTask(PlannedTask planned, CdcTaskCompletionRegistry.Waiter waiter) {
+            this.planned = planned;
+            this.waiter = waiter;
+        }
+
+        private void startWaiting(long now) {
+            if (!waiting) {
+                waiting = true;
+                firstWaitNanos = now;
+            }
+        }
+    }
+
+    private record CollectedTask(List<byte[]> fragments, List<RangeEvidence> eventTimes,
+            Optional<CdcPreparedExecution.JoinedTask> joined) { }
+
+    private void collectReady(List<PendingTask> pending, PendingTask ready, CollectedTask[] collected) {
+        pending.remove(ready);
+        collected[ready.planned.ordinal()] = collect(ready);
+    }
+
+    private CollectedTask collect(PendingTask pending) {
+        var task = pending.planned.request();
         CdcTaskCompletionRegistry.CompletedTask completed;
-        try (var waiter = pending.waiter()) {
-            completed = await(waiter, task);
+        try (var waiter = pending.waiter) {
+            completed = await(waiter, task, Duration.ZERO);
             completed.requirePlannedTask(task);
             waiter.retireCompletedTask(completed);
         }
@@ -204,14 +310,15 @@ public final class CdcStreamExecution {
             throw new IllegalStateException(
                     "Completed CDC task has no typed connector commit fragment: task=" + taskId);
         }
-        eventTimes.addAll(CdcEventTimeReceipts.decode(
-                completed.issued().taskRequest(), report.canonicalStatus()).ranges());
+        var evidence = CdcEventTimeReceipts.decode(
+                completed.issued().taskRequest(), report.canonicalStatus()).ranges();
+        Optional<CdcPreparedExecution.JoinedTask> joined = Optional.empty();
         if (preparedRecorder.isPresent()) {
             var compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(report.canonicalStatus());
-            joinedTasks.add(new CdcPreparedExecution.JoinedTask(taskId,
+            joined = Optional.of(new CdcPreparedExecution.JoinedTask(taskId,
                     Sha256Digests.sha256Hex(compact.getAttempt().toByteArray()), compact.toByteArray()));
         }
-        fragments.addAll(staged);
+        return new CollectedTask(staged, evidence, joined);
     }
 
     private Duration remainingWait(TaskRequest task) {
@@ -229,12 +336,12 @@ public final class CdcStreamExecution {
     }
 
     private CdcTaskCompletionRegistry.CompletedTask await(
-            CdcTaskCompletionRegistry.Waiter waiter, TaskRequest task) {
+            CdcTaskCompletionRegistry.Waiter waiter, TaskRequest task, Duration timeout) {
         String taskId = task.getAttempt().getTaskId();
         try {
             // Zero remaining budget may still consume an already available exact
             // terminal report; it must not wait or imply that an issued task drained.
-            return waiter.await(remainingWait(task));
+            return waiter.await(timeout);
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while awaiting CDC task " + taskId, interrupted);
