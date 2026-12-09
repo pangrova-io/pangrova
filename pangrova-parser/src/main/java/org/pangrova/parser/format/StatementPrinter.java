@@ -32,6 +32,7 @@ import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
 import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
 import org.pangrova.parser.api.ast.statement.CreateSemanticViewStatement;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement;
 import org.pangrova.parser.api.ast.statement.DescribeCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DescribeDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.DescribeMaterializedViewStatement;
@@ -169,6 +170,8 @@ final class StatementPrinter {
                                 ((ShowMaterializationGcHistoryStatement) s).object())),
                 // DDL
                 Map.entry(CreateTableStatement.class, s -> printCreateTable((CreateTableStatement) s)),
+                Map.entry(CreateTableAsSelectStatement.class,
+                        s -> printCreateTableAsSelect((CreateTableAsSelectStatement) s)),
                 Map.entry(DropTableStatement.class, s -> printDropTable((DropTableStatement) s)),
                 Map.entry(AlterTableStatement.AddColumn.class, s -> printAlterTableAddColumn((
                         AlterTableStatement.AddColumn) s)),
@@ -408,6 +411,11 @@ final class StatementPrinter {
         sb.append(printer.printId(s.name()));
         if (s.cascade()) sb.append(" CASCADE");
         return sb.toString();
+    }
+
+    private String printCreateTableAsSelect(CreateTableAsSelectStatement statement) {
+        return "CREATE TABLE " + (statement.ifNotExists() ? "IF NOT EXISTS " : "")
+                + printer.printId(statement.tableName()) + " AS " + printer.print(statement.query());
     }
 
     private String printCreateTable(CreateTableStatement s) {

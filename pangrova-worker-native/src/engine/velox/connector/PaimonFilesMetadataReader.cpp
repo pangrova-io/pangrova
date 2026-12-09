@@ -150,6 +150,12 @@ PaimonFilesMetadataReader::Schema PaimonFilesMetadataReader::schema(const std::s
   std::sort(result.sorted_by_id.begin(), result.sorted_by_id.end(), [&](int left, int right) {
     return result.fields[left].id < result.fields[right].id;
   });
+  // Dense SDK statistics carry source field names, not target names or
+  // source ordinals. Build the compact exact-name index once per schema.
+  result.sorted_by_name = result.sorted_by_id;
+  std::sort(result.sorted_by_name.begin(), result.sorted_by_name.end(), [&](int left, int right) {
+    return result.fields[left].name < result.fields[right].name;
+  });
   result.sorted.resize(result.fields.size());
   std::iota(result.sorted.begin(), result.sorted.end(), 0);
   std::sort(result.sorted.begin(), result.sorted.end(), [&](int left, int right) {
@@ -162,6 +168,12 @@ int PaimonFilesMetadataReader::Schema::fieldOrdinal(int64_t id) const {
   const auto found = std::lower_bound(sorted_by_id.begin(), sorted_by_id.end(), id,
       [&](int ordinal, int64_t expected) { return fields[ordinal].id < expected; });
   return found != sorted_by_id.end() && fields[*found].id == id ? *found : -1;
+}
+
+int PaimonFilesMetadataReader::Schema::fieldOrdinal(std::string_view name) const {
+  const auto found = std::lower_bound(sorted_by_name.begin(), sorted_by_name.end(), name,
+      [&](int ordinal, std::string_view expected) { return fields[ordinal].name < expected; });
+  return found != sorted_by_name.end() && fields[*found].name == name ? *found : -1;
 }
 
 PaimonFilesMetadataReader::PaimonFilesMetadataReader(const protocol::v2::PinnedMetadataObject& manifest,
@@ -310,6 +322,21 @@ std::array<std::string, 3> PaimonFilesMetadataReader::stats(const folly::dynamic
   const auto& dense = optional(data, "_VALUE_STATS_COLS");
   if ((!counts.isNull() && !counts.isArray()) || (!dense.isNull() && !dense.isArray()))
     throw std::runtime_error("Invalid Paimon statistics collection");
+  std::vector<int> denseOrdinals;
+  if (!dense.isNull()) {
+    // Construct at most one ordinal per source field. Keep the original
+    // first matching dense entry semantics and omit names absent from the
+    // selected original schema. No statistics buffers or output order change.
+    denseOrdinals.assign(source.fields.size(), -1);
+    int ordinal = 0;
+    for (const auto& value : dense) {
+      if (value.isString()) {
+        const auto field = source.fieldOrdinal(value.getString());
+        if (field >= 0 && denseOrdinals[field] < 0) denseOrdinals[field] = ordinal;
+      }
+      ++ordinal;
+    }
+  }
   bool mapping = source.fields.size() != read.fields.size();
   if (!mapping) for (size_t index = 0; index < read.fields.size(); ++index)
     mapping = mapping || read.fields[index].id != source.fields[index].id;
@@ -322,10 +349,7 @@ std::array<std::string, 3> PaimonFilesMetadataReader::stats(const folly::dynamic
     const auto& field = read.fields[readIndex];
     int index = source.fieldOrdinal(field.id);
     const auto* origin = index < 0 ? nullptr : &source.fields[index];
-    if (index >= 0 && !dense.isNull()) {
-      auto position = std::find(dense.begin(), dense.end(), folly::dynamic(origin->name));
-      index = position == dense.end() ? -1 : std::distance(dense.begin(), position);
-    }
+    if (index >= 0 && !dense.isNull()) index = denseOrdinals[index];
     std::optional<std::string> nulls, minimum, maximum;
     if (!origin) nulls = std::to_string(number(data, "_ROW_COUNT"));
     else if (index >= 0) {
