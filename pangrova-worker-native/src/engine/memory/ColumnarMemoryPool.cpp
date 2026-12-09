@@ -62,21 +62,8 @@ std::shared_ptr<arrow::Buffer> retainColumnarBuffer(
   return retainArrowBuffer(std::move(buffer), std::move(pool));
 }
 
-namespace {
-std::shared_ptr<arrow::ArrayData> retainedArray(
-    const std::shared_ptr<arrow::ArrayData>& data, const std::shared_ptr<ColumnarMemoryPool>& pool) {
-  auto result = data->Copy();
-  for (auto& buffer : result->buffers) buffer = retainColumnarBuffer(std::move(buffer), pool);
-  for (auto& child : result->child_data) child = retainedArray(child, pool);
-  if (result->dictionary) result->dictionary = retainedArray(result->dictionary, pool);
-  return result;
-}
-}  // namespace
-
 std::shared_ptr<arrow::RecordBatch> retainColumnarBatch(
     const std::shared_ptr<arrow::RecordBatch>& batch, const std::shared_ptr<ColumnarMemoryPool>& pool) {
-  std::vector<std::shared_ptr<arrow::Array>> columns;
-  for (const auto& column : batch->columns()) columns.push_back(arrow::MakeArray(retainedArray(column->data(), pool)));
-  return arrow::RecordBatch::Make(batch->schema(), batch->num_rows(), std::move(columns));
+  return retainArrowBatch(batch, pool);
 }
 }  // namespace pangrova::memory

@@ -1,6 +1,7 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobInputReader.h"
 #include "lance/LanceBlobInputLimits.h"
+#include "engine/memory/ArrowBufferOwnership.h"
 
 #include <arrow/memory_pool.h>
 #include <arrow/type.h>
@@ -50,7 +51,10 @@ std::shared_ptr<arrow::Schema> LanceBlobInputReader::schema() const {
 }
 
 arrow::Status LanceBlobInputReader::ReadNext(std::shared_ptr<arrow::RecordBatch>* batch) {
-  ARROW_ASSIGN_OR_RAISE(*batch, reader_->next(kRowsPerBatch));
+  ARROW_ASSIGN_OR_RAISE(auto next, reader_->next(kRowsPerBatch));
+  // Arrow C Stream consumers own each batch independently of the read cursor.
+  // Retain the original task allocator recursively without copying media.
+  *batch = next ? memory::retainArrowBatch(next, pool_) : nullptr;
   return arrow::Status::OK();
 }
 
