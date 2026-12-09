@@ -111,6 +111,15 @@ VectorPtr parsePartitionValue(
 
 }  // namespace
 
+facebook::velox::VectorPtr partitionColumnConstant(
+    const std::string& value, const facebook::velox::TypePtr& type,
+    facebook::velox::vector_size_t rows, facebook::velox::memory::MemoryPool* pool) {
+  if (value.empty() && type->kind() != TypeKind::VARCHAR) {
+    return BaseVector::createNullConstant(type, rows, pool);
+  }
+  return parsePartitionValue(value, type, rows, pool);
+}
+
 facebook::velox::RowVectorPtr injectPartitionColumns(
     const facebook::velox::RowVectorPtr& input,
     const std::unordered_map<std::string, std::string>& partition_values,
@@ -164,17 +173,8 @@ facebook::velox::RowVectorPtr injectPartitionColumns(
     //    synthesize ConstantVector with type conversion.
     auto pv_it = partition_values.find(col_name);
     if (pv_it != partition_values.end()) {
-      // Treat empty string as null for non-VARCHAR types.
-      // Partition values are serialized as strings on the Java side;
-      // an empty string for a numeric/boolean/date column means "no value"
-      // rather than a valid empty string literal.
-      if (pv_it->second.empty() && col_type->kind() != TypeKind::VARCHAR) {
-        output_children.push_back(
-            BaseVector::createNullConstant(col_type, num_rows, pool));
-        continue;
-      }
-      output_children.push_back(
-          parsePartitionValue(pv_it->second, col_type, num_rows, pool));
+      output_children.push_back(partitionColumnConstant(
+          pv_it->second, col_type, num_rows, pool));
       continue;
     }
 

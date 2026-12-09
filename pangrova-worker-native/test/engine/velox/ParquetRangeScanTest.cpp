@@ -185,6 +185,76 @@ TEST(ParquetRangeScanTest, RetainedIcebergAndPaimonUseTheSameExactProviderBounda
   }
 }
 
+TEST(ParquetRangeScanTest, PartitionedRenamedHistoricalFilesKeepValuesAndPromotion) {
+  char temp[] = "/tmp/pangrova-partition-evolution-XXXXXX";
+  ASSERT_NE(mkdtemp(temp), nullptr);
+  const std::filesystem::path directory(temp);
+  auto cleanup = folly::makeGuard([&] { std::filesystem::remove_all(directory); });
+  auto root = pangrova::test::testRootPool("PartitionedSchemaEvolution");
+  auto pool = root->addLeafChild("scan");
+  sdk::test::VectorMaker maker(pool.get());
+  const auto logical = sdk::ROW({"region", "content", "quantity", "id"},
+      {sdk::VARCHAR(), sdk::VARCHAR(), sdk::BIGINT(), sdk::BIGINT()});
+  // The same selected partition can originate in ordinary Paimon data (its
+  // partition column is physically present) or an Iceberg partition value
+  // supplied by file metadata. Both must retain the historical payload name.
+  for (const bool paimon : {false, true}) {
+    SCOPED_TRACE(paimon ? "Paimon stored partition" : "Iceberg metadata partition");
+    auto id = maker.flatVector<int64_t>({1, 2});
+    auto region = maker.flatVector<sdk::StringView>({sdk::StringView("east"), sdk::StringView("east")});
+    auto payload = maker.flatVector<sdk::StringView>({sdk::StringView("first"), sdk::StringView("second")});
+    auto quantity = maker.flatVector<int32_t>({-7, 42});
+    auto physical = paimon ? maker.rowVector({"id", "region", "payload", "quantity"},
+        {id, region, payload, quantity}) : maker.rowVector({"id", "payload", "quantity"},
+        {id, payload, quantity});
+    const auto path = (directory / (paimon ? "paimon.parquet" : "iceberg.parquet")).string();
+    writeParquet(path, physical, *root, *pool);
+    split::SplitConfig original;
+    original.connector_id = paimon ? "paimon" : "iceberg";
+    original.file_path = path;
+    original.file_format = split::FileFormatType::PARQUET;
+    original.length = static_cast<int64_t>(std::filesystem::file_size(path));
+    if (paimon) {
+      original.paimon.emplace().snapshot_id = 1;
+      original.paimon->partition_values = {{"region", "east"}};
+    } else {
+      original.iceberg.emplace().snapshot_id = 1;
+      original.iceberg->data_file_size_bytes = original.length;
+      original.partition_values = {{"region", "east"}};
+    }
+    original.column_mappings = {{1, 1, "region", "region"},
+        {2, 2, "payload", "content"}, {3, 3, "quantity", "quantity"}, {0, 0, "id", "id"}};
+    original.type_promotions = {{3, "INTEGER", "BIGINT", "quantity"}};
+    PangrovaVeloxDataSource source(pool.get(), logical, logical);
+    auto budget = std::make_shared<resource::TaskObjectReadBudget>(64 * original.length);
+    source.setReadBudget(budget);
+    source.addSplit(std::make_shared<PangrovaConnectorSplit>(
+        PangrovaVeloxConnector::kConnectorId, original));
+    std::vector<std::string> actualRegion, actualContent;
+    std::vector<int64_t> actualQuantity, actualIds;
+    sdk::ContinueFuture future = folly::makeSemiFuture();
+    for (auto batch = source.next(1, future); batch && *batch; batch = source.next(1, future)) {
+      ASSERT_EQ((*batch)->type()->toString(), logical->toString());
+      sdk::DecodedVector regions(*(*batch)->childAt(0)), contents(*(*batch)->childAt(1));
+      sdk::DecodedVector quantities(*(*batch)->childAt(2)), ids(*(*batch)->childAt(3));
+      for (sdk::vector_size_t row = 0; row < (*batch)->size(); ++row) {
+        ASSERT_FALSE(regions.isNullAt(row));
+        ASSERT_FALSE(contents.isNullAt(row));
+        ASSERT_FALSE(quantities.isNullAt(row));
+        ASSERT_FALSE(ids.isNullAt(row));
+        actualRegion.push_back(regions.valueAt<sdk::StringView>(row).str());
+        actualContent.push_back(contents.valueAt<sdk::StringView>(row).str());
+        actualQuantity.push_back(quantities.valueAt<int64_t>(row));
+        actualIds.push_back(ids.valueAt<int64_t>(row));
+      }
+    }
+    EXPECT_EQ(actualRegion, (std::vector<std::string>{"east", "east"}));
+    EXPECT_EQ(actualContent, (std::vector<std::string>{"first", "second"}));
+    EXPECT_EQ(actualQuantity, (std::vector<int64_t>{-7, 42}));
+    EXPECT_EQ(actualIds, (std::vector<int64_t>{1, 2}));
+  }
+}
+
 TEST(ParquetRangeScanTest, AdjacentRangesKeepFileGlobalDeletePositions) {
   char temp[] = "/tmp/pangrova-parquet-ranges-XXXXXX";
   ASSERT_NE(mkdtemp(temp), nullptr);

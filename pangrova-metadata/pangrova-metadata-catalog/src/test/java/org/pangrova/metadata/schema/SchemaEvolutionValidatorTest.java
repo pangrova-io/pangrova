@@ -2,6 +2,7 @@ package org.pangrova.metadata.schema;
 
 import org.pangrova.metadata.api.schema.SchemaChange;
 import org.pangrova.metadata.api.schema.SchemaValidationResult;
+import org.pangrova.metadata.api.schema.enums.StrictnessLevel;
 
 import org.pangrova.metadata.api.object.ColumnMetadata;
 import org.pangrova.metadata.api.object.ColumnType;
@@ -55,6 +56,20 @@ class SchemaEvolutionValidatorTest {
         assertThat(result.compatible()).isTrue();
         assertThat(result.warnings()).hasSize(1);
         assertThat(result.warnings().get(0)).contains("name");
+    }
+
+    @Test
+    void compatibleAdditionUsesEveryDeclaredSchemaMode() {
+        TableMetadata table = tableWith(col("id", ColumnType.of("INT"), false));
+        var changes = List.<SchemaChange>of(new SchemaChange.AddColumn("name", ColumnType.of("VARCHAR"), true));
+        for (StrictnessLevel level : StrictnessLevel.values()) {
+            var configured = new SchemaEvolutionValidator(level);
+            assertThat(configured.strictnessLevel()).isSameAs(level);
+            var result = configured.validate(table, changes);
+            assertThat(result.compatible()).isTrue();
+            assertThat(result.errors()).isEmpty();
+            assertThat(result.warnings()).anyMatch(warning -> warning.contains("name"));
+        }
     }
 
     // ── DropColumn ──

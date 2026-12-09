@@ -1,4 +1,4 @@
-package org.pangrova.metadata.api.enums;
+package org.pangrova.metadata.api.schema.enums;
 
 /**
  * Controls how strictly schema evolution changes are validated.

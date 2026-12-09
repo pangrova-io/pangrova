@@ -1532,24 +1532,23 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
 
 facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyPostProcessing(
     facebook::velox::RowVectorPtr rowVector) {
-  // Inject partition column values for columns present in the output
-  // schema but absent from the data file.
-  if (!current_partition_values_.empty()) {
-    rowVector = injectPartitionColumns(
-        rowVector, current_partition_values_, output_type_, pool_);
-  }
-
   // Apply Iceberg/Paimon schema evolution: column mapping and type promotion.
   // Both connectors share the same SchemaEvolution utility (R6.6, R13.4).
   // Java side populates SplitConfig.column_mappings and type_promotions from
   // the SchemaEvolution proto message — Iceberg via IcebergSplitManager field
   // ID comparison, Paimon via PaimonSplitManager DataFileMeta.schemaId() check.
-  // The native side is connector-agnostic: it applies column reordering and
-  // null-fill by field ID, then type promotion casts, regardless of source.
+  // The native side is connector-agnostic: assemble by field-ID mapping
+  // before filling a missing partition column. Projecting to logical names
+  // first would discard the physical name of a renamed historical field.
+  // Use the reader's pre-promotion types until the planned casts below.
   if (!current_column_mappings_.empty()) {
     rowVector = applyColumnMapping(
         rowVector, current_column_mappings_,
-        file_evolution_output_type_ ? file_evolution_output_type_ : output_type_, pool_);
+        file_evolution_output_type_ ? file_evolution_output_type_ : output_type_, pool_,
+        current_partition_values_);
+  } else if (!current_partition_values_.empty()) {
+    rowVector = injectPartitionColumns(
+        rowVector, current_partition_values_, output_type_, pool_);
   }
   if (!current_type_promotions_.empty()) {
     rowVector = applyTypePromotion(

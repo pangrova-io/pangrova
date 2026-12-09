@@ -3,6 +3,7 @@
 // Validates: Requirements R6.6, R13.4
 
 #include "engine/velox/connector/SchemaEvolution.h"
+#include "engine/velox/connector/PartitionColumnInjector.h"
 
 #include <algorithm>
 #include <functional>
@@ -251,7 +252,8 @@ facebook::velox::RowVectorPtr applyColumnMapping(
     const facebook::velox::RowVectorPtr& input,
     const std::vector<split::ColumnMappingConfig>& column_mappings,
     const facebook::velox::RowTypePtr& output_type,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const std::unordered_map<std::string, std::string>& partition_values) {
   if (column_mappings.empty() &&
       input->type()->equivalent(*output_type)) {
     return input;
@@ -312,6 +314,16 @@ facebook::velox::RowVectorPtr applyColumnMapping(
     auto direct_it = input_name_to_index.find(lower_target);
     if (direct_it != input_name_to_index.end()) {
       output_children.push_back(input->childAt(direct_it->second));
+      continue;
+    }
+
+    // The original scan's partition metadata can supply a missing physical
+    // column only after the field-ID mapping and direct physical name have
+    // been considered. Earlier projection would discard renamed source data.
+    if (auto partition = partition_values.find(target_name);
+        partition != partition_values.end()) {
+      output_children.push_back(partitionColumnConstant(
+          partition->second, target_col_type, num_rows, pool));
       continue;
     }
 

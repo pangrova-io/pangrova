@@ -2,7 +2,7 @@ package org.pangrova.metadata.schema;
 
 import org.pangrova.metadata.api.schema.SchemaChange;
 import org.pangrova.metadata.api.schema.SchemaValidationResult;
-import org.pangrova.metadata.api.enums.StrictnessLevel;
+import org.pangrova.metadata.api.schema.enums.StrictnessLevel;
 
 import org.pangrova.metadata.api.object.ColumnMetadata;
 import org.pangrova.metadata.api.object.ColumnType;
