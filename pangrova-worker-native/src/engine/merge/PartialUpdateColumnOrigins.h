@@ -10,6 +10,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "engine/merge/MergeCheckpoint.h"
+
 namespace pangrova::merge {
 
 // Each retained, chronologically ordered entry remains alive until the
@@ -19,11 +21,13 @@ template <typename Entry, typename Kind, typename IsNull, typename LatestOnly>
 std::optional<std::vector<const Entry*>> partialUpdateColumnOrigins(
     const std::vector<Entry>& versions, size_t columns,
     bool ignoreDelete, bool removeRecordOnDelete, Kind kind,
-    IsNull isNull, LatestOnly latestOnly) {
+    IsNull isNull, LatestOnly latestOnly, const MergeCheckpoint& checkpoint = [] {}) {
   std::vector<const Entry*> origins(columns);
   bool initialized = false;
   bool live = false;
+  size_t visited = 0;
   for (const auto& version : versions) {
+    mergeCheckpointAt(visited++, checkpoint);
     const int8_t valueKind = kind(version);
     if (valueKind == 1 || valueKind == 3) {
       if (!ignoreDelete && !removeRecordOnDelete) {
@@ -54,6 +58,7 @@ std::optional<std::vector<const Entry*>> partialUpdateColumnOrigins(
     }
     live = true;
   }
+  checkpoint();
   if (!live) return std::nullopt;
   return origins;
 }

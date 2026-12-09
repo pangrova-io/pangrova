@@ -1,4 +1,4 @@
-package org.pangrova.parser.api.ast;
+package org.pangrova.parser.api.diagnostic;
 
 /**
  * Source position information for an AST node, enabling downstream validators

@@ -7,11 +7,15 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "TestMemoryHelper.h"
+#include "engine/merge/AggregationMergeReader.h"
 #include "engine/merge/DeduplicateMergeReader.h"
 #include "engine/merge/FirstRowMergeReader.h"
+#include "engine/merge/PartialUpdateMergeReader.h"
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
@@ -109,6 +113,64 @@ TEST(StreamingKeyVersionSelectionTest, DedupRetainsLatestStableTieAcrossReadersA
 
 TEST(StreamingKeyVersionSelectionTest, FirstRowRetainsEarliestStableTieAcrossReadersAndBatches) {
   verifyHistory<FirstRowMergeReader>(8);
+}
+
+class OneBatchHistoryReader final : public RowReaderWrapper {
+ public:
+  explicit OneBatchHistoryReader(RowVectorPtr batch) : batch_(std::move(batch)) {}
+  bool hasNext() const override { return static_cast<bool>(batch_); }
+  RowVectorPtr next(uint64_t, facebook::velox::memory::MemoryPool*) override {
+    return std::exchange(batch_, nullptr);
+  }
+ private:
+  RowVectorPtr batch_;
+};
+
+TEST(StreamingKeyVersionSelectionTest, EveryMergeEngineObservesProgressInsideOneLargeBatch) {
+  constexpr int64_t rows = 1024;
+  auto pool = pangrova::test::testLeafPool("MergeReadProgress");
+  auto type = ROW({"key", "_SEQUENCE_NUMBER", "value", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), BIGINT(), TINYINT()});
+  auto batch = std::dynamic_pointer_cast<RowVector>(BaseVector::create(type, rows, pool.get()));
+  ASSERT_NE(batch, nullptr);
+  for (vector_size_t i = 0; i < rows; ++i) {
+    batch->childAt(0)->asFlatVector<int64_t>()->set(i, 1);
+    batch->childAt(1)->asFlatVector<int64_t>()->set(i, i + 1);
+    batch->childAt(2)->asFlatVector<int64_t>()->set(i, i + 1);
+    batch->childAt(3)->asFlatVector<int8_t>()->set(i, 0);
+  }
+  const auto verify = [&](std::unique_ptr<MergeReader> reader, int64_t expected) {
+    std::vector<std::unique_ptr<RowReaderWrapper>> sources;
+    sources.push_back(std::make_unique<OneBatchHistoryReader>(batch));
+    reader->initialize(std::move(sources));
+    std::vector<int64_t> observed;
+    auto result = reader->next(2, pool.get(), [&] {
+      observed.push_back(reader->getStats().input_rows);
+    });
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->size(), 1);
+    EXPECT_EQ(result->childAt(2)->asFlatVector<int64_t>()->valueAt(0), expected);
+    EXPECT_EQ(reader->getStats().input_rows, rows);
+    EXPECT_EQ(reader->getStats().merged_rows, rows - 1);
+    EXPECT_EQ(reader->getStats().output_rows, 1);
+    ASSERT_FALSE(observed.empty());
+    EXPECT_TRUE(std::is_sorted(observed.begin(), observed.end()));
+    // No additional input reads happen inside this history. The owner still
+    // observes progress throughout version consumption.
+    for (int64_t i = kMergeCheckpointInterval; i < rows; i += kMergeCheckpointInterval) {
+      EXPECT_TRUE(std::binary_search(observed.begin(), observed.end(), i));
+    }
+    EXPECT_EQ(observed.back(), rows);
+  };
+  verify(std::make_unique<DeduplicateMergeReader>(std::vector<column_index_t>{0}, 1,
+      type, MergeDeletePolicy{}), rows);
+  verify(std::make_unique<FirstRowMergeReader>(std::vector<column_index_t>{0}, 1,
+      type, MergeDeletePolicy{}), 1);
+  verify(std::make_unique<PartialUpdateMergeReader>(std::vector<column_index_t>{0}, 1,
+      type, MergeDeletePolicy{}), rows);
+  verify(std::make_unique<AggregationMergeReader>(std::vector<column_index_t>{0}, 1,
+      type, std::unordered_map<column_index_t, AggFunction>{{2, AggFunction::SUM}},
+      MergeDeletePolicy{}), rows * (rows + 1) / 2);
 }
 
 }  // namespace

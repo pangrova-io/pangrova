@@ -57,7 +57,8 @@ class AggregationMergeReader final : public MergeReader {
   void initialize(
       std::vector<std::unique_ptr<RowReaderWrapper>> readers) override;
   facebook::velox::RowVectorPtr next(
-      uint64_t size, facebook::velox::memory::MemoryPool* pool) override;
+      uint64_t size, facebook::velox::memory::MemoryPool* pool,
+      const MergeCheckpoint& checkpoint = [] {}) override;
   bool hasNext() const override;
   MergeStats getStats() const override;
   void close() override;
@@ -70,7 +71,7 @@ class AggregationMergeReader final : public MergeReader {
   using ColumnStates = resource::OwnerVector<ColumnState>;
 
   void advanceReader(int reader_index,
-                     facebook::velox::memory::MemoryPool* pool);
+                     facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint);
   void pushCurrentRow(int reader_index);
   bool keysEqual(const HeapEntry& a, const HeapEntry& b) const;
   int64_t extractSequenceNumber(const HeapEntry& entry) const;
@@ -91,7 +92,7 @@ class AggregationMergeReader final : public MergeReader {
       facebook::velox::vector_size_t source_row, ColumnState& state) const;
   facebook::velox::RowVectorPtr assembleOutput(
       std::vector<facebook::velox::RowVectorPtr>& rows,
-      facebook::velox::memory::MemoryPool* pool) const;
+      facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const;
   bool isKeyOrSequenceColumn(facebook::velox::column_index_t col) const;
   AggFunction getAggFunction(facebook::velox::column_index_t col) const;
 

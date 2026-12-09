@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.api.source;
 
+import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.nio.charset.StandardCharsets;
@@ -12,6 +13,7 @@ import java.util.Optional;
  * <p>A registration is a producer declaration, not an observed table head,
  * a read grant, or proof that the declared manifest is available.</p>
  */
+@Internal
 public interface LanceSnapshotRegistry {
 
     /**

@@ -96,7 +96,9 @@ void DeduplicateMergeReader::initialize(
 
 facebook::velox::RowVectorPtr DeduplicateMergeReader::next(
     uint64_t size,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
+  checkpoint();
   if (!initialized_ || !pool || !heap_) {
     return nullptr;
   }
@@ -105,7 +107,7 @@ facebook::velox::RowVectorPtr DeduplicateMergeReader::next(
   if (!heap_primed_) {
     heap_primed_ = true;
     for (int i = 0; i < static_cast<int>(readers_.size()); ++i) {
-      advanceReader(i, pool);
+      advanceReader(i, pool, checkpoint);
     }
   }
 
@@ -124,11 +126,11 @@ facebook::velox::RowVectorPtr DeduplicateMergeReader::next(
         [&](const auto& first, const auto& second) { return keysEqual(first, second); },
         [&](const auto& entry) {
           readers_[entry.reader_index].current_row = entry.row + 1;
-          advanceReader(entry.reader_index, pool);
+          advanceReader(entry.reader_index, pool, checkpoint);
         }, persistedValueKind, [&](const auto& entry, int8_t kind) {
           if (delete_policy_.ignore_delete && (kind == 1 || kind == 3)) return;
           if (retainLatestKeyVersion(winner, entry)) winnerKind = kind;
-        });
+        }, checkpoint);
     if (winner && (winnerKind == 0 || winnerKind == 2)) {
       source_rows.push_back(SourceRow{winner->batch,
           static_cast<facebook::velox::vector_size_t>(winner->row)});
@@ -137,10 +139,13 @@ facebook::velox::RowVectorPtr DeduplicateMergeReader::next(
   }
 
   if (source_rows.empty()) {
+    checkpoint();
     return nullptr;
   }
 
-  return assembleOutput(source_rows, pool);
+  auto result = assembleOutput(source_rows, pool, checkpoint);
+  checkpoint();
+  return result;
 }
 
 bool DeduplicateMergeReader::hasNext() const {
@@ -179,7 +184,8 @@ void DeduplicateMergeReader::close() {
 
 void DeduplicateMergeReader::advanceReader(
     int reader_index,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
   auto& state = readers_[reader_index];
   if (state.exhausted) {
     return;
@@ -188,12 +194,14 @@ void DeduplicateMergeReader::advanceReader(
   // If current batch is exhausted or not yet loaded, fetch next batch.
   while (!state.current_batch ||
          state.current_row >= state.current_batch->size()) {
+    checkpoint();
     if (!state.reader->hasNext()) {
       state.exhausted = true;
       state.current_batch = nullptr;
       return;
     }
     state.current_batch = state.reader->next(kDefaultBatchSize, pool);
+    checkpoint();
     state.current_row = 0;
 
     if (!state.current_batch || state.current_batch->size() == 0) {
@@ -275,7 +283,7 @@ int64_t DeduplicateMergeReader::extractSequenceNumber(
 // many unique keys (no dedup needed).
 facebook::velox::RowVectorPtr DeduplicateMergeReader::assembleOutput(
     const std::vector<SourceRow>& source_rows,
-    facebook::velox::memory::MemoryPool* pool) const {
+    facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const {
   if (source_rows.empty()) {
     return nullptr;
   }
@@ -287,6 +295,7 @@ facebook::velox::RowVectorPtr DeduplicateMergeReader::assembleOutput(
   const auto& first = source_rows.front();
   bool contiguous = true;
   for (facebook::velox::vector_size_t i = 1; i < total_rows; ++i) {
+    mergeCheckpointAt(i, checkpoint);
     if (source_rows[i].batch.get() != first.batch.get() ||
         source_rows[i].row != first.row + i) {
       contiguous = false;
@@ -299,6 +308,7 @@ facebook::velox::RowVectorPtr DeduplicateMergeReader::assembleOutput(
     auto num_children = output_type_->size();
     std::vector<facebook::velox::VectorPtr> children(num_children);
     for (decltype(num_children) col = 0; col < num_children; ++col) {
+      mergeCheckpointAt(col, checkpoint);
       // Materialize lazy vectors before slicing — Velox readers may produce
       // lazy-loaded columns that cannot be sliced until loaded.
       auto child = first.batch->childAt(col);
@@ -320,6 +330,7 @@ facebook::velox::RowVectorPtr DeduplicateMergeReader::assembleOutput(
         col_type, total_rows, pool);
 
     for (facebook::velox::vector_size_t r = 0; r < total_rows; ++r) {
+      mergeCheckpointAt(r, checkpoint);
       // L4-10: Materialize lazy column before copy (idempotent per-batch).
       source_rows[r].batch->childAt(col)->loadedVector();
       combined->copy(

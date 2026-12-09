@@ -24,7 +24,7 @@ import org.pangrova.parser.api.ast.CreateMaterializedViewStatement;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Query;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableAction;
 import org.pangrova.parser.api.ast.statement.AlterDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.AlterEmbeddingModelStatement;

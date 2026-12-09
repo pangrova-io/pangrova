@@ -30,11 +30,13 @@ inline int8_t persistedValueKind(const HeapEntry& entry) {
 // Consume every version, including later versions within the same reader, then
 // apply the SDK merge semantics in persisted chronological sequence order.
 template <typename Heap, typename Equal, typename Advance>
-std::vector<HeapEntry> collectKeyVersions(Heap& heap, MergeStats& stats, Equal equal, Advance advance) {
+std::vector<HeapEntry> collectKeyVersions(Heap& heap, MergeStats& stats, Equal equal, Advance advance,
+    const MergeCheckpoint& checkpoint) {
   std::vector<HeapEntry> versions;
   visitKeyVersions(heap, stats, equal, advance, persistedValueKind,
-      [&](const auto& entry, int8_t) { versions.push_back(entry); });
+      [&](const auto& entry, int8_t) { versions.push_back(entry); }, checkpoint);
   std::stable_sort(versions.begin(), versions.end(), keyVersionBefore<HeapEntry>);
+  checkpoint();
   return versions;
 }
 

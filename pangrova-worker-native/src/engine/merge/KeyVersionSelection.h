@@ -7,6 +7,8 @@
 #include <optional>
 #include <stdexcept>
 
+#include "engine/merge/MergeCheckpoint.h"
+
 namespace pangrova::merge {
 
 // The persisted chronology is the same for both ordered aggregate replay
@@ -37,10 +39,12 @@ void retainFirstKeyVersion(std::optional<Version>& winner, const Version& candid
 // engines which genuinely need every historical value. Neither the existing
 // version bound, kind validation nor the merge counters depends on that choice.
 template <typename Heap, typename Stats, typename Equal, typename Advance, typename Kind, typename Visit>
-void visitKeyVersions(Heap& heap, Stats& stats, Equal equal, Advance advance, Kind kind, Visit visit) {
+void visitKeyVersions(Heap& heap, Stats& stats, Equal equal, Advance advance, Kind kind, Visit visit,
+    const MergeCheckpoint& checkpoint = [] {}) {
   const auto key = heap.top();
   size_t count = 0;
   do {
+    mergeCheckpointAt(count, checkpoint);
     if (count == 65536) throw std::runtime_error("Native MOR exceeds 65536 versions for one primary key");
     auto entry = heap.top();
     heap.pop();
@@ -51,6 +55,7 @@ void visitKeyVersions(Heap& heap, Stats& stats, Equal equal, Advance advance, Ki
     advance(entry);
   } while (!heap.empty() && equal(key, heap.top()));
   stats.merged_rows += count - 1;
+  checkpoint();
 }
 
 }  // namespace pangrova::merge

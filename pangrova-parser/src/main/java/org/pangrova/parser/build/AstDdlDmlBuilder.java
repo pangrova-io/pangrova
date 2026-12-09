@@ -11,7 +11,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
 import org.pangrova.parser.api.ast.ShowSchemasStatement;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.AlterCatalogStatement;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;

@@ -6,7 +6,7 @@ import org.pangrova.parser.api.syntax.StatementParser;
 import org.pangrova.parser.api.syntax.SqlParser;
 
 import org.pangrova.parser.api.ast.Statement;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.junit.jupiter.api.Test;
 
 import java.util.Optional;

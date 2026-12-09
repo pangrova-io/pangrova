@@ -63,7 +63,9 @@ void PartialUpdateMergeReader::initialize(
 
 facebook::velox::RowVectorPtr PartialUpdateMergeReader::next(
     uint64_t size,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
+  checkpoint();
   if (!initialized_ || !pool || !heap_) {
     return nullptr;
   }
@@ -72,7 +74,7 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::next(
   if (!heap_primed_) {
     heap_primed_ = true;
     for (int i = 0; i < static_cast<int>(readers_.size()); ++i) {
-      advanceReader(i, pool);
+      advanceReader(i, pool, checkpoint);
     }
   }
 
@@ -89,8 +91,8 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::next(
         [&](const auto& first, const auto& second) { return keysEqual(first, second); },
         [&](const auto& entry) {
           readers_[entry.reader_index].current_row = entry.row + 1;
-          advanceReader(entry.reader_index, pool);
-        });
+          advanceReader(entry.reader_index, pool, checkpoint);
+        }, checkpoint);
     auto origins = partialUpdateColumnOrigins(versions, output_type_->size(),
         delete_policy_.ignore_delete, delete_policy_.remove_record_on_delete, persistedValueKind,
         [](const auto& version, size_t column) {
@@ -98,7 +100,7 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::next(
           // only loading the underlying LazyVector. Preserve its row mapping.
           return version.batch->childAt(column)->loadedVector()->isNullAt(version.row);
         },
-        [this](size_t column) { return isKeyOrSequenceColumn(column); });
+        [this](size_t column) { return isKeyOrSequenceColumn(column); }, checkpoint);
     if (origins) {
       output_rows.push_back(copySelectedRow(*origins, pool));
       stats_.output_rows++;
@@ -106,10 +108,13 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::next(
   }
 
   if (output_rows.empty()) {
+    checkpoint();
     return nullptr;
   }
 
-  return assembleOutput(output_rows, pool);
+  auto result = assembleOutput(output_rows, pool, checkpoint);
+  checkpoint();
+  return result;
 }
 
 bool PartialUpdateMergeReader::hasNext() const {
@@ -146,7 +151,8 @@ void PartialUpdateMergeReader::close() {
 
 void PartialUpdateMergeReader::advanceReader(
     int reader_index,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
   auto& state = readers_[reader_index];
   if (state.exhausted) {
     return;
@@ -154,12 +160,14 @@ void PartialUpdateMergeReader::advanceReader(
 
   while (!state.current_batch ||
          state.current_row >= state.current_batch->size()) {
+    checkpoint();
     if (!state.reader->hasNext()) {
       state.exhausted = true;
       state.current_batch = nullptr;
       return;
     }
     state.current_batch = state.reader->next(kDefaultBatchSize, pool);
+    checkpoint();
     state.current_row = 0;
 
     if (!state.current_batch || state.current_batch->size() == 0) {
@@ -248,7 +256,7 @@ bool PartialUpdateMergeReader::isKeyOrSequenceColumn(
 
 facebook::velox::RowVectorPtr PartialUpdateMergeReader::assembleOutput(
     std::vector<facebook::velox::RowVectorPtr>& rows,
-    facebook::velox::memory::MemoryPool* pool) const {
+    facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const {
   if (rows.empty()) {
     return nullptr;
   }
@@ -266,6 +274,7 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::assembleOutput(
         col_type, total_rows, pool);
 
     for (facebook::velox::vector_size_t r = 0; r < total_rows; ++r) {
+      mergeCheckpointAt(r, checkpoint);
       combined->copy(rows[r]->childAt(col).get(), r, 0, 1);
     }
     children[col] = std::move(combined);

@@ -79,12 +79,14 @@ namespace {
 class LanceMergeBatchReader final : public merge::RowReaderWrapper {
  public:
   LanceMergeBatchReader(std::unique_ptr<pangrova::lance::LanceBatchReader> reader,
-      std::unique_ptr<delete_filter::RowDeleteFilter> deletion)
-      : reader_(std::move(reader)), deletion_(std::move(deletion)) {}
+      std::unique_ptr<delete_filter::RowDeleteFilter> deletion, merge::MergeCheckpoint checkpoint)
+      : reader_(std::move(reader)), deletion_(std::move(deletion)), checkpoint_(std::move(checkpoint)) {}
   facebook::velox::RowVectorPtr next(uint64_t size,
       facebook::velox::memory::MemoryPool* pool) override {
     while (reader_->hasNext()) {
+      checkpoint_();
       auto batch = reader_->next(size);
+      checkpoint_();
       if (!batch || !deletion_) return batch;
       facebook::velox::SelectivityVector rows(batch->size());
       deletion_->apply(*batch, rows, static_cast<int64_t>(reader_->lastBatchRowStart()));
@@ -105,6 +107,7 @@ class LanceMergeBatchReader final : public merge::RowReaderWrapper {
  private:
   std::unique_ptr<pangrova::lance::LanceBatchReader> reader_;
   std::unique_ptr<delete_filter::RowDeleteFilter> deletion_;
+  merge::MergeCheckpoint checkpoint_;
 };
 
 // Determine Velox file format from split config enum.
@@ -1079,7 +1082,8 @@ void PangrovaVeloxDataSource::initializeMergeReader(
               std::make_unique<LanceMergeBatchReader>(
                   std::make_unique<pangrova::lance::LanceBatchReader>(pool_, physical_type, path,
                       paimon.snapshot_id, physical_type->names(), split.storage_binding,
-                      file.lance_read_unit, file.file_size), std::move(deletion)), std::move(schema)));
+                      file.lance_read_unit, file.file_size), std::move(deletion),
+                  [this] { checkCancelled(); }), std::move(schema)));
           continue;
         }
         std::unique_ptr<facebook::velox::dwio::common::Reader> reader;
@@ -1131,7 +1135,7 @@ PangrovaVeloxDataSource::nextFromMergeReader(uint64_t batchSize) {
     return facebook::velox::RowVectorPtr(nullptr);
   }
 
-  auto rowVector = merge_reader_->next(batchSize, pool_);
+  auto rowVector = merge_reader_->next(batchSize, pool_, [this] { checkCancelled(); });
   if (!rowVector || rowVector->size() == 0) {
     merge_reader_.reset();
     return facebook::velox::RowVectorPtr(nullptr);

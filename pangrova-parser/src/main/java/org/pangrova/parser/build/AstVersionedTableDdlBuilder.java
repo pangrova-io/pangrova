@@ -21,7 +21,7 @@ import java.util.OptionalLong;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.parser.api.ast.Identifier;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.CreateBranchStatement;
 import org.pangrova.parser.api.ast.statement.CreateTagStatement;

@@ -34,7 +34,7 @@ import org.pangrova.parser.api.ast.SelectItem;
 import org.pangrova.parser.api.ast.SetQuery;
 import org.pangrova.parser.api.ast.ShowSchemasStatement;
 import org.pangrova.parser.api.ast.SortItem;
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.SystemTableReference;
 import org.pangrova.parser.api.ast.TableFunctionRef;

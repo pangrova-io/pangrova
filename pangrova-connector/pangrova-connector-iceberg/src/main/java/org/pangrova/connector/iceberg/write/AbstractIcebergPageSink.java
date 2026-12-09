@@ -144,7 +144,8 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
             for (int column = 0; column < fields.size(); column++) {
                 var field = fields.get(column);
                 Object coerced = ordinals[column] < 0 ? IcebergValueCoercion.omittedValue(field)
-                        : IcebergValueCoercion.coerceValue(batch.value(row, ordinals[column]), field.type(), field.name());
+                        : IcebergValueCoercion.coerceValue(
+                                batch.value(row, ordinals[column]), field.type(), field.name());
                 if (field.type().typeId() != org.apache.iceberg.types.Type.TypeID.UNKNOWN) {
                     record.setField(field.name(), coerced);
                 }
@@ -419,7 +420,8 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
         GenericRecord record = GenericRecord.create(parquetSafeSchema);
         for (Types.NestedField field : writeSchema.columns()) {
             Object coerced = row.containsColumn(field.name())
-                    ? IcebergValueCoercion.coerceValue(ColumnValue.toRaw(row.get(field.name())), field.type(), field.name())
+                    ? IcebergValueCoercion.coerceValue(
+                            ColumnValue.toRaw(row.get(field.name())), field.type(), field.name())
                     : IcebergValueCoercion.omittedValue(field);
             if (field.type().typeId() != org.apache.iceberg.types.Type.TypeID.UNKNOWN) {
                 record.setField(field.name(), coerced);

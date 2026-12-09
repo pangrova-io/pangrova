@@ -91,7 +91,9 @@ void FirstRowMergeReader::initialize(
 
 facebook::velox::RowVectorPtr FirstRowMergeReader::next(
     uint64_t size,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
+  checkpoint();
   if (!initialized_ || !pool || !heap_) {
     return nullptr;
   }
@@ -100,7 +102,7 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::next(
   if (!heap_primed_) {
     heap_primed_ = true;
     for (int i = 0; i < static_cast<int>(readers_.size()); ++i) {
-      advanceReader(i, pool);
+      advanceReader(i, pool, checkpoint);
     }
   }
 
@@ -119,14 +121,14 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::next(
         [&](const auto& a, const auto& b) { return keysEqual(a, b); },
         [&](const auto& entry) {
           readers_[entry.reader_index].current_row = entry.row + 1;
-          advanceReader(entry.reader_index, pool);
+          advanceReader(entry.reader_index, pool, checkpoint);
         }, persistedValueKind, [&](const auto& entry, int8_t kind) {
           if (kind == 1 || kind == 3) {
             if (!delete_policy_.ignore_delete) unsupportedRetract = true;
             return;
           }
           retainFirstKeyVersion(first, entry);
-        });
+        }, checkpoint);
     // As before, validate and consume the complete key history before
     // applying the first-row engine's existing delete policy.
     if (unsupportedRetract) {
@@ -139,10 +141,13 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::next(
   }
 
   if (output_rows.empty()) {
+    checkpoint();
     return nullptr;
   }
 
-  return assembleOutput(output_rows, pool);
+  auto result = assembleOutput(output_rows, pool, checkpoint);
+  checkpoint();
+  return result;
 }
 
 bool FirstRowMergeReader::hasNext() const {
@@ -179,7 +184,8 @@ void FirstRowMergeReader::close() {
 
 void FirstRowMergeReader::advanceReader(
     int reader_index,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
   auto& state = readers_[reader_index];
   if (state.exhausted) {
     return;
@@ -187,12 +193,14 @@ void FirstRowMergeReader::advanceReader(
 
   while (!state.current_batch ||
          state.current_row >= state.current_batch->size()) {
+    checkpoint();
     if (!state.reader->hasNext()) {
       state.exhausted = true;
       state.current_batch = nullptr;
       return;
     }
     state.current_batch = state.reader->next(kDefaultBatchSize, pool);
+    checkpoint();
     state.current_row = 0;
 
     if (!state.current_batch || state.current_batch->size() == 0) {
@@ -269,7 +277,7 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::copyRow(
 
 facebook::velox::RowVectorPtr FirstRowMergeReader::assembleOutput(
     std::vector<facebook::velox::RowVectorPtr>& rows,
-    facebook::velox::memory::MemoryPool* pool) const {
+    facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const {
   if (rows.empty()) {
     return nullptr;
   }
@@ -287,6 +295,7 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::assembleOutput(
         col_type, total_rows, pool);
 
     for (facebook::velox::vector_size_t r = 0; r < total_rows; ++r) {
+      mergeCheckpointAt(r, checkpoint);
       combined->copy(rows[r]->childAt(col).get(), r, 0, 1);
     }
     children[col] = std::move(combined);

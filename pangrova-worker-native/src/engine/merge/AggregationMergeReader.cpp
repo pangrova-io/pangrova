@@ -212,7 +212,9 @@ void AggregationMergeReader::initialize(
 
 facebook::velox::RowVectorPtr AggregationMergeReader::next(
     uint64_t size,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
+  checkpoint();
   if (!initialized_ || !pool || !heap_) {
     return nullptr;
   }
@@ -221,7 +223,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
   if (!heap_primed_) {
     heap_primed_ = true;
     for (int i = 0; i < static_cast<int>(readers_.size()); ++i) {
-      advanceReader(i, pool);
+      advanceReader(i, pool, checkpoint);
     }
   }
 
@@ -247,11 +249,13 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
         [&](const auto& first, const auto& second) { return keysEqual(first, second); },
         [&](const auto& entry) {
           readers_[entry.reader_index].current_row = entry.row + 1;
-          advanceReader(entry.reader_index, pool);
-        });
+          advanceReader(entry.reader_index, pool, checkpoint);
+        }, checkpoint);
     facebook::velox::RowVectorPtr accumulated;
     bool deleted = false;
+    size_t replayed = 0;
     for (const auto& version : versions) {
+      mergeCheckpointAt(replayed++, checkpoint);
       for (uint32_t column = 0; column < output_type_->size(); ++column) {
         if (!isKeyOrSequenceColumn(column)) {
           validateComplexAggregateInput(version.batch->childAt(column), version.row, getAggFunction(column));
@@ -290,10 +294,13 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
   }
 
   if (output_rows.empty()) {
+    checkpoint();
     return nullptr;
   }
 
-  return assembleOutput(output_rows, pool);
+  auto result = assembleOutput(output_rows, pool, checkpoint);
+  checkpoint();
+  return result;
 }
 
 bool AggregationMergeReader::hasNext() const {
@@ -330,7 +337,8 @@ void AggregationMergeReader::close() {
 
 void AggregationMergeReader::advanceReader(
     int reader_index,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
   auto& state = readers_[reader_index];
   if (state.exhausted) {
     return;
@@ -338,12 +346,14 @@ void AggregationMergeReader::advanceReader(
 
   while (!state.current_batch ||
          state.current_row >= state.current_batch->size()) {
+    checkpoint();
     if (!state.reader->hasNext()) {
       state.exhausted = true;
       state.current_batch = nullptr;
       return;
     }
     state.current_batch = state.reader->next(kDefaultBatchSize, pool);
+    checkpoint();
     state.current_row = 0;
 
     if (!state.current_batch || state.current_batch->size() == 0) {
@@ -829,7 +839,7 @@ AggFunction AggregationMergeReader::getAggFunction(
 
 facebook::velox::RowVectorPtr AggregationMergeReader::assembleOutput(
     std::vector<facebook::velox::RowVectorPtr>& rows,
-    facebook::velox::memory::MemoryPool* pool) const {
+    facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const {
   if (rows.empty()) {
     return nullptr;
   }
@@ -847,6 +857,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::assembleOutput(
         col_type, total_rows, pool);
 
     for (facebook::velox::vector_size_t r = 0; r < total_rows; ++r) {
+      mergeCheckpointAt(r, checkpoint);
       combined->copy(rows[r]->childAt(col).get(), r, 0, 1);
     }
     children[col] = std::move(combined);
