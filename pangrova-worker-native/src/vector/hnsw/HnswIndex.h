@@ -1,11 +1,13 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+#include "engine/resource/OwnerMemoryResource.h"
 #include "vector/VectorDistance.h"
 
 namespace pangrova::vector::hnsw {
@@ -37,6 +39,11 @@ class HnswIndex final {
       uint64_t retained_input_bytes = 0);
   std::vector<HnswCandidate> search(
       const float* query, int64_t limit, int64_t ef_search) const;
+  // Live search scratch and its returned candidates belong to the caller's
+  // task, not to the shared immutable graph or process cache.
+  resource::OwnerVector<HnswCandidate> search(
+      const float* query, int64_t limit, int64_t ef_search,
+      resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) const;
   bool save(const std::string& path) const;
   bool load(const std::string& path, uint64_t max_resident_bytes);
 
@@ -54,11 +61,13 @@ class HnswIndex final {
   };
 
   int32_t deterministicLevel(int64_t node_id) const;
-  std::vector<Neighbor> searchLayer(
+  resource::OwnerVector<Neighbor> searchLayer(
       const float* query, int64_t entry, int32_t level, int64_t ef,
-      int64_t visible_count) const;
+      int64_t visible_count, resource::OwnerMemoryResource& owner,
+      const std::function<void()>* checkpoint = nullptr) const;
   int64_t greedySearch(
-      const float* query, int64_t entry, int32_t level) const;
+      const float* query, int64_t entry, int32_t level,
+      const std::function<void()>* checkpoint = nullptr) const;
   void connect(int64_t node, int64_t neighbor, int32_t level,
                std::vector<Neighbor>& scratch);
   void prune(int64_t node, int32_t level, int64_t maximum,

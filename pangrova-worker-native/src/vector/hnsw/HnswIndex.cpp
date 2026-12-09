@@ -63,18 +63,21 @@ int32_t HnswIndex::deterministicLevel(int64_t node_id) const {
 }
 
 int64_t HnswIndex::greedySearch(
-    const float* query, int64_t entry, int32_t level) const {
+    const float* query, int64_t entry, int32_t level,
+    const std::function<void()>* checkpoint) const {
   int64_t current = entry;
   double current_distance = vectorDistance(
       query, vectorAt(current), static_cast<size_t>(config_.dimension));
   bool changed = true;
   while (changed) {
+    if (checkpoint) (*checkpoint)();
     changed = false;
     if (level > levels_[static_cast<size_t>(current)]) {
       break;
     }
     for (int64_t candidate :
          links_[static_cast<size_t>(current)][static_cast<size_t>(level)]) {
+      if (checkpoint) (*checkpoint)();
       const double distance = vectorDistance(
           query, vectorAt(candidate), static_cast<size_t>(config_.dimension));
       if (distance < current_distance) {
@@ -87,9 +90,10 @@ int64_t HnswIndex::greedySearch(
   return current;
 }
 
-std::vector<HnswIndex::Neighbor> HnswIndex::searchLayer(
+resource::OwnerVector<HnswIndex::Neighbor> HnswIndex::searchLayer(
     const float* query, int64_t entry, int32_t level, int64_t ef,
-    int64_t visible_count) const {
+    int64_t visible_count, resource::OwnerMemoryResource& owner,
+    const std::function<void()>* checkpoint) const {
   struct Ascending {
     bool operator()(const Neighbor& left, const Neighbor& right) const {
       return left.distance > right.distance;
@@ -100,15 +104,18 @@ std::vector<HnswIndex::Neighbor> HnswIndex::searchLayer(
       return left.distance < right.distance;
     }
   };
-  std::priority_queue<Neighbor, std::vector<Neighbor>, Ascending> candidates;
-  std::priority_queue<Neighbor, std::vector<Neighbor>, Descending> best;
-  std::unordered_set<int64_t> visited;
+  std::priority_queue<Neighbor, resource::OwnerVector<Neighbor>, Ascending> candidates{
+      Ascending{}, resource::OwnerVector<Neighbor>(&owner)};
+  std::priority_queue<Neighbor, resource::OwnerVector<Neighbor>, Descending> best{
+      Descending{}, resource::OwnerVector<Neighbor>(&owner)};
+  resource::OwnerUnorderedSet<int64_t> visited{resource::OwnerAllocator<int64_t>(&owner)};
   const auto initial = vectorDistance(
       query, vectorAt(entry), static_cast<size_t>(config_.dimension));
   candidates.push({entry, initial});
   best.push({entry, initial});
   visited.insert(entry);
   while (!candidates.empty()) {
+    if (checkpoint) (*checkpoint)();
     const Neighbor current = candidates.top();
     candidates.pop();
     if (best.size() >= static_cast<size_t>(ef) &&
@@ -120,6 +127,7 @@ std::vector<HnswIndex::Neighbor> HnswIndex::searchLayer(
     }
     for (int64_t neighbor : links_[static_cast<size_t>(current.node_id)]
                                       [static_cast<size_t>(level)]) {
+      if (checkpoint) (*checkpoint)();
       if (neighbor >= visible_count || !visited.emplace(neighbor).second) {
         continue;
       }
@@ -135,7 +143,7 @@ std::vector<HnswIndex::Neighbor> HnswIndex::searchLayer(
       }
     }
   }
-  std::vector<Neighbor> result;
+  resource::OwnerVector<Neighbor> result(&owner);
   result.reserve(best.size());
   while (!best.empty()) {
     result.push_back(best.top());
@@ -270,7 +278,7 @@ void HnswIndex::build(
     for (int32_t level = std::min(node_level, maximum_level_);
          level >= 0; --level) {
       auto candidates = searchLayer(
-          vectorAt(node), entry, level, config_.ef_construction, node);
+          vectorAt(node), entry, level, config_.ef_construction, node, resource::standaloneHeapResource());
       const size_t selected = std::min(
           candidates.size(), static_cast<size_t>(config_.max_connections));
       // Reuse one temporary edge list across connections on this level. The
@@ -311,23 +319,32 @@ void HnswIndex::build(
 
 std::vector<HnswCandidate> HnswIndex::search(
     const float* query, int64_t limit, int64_t ef_search) const {
-  if (query == nullptr || entry_point_ < 0 || limit <= 0 ||
+  const auto result = search(query, limit, ef_search, resource::standaloneHeapResource(), [] {});
+  return {result.begin(), result.end()};
+}
+
+resource::OwnerVector<HnswCandidate> HnswIndex::search(
+    const float* query, int64_t limit, int64_t ef_search,
+    resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) const {
+  if (!checkpoint || query == nullptr || entry_point_ < 0 || limit <= 0 ||
       ef_search < limit || ef_search > 100'000) {
     throw std::invalid_argument("HNSW search configuration is outside safe bounds");
   }
+  checkpoint();
   int64_t entry = entry_point_;
   for (int32_t level = maximum_level_; level > 0; --level) {
-    entry = greedySearch(query, entry, level);
+    entry = greedySearch(query, entry, level, &checkpoint);
   }
-  auto neighbors = searchLayer(query, entry, 0, ef_search, size());
+  auto neighbors = searchLayer(query, entry, 0, ef_search, size(), owner, &checkpoint);
   if (neighbors.size() > static_cast<size_t>(limit)) {
     neighbors.resize(static_cast<size_t>(limit));
   }
-  std::vector<HnswCandidate> result;
+  resource::OwnerVector<HnswCandidate> result(&owner);
   result.reserve(neighbors.size());
   for (const auto& neighbor : neighbors) {
     result.push_back({neighbor.node_id, neighbor.distance});
   }
+  checkpoint();
   return result;
 }
 

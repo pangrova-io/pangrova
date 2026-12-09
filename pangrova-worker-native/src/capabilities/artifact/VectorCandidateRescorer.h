@@ -55,6 +55,20 @@ class VectorCandidateRescorer final {
       resource::OwnerMemoryResource& owner,
       const std::function<void()>& checkpoint);
 
+  // Transfer the already task-owned ANN candidate ordinals without a second
+  // allocation, while retaining the same raw and locator layout validation.
+  static resource::OwnerVector<vector::ScoredRow> select(
+      const std::string& raw_path,
+      const std::string& locator_path,
+      uint64_t row_count,
+      uint64_t raw_bytes,
+      resource::OwnerVector<int64_t> discovered_nodes,
+      std::span<const float> query,
+      vector::DistanceMetric metric,
+      uint64_t limit,
+      resource::OwnerMemoryResource& owner,
+      const std::function<void()>& checkpoint);
+
   // An execution which already owns the immutable locator index must not
   // reread its sidecar. The discovered ordinals also retain that task owner.
   static resource::OwnerVector<vector::ScoredRow> select(

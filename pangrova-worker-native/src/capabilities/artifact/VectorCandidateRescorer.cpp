@@ -177,6 +177,25 @@ resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
 
 resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
     const std::string& raw_path,
+    const std::string& locator_path,
+    uint64_t row_count,
+    uint64_t raw_bytes,
+    resource::OwnerVector<int64_t> discovered_nodes,
+    std::span<const float> query,
+    vector::DistanceMetric metric,
+    uint64_t limit,
+    resource::OwnerMemoryResource& owner,
+    const std::function<void()>& checkpoint) {
+  const auto row_bytes = validateLayout(raw_path, raw_bytes, row_count,
+      discovered_nodes.size(), query, metric, limit, checkpoint);
+  RowLocatorIndex row_locators(owner);
+  row_locators.load(locator_path, row_count, RowLocatorIndex::Lookup::FORWARD_ONLY, checkpoint);
+  return selectOwned(raw_path, row_locators, row_bytes, std::move(discovered_nodes), query,
+      metric, limit, owner, checkpoint);
+}
+
+resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
+    const std::string& raw_path,
     const RowLocatorIndex& row_locators,
     uint64_t raw_bytes,
     resource::OwnerVector<int64_t> discovered_nodes,

@@ -356,13 +356,22 @@ void IvfPqIndex::buildPrepared(const float* vectors, int64_t count, int64_t dime
 
 std::vector<IvfPqCandidate> IvfPqIndex::search(
     const float* query, int64_t limit, int64_t probes) const {
-  if (query == nullptr || limit <= 0 || probes <= 0 ||
+  const auto result = search(query, limit, probes, resource::standaloneHeapResource(), [] {});
+  return {result.begin(), result.end()};
+}
+
+resource::OwnerVector<IvfPqCandidate> IvfPqIndex::search(
+    const float* query, int64_t limit, int64_t probes,
+    resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) const {
+  if (!checkpoint || query == nullptr || limit <= 0 || probes <= 0 ||
       probes > config_.coarse_clusters || node_ids_.empty()) {
     throw std::invalid_argument("IVF-PQ search configuration is outside safe bounds");
   }
-  std::vector<std::pair<double, int64_t>> coarse;
+  checkpoint();
+  resource::OwnerVector<std::pair<double, int64_t>> coarse(&owner);
   coarse.reserve(static_cast<size_t>(config_.coarse_clusters));
   for (int64_t cluster = 0; cluster < config_.coarse_clusters; ++cluster) {
+    checkpoint();
     coarse.emplace_back(
         metricDistance(config_.metric, query,
                        coarse_centroids_.data() + cluster * config_.dimension,
@@ -379,21 +388,24 @@ std::vector<IvfPqCandidate> IvfPqIndex::search(
     }
   };
   std::priority_queue<
-      IvfPqCandidate, std::vector<IvfPqCandidate>, CandidateLess> best;
+      IvfPqCandidate, resource::OwnerVector<IvfPqCandidate>, CandidateLess> best{
+      CandidateLess{}, resource::OwnerVector<IvfPqCandidate>(&owner)};
   const size_t lookup_size = static_cast<size_t>(
       config_.pq_subvectors * codebook_size_);
-  std::vector<double> lookup(lookup_size);
-  std::vector<double> norms(
-      config_.metric == DistanceMetric::COSINE ? lookup_size : 0);
+  resource::OwnerVector<double> lookup(lookup_size, &owner);
+  resource::OwnerVector<double> norms(
+      config_.metric == DistanceMetric::COSINE ? lookup_size : 0, &owner);
   double query_norm = 0;
   for (int64_t dim = 0; dim < config_.dimension; ++dim) {
     query_norm += static_cast<double>(query[dim]) * query[dim];
   }
   for (int64_t selected = 0; selected < probes; ++selected) {
+    checkpoint();
     const int64_t cluster = coarse[static_cast<size_t>(selected)].second;
     for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
       const int64_t offset = subvector * subvector_dimension_;
       for (int64_t code = 0; code < codebook_size_; ++code) {
+        checkpoint();
         const float* centroid = pq_codebooks_.data() +
             (subvector * codebook_size_ + code) * subvector_dimension_;
         double value = 0;
@@ -421,6 +433,7 @@ std::vector<IvfPqCandidate> IvfPqIndex::search(
     }
     for (uint64_t position = list_offsets_[static_cast<size_t>(cluster)];
          position < list_offsets_[static_cast<size_t>(cluster + 1)]; ++position) {
+      if (position % kCheckpointRows == 0) checkpoint();
       double score = 0;
       double norm = 0;
       for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
@@ -449,7 +462,7 @@ std::vector<IvfPqCandidate> IvfPqIndex::search(
       }
     }
   }
-  std::vector<IvfPqCandidate> result;
+  resource::OwnerVector<IvfPqCandidate> result(&owner);
   result.reserve(best.size());
   while (!best.empty()) {
     result.push_back(best.top());
@@ -459,6 +472,7 @@ std::vector<IvfPqCandidate> IvfPqIndex::search(
     return left.distance < right.distance ||
         (left.distance == right.distance && left.node_id < right.node_id);
   });
+  checkpoint();
   return result;
 }
 

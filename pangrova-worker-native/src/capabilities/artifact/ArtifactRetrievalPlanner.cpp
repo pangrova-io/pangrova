@@ -685,7 +685,7 @@ ArtifactRetrievalPlanner::prepare(
       preparation->downloaded_bytes += locators.downloaded_bytes;
 
       int64_t node_count = 0;
-      std::vector<int64_t> candidate_nodes;
+      pangrova::resource::OwnerVector<int64_t> candidate_nodes(&scratchOwner());
       if (hnsw) {
         auto index = vector::hnsw::HnswIndexCache::instance().getOrLoad(
             graph.local_path, dimension);
@@ -697,7 +697,7 @@ ArtifactRetrievalPlanner::prepare(
         }
         node_count = index->size();
         auto approximate = index->search(
-            query.data(), detail.candidate_limit(), search_parameter);
+            query.data(), detail.candidate_limit(), search_parameter, scratchOwner(), checkpoint);
         candidate_nodes.reserve(approximate.size());
         for (const auto& candidate : approximate) {
           candidate_nodes.push_back(candidate.node_id);
@@ -714,7 +714,7 @@ ArtifactRetrievalPlanner::prepare(
         }
         node_count = index->size();
         auto approximate = index->search(
-            query.data(), detail.candidate_limit(), search_parameter);
+            query.data(), detail.candidate_limit(), search_parameter, scratchOwner(), checkpoint);
         candidate_nodes.reserve(approximate.size());
         for (const auto& candidate : approximate) {
           candidate_nodes.push_back(candidate.node_id);
@@ -722,7 +722,7 @@ ArtifactRetrievalPlanner::prepare(
       }
       auto candidates = VectorCandidateRescorer::select(
           vectors.local_path, locators.local_path, static_cast<uint64_t>(node_count),
-          vectors.size_bytes, candidate_nodes, query, metric, detail.exact_rescore_limit(),
+          vectors.size_bytes, std::move(candidate_nodes), query, metric, detail.exact_rescore_limit(),
           scratchOwner(), checkpoint);
       std::vector<uint64_t> positions;
       positions.reserve(candidates.size());
