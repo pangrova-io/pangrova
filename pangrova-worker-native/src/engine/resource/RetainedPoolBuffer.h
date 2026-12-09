@@ -9,6 +9,7 @@
 #include <limits>
 #include <memory>
 #include <new>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -54,6 +55,19 @@ class RetainedPoolBuffer final {
   const int64_t size_;
   void* data_ = nullptr;
 };
+
+// A synchronous file operation borrows one scratch window. Task callers
+// charge it to their real pool, while existing standalone tools explicitly
+// retain heap ownership. The callback must not retain the span.
+template <typename Pool, typename Operation>
+auto withRetainedPoolScratch(std::shared_ptr<Pool> pool, uint64_t bytes, Operation&& operation) {
+  if (pool) {
+    RetainedPoolBuffer<Pool> scratch(std::move(pool), bytes);
+    return std::forward<Operation>(operation)(std::span<char>(scratch.data(), scratch.size()));
+  }
+  std::vector<char> scratch(static_cast<size_t>(RetainedPoolBuffer<Pool>::checkedSize(bytes)));
+  return std::forward<Operation>(operation)(std::span<char>(scratch.data(), scratch.size()));
+}
 
 // Owner-independent final publication, shared by ordinary and exact Native
 // readers. Validation occurs before any caller output changes; a successful

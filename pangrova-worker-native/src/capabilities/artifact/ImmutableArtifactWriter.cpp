@@ -45,9 +45,19 @@ decltype(auto) writeToProvider(Operation&& operation) {
   }
 }
 
+template <typename Operation>
+auto withFileScratch(facebook::velox::memory::MemoryPool* task_pool, uint64_t bytes,
+    Operation&& operation) {
+  auto owner = task_pool ? task_pool->shared_from_this() :
+      std::shared_ptr<facebook::velox::memory::MemoryPool>{};
+  return resource::withRetainedPoolScratch(std::move(owner), bytes,
+      std::forward<Operation>(operation));
+}
+
 ImmutableArtifactObject inspectRemote(
     const std::shared_ptr<facebook::velox::filesystems::FileSystem>& fs,
-    const std::string& uri, const std::function<void()>& checkpoint) {
+    const std::string& uri, facebook::velox::memory::MemoryPool* task_pool,
+    const std::function<void()>& checkpoint) {
   if (checkpoint) checkpoint();
   auto input = fs->openFileForRead(uri);
   const uint64_t size = input->size();
@@ -55,15 +65,16 @@ ImmutableArtifactObject inspectRemote(
     throw std::runtime_error("Immutable artifact object is empty: " + uri);
   }
   resource::FileContentDigest digest;
-  std::string buffer(std::min<uint64_t>(kIoChunkBytes, size), '\0');
-  for (uint64_t offset = 0; offset < size;) {
-    if (checkpoint) checkpoint();
-    const uint64_t count = std::min<uint64_t>(buffer.size(), size - offset);
-    const auto bytes = input->pread(offset, count, buffer.data());
-    if (checkpoint) checkpoint();
-    digest.appendExact(bytes, count);
-    offset += count;
-  }
+  withFileScratch(task_pool, std::min<uint64_t>(kIoChunkBytes, size), [&](std::span<char> buffer) {
+    for (uint64_t offset = 0; offset < size;) {
+      if (checkpoint) checkpoint();
+      const uint64_t count = std::min<uint64_t>(buffer.size(), size - offset);
+      const auto bytes = input->pread(offset, count, buffer.data());
+      if (checkpoint) checkpoint();
+      digest.appendExact(bytes, count);
+      offset += count;
+    }
+  });
   auto identity = digest.finish();
   if (checkpoint) checkpoint();
   return {uri, std::move(identity.sha256), identity.size};
@@ -71,8 +82,9 @@ ImmutableArtifactObject inspectRemote(
 
 void verifyExisting(
     const std::shared_ptr<facebook::velox::filesystems::FileSystem>& fs,
-    const ImmutableArtifactObject& expected, const std::function<void()>& checkpoint) {
-  const auto actual = inspectRemote(fs, expected.uri(), checkpoint);
+    const ImmutableArtifactObject& expected, facebook::velox::memory::MemoryPool* task_pool,
+    const std::function<void()>& checkpoint) {
+  const auto actual = inspectRemote(fs, expected.uri(), task_pool, checkpoint);
   if (actual.sizeBytes() != expected.sizeBytes() ||
       actual.sha256() != expected.sha256()) {
     throw std::runtime_error(
@@ -94,11 +106,11 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
   if (!input) {
     throw std::runtime_error("Cannot open local artifact output: " + local_path);
   }
-  const auto draft = [&] {
-    std::string buffer(kIoChunkBytes, '\0');
-    return resource::ArtifactObjectDraft::inspect(input, staging_uri, object_role,
-        {buffer.data(), buffer.size()}, checkpoint);
-  }();
+  // Release the inspection window before entering the provider-owned
+  // versioned transfer, whose own scoped task scratch must not overlap it.
+  const auto draft = withFileScratch(task_pool, kIoChunkBytes, [&](std::span<char> buffer) {
+    return resource::ArtifactObjectDraft::inspect(input, staging_uri, object_role, buffer, checkpoint);
+  });
   if (const auto provider = resource::artifactObjectProviderForUri(draft.uri());
       provider && !storage_binding.empty()) {
     auto storage = resource::openScopedArtifactStorage(*provider, storage_binding);
@@ -118,13 +130,14 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
   // provider-name string; the SDK itself removes the local URI scheme.
   if (facebook::velox::filesystems::isPathSupportedByRegisteredFileSystems("/") &&
       fs == facebook::velox::filesystems::getFileSystem("/", nullptr)) {
-    std::string buffer(kIoChunkBytes, '\0');
-    resource::publishLocalArtifact(input, std::filesystem::path(fs->extractPath(object.uri())),
-        draft.content(), {buffer.data(), buffer.size()}, checkpoint);
+    withFileScratch(task_pool, kIoChunkBytes, [&](std::span<char> buffer) {
+      resource::publishLocalArtifact(input, std::filesystem::path(fs->extractPath(object.uri())),
+          draft.content(), buffer, checkpoint);
+    });
     return object;
   }
   if (fs->exists(object.uri())) {
-    verifyExisting(fs, object, checkpoint);
+    verifyExisting(fs, object, task_pool, checkpoint);
     return object;
   }
 
@@ -135,9 +148,10 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     resource::rewindFileContent(input);
     if (checkpoint) checkpoint();
     auto output = writeToProvider([&] { return fs->openFileForWrite(object.uri(), options); });
-    std::string buffer(kIoChunkBytes, '\0');
-    resource::copyExactFileContent(input, draft.content(), {buffer.data(), buffer.size()},
-        [&](std::string_view bytes) { writeToProvider([&] { output->append(bytes); }); }, checkpoint);
+    withFileScratch(task_pool, kIoChunkBytes, [&](std::span<char> buffer) {
+      resource::copyExactFileContent(input, draft.content(), buffer,
+          [&](std::string_view bytes) { writeToProvider([&] { output->append(bytes); }); }, checkpoint);
+    });
     // The final joined close belongs to the writer. Once it completes, the
     // original acknowledgement reaches its caller without a later callback.
     writeToProvider([&] {
@@ -151,7 +165,7 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     // A concurrent retry may have won the create-if-absent race. Reuse only
     // when the complete object is byte-identical; otherwise preserve failure.
     if (fs->exists(object.uri())) {
-      verifyExisting(fs, object, checkpoint);
+      verifyExisting(fs, object, task_pool, checkpoint);
       return object;
     }
     std::rethrow_exception(failure.cause);
