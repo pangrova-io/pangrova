@@ -10,16 +10,14 @@ import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
-import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.PostponeUtils;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
-import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.EndOfScanException;
 import org.apache.paimon.table.source.ScanMode;
-import org.apache.paimon.table.source.Split;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -36,6 +34,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Ordinary catalog SDK compaction. This observes one SDK commit; it is not the
@@ -89,31 +88,35 @@ final class PaimonCompaction {
             return recover(table, run.orElseThrow());
         }
         if (before == null) return noWork(0, Optional.empty());
-        FileStoreTable compactTable = resolveTableForCompact(table);
         // Controlled operations have a stable run identity: replay must not
         // generate a second SDK commit user. Uncontrolled calls remain independent.
         String commitUser = run.map(PaimonCompaction::commitUser)
-                .orElseGet(() -> compactTable.coreOptions().createCommitUser() + "_compact");
-        if (compactTable.bucketMode() == BucketMode.BUCKET_UNAWARE) {
-            return compactUnbucketed(compactTable, before, commitUser, tempDir, run.isPresent());
-        }
+                .orElseGet(() -> table.coreOptions().createCommitUser() + "_compact");
+        boolean controlled = run.isPresent();
+        return switch (table.bucketMode()) {
+            case BUCKET_UNAWARE -> compactUnbucketed(table, before, commitUser, tempDir, controlled);
+            case POSTPONE_MODE -> compactPostponedFixed(table, before, commitUser, tempDir, controlled);
+            case HASH_FIXED, HASH_DYNAMIC, KEY_DYNAMIC -> compactBucketed(table, before, commitUser,
+                    tempDir, controlled);
+            default -> throw new UnsupportedOperationException("Unsupported Paimon compaction bucket layout");
+        };
+    }
 
+    private static Result compactBucketed(FileStoreTable table, Snapshot before, String commitUser,
+            String tempDir, boolean controlled) throws Exception {
         // Maintenance targets the captured current snapshot, not a query's historical,
         // incremental, or latest-delta startup selection. The SDK hash and global-key
-        // bucket modes share physical partition/bucket identity; postponed layouts remain separate.
-        Set<PartitionBucket> planned = switch (table.bucketMode()) {
-            case HASH_FIXED, HASH_DYNAMIC, KEY_DYNAMIC -> snapshotBuckets(compactTable, before);
-            default -> queryBuckets(compactTable);
-        };
+        // bucket modes share physical partition/bucket identity.
+        Set<PartitionBucket> planned = snapshotBuckets(table, before);
         if (planned.isEmpty()) {
             return noWork(0, Optional.empty());
         }
-        var ignoreEmpty = Options.fromMap(compactTable.options())
+        var ignoreEmpty = Options.fromMap(table.options())
                 .getOptional(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT).orElse(true);
         boolean noDataChange;
         try (var io = new IOManagerImpl(tempDir);
-             var writer = compactTable.newWrite(commitUser).withIgnorePreviousFiles(false);
-             var commit = openCompactionCommit(compactTable, commitUser, ignoreEmpty)) {
+             var writer = table.newWrite(commitUser).withIgnorePreviousFiles(false);
+             var commit = openCompactionCommit(table, commitUser, ignoreEmpty)) {
             writer.withIOManager(io);
             for (var key : planned) {
                 writer.compact(key.partition(), key.bucket(), true);
@@ -121,14 +124,14 @@ final class PaimonCompaction {
             var messages = writer.prepareCommit();
             noDataChange = messages.stream().allMatch(
                     message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
-            publish(commit, messages, before, planned.size(), noDataChange, run.isPresent());
+            publish(commit, messages, before, planned.size(), noDataChange, controlled);
         }
 
         // The SDK call already acknowledged. A later observation failure is not
         // an opposite write outcome and must not turn a committed rewrite into
         // a failed procedure. Read only the uniquely owned snapshot, never a
         // concurrent writer's latest snapshot.
-        return observeAcknowledged(compactTable, before, commitUser, planned.size(), noDataChange, run.isPresent());
+        return observeAcknowledged(table, before, commitUser, planned.size(), noDataChange, controlled);
     }
 
     /** Enumerate unique physical groups from the exact immutable SDK manifest selection. */
@@ -141,17 +144,6 @@ final class PaimonCompaction {
                 throw new IllegalStateException("Paimon current snapshot scan returned an unresolved file effect");
             }
             groups.add(new PartitionBucket(entry.partition().copy(), entry.bucket()));
-        }
-        return groups;
-    }
-
-    private static Set<PartitionBucket> queryBuckets(FileStoreTable table) {
-        Set<PartitionBucket> groups = new LinkedHashSet<>();
-        for (Split split : table.newReadBuilder().newScan().plan().splits()) {
-            if (!(split instanceof DataSplit data)) {
-                throw new IllegalArgumentException("Cannot compact unknown Paimon split " + split.getClass().getName());
-            }
-            groups.add(new PartitionBucket(data.partition().copy(), data.bucket()));
         }
         return groups;
     }
@@ -200,6 +192,49 @@ final class PaimonCompaction {
         return observeAcknowledged(table, before, commitUser, partitions.size(), false, controlled);
     }
 
+    /**
+     * Compacts already resolved fixed buckets in one original postpone-layout snapshot.
+     * The SDK's raw postpone writer has no COMPACT implementation; raw files require their
+     * separate routing stage before a complete maintenance result may be reported.
+     */
+    private static Result compactPostponedFixed(FileStoreTable table, Snapshot before, String commitUser,
+            String tempDir, boolean controlled) throws Exception {
+        if (!PostponeUtils.getPostponeRowCounts(table, before.id()).isEmpty()) {
+            throw new UnsupportedOperationException("Raw postponed Paimon files require their original bucket routing");
+        }
+        var buckets = PostponeUtils.getLevel0Buckets(table, before.id());
+        if (buckets.isEmpty()) return noWork(0, Optional.empty());
+        var layouts = new TreeMap<Integer, List<PostponeUtils.CompactBucket>>();
+        for (var bucket : buckets) {
+            layouts.computeIfAbsent(bucket.totalBuckets(), ignored -> new ArrayList<>()).add(bucket);
+        }
+        var ignoreEmpty = Options.fromMap(table.options())
+                .getOptional(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT).orElse(true);
+        var messages = new ArrayList<CommitMessage>();
+        var commitTable = table.copy(Map.of(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                Long.toString(before.id())));
+        boolean noDataChange;
+        // Each layout has its own official SDK fixed-bucket view, but all
+        // descriptors are published by one original postpone table commit.
+        try (var io = new IOManagerImpl(tempDir);
+             var commit = openCompactionCommit(commitTable, commitUser, ignoreEmpty)) {
+            for (var layout : layouts.entrySet()) {
+                var rewrite = PostponeUtils.tableForPostponeRewrite(table, layout.getKey(), before.id());
+                try (var writer = rewrite.newWrite(commitUser).withIgnorePreviousFiles(false)) {
+                    writer.withIOManager(io);
+                    for (var bucket : layout.getValue()) {
+                        writer.compact(bucket.partition(), bucket.bucket(), true);
+                    }
+                    messages.addAll(writer.prepareCommit());
+                }
+            }
+            noDataChange = messages.stream().allMatch(
+                    message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
+            publish(commit, messages, before, buckets.size(), noDataChange, controlled);
+        }
+        return observeAcknowledged(table, before, commitUser, buckets.size(), noDataChange, controlled);
+    }
+
     /** Compaction publishes its data-file effect, never the SDK's automatic expiration side effects. */
     private static TableCommitImpl openCompactionCommit(FileStoreTable table, String commitUser,
             boolean ignoreEmpty) {
@@ -238,12 +273,6 @@ final class PaimonCompaction {
         Snapshot own = findOwnedSnapshot(table, source, commitUser).orElseThrow(() ->
                 new IllegalStateException("Paimon compaction source changed without a confirmed run receipt"));
         return recoveredResult(table, source, own, commitUser);
-    }
-
-    private static FileStoreTable resolveTableForCompact(FileStoreTable table) {
-        return "-2".equals(table.options().getOrDefault("bucket", "1"))
-                ? table.copy(Map.of("bucket", "1"))
-                : table;
     }
 
     /** Observe an already acknowledged SDK operation without opening a writer or replaying a commit. */
