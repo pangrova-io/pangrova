@@ -22,9 +22,11 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -198,23 +200,40 @@ final class PaimonDistributedWriteFinisher {
                                           List<CommitMessage> allMessages,
                                           CommitEventType eventType, String commitFingerprint,
                                           CommitNotifier notifier) {
-        // Extract file names from commit messages for commit listener notification
-        List<String> addedFiles = new ArrayList<>();
-        List<String> removedFiles = new ArrayList<>();
+        // One SDK commit can publish an APPEND snapshot followed by a COMPACT
+        // snapshot with the same identity. Report the net change at the final
+        // publication, not transient append files retired by that compaction.
+        Set<String> addedFiles = new LinkedHashSet<>();
+        Set<String> removedFiles = new LinkedHashSet<>();
         for (CommitMessage msg : allMessages) {
             if (msg instanceof CommitMessageImpl impl) {
                 DataIncrement increment = impl.newFilesIncrement();
-                for (DataFileMeta fileMeta : increment.newFiles()) {
-                    addedFiles.add(fileMeta.fileName());
-                }
-                for (DataFileMeta fileMeta : increment.deletedFiles()) {
-                    removedFiles.add(fileMeta.fileName());
-                }
+                accumulateFileDelta(increment.newFiles(), increment.deletedFiles(), addedFiles, removedFiles);
+            }
+        }
+        for (CommitMessage msg : allMessages) {
+            if (msg instanceof CommitMessageImpl impl) {
+                var increment = impl.compactIncrement();
+                accumulateFileDelta(increment.compactAfter(), increment.compactBefore(), addedFiles, removedFiles);
             }
         }
 
         String snapshotId = String.valueOf(publication.id());
         notifier.notify(handle.schemaName(), handle.tableName(),
-                addedFiles, removedFiles, snapshotId, eventType, commitFingerprint);
+                List.copyOf(addedFiles), List.copyOf(removedFiles), snapshotId, eventType, commitFingerprint);
+    }
+
+    private static void accumulateFileDelta(List<DataFileMeta> additions, List<DataFileMeta> removals,
+            Set<String> addedFiles, Set<String> removedFiles) {
+        for (DataFileMeta file : removals) {
+            if (!addedFiles.remove(file.fileName())) {
+                removedFiles.add(file.fileName());
+            }
+        }
+        for (DataFileMeta file : additions) {
+            if (!removedFiles.remove(file.fileName())) {
+                addedFiles.add(file.fileName());
+            }
+        }
     }
 }
