@@ -12,6 +12,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.enums.FileColumnStorageMode;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
@@ -22,6 +23,7 @@ import org.pangrova.connector.lance.LanceHistoricalReadTestData.SdkPair;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
+import org.pangrova.types.enums.PangrovaType;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -56,6 +58,46 @@ class LancePublishedSchemaEvolutionAuthorityTest {
 
     private LanceHistoricalReadTestData testData() {
         return new LanceHistoricalReadTestData(warehouse);
+    }
+
+    @Test
+    void nullableAdditionPlansExactLogicalTargetFromActualSdkSchemaWithoutPublishing() throws Exception {
+        verifyNullableDeclaration(MigratedPostgres.create(), warehouse);
+    }
+
+    static void verifyNullableDeclaration(DataSource source, Path warehouse) throws Exception {
+        var data = new LanceHistoricalReadTestData(warehouse);
+        var pair = data.sdkNullablePair();
+        var deployment = data.installHistoricalFixture(source, List.of(pair.before()));
+        var fixture = authority(source, deployment);
+        var store = new LanceCatalogStore(fixture.catalog());
+        var accepted = store.loadSnapshot(store.load(CATALOG, TENANT, TABLE));
+        var column = new ConnectorTableMetadata.Column("quality", PangrovaType.BIGINT);
+        var intent = LanceSchemaEvolutionPlan.nullableAdditionIntent(EXECUTION, accepted, column, pair.fieldId(),
+                pair.base(), pair.target());
+        assertThat(intent.target().payload()).containsExactly(pair.after().state().payload());
+        assertThat(intent.target().schemaSha256()).containsExactly(pair.after().state().schemaSha256());
+        var addition = (SourceSchemaEvolutionIntent.AddNullableColumn) intent.change();
+        var field = org.apache.arrow.vector.types.pojo.Schema.deserializeMessage(
+                java.nio.ByteBuffer.wrap(addition.arrowFieldSchema())).getFields().get(0);
+        assertThat(field).isEqualTo(org.apache.arrow.vector.types.pojo.Field.nullable("quality",
+                new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true)));
+        fixture.catalog().recordSchemaEvolutionIntent(intent);
+        fixture.catalog().recordSchemaEvolutionIntent(intent);
+        assertThat(fixture.catalog().load(intent.base().table().key()).orElseThrow().version()).isOne();
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT field_id,field_arrow_schema,field_allocation_id FROM managed_source_mutation_intents
+                WHERE execution_id=?
+                """)) {
+            query.setString(1, EXECUTION);
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getInt(1)).isEqualTo(pair.fieldId());
+                assertThat(row.getBytes(2)).containsExactly(addition.arrowFieldSchema());
+                assertThat(row.getString(3)).isEqualTo(intent.fieldAllocationId());
+                assertThat(row.next()).isFalse();
+            }
+        }
     }
 
     @Test

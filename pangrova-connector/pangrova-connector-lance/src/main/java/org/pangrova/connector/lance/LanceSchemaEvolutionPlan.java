@@ -1,11 +1,18 @@
 package org.pangrova.connector.lance;
 
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity;
 
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,6 +36,31 @@ final class LanceSchemaEvolutionPlan {
     static void requireUserColumnName(String name) {
         if (name == null || name.isBlank() || RetainedLogicalRowIdentity.FIELD_NAME.equalsIgnoreCase(name)) {
             throw new IllegalArgumentException("Lance column name is empty or reserved");
+        }
+    }
+
+    static Declaration add(LanceTableHandle current, ConnectorTableMetadata.Column column,
+            Map<String, String> structuralProperties) {
+        requireUserColumnName(column.name());
+        if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
+            throw new IllegalArgumentException("Lance column already exists");
+        }
+        var added = LanceColumn.from(column);
+        added.requireManagedWriteSupported();
+        var columns = new ArrayList<>(current.columns());
+        columns.add(added);
+        var properties = new LinkedHashMap<>(current.properties());
+        addStructuralProperties(properties, column.name(), structuralProperties);
+        return new Declaration(columns, properties);
+    }
+
+    static void addStructuralProperties(Map<String, String> properties, String column,
+            Map<String, String> structuralProperties) {
+        for (var entry : structuralProperties.entrySet()) {
+            if (STRUCTURAL_COLUMN_PROPERTIES.stream().noneMatch(prefix -> entry.getKey().equals(prefix + column))
+                    || properties.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
+                throw new IllegalArgumentException("Lance column structural property differs from exact declaration");
+            }
         }
     }
 
@@ -77,6 +109,37 @@ final class LanceSchemaEvolutionPlan {
             SourceSchemaEvolutionIntent.DropColumn change, byte[] proposedSchemaFence) {
         return intent(executionId, accepted, change, proposedSchemaFence,
                 drop(accepted.table(), change.sourceName()));
+    }
+
+    /**
+     * Build a proposed ordinary nullable addition from the same Native schema compiler used by writes.
+     * The original exact physical fence and every existing ordered Arrow field must be retained.
+     * The nominated ID is not yet proved by the actual SDK high-water mark and this grants no publication.
+     */
+    static SourceSchemaEvolutionIntent nullableAdditionIntent(String executionId, LanceCatalogStore.Snapshot accepted,
+            ConnectorTableMetadata.Column column, int fieldId, NativeDatasetInputSchema baseObservation,
+            NativeDatasetInputSchema targetObservation) {
+        var next = add(accepted.table(), column, Map.of());
+        if (!MessageDigest.isEqual(accepted.table().schemaFence(), baseObservation.physicalSchemaSha256())) {
+            throw new IllegalArgumentException("Nullable addition requires the original physical schema fence");
+        }
+        var before = OriginalArrowInputAllocationCodec.openSchema(baseObservation.arrowSchemaIpc());
+        var after = OriginalArrowInputAllocationCodec.openSchema(targetObservation.arrowSchemaIpc());
+        if (!before.getFields().stream().map(Field::getName).toList()
+                        .equals(accepted.table().columns().stream().map(LanceColumn::name).toList())
+                || after.getFields().size() != before.getFields().size() + 1
+                || !after.getFields().subList(0, before.getFields().size()).equals(before.getFields())
+                || !after.getCustomMetadata().equals(before.getCustomMetadata())) {
+            throw new IllegalArgumentException("Nullable addition changed unrelated ordered physical fields");
+        }
+        var added = after.getFields().get(before.getFields().size());
+        if (!added.getName().equals(column.name()) || !added.isNullable() || !added.getChildren().isEmpty()
+                || added.getDictionary() != null || !added.getMetadata().isEmpty()) {
+            throw new IllegalArgumentException("Nullable addition requires one ordinary scalar physical field");
+        }
+        var change = new SourceSchemaEvolutionIntent.AddNullableColumn(fieldId, column.name(),
+                new Schema(List.of(added)).serializeAsMessage());
+        return intent(executionId, accepted, change, targetObservation.physicalSchemaSha256(), next);
     }
 
     private static SourceSchemaEvolutionIntent intent(String executionId, LanceCatalogStore.Snapshot accepted,

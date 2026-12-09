@@ -318,16 +318,8 @@ public final class LanceMetadata implements ConnectorMetadata {
         if (defaultValue != null) throw new UnsupportedOperationException("Lance ADD COLUMN DEFAULT is unsupported");
         // A prepared candidate is not a published schema revision. Do not discard its result.
         var current = unpublished(session, table);
-        if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
-            throw new IllegalArgumentException("Lance column already exists");
-        }
-        var added = LanceColumn.from(column);
-        added.requireManagedWriteSupported();
-        var columns = new java.util.ArrayList<>(current.columns());
-        columns.add(added);
-        var properties = new LinkedHashMap<>(current.properties());
-        addStructuralProperties(properties, column.name(), structuralProperties);
-        replaceUnpublishedColumns(session, current, columns, properties);
+        var next = LanceSchemaEvolutionPlan.add(current, column, structuralProperties);
+        replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
 
     @Override public void changeColumnType(ConnectorSession session, ConnectorTableHandle table, String name,
@@ -355,19 +347,8 @@ public final class LanceMetadata implements ConnectorMetadata {
         var properties = new LinkedHashMap<>(current.properties());
         LanceSchemaEvolutionPlan.STRUCTURAL_COLUMN_PROPERTIES.forEach(
                 prefix -> properties.remove(prefix + column.name()));
-        addStructuralProperties(properties, column.name(), structuralProperties);
+        LanceSchemaEvolutionPlan.addStructuralProperties(properties, column.name(), structuralProperties);
         replaceUnpublishedColumns(session, current, columns, properties);
-    }
-
-    private static void addStructuralProperties(Map<String, String> properties, String column,
-            Map<String, String> structuralProperties) {
-        for (var entry : structuralProperties.entrySet()) {
-            if (LanceSchemaEvolutionPlan.STRUCTURAL_COLUMN_PROPERTIES.stream()
-                    .noneMatch(prefix -> entry.getKey().equals(prefix + column))
-                    || properties.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
-                throw new IllegalArgumentException("Lance column structural property differs from exact declaration");
-            }
-        }
     }
 
     @Override public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String column) {
@@ -408,6 +389,24 @@ public final class LanceMetadata implements ConnectorMetadata {
                 throw new IllegalArgumentException("Unsupported exact published schema operation");
             }
             return control.publishSchemaEvolution(session, intent, originalAuthorizationScope);
+        }
+    }
+
+    /** Private proposal using the existing Native schema-only SPI; the catalog must still reserve it. */
+    SourceSchemaEvolutionIntent planPublishedNullableAddition(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, int proposedFieldId) {
+        var selected = requireTable(session, table);
+        var accepted = store.get().loadSnapshot(selected);
+        var control = nativeControl();
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var next = LanceSchemaEvolutionPlan.add(accepted.table(), column, Map.of());
+            var baseObservation = control.inputSchema(session,
+                    accepted.table().columns().stream().map(LanceColumn::metadata).toList());
+            var targetObservation = control.inputSchema(session,
+                    next.columns().stream().map(LanceColumn::metadata).toList());
+            return LanceSchemaEvolutionPlan.nullableAdditionIntent(owner.queryId(), accepted, column, proposedFieldId,
+                    baseObservation, targetObservation);
         }
     }
 
