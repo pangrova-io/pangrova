@@ -230,7 +230,7 @@ class IcebergColumnarPageSinkTest {
             try (ColumnarBatch batch = IcebergColumnarTestBatch.open(allocator, false);
                     ColumnarBatch invalid = batch.project(List.of("id"), new int[] {1}, new int[] {-1})) {
                 sink.appendColumnarBatch(batch);
-                assertThatThrownBy(() -> sink.appendColumnarBatch(invalid)).isInstanceOf(ClassCastException.class);
+                assertThatThrownBy(() -> sink.appendColumnarBatch(invalid)).isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class);
                 assertThat(batch.value(0, 1)).isEqualTo("café");
                 sink.abort();
                 assertThat(sink.finishWithMetadata()).isEmpty();

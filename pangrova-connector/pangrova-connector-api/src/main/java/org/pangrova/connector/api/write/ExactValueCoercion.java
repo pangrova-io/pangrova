@@ -115,10 +115,12 @@ public final class ExactValueCoercion {
     }
 
     private static long fit(BigInteger value, String column, String domain, int magnitudeBits) {
-        if (value.bitLength() > magnitudeBits) {
+        long narrowed = value.longValue();
+        BigInteger roundTrip = BigInteger.valueOf(narrowed);
+        if (!value.equals(roundTrip)) {
             throw refused(column, domain, value);
         }
-        return value.longValue();
+        return narrowed;
     }
 
     private static ConnectorException refused(String column, String domain, Object value) {
