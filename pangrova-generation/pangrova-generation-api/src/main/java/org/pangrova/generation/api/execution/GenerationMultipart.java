@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.generation.api.enums.MultipartPhase;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
@@ -18,10 +19,6 @@ public final class GenerationMultipart {
     public static final int MAX_PARTS = 10_000;
     // One page remains below the existing 64 KiB control envelope, including JSON escaping.
     public static final int MAX_PAGE = 8;
-
-    public enum Phase {
-        RESERVED, INITIATING, UPLOADING, PART_ISSUED, COMPLETING, COMPLETED, ABORTING, ABORTED
-    }
 
     /** Content measured on the original prepared spool before entering the provider. */
     public record Draft(int ordinal, String sha256, long sizeBytes) {
@@ -71,7 +68,7 @@ public final class GenerationMultipart {
         }
     }
 
-    public record State(Draft draft, String targetUri, Phase phase, Optional<String> uploadId,
+    public record State(Draft draft, String targetUri, MultipartPhase phase, Optional<String> uploadId,
             int acknowledgedParts, Optional<Completion> completion, Optional<Verification> verification) {
         public State {
             Objects.requireNonNull(draft);
@@ -81,12 +78,12 @@ public final class GenerationMultipart {
             Objects.requireNonNull(completion);
             Objects.requireNonNull(verification);
             uploadId.ifPresent(GenerationMultipart::requireReceipt);
-            boolean beforeUpload = phase == Phase.RESERVED || phase == Phase.INITIATING;
+            boolean beforeUpload = phase == MultipartPhase.RESERVED || phase == MultipartPhase.INITIATING;
             if (targetUri.isBlank() || beforeUpload != uploadId.isEmpty()
                     || (beforeUpload && acknowledgedParts != 0)
                     || acknowledgedParts < 0 || acknowledgedParts > draft.partCount()
-                    || completion.isPresent() != (phase == Phase.COMPLETED)
-                    || (phase == Phase.COMPLETED && acknowledgedParts != draft.partCount())) {
+                    || completion.isPresent() != (phase == MultipartPhase.COMPLETED)
+                    || (phase == MultipartPhase.COMPLETED && acknowledgedParts != draft.partCount())) {
                 throw new IllegalArgumentException("Invalid multipart journal cursor");
             }
             verification.ifPresent(value -> requireVerification(draft, completion, value));

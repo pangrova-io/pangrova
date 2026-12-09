@@ -37,16 +37,20 @@ class JdbcMaterializationReaderPinPurgeTest extends ContainerTestBase {
         var owner = new JdbcMaterializationRepository(source);
         Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
         var retired = owner.findCollectableGenerations(now.plusSeconds(1), now.plusSeconds(1), 10).get(0).id();
-        List<QueryId> active = new ArrayList<>();
+        List<ReaderId> active = new ArrayList<>();
         for (int i = 0; i < 513; i++) {
-            var query = new QueryId("renewal-" + i);
-            active.add(query);
-            owner.pinReader(new ReaderPin(head, ReaderId.query(query), "query", now.plusSeconds(60), now));
-            owner.pinReader(new ReaderPin(retired, ReaderId.query(query), "query", now.plusSeconds(60), now));
+            var reader = ReaderId.query(new QueryId("renewal-" + i));
+            active.add(reader);
+            owner.pinReader(new ReaderPin(head, reader, "query", now.plusSeconds(60), now));
+            owner.pinReader(new ReaderPin(retired, reader, "query", now.plusSeconds(60), now));
         }
         var refresh = ReaderId.refreshAttempt(AttemptId.random());
         var refreshPin = new ReaderPin(retired, refresh, "refresh", now.plusSeconds(60), now);
         owner.pinReader(refreshPin);
+        assertThatThrownBy(() -> owner.renewQueryReaderPins(List.of(refresh), now.plusSeconds(360), now))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("only QUERY reader identities");
+        assertThat(owner.findReaderPins(retired)).contains(refreshPin);
         var peer = new JdbcMaterializationRepository(source);
         int limit = MaterializationRepository.MAX_QUERY_RENEWAL_BATCH;
         for (int offset = 0; offset < active.size(); offset += limit) {

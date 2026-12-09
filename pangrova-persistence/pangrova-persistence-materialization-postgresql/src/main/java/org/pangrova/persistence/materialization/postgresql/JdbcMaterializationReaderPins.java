@@ -1,6 +1,7 @@
 package org.pangrova.persistence.materialization.postgresql;
 
 import org.pangrova.materialization.api.enums.GcState;
+import org.pangrova.materialization.api.enums.ReaderKind;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -9,7 +10,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import javax.sql.DataSource;
-import org.pangrova.execution.api.identity.QueryId;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.GcLedgerEntry;
@@ -163,18 +163,22 @@ final class JdbcMaterializationReaderPins {
         }
     }
 
-    void renewQueryReaderPins(List<QueryId> queries, Instant expiresAt, Instant heartbeatAt) {
-        if (queries.isEmpty() || queries.size() > MaterializationRepository.MAX_QUERY_RENEWAL_BATCH) {
+    void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt) {
+        if (readers.isEmpty() || readers.size() > MaterializationRepository.MAX_QUERY_RENEWAL_BATCH) {
             throw new IllegalArgumentException("Query reader renewal requires a nonempty bounded batch");
         }
-        var batch = List.copyOf(queries);
+        var batch = List.copyOf(readers);
+        if (batch.stream().anyMatch(reader -> reader.kind() != ReaderKind.QUERY)) {
+            throw new IllegalArgumentException("Query reader renewal accepts only QUERY reader identities");
+        }
         try (Connection connection = dataSource.getConnection();
                 PreparedStatement statement = connection.prepareStatement("""
                         UPDATE materialization.reader_pins
                         SET heartbeat_at=GREATEST(heartbeat_at, ?), expires_at=GREATEST(expires_at, ?)
                         WHERE reader_kind='QUERY' AND reader_id=ANY(?)
                         """)) {
-            var ids = connection.createArrayOf("varchar", batch.stream().map(QueryId::id).toArray(String[]::new));
+            var ids = connection.createArrayOf("varchar",
+                    batch.stream().map(ReaderId::id).toArray(String[]::new));
             try {
                 setInstant(statement, 1, heartbeatAt);
                 setInstant(statement, 2, expiresAt);

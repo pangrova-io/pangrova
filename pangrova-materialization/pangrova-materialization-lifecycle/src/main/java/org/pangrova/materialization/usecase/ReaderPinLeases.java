@@ -4,7 +4,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -113,7 +112,8 @@ public final class ReaderPinLeases {
 
     private RuntimeException renewBatch(Set<QueryId> batch, Instant now, RuntimeException failure) {
         try {
-            repository.renewQueryReaderPins(List.copyOf(batch), now.plus(lease), now);
+            repository.renewQueryReaderPins(
+                    batch.stream().map(ReaderId::query).toList(), now.plus(lease), now);
         } catch (RuntimeException renewalFailure) {
             // Continue other bounded batches; the existing periodic tick retries failed leases.
             if (failure == null) return renewalFailure;

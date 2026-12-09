@@ -42,7 +42,7 @@ import org.pangrova.metadata.testinfra.GenerationExecutionFixtures;
 import org.pangrova.generation.api.execution.GenerationMultipart.Completion;
 import org.pangrova.generation.api.execution.GenerationMultipart.Draft;
 import org.pangrova.generation.api.execution.GenerationMultipart.Part;
-import org.pangrova.generation.api.execution.GenerationMultipart.Phase;
+import org.pangrova.generation.api.enums.MultipartPhase;
 import org.pangrova.protocol.v2.ArtifactDependency;
 import org.pangrova.protocol.v2.ArtifactEmptyPartitionPolicy;
 import org.pangrova.protocol.v2.ArtifactExecutionKind;
@@ -126,17 +126,17 @@ class PostgresGenerationMultipartJournalTest {
         payloadDigest.update("b".repeat(137).getBytes(java.nio.charset.StandardCharsets.US_ASCII));
         var draft = new Draft(0, HexFormat.of().formatHex(payloadDigest.digest()), SIZE);
         var reserved = journal.reserve(lease, draft, now);
-        assertThat(reserved.phase()).isEqualTo(Phase.RESERVED);
+        assertThat(reserved.phase()).isEqualTo(MultipartPhase.RESERVED);
         assertThat(journal.reserve(lease, draft, now)).isEqualTo(reserved);
         String target = reserved.targetUri();
         assertThat(target).startsWith(ROOT + "/attempt-").endsWith("/chunk-0/TABULAR_DATA-" + draft.sha256() + ".bin");
 
-        assertThat(journal.beginInitiation(lease, 0, now).phase()).isEqualTo(Phase.INITIATING);
+        assertThat(journal.beginInitiation(lease, 0, now).phase()).isEqualTo(MultipartPhase.INITIATING);
         var reopened = stores.multipart(source);
-        assertThat(reopened.load(lease, 0, now).phase()).isEqualTo(Phase.INITIATING);
+        assertThat(reopened.load(lease, 0, now).phase()).isEqualTo(MultipartPhase.INITIATING);
         String upload = provider.initiate(target);
         assertThat(reopened.recordUpload(lease, 0, upload, now).uploadId()).contains(upload);
-        assertThat(reopened.beginPart(lease, 0, 1, now).phase()).isEqualTo(Phase.PART_ISSUED);
+        assertThat(reopened.beginPart(lease, 0, 1, now).phase()).isEqualTo(MultipartPhase.PART_ISSUED);
         Part first = provider.upload(target, upload, 1, draft.partSize(1));
         assertThat(reopened.recordPart(lease, 0, upload, first, now).acknowledgedParts()).isEqualTo(1);
 
@@ -144,18 +144,18 @@ class PostgresGenerationMultipartJournalTest {
         assertThat(journal.load(lease, 0, now).acknowledgedParts()).isEqualTo(1);
         assertThat(journal.partsAfter(lease, 0, 0, now)).containsExactly(first);
         assertThat(journal.recordPart(lease, 0, upload, first, now).acknowledgedParts()).isEqualTo(1);
-        assertThat(journal.beginPart(lease, 0, 2, now).phase()).isEqualTo(Phase.PART_ISSUED);
+        assertThat(journal.beginPart(lease, 0, 2, now).phase()).isEqualTo(MultipartPhase.PART_ISSUED);
         Part second = provider.upload(target, upload, 2, draft.partSize(2));
         assertThat(journal.recordPart(lease, 0, upload, second, now).acknowledgedParts()).isEqualTo(2);
         assertThat(journal.partsAfter(lease, 0, 1, now)).containsExactly(second);
-        assertThat(journal.beginCompletion(lease, 0, now).phase()).isEqualTo(Phase.COMPLETING);
+        assertThat(journal.beginCompletion(lease, 0, now).phase()).isEqualTo(MultipartPhase.COMPLETING);
 
         reopened = stores.multipart(source);
         assertThat(reopened.load(lease, 0, now).completion()).isEmpty();
         var parts = reopened.partsAfter(lease, 0, 0, now);
         assertThat(parts).containsExactly(first, second);
         Completion completion = provider.complete(target, upload, parts);
-        assertThat(reopened.recordCompletion(lease, 0, upload, completion, now).phase()).isEqualTo(Phase.COMPLETED);
+        assertThat(reopened.recordCompletion(lease, 0, upload, completion, now).phase()).isEqualTo(MultipartPhase.COMPLETED);
         var complete = stores.multipart(source).load(lease, 0, now);
         assertThat(complete.completion()).contains(completion);
         assertThat(reopened.recordCompletion(lease, 0, upload, completion, now)).isEqualTo(complete);
@@ -170,10 +170,10 @@ class PostgresGenerationMultipartJournalTest {
         journal.beginInitiation(lease, 1, now);
         String abandoned = provider.initiate(other.targetUri());
         journal.recordUpload(lease, 1, abandoned, now);
-        assertThat(journal.beginAbort(lease, 1, now).phase()).isEqualTo(Phase.ABORTING);
+        assertThat(journal.beginAbort(lease, 1, now).phase()).isEqualTo(MultipartPhase.ABORTING);
         provider.abort(other.targetUri(), abandoned);
-        assertThat(stores.multipart(source).recordAbort(lease, 1, abandoned, now).phase()).isEqualTo(Phase.ABORTED);
-        assertThat(stores.multipart(source).load(lease, 1, now).phase()).isEqualTo(Phase.ABORTED);
+        assertThat(stores.multipart(source).recordAbort(lease, 1, abandoned, now).phase()).isEqualTo(MultipartPhase.ABORTED);
+        assertThat(stores.multipart(source).load(lease, 1, now).phase()).isEqualTo(MultipartPhase.ABORTED);
 
         assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().completedPages()).isZero();
         assertThat(builds.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state()).isEqualTo(GenerationJobState.RUNNING);

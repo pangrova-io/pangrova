@@ -22,7 +22,6 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import org.pangrova.execution.api.identity.QueryId;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
@@ -537,10 +536,14 @@ public interface MaterializationRepository {
     void renewReaderPins(ReaderId reader, Instant expiresAt, Instant heartbeatAt);
 
     /**
-     * Renews all existing QUERY pins for one nonempty bounded batch of active
-     * query identities. Timestamps can only advance; no pin is created.
+     * Renews all existing QUERY pins for one nonempty bounded batch of query
+     * {@link ReaderId}s. Timestamps can only advance; no pin is created.
+     *
+     * @param readers query reader identities, each of {@code QUERY} kind
+     * @param expiresAt new expiry instant
+     * @param heartbeatAt heartbeat instant
      */
-    void renewQueryReaderPins(List<QueryId> queries, Instant expiresAt, Instant heartbeatAt);
+    void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt);
 
     /**
      * Deletes one bounded page of expired query reader pins.

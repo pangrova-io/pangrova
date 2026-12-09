@@ -7,7 +7,7 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.execution.GenerationMultipart.Completion;
 import org.pangrova.generation.api.execution.GenerationMultipart.Draft;
 import org.pangrova.generation.api.execution.GenerationMultipart.Part;
-import org.pangrova.generation.api.execution.GenerationMultipart.Phase;
+import org.pangrova.generation.api.enums.MultipartPhase;
 import org.pangrova.generation.api.execution.GenerationMultipart.State;
 import org.pangrova.generation.api.execution.GenerationMultipart.Verification;
 
@@ -95,7 +95,8 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                 setInstant(insert, index, now);
                 insert.executeUpdate();
             }
-            return new State(draft, target, Phase.RESERVED, Optional.empty(), 0, Optional.empty(), Optional.empty());
+            return new State(draft, target, MultipartPhase.RESERVED, Optional.empty(),
+                    0, Optional.empty(), Optional.empty());
         });
     }
 
@@ -106,7 +107,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
 
     @Override
     public State beginInitiation(GenerationLease lease, int ordinal, Instant now) {
-        return phase(lease, ordinal, now, Phase.RESERVED, Phase.INITIATING);
+        return phase(lease, ordinal, now, MultipartPhase.RESERVED, MultipartPhase.INITIATING);
     }
 
     @Override
@@ -115,8 +116,8 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
         return current(lease, now, (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             if (state.uploadId().filter(originalUploadId::equals).isPresent()) return state;
-            requirePhase(state, Phase.INITIATING);
-            return update(connection, lease, state, Phase.UPLOADING, Optional.of(originalUploadId), 0,
+            requirePhase(state, MultipartPhase.INITIATING);
+            return update(connection, lease, state, MultipartPhase.UPLOADING, Optional.of(originalUploadId), 0,
                     Optional.empty(), now);
         });
     }
@@ -125,11 +126,11 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     public State beginPart(GenerationLease lease, int ordinal, int part, Instant now) {
         return current(lease, now, (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
-            requirePhase(state, Phase.UPLOADING);
+            requirePhase(state, MultipartPhase.UPLOADING);
             if (part != state.acknowledgedParts() + 1 || part > state.draft().partCount()) {
                 throw new IllegalStateException("Multipart part differs from the next original window");
             }
-            return updatePhase(connection, lease, state, Phase.PART_ISSUED, now);
+            return updatePhase(connection, lease, state, MultipartPhase.PART_ISSUED, now);
         });
     }
 
@@ -145,7 +146,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                 }
                 return state;
             }
-            requirePhase(state, Phase.PART_ISSUED);
+            requirePhase(state, MultipartPhase.PART_ISSUED);
             if (original.number() != state.acknowledgedParts() + 1
                     || original.sizeBytes() != state.draft().partSize(original.number())) {
                 throw new IllegalStateException("Multipart original part differs from its planned byte window");
@@ -160,7 +161,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                 insert.setString(8, original.etag());
                 insert.executeUpdate();
             }
-            return update(connection, lease, state, Phase.UPLOADING, state.uploadId(), original.number(),
+            return update(connection, lease, state, MultipartPhase.UPLOADING, state.uploadId(), original.number(),
                     Optional.empty(), now);
         });
     }
@@ -201,11 +202,11 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
     public State beginCompletion(GenerationLease lease, int ordinal, Instant now) {
         return current(lease, now, (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
-            requirePhase(state, Phase.UPLOADING);
+            requirePhase(state, MultipartPhase.UPLOADING);
             if (state.acknowledgedParts() != state.draft().partCount()) {
                 throw new IllegalStateException("Multipart completion requires all original parts");
             }
-            return updatePhase(connection, lease, state, Phase.COMPLETING, now);
+            return updatePhase(connection, lease, state, MultipartPhase.COMPLETING, now);
         });
     }
 
@@ -217,8 +218,8 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
             var state = requireState(connection, lease, ordinal);
             requireUpload(state, uploadId);
             if (state.completion().filter(original::equals).isPresent()) return state;
-            requirePhase(state, Phase.COMPLETING);
-            return update(connection, lease, state, Phase.COMPLETED, state.uploadId(),
+            requirePhase(state, MultipartPhase.COMPLETING);
+            return update(connection, lease, state, MultipartPhase.COMPLETED, state.uploadId(),
                     state.acknowledgedParts(), Optional.of(original), now);
         });
     }
@@ -228,7 +229,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
         Objects.requireNonNull(original);
         return current(lease, now, (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
-            requirePhase(state, Phase.COMPLETED);
+            requirePhase(state, MultipartPhase.COMPLETED);
             var expected = context.contract().multipartRevision(state.targetUri(),
                     state.completion().orElseThrow().versionId(), state.draft().sizeBytes());
             if (!expected.equals(original.revision())
@@ -257,7 +258,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
 
     @Override
     public State beginAbort(GenerationLease lease, int ordinal, Instant now) {
-        return phase(lease, ordinal, now, Phase.UPLOADING, Phase.ABORTING);
+        return phase(lease, ordinal, now, MultipartPhase.UPLOADING, MultipartPhase.ABORTING);
     }
 
     @Override
@@ -265,13 +266,13 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
         return current(lease, now, (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             requireUpload(state, uploadId);
-            if (state.phase() == Phase.ABORTED) return state;
-            requirePhase(state, Phase.ABORTING);
-            return updatePhase(connection, lease, state, Phase.ABORTED, now);
+            if (state.phase() == MultipartPhase.ABORTED) return state;
+            requirePhase(state, MultipartPhase.ABORTING);
+            return updatePhase(connection, lease, state, MultipartPhase.ABORTED, now);
         });
     }
 
-    private State phase(GenerationLease lease, int ordinal, Instant now, Phase before, Phase after) {
+    private State phase(GenerationLease lease, int ordinal, Instant now, MultipartPhase before, MultipartPhase after) {
         return current(lease, now, (connection, context) -> {
             var state = requireState(connection, lease, ordinal);
             requirePhase(state, before);
@@ -279,13 +280,13 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
         });
     }
 
-    private static State updatePhase(Connection connection, GenerationLease lease, State state, Phase phase,
+    private static State updatePhase(Connection connection, GenerationLease lease, State state, MultipartPhase phase,
             Instant now) throws SQLException {
         return update(connection, lease, state, phase, state.uploadId(), state.acknowledgedParts(),
                 state.completion(), now);
     }
 
-    private static State update(Connection connection, GenerationLease lease, State previous, Phase phase,
+    private static State update(Connection connection, GenerationLease lease, State previous, MultipartPhase phase,
             Optional<String> upload, int count, Optional<Completion> completion, Instant now) throws SQLException {
         var state = new State(previous.draft(), previous.targetUri(), phase, upload, count,
                 completion, Optional.empty());
@@ -329,8 +330,8 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                 String version = row.getString(7);
                 var completion = version == null ? Optional.<Completion>empty()
                         : Optional.of(new Completion(version, row.getString(8)));
-                return Optional.of(new State(new Draft(ordinal, row.getString(2), row.getLong(3)),
-                        row.getString(1), Phase.valueOf(row.getString(4)), Optional.ofNullable(row.getString(5)),
+                return Optional.of(new State(new Draft(ordinal, row.getString(2), row.getLong(3)), row.getString(1),
+                        MultipartPhase.valueOf(row.getString(4)), Optional.ofNullable(row.getString(5)),
                         row.getInt(6), completion, readback(row)));
             }
         }
@@ -365,10 +366,10 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
             try (var rows = select.executeQuery()) {
                 while (rows.next()) {
                     int ordinal = rows.getInt("object_ordinal");
-                    var phase = Phase.valueOf(rows.getString("phase"));
-                    if (phase == Phase.ABORTED && ordinal >= outputs.size()) continue;
+                    var phase = MultipartPhase.valueOf(rows.getString("phase"));
+                    if (phase == MultipartPhase.ABORTED && ordinal >= outputs.size()) continue;
                     var verified = readback(rows);
-                    if (phase != Phase.COMPLETED || verified.isEmpty() || ordinal >= outputs.size()) {
+                    if (phase != MultipartPhase.COMPLETED || verified.isEmpty() || ordinal >= outputs.size()) {
                         throw new IllegalStateException("Multipart page has unresolved original output evidence");
                     }
                     var output = outputs.get(ordinal);
@@ -421,7 +422,7 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
         statement.setInt(start + 4, ordinal);
     }
 
-    private static void requirePhase(State state, Phase expected) {
+    private static void requirePhase(State state, MultipartPhase expected) {
         if (state.phase() != expected) throw new IllegalStateException("Multipart phase is " + state.phase());
     }
 

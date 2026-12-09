@@ -15,7 +15,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import javax.sql.DataSource;
-import org.pangrova.execution.api.identity.QueryId;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
@@ -924,8 +923,8 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     }
 
     @Override
-    public void renewQueryReaderPins(List<QueryId> queryIds, Instant expiresAt, Instant heartbeatAt) {
-        readerPins.renewQueryReaderPins(queryIds, expiresAt, heartbeatAt);
+    public void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt) {
+        readerPins.renewQueryReaderPins(readers, expiresAt, heartbeatAt);
     }
 
     @Override
