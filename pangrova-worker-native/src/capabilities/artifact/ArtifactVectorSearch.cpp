@@ -7,8 +7,10 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "capabilities/artifact/RowLocatorIndex.h"
+#include "capabilities/artifact/VectorCandidateRescorer.h"
 #include "vector/VectorDistance.h"
 #include "vector/diskann/DiskAnnIndexCache.h"
 
@@ -249,38 +251,26 @@ pangrova::resource::OwnerVector<uint64_t> ArtifactVectorSearch::searchUnfiltered
     throw std::invalid_argument("ANN unfiltered work differs from its bound query");
   }
   checkpoint();
-  auto candidates = state_->index->searchCandidates(query.data(), candidate_limit,
-      search_list_size, state_->resource, checkpoint);
-  std::ifstream raw(state_->raw.local_path, std::ios::binary);
-  if (!raw) {
-    throw std::runtime_error("Cannot open the pinned ANN raw-vector object");
-  }
-  pangrova::resource::OwnerVector<float> scratch(query.size(), &state_->resource);
-  pangrova::resource::OwnerVector<ExactCandidate> scored(&state_->resource);
-  // The output limit bounds exact scored retention independently of the
-  // larger exploration and candidate budgets.
-  scored.reserve(static_cast<size_t>(std::min<uint64_t>(candidates.size(), exact_rescore_limit)));
-  for (const auto& candidate : candidates) {
-    checkpoint();
-    if (candidate.nodeId < 0 ||
-        static_cast<uint64_t>(candidate.nodeId) >= state_->row_locators.size()) {
-      throw std::runtime_error("ANN candidate has no physical locator");
+  auto nodes = [&] {
+    auto candidates = state_->index->searchCandidates(query.data(), candidate_limit,
+        search_list_size, state_->resource, checkpoint);
+    pangrova::resource::OwnerVector<int64_t> ordinals(&state_->resource);
+    ordinals.reserve(candidates.size());
+    for (const auto& candidate : candidates) {
+      checkpoint();
+      ordinals.push_back(candidate.nodeId);
     }
-    ExactCandidate item{state_->row_locators.positionForNode(static_cast<size_t>(candidate.nodeId)),
-        rescore(raw, candidate.nodeId, query, scratch)};
-    if (scored.size() < exact_rescore_limit) {
-      scored.push_back(item);
-      std::push_heap(scored.begin(), scored.end(), better);
-    } else if (better(item, scored.front())) {
-      std::pop_heap(scored.begin(), scored.end(), better);
-      scored.back() = item;
-      std::push_heap(scored.begin(), scored.end(), better);
-    }
-  }
-  std::sort(scored.begin(), scored.end(), better);
+    return ordinals;
+  }();
+  // All unfiltered ANN producers use the same exact candidate rank. The
+  // existing locator owner and the unchanged candidate/exploration grant
+  // remain authoritative; no additional graph or source row is discovered.
+  const auto scored = VectorCandidateRescorer::select(state_->raw.local_path,
+      state_->row_locators, state_->raw.size_bytes, std::move(nodes), query,
+      vector::DistanceMetric::L2, exact_rescore_limit, state_->resource, checkpoint);
   pangrova::resource::OwnerVector<uint64_t> output(&state_->resource);
   output.reserve(scored.size());
-  for (const auto& item : scored) output.push_back(item.position);
+  for (const auto& item : scored) output.push_back(static_cast<uint64_t>(item.rowId));
   checkpoint();
   return output;
 }

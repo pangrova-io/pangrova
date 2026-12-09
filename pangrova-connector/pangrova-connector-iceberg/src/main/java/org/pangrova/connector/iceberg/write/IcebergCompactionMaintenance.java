@@ -89,10 +89,14 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             throw new IllegalStateException("Iceberg table identity differs from the admitted plan");
         }
         var snapshot = requireSnapshot(plan, table);
+        if (cursor.ordinal() > 0 && parseContinuationToken(plan.fingerprint(), cursor.token().orElseThrow())
+                != cursor.ordinal()) {
+            throw new IllegalArgumentException("Iceberg cursor differs from its original plan position");
+        }
         var collected = new ArrayList<CompactionPlan.Group>();
-        var summary = planGroups(table, snapshot, plan.budget(), cursor.ordinal(), collected);
+        boolean hasMore = planGroups(table, snapshot, cursor, collected);
         Optional<CompactionPlanPage.Cursor> next = Optional.empty();
-        if (summary.hasMore()) {
+        if (hasMore) {
             long nextOrdinal = cursor.ordinal() + collected.size();
             String token = continuationToken(plan.fingerprint(), nextOrdinal);
             next = Optional.of(new CompactionPlanPage.Cursor(plan, nextOrdinal, Optional.of(token)));
@@ -217,28 +221,74 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         return ordinal;
     }
 
-    private GroupPlanSummary planGroups(Table table, long snapshot, CompactionPlan.Budget budget,
-            long fromOrdinal, List<CompactionPlan.Group> collected) {
-        long[] ordinal = {0};
-        String[] layoutFingerprint = {null};
-        IcebergCompactionGroupPlanner.Receiver receiver = plannerGroup -> {
-            if (layoutFingerprint[0] == null) {
-                layoutFingerprint[0] = layoutFingerprint(table);
-            }
-            long current = ordinal[0]++;
-            if (current < fromOrdinal) return;
-            if (collected.size() >= budget.maxGroupsPerPage()) return;
-            collected.add(toSpiGroup(current, table, snapshot, plannerGroup, layoutFingerprint[0]));
-        };
-        IcebergCompactionGroupPlanner.Summary summary;
+    private boolean planGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
+            List<CompactionPlan.Group> collected) {
+        var page = new PageGroups(table, snapshot, cursor, collected);
         try {
-            summary = IcebergCompactionGroupPlanner.plan(table, snapshot, limits, window, receiver);
+            IcebergCompactionGroupPlanner.plan(table, snapshot, limits, window, page::accept);
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction planning failed", failure);
         }
-        boolean hasMore = ordinal[0] > fromOrdinal + collected.size()
-                || summary.groups() > ordinal[0];
-        return new GroupPlanSummary(hasMore);
+        return page.finish();
+    }
+
+    /** One lookahead group distinguishes a terminal reference from one requiring a continuation. */
+    private final class PageGroups {
+        private final Table table;
+        private final long snapshot;
+        private final CompactionPlanPage.Cursor cursor;
+        private final List<CompactionPlan.Group> collected;
+        private final String layout;
+        private long ordinal;
+        private long usedBytes;
+        private CompactionPlan.Group pending;
+        private boolean hasMore;
+
+        private PageGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
+                List<CompactionPlan.Group> collected) {
+            this.table = table;
+            this.snapshot = snapshot;
+            this.cursor = cursor;
+            this.collected = collected;
+            this.layout = layoutFingerprint(table);
+            this.usedBytes = cursor.token().map(String::length).orElse(0);
+        }
+
+        private void accept(IcebergCompactionGroupPlanner.Group plannerGroup) {
+            long current = ordinal++;
+            if (current < cursor.ordinal() || hasMore) return;
+            if (pending != null) {
+                boolean accepted = append(pending, true);
+                pending = null;
+                if (!accepted || collected.size() == cursor.plan().budget().maxGroupsPerPage()) {
+                    hasMore = true;
+                    return;
+                }
+            }
+            pending = toSpiGroup(current, table, snapshot, plannerGroup, layout);
+        }
+
+        private boolean finish() {
+            return hasMore || (pending != null && !append(pending, false));
+        }
+
+        private boolean append(CompactionPlan.Group group, boolean following) {
+            // The SDK wire reference is Base64 and provider cursor is ASCII, so
+            // their character lengths equal the page's UTF-8 byte accounting.
+            int referenceBytes = group.inputReference().length();
+            int nextBytes = following
+                    ? continuationToken(cursor.plan().fingerprint(), group.ordinal() + 1).length() : 0;
+            if (usedBytes + referenceBytes + nextBytes > cursor.plan().budget().maxReferenceBytesPerPage()) {
+                if (collected.isEmpty()) {
+                    throw new IllegalArgumentException(
+                            "One Iceberg compaction group and its cursors exceed the page budget");
+                }
+                return false;
+            }
+            collected.add(group);
+            usedBytes += referenceBytes;
+            return true;
+        }
     }
 
     private static String layoutFingerprint(Table table) {
@@ -426,5 +476,4 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         return out.toString();
     }
 
-    private record GroupPlanSummary(boolean hasMore) {}
 }

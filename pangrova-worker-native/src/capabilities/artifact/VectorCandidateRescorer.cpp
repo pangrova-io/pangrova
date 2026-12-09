@@ -9,25 +9,28 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 #include "capabilities/artifact/RowLocatorIndex.h"
 #include "vector/ann/BinaryIndexIo.h"
 
 namespace pangrova::artifact {
 
-resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
+namespace {
+
+constexpr uint64_t kRescoreReadBytes = 64 * 1024;
+
+uint64_t validateLayout(
     const std::string& raw_path,
-    const std::string& locator_path,
-    uint64_t row_count,
     uint64_t raw_bytes,
-    std::span<const int64_t> discovered_nodes,
+    uint64_t row_count,
+    size_t candidate_count,
     std::span<const float> query,
     vector::DistanceMetric metric,
     uint64_t limit,
-    resource::OwnerMemoryResource& owner,
     const std::function<void()>& checkpoint) {
   if (!checkpoint || query.empty() || query.size() > 65'536 || row_count == 0 ||
-      limit == 0 || discovered_nodes.size() > row_count ||
+      limit == 0 || candidate_count > row_count ||
       !vector::validDistanceMetric(static_cast<uint64_t>(metric)) ||
       !std::all_of(query.begin(), query.end(), [](float value) { return std::isfinite(value); })) {
     throw std::invalid_argument("ANN exact rescore input is outside its bound");
@@ -40,16 +43,33 @@ resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
     throw std::runtime_error("ANN raw vector object has an invalid size");
   }
   checkpoint();
-  RowLocatorIndex row_locators(owner);
-  row_locators.load(locator_path, row_count, RowLocatorIndex::Lookup::FORWARD_ONLY, checkpoint);
-  if (discovered_nodes.empty()) {
-    return resource::OwnerVector<vector::ScoredRow>(&owner);
+  return row_bytes;
+}
+
+size_t endOfRun(std::span<const int64_t> nodes, size_t begin, size_t max_rows) {
+  size_t end = begin + 1;
+  while (end < nodes.size() && end - begin < max_rows &&
+      nodes[end] - nodes[end - 1] == 1) {
+    ++end;
   }
+  return end;
+}
+
+resource::OwnerVector<vector::ScoredRow> selectOwned(
+    const std::string& raw_path,
+    const RowLocatorIndex& row_locators,
+    uint64_t row_bytes,
+    resource::OwnerVector<int64_t> nodes,
+    std::span<const float> query,
+    vector::DistanceMetric metric,
+    uint64_t limit,
+    resource::OwnerMemoryResource& owner,
+    const std::function<void()>& checkpoint) {
+  if (nodes.empty()) return resource::OwnerVector<vector::ScoredRow>(&owner);
 
   // The exact rescore order is independent of graph exploration order. Sort
   // only the bounded discovered ordinals, proving uniqueness and accessing
   // each full-precision raw row once in file order.
-  resource::OwnerVector<int64_t> nodes(discovered_nodes.begin(), discovered_nodes.end(), &owner);
   size_t comparisons = 0;
   std::sort(nodes.begin(), nodes.end(), [&](int64_t left, int64_t right) {
     if (++comparisons == 4096) {
@@ -59,32 +79,90 @@ resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
     return left < right;
   });
   checkpoint();
-  if (nodes.front() < 0 || static_cast<uint64_t>(nodes.back()) >= row_count ||
+  if (nodes.front() < 0 || static_cast<uint64_t>(nodes.back()) >= row_locators.size() ||
       std::adjacent_find(nodes.begin(), nodes.end()) != nodes.end()) {
     throw std::runtime_error("ANN discovered candidate ordinals are invalid or duplicated");
   }
 
+  // Only consecutive selected nodes share a read: no extra candidate bytes
+  // are fetched. Reserve once for the actual maximum run, limited to 64 KiB
+  // or one full vector for wider rows. Sparse probes still use one row.
+  const size_t max_rows = static_cast<size_t>(std::max<uint64_t>(1, kRescoreReadBytes / row_bytes));
+  size_t largest_run = 1;
+  for (size_t begin = 0; begin < nodes.size();) {
+    checkpoint();
+    const size_t end = endOfRun(nodes, begin, max_rows);
+    largest_run = std::max(largest_run, end - begin);
+    begin = end;
+  }
   std::ifstream input(raw_path, std::ios::binary);
   if (!input) throw std::runtime_error("Cannot open cached ANN raw vectors");
-  resource::OwnerVector<float> values(query.size(), &owner);
+  resource::OwnerVector<float> values(largest_run * query.size(), &owner);
   vector::AllocatedVectorTopKHeap<resource::OwnerAllocator<vector::ScoredRow>> top(
       static_cast<size_t>(std::min<uint64_t>(limit, nodes.size())), &owner);
-  for (int64_t node : nodes) {
+  for (size_t begin = 0; begin < nodes.size();) {
     checkpoint();
-    const uint64_t offset = static_cast<uint64_t>(node) * row_bytes;
+    const size_t end = endOfRun(nodes, begin, max_rows);
+    const uint64_t offset = static_cast<uint64_t>(nodes[begin]) * row_bytes;
+    auto run = std::span<float>(values).first((end - begin) * query.size());
     input.seekg(static_cast<std::streamoff>(offset));
-    if (!input || !vector::ann::readLittleEndianArray<float>(input, values) ||
-        !std::all_of(values.begin(), values.end(), [](float value) { return std::isfinite(value); })) {
-      throw std::runtime_error("ANN full-precision rescore could not read a candidate vector");
+    if (!input || !vector::ann::readLittleEndianArray<float>(input, run)) {
+      throw std::runtime_error("ANN full-precision rescore could not read its exact candidate vectors");
     }
-    const auto physical_position = row_locators.positionForNode(static_cast<size_t>(node));
-    // Physical positions were proved nonnegative, signed and unique by the
-    // locator owner. Use them immediately, not the graph insertion ordinal.
-    top.push(static_cast<int64_t>(physical_position), vector::metricDistance(
-        metric, query.data(), values.data(), query.size()));
+    for (size_t i = begin; i < end; ++i) {
+      checkpoint();
+      const auto row = run.subspan((i - begin) * query.size(), query.size());
+      if (!std::all_of(row.begin(), row.end(), [](float value) { return std::isfinite(value); })) {
+        throw std::runtime_error("ANN full-precision rescore read a non-finite candidate vector");
+      }
+      const auto physical_position = row_locators.positionForNode(static_cast<size_t>(nodes[i]));
+      // The canonical physical locator, not graph insertion order, ranks
+      // equal exact distances for every supported ANN producer.
+      top.push(static_cast<int64_t>(physical_position), vector::metricDistance(
+          metric, query.data(), row.data(), query.size()));
+    }
+    begin = end;
   }
   checkpoint();
   return top.drainSorted();
+}
+
+}  // namespace
+
+resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
+    const std::string& raw_path,
+    const std::string& locator_path,
+    uint64_t row_count,
+    uint64_t raw_bytes,
+    std::span<const int64_t> discovered_nodes,
+    std::span<const float> query,
+    vector::DistanceMetric metric,
+    uint64_t limit,
+    resource::OwnerMemoryResource& owner,
+    const std::function<void()>& checkpoint) {
+  const auto row_bytes = validateLayout(raw_path, raw_bytes, row_count,
+      discovered_nodes.size(), query, metric, limit, checkpoint);
+  RowLocatorIndex row_locators(owner);
+  row_locators.load(locator_path, row_count, RowLocatorIndex::Lookup::FORWARD_ONLY, checkpoint);
+  resource::OwnerVector<int64_t> nodes(discovered_nodes.begin(), discovered_nodes.end(), &owner);
+  return selectOwned(raw_path, row_locators, row_bytes, std::move(nodes), query,
+      metric, limit, owner, checkpoint);
+}
+
+resource::OwnerVector<vector::ScoredRow> VectorCandidateRescorer::select(
+    const std::string& raw_path,
+    const RowLocatorIndex& row_locators,
+    uint64_t raw_bytes,
+    resource::OwnerVector<int64_t> discovered_nodes,
+    std::span<const float> query,
+    vector::DistanceMetric metric,
+    uint64_t limit,
+    resource::OwnerMemoryResource& owner,
+    const std::function<void()>& checkpoint) {
+  const auto row_bytes = validateLayout(raw_path, raw_bytes, row_locators.size(),
+      discovered_nodes.size(), query, metric, limit, checkpoint);
+  return selectOwned(raw_path, row_locators, row_bytes, std::move(discovered_nodes), query,
+      metric, limit, owner, checkpoint);
 }
 
 }  // namespace pangrova::artifact

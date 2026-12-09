@@ -206,6 +206,22 @@ TEST_F(ArtifactVectorSearchTest, UnfilteredTraversalHonorsItsOwnerAndCancellatio
   EXPECT_EQ(std::vector<uint64_t>(full.begin(), full.end()), exact({3, 9, 23, 17}, 2));
 }
 
+TEST_F(ArtifactVectorSearchTest, UnfilteredExactRankUsesCanonicalPhysicalTies) {
+  auto search = source();
+  const auto retained = pool_->usedBytes();
+  const std::array<float, 4> midpoint{1.5f, 0, 0, 0};
+  for (int replay = 0; replay < 2; ++replay) {
+    {
+      auto result = search->searchUnfiltered(midpoint, 4, 4, 4, [] {});
+      // Actual node distances tie at the midpoint. The physical identities
+      // 9,23 must precede 3,17, independently of graph discovery order.
+      EXPECT_EQ(std::vector<uint64_t>(result.begin(), result.end()),
+                (std::vector<uint64_t>{9, 23, 3, 17}));
+    }
+    EXPECT_EQ(pool_->usedBytes(), retained);
+  }
+}
+
 TEST_F(ArtifactVectorSearchTest, UnfilteredLocatorDomainRetainsOnlyOrdinalToPhysicalMapping) {
   auto tracked = source();
   const auto trackedBytes = pool_->usedBytes();

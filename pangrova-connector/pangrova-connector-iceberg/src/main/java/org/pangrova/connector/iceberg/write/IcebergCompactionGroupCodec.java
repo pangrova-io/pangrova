@@ -141,8 +141,14 @@ public final class IcebergCompactionGroupCodec {
 
     /** Number of framed bytes for a task; callers defer objects outside the codec's fixed wire budget. */
     static int framedTaskBytes(FileScanTask task) {
-        int bytes = ScanTaskParser.toJson(task).getBytes(StandardCharsets.UTF_8).length;
-        return bytes <= MAX_TASK_BYTES ? Integer.BYTES + bytes : -1;
+        byte[] wire = orderedTaskWire(task);
+        return wire == null ? -1 : Integer.BYTES + wire.length;
+    }
+
+    /** Bound one actual SDK metadata descriptor before local ordered spooling. */
+    static byte[] orderedTaskWire(FileScanTask task) {
+        byte[] wire = ScanTaskParser.toJson(task).getBytes(StandardCharsets.UTF_8);
+        return wire.length <= MAX_TASK_BYTES ? wire : null;
     }
 
     record SourceSchema(String schema, String spec) {

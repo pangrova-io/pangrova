@@ -14,6 +14,8 @@
 
 namespace pangrova::artifact {
 
+class RowLocatorIndex;
+
 /**
  * Exact rescoring of a discovered candidate set for one immutable source
  * object. Graph ordinals are resolved to canonical physical row positions
@@ -28,6 +30,19 @@ class VectorCandidateRescorer final {
       uint64_t row_count,
       uint64_t raw_bytes,
       std::span<const int64_t> discovered_nodes,
+      std::span<const float> query,
+      vector::DistanceMetric metric,
+      uint64_t limit,
+      resource::OwnerMemoryResource& owner,
+      const std::function<void()>& checkpoint);
+
+  // An execution which already owns the immutable locator index must not
+  // reread its sidecar. The discovered ordinals also retain that task owner.
+  static resource::OwnerVector<vector::ScoredRow> select(
+      const std::string& raw_path,
+      const RowLocatorIndex& row_locators,
+      uint64_t raw_bytes,
+      resource::OwnerVector<int64_t> discovered_nodes,
       std::span<const float> query,
       vector::DistanceMetric metric,
       uint64_t limit,

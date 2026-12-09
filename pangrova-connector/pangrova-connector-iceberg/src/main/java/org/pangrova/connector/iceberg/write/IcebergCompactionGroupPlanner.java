@@ -7,6 +7,7 @@ import org.apache.iceberg.util.StructLikeWrapper;
 import org.pangrova.common.api.annotation.Internal;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -19,18 +20,29 @@ import java.util.Objects;
  * Deferred files are counted, not claimed as completed by this restricted planning path.
  * The window bounds pending SDK task count, active partitions, and framed metadata size;
  * the SDK scan's own metadata working set and one synchronous emission are separate allocations.
- * Metadata is scanned once and group output order follows the SDK scan, not a global sort.
- * A later planner can spill partition metadata if interleaving defers too many singletons.
+ * The official SDK scan selects live files and delete applicability. Compactable descriptors
+ * are ordered by partition and exact URI in a bounded local sort, so pages can be reconstructed
+ * independently of the SDK's parallel manifest arrival order.
  */
 @Internal
 public final class IcebergCompactionGroupPlanner {
     private IcebergCompactionGroupPlanner() {}
 
-    /** Limits for simultaneously open partition groups and their complete framed task metadata. */
-    public record Window(int partitions, int files, long metadataBytes) {
+    /** Group/window bounds plus the finite total encoded ordering input and invocation scratch. */
+    public record Window(int partitions, int files, long metadataBytes, long maxSortInputBytes, Path scratch) {
+        private static final long DEFAULT_ORDERED_INPUT_BYTES = 512L * 1024 * 1024;
+
+        /** The normal maintenance route uses invocation-private local scratch. */
+        public Window(int partitions, int files, long metadataBytes) {
+            this(partitions, files, metadataBytes, DEFAULT_ORDERED_INPUT_BYTES,
+                    Path.of(System.getProperty("java.io.tmpdir")));
+        }
+
         public Window {
+            Objects.requireNonNull(scratch, "compaction ordering scratch");
             if (partitions < 1 || files < 2
-                    || metadataBytes <= IcebergCompactionGroupCodec.HEADER_BYTES + Integer.BYTES) {
+                    || metadataBytes <= IcebergCompactionGroupCodec.HEADER_BYTES + Integer.BYTES
+                    || maxSortInputBytes < IcebergCompactionOrderedTasks.HEADER_RESERVE_BYTES) {
                 throw new IllegalArgumentException("Invalid Iceberg compaction planning window");
             }
         }
@@ -64,8 +76,18 @@ public final class IcebergCompactionGroupPlanner {
             throw new IllegalArgumentException(
                     "Iceberg plain compaction planning requires its original unsorted snapshot");
         }
-        try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
-            return group(table, snapshot, limits, window, tasks, receiver);
+        var planner = new PartitionWindows(table, snapshot, limits, window, receiver);
+        try (var ordered = new IcebergCompactionOrderedTasks(window, table.location())) {
+            try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
+                for (var task : tasks) {
+                    byte[] wire = planner.prepare(task);
+                    if (wire != null) {
+                        ordered.add(task, wire);
+                    }
+                }
+            }
+            ordered.visit(planner::addEligible);
+            return planner.finish();
         }
     }
 
@@ -115,19 +137,32 @@ public final class IcebergCompactionGroupPlanner {
         }
 
         void add(FileScanTask task) throws IOException {
+            byte[] wire = prepare(task);
+            if (wire != null) {
+                addEligible(task, Integer.BYTES + wire.length);
+            }
+        }
+
+        byte[] prepare(FileScanTask task) {
             scanned++;
             long bytes = task.file().fileSizeInBytes();
             if (bytes >= smallFileThreshold || !IcebergCompactionDataStage.isPlainFile(task, table.spec().specId())
                     || !schema.matches(task)) {
                 other++;
-                return;
+                return null;
             }
-            int taskBytes = IcebergCompactionGroupCodec.framedTaskBytes(task);
-            if (bytes > limits.maxInputBytes() || taskBytes < 0 || limits.maxInputFiles() < 2
-                    || (long) taskBytes + IcebergCompactionGroupCodec.HEADER_BYTES > window.metadataBytes()) {
+            byte[] wire = IcebergCompactionGroupCodec.orderedTaskWire(task);
+            if (bytes > limits.maxInputBytes() || wire == null || limits.maxInputFiles() < 2
+                    || (long) wire.length + Integer.BYTES + IcebergCompactionGroupCodec.HEADER_BYTES
+                            > window.metadataBytes()) {
                 deferred++;
-                return;
+                return null;
             }
+            return wire;
+        }
+
+        void addEligible(FileScanTask task, int taskBytes) throws IOException {
+            long bytes = task.file().fileSizeInBytes();
             var key = StructLikeWrapper.forType(table.spec().partitionType()).set(task.file().partition());
             Buffer buffer = acquire(key, bytes, taskBytes);
             buffer.add(task, bytes, taskBytes);
