@@ -38,7 +38,8 @@ public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind 
     }
 
     /** Derive only from the original joined SDK response and exact accepted source. */
-    public static SourceMutationOutput expected(SourceSchemaMutationAuthority.Issued issued, SourceMutationOutputKind kind) {
+    public static SourceMutationOutput expected(SourceSchemaMutationAuthority.Issued issued,
+            SourceMutationOutputKind kind) {
         return frozenSchema(issued, kind).output();
     }
 
@@ -91,13 +92,15 @@ public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind 
 
     private static Frozen frozen(SourcePublicationReservation base, LanceMutationCandidate candidate,
             ByteString transaction, SourceMutationOutputKind kind) {
-        var path = kind == SourceMutationOutputKind.MANIFEST ? base.manifestRelativePath() : candidate.getTransactionRelativePath();
+        var path = kind == SourceMutationOutputKind.MANIFEST
+                ? base.manifestRelativePath() : candidate.getTransactionRelativePath();
         if (kind == SourceMutationOutputKind.TRANSACTION && !path.equals("_transactions/" + base.base().version() + "-"
                 + candidate.getIntent().getTransactionUuid() + ".txn")) {
             throw new IllegalArgumentException("Mutation transaction does not match the frozen SDK identity");
         }
         var bytes = kind == SourceMutationOutputKind.MANIFEST ? candidate.getCandidateManifestBytes() : transaction;
-        var hash = kind == SourceMutationOutputKind.MANIFEST ? candidate.getCandidateManifestSha256() : candidate.getTransactionSha256();
+        var hash = kind == SourceMutationOutputKind.MANIFEST
+                ? candidate.getCandidateManifestSha256() : candidate.getTransactionSha256();
         var root = base.base().datasetUri();
         var uri = URI.create(root + "/" + path);
         var target = new ExactObjectRevision.Target(

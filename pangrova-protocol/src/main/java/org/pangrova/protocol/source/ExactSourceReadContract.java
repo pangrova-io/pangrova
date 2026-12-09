@@ -21,6 +21,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.function.BiConsumer;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.protocol.source.enums.PhysicalLocatorDomain;
 
@@ -173,7 +174,8 @@ public final class ExactSourceReadContract {
             var revision = require(split);
             var domain = PhysicalLocatorDomain.forFormat(format);
             if (revision.provider() != provider || !scopeSha256.equals(revision.scopeSha256())
-                    || !publicationScope(split).filter(new PublicationScope(domain.format(), tableRoot)::equals).isPresent()) {
+                    || !publicationScope(split).filter(
+                            new PublicationScope(domain.format(), tableRoot)::equals).isPresent()) {
                 throw new IllegalArgumentException("Physical split differs from its qualified publication");
             }
             // require() already validated the domain's canonical whole-file shape.
@@ -243,10 +245,11 @@ public final class ExactSourceReadContract {
     // complete physical rows and immutable schema, without merge/deletes.
     private static void requireWholeObject(
             PhysicalLocatorDomain domain, DataSplit split, ExactObjectRevision revision) {
-        switch (domain) {
-            case ICEBERG_SNAPSHOT -> requireWholeParquet(split, revision);
-            case PAIMON_APPEND -> PaimonExactSourceFileContract.requireShape(split, revision);
-        }
+        BiConsumer<DataSplit, ExactObjectRevision> validator = switch (domain) {
+            case ICEBERG_SNAPSHOT -> ExactSourceReadContract::requireWholeParquet;
+            case PAIMON_APPEND -> PaimonExactSourceFileContract::requireShape;
+        };
+        validator.accept(split, revision);
     }
 
     private static void requireWholeParquet(DataSplit split, ExactObjectRevision revision) {

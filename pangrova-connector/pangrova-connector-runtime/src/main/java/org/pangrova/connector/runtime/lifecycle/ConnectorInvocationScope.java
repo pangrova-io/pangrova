@@ -345,7 +345,6 @@ final class ConnectorInvocationScope {
         }
     }
 
-
     private static final class IdentityKey extends WeakReference<Object> {
         private final int hash;
 

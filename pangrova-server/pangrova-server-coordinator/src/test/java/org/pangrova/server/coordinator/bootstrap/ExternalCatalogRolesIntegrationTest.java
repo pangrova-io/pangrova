@@ -88,32 +88,38 @@ class ExternalCatalogRolesIntegrationTest {
         try {
             try (var runtime = WorkerCatalogRuntime.discover("http://127.0.0.1:" + server.getAddress().getPort(),
                     "role-test-secret", host, Optional.empty())) {
-                var handle = control.create(descriptor);
-                try {
-                    var storage = handle.getStorageContract().orElseThrow();
-                    assertThat(storage).isEqualTo(
-                            new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
-                    assertThat(descriptor.storageContract()).isEqualTo(storage);
-                    assertThat(storage.policyFor(descriptor.properties()))
-                            .isEqualTo(RoutePolicy.REQUIRE_STANDARD_BINDING);
-                    var binding = CatalogExecutionBindingFactory.from(descriptor);
-                    assertThat(binding).isNotEqualTo(CatalogExecutionBindingFactory.from(original));
-                    var security = SecurityContext.newBuilder().setPrincipal("user").setTenantId("tenant").build();
-                    try (var lease = runtime.leaseControl(binding, security, Optional.empty())) {
-                        assertThat(lease.storageBinding().getCatalog()).isEqualTo(binding);
-                        assertThat(lease.storageBinding().getTenantId()).isEqualTo("tenant");
-                        assertThat(lease.storageBinding().getWarehouseUri()).isEqualTo(warehouse);
-                        assertThat(lease.storageBinding().hasS3()).isFalse();
-                        assertThat(lease.storageBinding().hasOss()).isFalse();
-                    }
-                } finally {
-                    handle.shutdown();
-                }
+                assertBundledPaimonRuntime(control, descriptor, original, warehouse, runtime);
             } finally {
                 control.shutdown();
             }
         } finally {
             server.stop(0);
+        }
+    }
+
+    private static void assertBundledPaimonRuntime(PluginConnectorHandleFactory control,
+            CatalogDescriptor descriptor, CatalogDescriptor original, String warehouse, WorkerCatalogRuntime runtime)
+            throws Exception {
+        var handle = control.create(descriptor);
+        try {
+            var storage = handle.getStorageContract().orElseThrow();
+            assertThat(storage).isEqualTo(
+                    new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
+            assertThat(descriptor.storageContract()).isEqualTo(storage);
+            assertThat(storage.policyFor(descriptor.properties()))
+                    .isEqualTo(RoutePolicy.REQUIRE_STANDARD_BINDING);
+            var binding = CatalogExecutionBindingFactory.from(descriptor);
+            assertThat(binding).isNotEqualTo(CatalogExecutionBindingFactory.from(original));
+            var security = SecurityContext.newBuilder().setPrincipal("user").setTenantId("tenant").build();
+            try (var lease = runtime.leaseControl(binding, security, Optional.empty())) {
+                assertThat(lease.storageBinding().getCatalog()).isEqualTo(binding);
+                assertThat(lease.storageBinding().getTenantId()).isEqualTo("tenant");
+                assertThat(lease.storageBinding().getWarehouseUri()).isEqualTo(warehouse);
+                assertThat(lease.storageBinding().hasS3()).isFalse();
+                assertThat(lease.storageBinding().hasOss()).isFalse();
+            }
+        } finally {
+            handle.shutdown();
         }
     }
 

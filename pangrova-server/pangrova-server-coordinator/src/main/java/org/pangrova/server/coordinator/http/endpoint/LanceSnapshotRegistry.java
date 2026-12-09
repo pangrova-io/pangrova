@@ -2,7 +2,6 @@ package org.pangrova.server.coordinator.http.endpoint;
 
 import java.util.List;
 import java.util.Optional;
-import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
 
 /**
  * Storage port for external Lance snapshot registrations.

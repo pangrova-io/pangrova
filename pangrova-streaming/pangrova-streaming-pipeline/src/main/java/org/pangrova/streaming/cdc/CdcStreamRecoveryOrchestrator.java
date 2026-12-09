@@ -204,7 +204,6 @@ public final class CdcStreamRecoveryOrchestrator {
         return recovered.size();
     }
 
-
     /**
      * Resolves the commit coordinator for a given source provider.
      * Returns null when no coordinator is available (at-least-once mode).

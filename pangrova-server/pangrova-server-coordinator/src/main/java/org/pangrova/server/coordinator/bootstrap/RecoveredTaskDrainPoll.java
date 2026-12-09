@@ -32,14 +32,12 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
     // Bound network fan-out independently of the shared cleanup executor.
     static final int MAX_IN_FLIGHT_PAGES = 4;
 
-
     /** Separate format-owned terminal decision, never a generic SQL retirement inference. */
     interface CompactionRecovery {
         boolean owns(ExecutionAnchor claim);
         CompactionVisit visit(ExecutionAnchor claim);
         void defer(ExecutionAnchor claim);
     }
-
 
     private volatile java.util.function.Function<ExecutionAnchor, CdcVisit> cdcRecovery;
     private volatile CompactionRecovery compactionRecovery;

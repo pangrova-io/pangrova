@@ -15,7 +15,8 @@ import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
  */
 @Internal
 public record LanceBlobRetirementProgress(String executionId, String fingerprint, String invocationId,
-        String workerEndpoint, String requestSha256, String retirementSha256, LanceBlobRetirementState state, int attempts) {
+        String workerEndpoint, String requestSha256, String retirementSha256, LanceBlobRetirementState state,
+        int attempts) {
     public LanceBlobRetirementProgress {
         Objects.requireNonNull(state);
         if (executionId == null || executionId.isBlank() || invocationId == null || invocationId.isBlank()
@@ -37,5 +38,7 @@ public record LanceBlobRetirementProgress(String executionId, String fingerprint
                 state, attempts);
     }
 
-    public boolean replayCacheClosed() { return state == LanceBlobRetirementState.ACKNOWLEDGED || state == LanceBlobRetirementState.ABSENT; }
+    public boolean replayCacheClosed() {
+        return state == LanceBlobRetirementState.ACKNOWLEDGED || state == LanceBlobRetirementState.ABSENT;
+    }
 }

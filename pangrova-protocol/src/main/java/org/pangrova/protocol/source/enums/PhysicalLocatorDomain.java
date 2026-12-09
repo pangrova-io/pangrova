@@ -20,6 +20,7 @@ public enum PhysicalLocatorDomain {
         return format;
     }
 
+    /** Maps each supported table format to its canonical whole-Parquet locator domain. */
     public static PhysicalLocatorDomain forFormat(ConnectorFormat format) {
         return switch (format) {
             case ICEBERG -> ICEBERG_SNAPSHOT;

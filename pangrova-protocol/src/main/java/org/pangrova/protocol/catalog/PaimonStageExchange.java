@@ -13,7 +13,6 @@ import org.pangrova.protocol.v2.TaskRequest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
-import org.pangrova.protocol.catalog.enums.PaimonStageOperation;
 
 /** Private, bounded control messages. No credentials, publisher or arbitrary SQL cross the Worker boundary. */
 @Internal
@@ -23,7 +22,6 @@ public final class PaimonStageExchange {
     public static final int MAX_REPLY_BYTES = 16 * 1024 * 1024;
 
     private PaimonStageExchange() {}
-
 
     /** A locator, never authority. The coordinator reopens the exact original assigned to the authenticated peer. */
     public record Ref(UUID run, long page, long group, UUID attempt, String requestSha256) {
