@@ -415,8 +415,10 @@ dataset search. A deployment without tenant resolution denies lineage reads.
 ### External Lance snapshot registration
 
 `POST /v1/lance/snapshots` records an immutable external Lance snapshot declaration
-(`datasetUri`, `version`, `manifestPath`, `manifestSha256`, `schemaSha256`) so planning
-can discover it; `GET /v1/lance/snapshots?dataset=...` lists them by version. Repeating
+(`datasetUri`, `version`, `manifestPath`, `manifestSha256`, `schemaSha256`).
+Both digests must be 64 lowercase hexadecimal characters. This declaration does not
+by itself register a governed table, change its head, or make it queryable.
+`GET /v1/lance/snapshots?dataset=...` lists declarations by version. Repeating
 an identical registration returns the original stored receipt. Reusing the same dataset
 URI and version with different manifest or schema digests returns `409` and leaves the
 stored registration unchanged. Registration is a deployment-scoped producer operation:

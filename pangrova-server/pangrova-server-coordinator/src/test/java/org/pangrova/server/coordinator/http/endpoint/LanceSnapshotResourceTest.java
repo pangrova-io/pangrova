@@ -1,16 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
-import static org.assertj.core.api.Assertions.assertThat;
-
-import java.net.InetSocketAddress;
-import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.util.ArrayList;
-import java.util.List;
-
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -19,13 +10,30 @@ import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.StatusOnlyQueryManagerFixture;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcLanceSnapshotRegistry;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
-import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+
+import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import javax.sql.DataSource;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 class LanceSnapshotResourceTest {
+
+    private static DataSource dataSource;
+
+    @BeforeAll
+    static void migrateRegistry() throws Exception {
+        dataSource = MigratedPostgres.create();
+    }
 
     private CoordinatorHttpServer server;
     private HttpClient client;
@@ -38,7 +46,7 @@ class LanceSnapshotResourceTest {
         var queries = StatusOnlyQueryManagerFixture.create(workers, tasks);
         var receiver = new TaskStatusReceiver(TaskStatusReceiverContext.withoutSpeculation(
                 queries, tasks, workers, new InMemoryWriteCommitJournal()));
-        var registry = new InMemoryLanceSnapshotRegistry();
+        var registry = new JdbcLanceSnapshotRegistry(dataSource);
         var snapshotResource = new LanceSnapshotResource(registry);
         var deps = new CoordinatorHttpServerContext(receiver, null, null, null,
                 null, null, null, null, null, null, null, null, null, null, null,
@@ -61,8 +69,8 @@ class LanceSnapshotResourceTest {
         var body = """
                 {"datasetUri":"s3://bucket/dataset","version":1,
                  "manifestPath":"_pangrova/prepared/abc.manifest",
-                 "manifestSha256":"aabb","schemaSha256":"ccdd"}
-                """;
+                 "manifestSha256":"%s","schemaSha256":"%s"}
+                """.formatted("a".repeat(64), "c".repeat(64));
         var request = HttpRequest.newBuilder(URI.create(base + "/v1/lance/snapshots"))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
@@ -80,8 +88,8 @@ class LanceSnapshotResourceTest {
     void registerSnapshotRejectsMissingFields() throws Exception {
         var body = """
                 {"datasetUri":"","version":1,
-                 "manifestPath":"path","manifestSha256":"aa","schemaSha256":"bb"}
-                """;
+                 "manifestPath":"path","manifestSha256":"%s","schemaSha256":"%s"}
+                """.formatted("a".repeat(64), "b".repeat(64));
         var request = HttpRequest.newBuilder(URI.create(base + "/v1/lance/snapshots"))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
@@ -91,12 +99,21 @@ class LanceSnapshotResourceTest {
     }
 
     @Test
+    void malformedDigestIsRejectedBeforePersistence() throws Exception {
+        var body = """
+                {"datasetUri":"s3://bucket/dataset","version":1,"manifestPath":"path",
+                 "manifestSha256":"not-a-digest","schemaSha256":"%s"}
+                """.formatted("b".repeat(64));
+        assertThat(post(body).statusCode()).isEqualTo(400);
+    }
+
+    @Test
     void listSnapshotsReturnsRegisteredOnes() throws Exception {
         var body = """
                 {"datasetUri":"s3://bucket/ds","version":5,
                  "manifestPath":"_pangrova/prepared/x.manifest",
-                 "manifestSha256":"aa","schemaSha256":"bb"}
-                """;
+                 "manifestSha256":"%s","schemaSha256":"%s"}
+                """.formatted("a".repeat(64), "b".repeat(64));
         var post = HttpRequest.newBuilder(URI.create(base + "/v1/lance/snapshots"))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body))
@@ -118,12 +135,12 @@ class LanceSnapshotResourceTest {
     void conflictingRegistrationReturnsConflictInsteadOfAFalseSuccess() throws Exception {
         var first = """
                 {"datasetUri":"s3://bucket/conflict","version":2,
-                 "manifestPath":"path-a","manifestSha256":"aa","schemaSha256":"bb"}
-                """;
+                 "manifestPath":"path-a","manifestSha256":"%s","schemaSha256":"%s"}
+                """.formatted("a".repeat(64), "b".repeat(64));
         var second = """
                 {"datasetUri":"s3://bucket/conflict","version":2,
-                 "manifestPath":"path-b","manifestSha256":"cc","schemaSha256":"dd"}
-                """;
+                 "manifestPath":"path-b","manifestSha256":"%s","schemaSha256":"%s"}
+                """.formatted("c".repeat(64), "d".repeat(64));
         assertThat(post(first).statusCode()).isEqualTo(201);
         var replay = post(first);
         assertThat(replay.statusCode()).isEqualTo(201);
@@ -165,33 +182,4 @@ class LanceSnapshotResourceTest {
         assertThat(node.get("results").size()).isEqualTo(0);
     }
 
-    /** Simple in-memory registry for testing. */
-    static final class InMemoryLanceSnapshotRegistry implements LanceSnapshotRegistry {
-        private final List<RegisteredSnapshot> snapshots = new ArrayList<>();
-
-        @Override
-        public synchronized RegisteredSnapshot register(RegisteredSnapshot snapshot) {
-            for (var existing : snapshots) {
-                if (existing.datasetUri().equals(snapshot.datasetUri())
-                        && existing.version() == snapshot.version()) {
-                    if (!existing.manifestPath().equals(snapshot.manifestPath())
-                            || !existing.manifestSha256().equals(snapshot.manifestSha256())
-                            || !existing.schemaSha256().equals(snapshot.schemaSha256())) {
-                        throw new SnapshotConflictException(
-                                "Lance snapshot is already registered with different content");
-                    }
-                    return existing;
-                }
-            }
-            snapshots.add(snapshot);
-            return snapshot;
-        }
-
-        @Override
-        public synchronized List<RegisteredSnapshot> listByDataset(String datasetUri) {
-            return snapshots.stream()
-                    .filter(s -> s.datasetUri().equals(datasetUri))
-                    .toList();
-        }
-    }
 }
