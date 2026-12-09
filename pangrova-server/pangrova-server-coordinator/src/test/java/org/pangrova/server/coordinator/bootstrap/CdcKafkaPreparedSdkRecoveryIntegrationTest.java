@@ -45,6 +45,13 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 directory, KAFKA.getBootstrapServers());
     }
 
+    @Test
+    void ordinaryShortKafkaPollsShareOneBoundedAppendBatchWithoutChangingDurableCoverage(@TempDir Path directory)
+            throws Exception {
+        CdcMultiPartitionSdkPublicationFixture.verifyShortPolls((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, KAFKA.getBootstrapServers());
+    }
+
     static void verify(PGSimpleDataSource db, Path directory, boolean published, String bootstrap) throws Exception {
         String topic = "cdc-worker-recovery-" + UUID.randomUUID();
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", bootstrap))) {

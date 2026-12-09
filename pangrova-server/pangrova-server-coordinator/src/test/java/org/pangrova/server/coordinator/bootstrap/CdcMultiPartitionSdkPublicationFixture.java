@@ -94,7 +94,18 @@ final class CdcMultiPartitionSdkPublicationFixture {
     private CdcMultiPartitionSdkPublicationFixture() { }
 
     static void verify(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
-        var properties = produce(kafka);
+        verify(db, directory, kafka, new BatchProfile(1, 5, false));
+    }
+
+    static void verifyShortPolls(PGSimpleDataSource db, Path directory, String kafka) throws Exception {
+        verify(db, directory, kafka, new BatchProfile(10, 4, true));
+    }
+
+    private record BatchProfile(int workerRecords, int expectedFragments, boolean shortSourcePolls) { }
+
+    private static void verify(PGSimpleDataSource db, Path directory, String kafka, BatchProfile profile)
+            throws Exception {
+        var properties = produce(kafka, profile.shortSourcePolls());
         var table = new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
                 db.getPassword() == null ? "" : db.getPassword());
         long base = table.initialize();
@@ -113,7 +124,8 @@ final class CdcMultiPartitionSdkPublicationFixture {
                     1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
             var sources = CdcSourceRegistry.discover(CdcMultiPartitionSdkPublicationFixture.class.getClassLoader());
             try (var observer = sources.open(stream)) {
-                run(new Context(db, table, base, coordinator, List.of(first, second), stream, sources, observer));
+                run(new Context(db, table, base, coordinator, List.of(first, second),
+                        stream, sources, observer, profile));
             }
         } finally {
             ResourceCloser.closeAll(null, ResourceCloser.present(second, ConnectorCatalogHandle::shutdown),
@@ -127,7 +139,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
 
     private record Context(PGSimpleDataSource db, PaimonCdcSdkTestTable table, long base,
             ConnectorCatalogHandle coordinator, List<ConnectorCatalogHandle> workers,
-            StreamState stream, CdcSourceRegistry sources, CdcSourceReader observer) { }
+            StreamState stream, CdcSourceRegistry sources, CdcSourceReader observer, BatchProfile profile) { }
 
     private record Stores(JdbcStreamOffsetStore offsets, JdbcWriteCommitJournal writes,
             JdbcCdcPreparedExecutionStore prepared, JdbcExecutionAnchorStore anchors) { }
@@ -216,7 +228,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
                     context.base(), System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(),
                     anchor.fencingToken(), () -> context.observer().exactInventory().orElseThrow());
             fleet.assertCompleted();
-            assertThat(committed.fragments()).hasSize(5);
+            assertThat(committed.fragments()).hasSize(context.profile().expectedFragments());
             assertThat(stores.writes().isCommitted(committed.queryId())).isTrue();
             assertThat(stores.offsets().loadOffsets(context.stream().streamName()))
                     .isEqualTo(planned.expectedEnds());
@@ -259,7 +271,8 @@ final class CdcMultiPartitionSdkPublicationFixture {
         private WorkerFleet(Context context, ExecutionAnchor anchor, CoordinatorTaskTracker tracker,
                 CdcTaskCompletionRegistry completions, JdbcQueryStateJournal journal) {
             backends = context.workers().stream().map(worker -> backend(
-                    worker, context.sources(), context.stream().sourceProperties(), thirdDispatched)).toList();
+                    worker, context.sources(), context.stream().sourceProperties(), thirdDispatched,
+                    context.profile().workerRecords())).toList();
             var validator = new CanonicalTaskReportValidator();
             var routes = new ArrayList<CdcTaskDispatchPort>();
             for (int index = 0; index < backends.size(); index++) {
@@ -314,7 +327,7 @@ final class CdcMultiPartitionSdkPublicationFixture {
     }
 
     private static CdcWorkerTaskBackend backend(ConnectorCatalogHandle worker, CdcSourceRegistry sources,
-            Map<String, String> properties, CountDownLatch thirdDispatched) {
+            Map<String, String> properties, CountDownLatch thirdDispatched, int workerRecords) {
         var resources = new ConcurrentHashMap<String, CatalogResourceResolver.CatalogResources>();
         var resolver = new CatalogResourceResolver() {
             @Override
@@ -350,10 +363,10 @@ final class CdcMultiPartitionSdkPublicationFixture {
                 }
             }
             return provider.open(request);
-        }, new CdcWorkerTaskOptions(1, Duration.ofMillis(250), Duration.ofSeconds(30)));
+        }, new CdcWorkerTaskOptions(workerRecords, Duration.ofMillis(250), Duration.ofSeconds(30)));
     }
 
-    private static Map<String, String> produce(String bootstrap) throws Exception {
+    private static Map<String, String> produce(String bootstrap, boolean shortSourcePolls) throws Exception {
         String topic = "cdc-multi-worker-" + UUID.randomUUID();
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", bootstrap))) {
             admin.createTopics(List.of(new NewTopic(topic, 3, (short) 1))).all().get(30, TimeUnit.SECONDS);
@@ -375,6 +388,9 @@ final class CdcMultiPartitionSdkPublicationFixture {
             }
             producer.commitTransaction();
         }
-        return Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest");
+        return shortSourcePolls
+                ? Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest",
+                        "max.poll.records", "1")
+                : Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest");
     }
 }

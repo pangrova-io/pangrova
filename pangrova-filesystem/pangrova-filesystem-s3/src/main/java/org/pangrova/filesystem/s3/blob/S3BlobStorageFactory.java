@@ -7,8 +7,8 @@ import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.s3.object.S3ReservedEncryption;
 import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.filesystem.s3.transfer.S3ReservedEncryption;
 
 import java.util.Map;
 import java.util.Optional;
