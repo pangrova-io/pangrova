@@ -94,8 +94,10 @@ if selection is not None:
             print(start, stop, batch.num_rows)
 ```
 
-This helper delegates to the existing bounded Flight and range readers. It
-does not select a training framework, assign workers, reorder samples,
+This helper delegates to the existing bounded Flight and range readers. A
+logical materialized range pins the original Arrow schema, including field
+and schema metadata, across each nonempty admitted page. It does not select
+a training framework, assign workers, reorder samples,
 automatically retry or advance application checkpoints. An ordered checkpoint
 also stores its canonical source version vector and uses encoding version 2;
 it can be restored only for the exact saved publication and range.

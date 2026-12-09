@@ -255,6 +255,32 @@ class DatasetClientTest(unittest.TestCase):
         self.assertEqual(self.rest.range_observations,
                          [("fixture-read-1", "FINISHED"), ("fixture-read-2", "FINISHED")])
 
+    def test_framework_neutral_logical_pages_preserve_arrow_types_and_field_metadata(self):
+        self.flight_server.rows = list(range(8))
+        self.flight_server.label_bytes = 17
+        self.flight_server.label_metadata = {b"fixture.media": b"synthetic"}
+        self.flight_server.schema_metadata = {b"fixture.dataset": b"version-7"}
+        self.rest.manifest["splitRowCounts"]["all"] = 8
+        self.rest.segments = [(0, 3, 40 * 1024 * 1024), (3, 6, 35 * 1024 * 1024), (6, 8, 35 * 1024 * 1024)]
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 1, 8, ("id", "label"))
+        expected_schema = pa.schema([pa.field("id", pa.int64()),
+                                     pa.field("label", pa.binary(), metadata=self.flight_server.label_metadata)],
+                                    metadata=self.flight_server.schema_metadata)
+        observed = []
+        with iter_dataset_batches(self.rest.client, request) as stream:
+            for start, stop, batch in stream:
+                self.assertTrue(batch.schema.equals(expected_schema, check_metadata=True))
+                self.assertEqual(batch.column("id").to_pylist(), list(range(start, stop)))
+                self.assertEqual(batch.column("label").to_pylist(), [bytes([i]) * 17 for i in range(start, stop)])
+                observed.extend(range(start, stop))
+        self.assertEqual(observed, list(range(1, 8)))
+        self.assertEqual(self.flight_server.calls, 3)
+        self.assertEqual([event[0] for event in self.rest.events],
+                         ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE",
+                          "POST", "POST", "GET", "DELETE"])
+
     def test_logical_range_arrow_ipc_export_uses_one_draft_across_verified_pages(self):
         self.flight_server.rows = list(range(6))
         self.flight_server.label_bytes = 13
