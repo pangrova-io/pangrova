@@ -90,6 +90,8 @@ public enum SharedPackagePolicy {
             "org.pangrova.common.session.SessionContext",
             "org.pangrova.execution.api.identity.QueryId",
             "org.pangrova.governance.api.enums.ColumnDerivationKind",
+            "org.pangrova.governance.api.enums.LineageDeliveryMode",
+            "org.pangrova.governance.api.enums.LineageEventType",
             "org.pangrova.observability.api.tracing.ExecutionTraceContext",
             "org.pangrova.observability.api.tracing.Scope",
             "org.pangrova.protocol.catalog.CatalogObjectMembership",

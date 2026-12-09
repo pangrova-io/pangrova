@@ -86,6 +86,8 @@ class SharedPackagePolicyTest {
                 "org.pangrova.function.api",
                 "org.pangrova.governance.api.lineage",
                 "org.pangrova.indexing.api",
+                "org.pangrova.protocol.catalog.enums",
+                "org.pangrova.protocol.source.enums",
                 "org.pangrova.protocol.v2",
                 "org.pangrova.query.api",
                 "org.pangrova.security.api",
