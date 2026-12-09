@@ -5420,6 +5420,7 @@ artifacts:
       - org.pangrova.testing.testkit.network
       - org.pangrova.testing.testkit.postgres
       - org.pangrova.testing.testkit.result
+      - org.pangrova.testing.testkit.result.enums
       - org.pangrova.testing.testkit.security
       - org.pangrova.testing.testkit.security.event
       - org.pangrova.testing.testkit.security.mask
@@ -5473,6 +5474,7 @@ artifacts:
         - pangrova-persistence-security-api
         - pangrova-protocol
         - pangrova-security-api
+        - pangrova-types
     exportedPackages:
       - org.pangrova.testing.testkit
       - org.pangrova.testing.testkit.constants
@@ -5485,6 +5487,7 @@ artifacts:
       - org.pangrova.testing.testkit.network
       - org.pangrova.testing.testkit.postgres
       - org.pangrova.testing.testkit.result
+      - org.pangrova.testing.testkit.result.enums
       - org.pangrova.testing.testkit.security
       - org.pangrova.testing.testkit.security.event
       - org.pangrova.testing.testkit.security.mask

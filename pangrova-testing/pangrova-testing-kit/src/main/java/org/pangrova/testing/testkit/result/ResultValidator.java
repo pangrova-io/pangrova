@@ -1,4 +1,4 @@
-package org.pangrova.testing.testkit;
+package org.pangrova.testing.testkit.result;
 
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
