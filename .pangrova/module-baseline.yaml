@@ -1412,6 +1412,7 @@ artifacts:
     mainPackages:
       - org.pangrova.filesystem.oss.blob
       - org.pangrova.filesystem.oss.blob.exception
+      - org.pangrova.filesystem.oss.transfer
     pomDependencies:
       pangrova-common: compile
       pangrova-filesystem-api: compile
@@ -2492,6 +2493,7 @@ artifacts:
       - org.pangrova.persistence.catalog.api.exception
       - org.pangrova.persistence.catalog.api.invalidation
       - org.pangrova.persistence.catalog.api.projection
+      - org.pangrova.persistence.catalog.api.source
       - org.pangrova.persistence.catalog.api.synchronization
     pomDependencies:
       pangrova-batch: test
@@ -2517,6 +2519,7 @@ artifacts:
       - org.pangrova.persistence.catalog.api.exception
       - org.pangrova.persistence.catalog.api.invalidation
       - org.pangrova.persistence.catalog.api.projection
+      - org.pangrova.persistence.catalog.api.source
       - org.pangrova.persistence.catalog.api.synchronization
     providers:
       {}
@@ -4359,7 +4362,6 @@ artifacts:
       - org.pangrova.server.coordinator.http.endpoint
       - org.pangrova.server.coordinator.http.endpoint.catalog
       - org.pangrova.server.coordinator.http.endpoint.copy
-      - org.pangrova.server.coordinator.http.endpoint.exception
       - org.pangrova.server.coordinator.http.endpoint.file
       - org.pangrova.server.coordinator.http.enums
       - org.pangrova.server.coordinator.http.request

@@ -104,6 +104,60 @@ TEST(ColumnarImportLayoutTest, VariableWidthImportsOnlyVisiblePayloadWithoutCopy
   expectVariableWindow<arrow::LargeBinaryBuilder, arrow::LargeBinaryArray>(arrow::large_binary());
 }
 
+template <typename Builder>
+void expectSlicedView(const std::shared_ptr<arrow::DataType>& type,
+    const facebook::velox::TypePtr& expectedType) {
+  Builder builder;
+  builder.SetBlockSize(32);
+  const std::string first(30, 'a');
+  const std::string second(31, 'b');
+  const std::string third(32, 'c');
+  ASSERT_TRUE(builder.Append(first).ok());
+  ASSERT_TRUE(builder.Append("inline").ok());
+  ASSERT_TRUE(builder.Append(second).ok());
+  ASSERT_TRUE(builder.AppendNull().ok());
+  ASSERT_TRUE(builder.Append(third).ok());
+  auto full = builder.Finish().ValueOrDie();
+  auto source = full->Slice(1, 4);
+  auto schema = arrow::schema({arrow::field("media", type, true)});
+  auto input = arrow::RecordBatch::Make(schema, 4, {source});
+  auto task = pangrova::test::testLeafPool("view-layout-" + type->ToString());
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(task);
+  ColumnarImportUsage usage;
+  auto normalized = normalizeImportLayout(*input, pool, usage).ValueOrDie();
+  ASSERT_TRUE(normalized->ValidateFull().ok());
+  EXPECT_TRUE(normalized->Equals(*input));
+  EXPECT_TRUE(normalized->schema()->Equals(*schema, true));
+  auto actual = normalized->column(0);
+  EXPECT_EQ(actual->offset(), 0);
+  EXPECT_EQ(actual->data()->buffers.at(1)->data(),
+      full->data()->buffers.at(1)->data() + arrow::BinaryViewType::kSize);
+  EXPECT_EQ(actual->data()->buffers.at(1)->size(), 4 * arrow::BinaryViewType::kSize);
+  ASSERT_GT(actual->data()->buffers.size(), 3);
+  ASSERT_EQ(actual->data()->buffers.size(), full->data()->buffers.size());
+  for (size_t i = 2; i < actual->data()->buffers.size(); ++i) {
+    EXPECT_EQ(actual->data()->buffers[i], full->data()->buffers[i]);
+  }
+  EXPECT_EQ(usage.allocatedOffsetBytes, 0);
+  EXPECT_EQ(usage.copiedBytes, 1); // Only the sliced validity bitmap.
+  ArrowCData exported;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
+  auto imported = std::dynamic_pointer_cast<facebook::velox::RowVector>(
+      facebook::velox::importFromArrowAsOwner(exported.schema, exported.array, task.get()));
+  ASSERT_NE(imported, nullptr);
+  ASSERT_TRUE(imported->childAt(0)->type()->equivalent(*expectedType));
+  facebook::velox::DecodedVector values(*imported->childAt(0));
+  EXPECT_EQ(values.valueAt<facebook::velox::StringView>(0).str(), "inline");
+  EXPECT_EQ(values.valueAt<facebook::velox::StringView>(1).str(), second);
+  EXPECT_TRUE(values.isNullAt(2));
+  EXPECT_EQ(values.valueAt<facebook::velox::StringView>(3).str(), third);
+}
+
+TEST(ColumnarImportLayoutTest, SlicedStringAndBinaryViewsKeepOriginalVariadicPayloads) {
+  expectSlicedView<arrow::StringViewBuilder>(arrow::utf8_view(), facebook::velox::VARCHAR());
+  expectSlicedView<arrow::BinaryViewBuilder>(arrow::binary_view(), facebook::velox::VARBINARY());
+}
+
 TEST(ColumnarImportLayoutTest, SlicedCanonicalUuidPreservesTypeAndSharesBigEndianPayload) {
   arrow::FixedSizeBinaryBuilder builder(arrow::fixed_size_binary(16));
   ASSERT_TRUE(builder.Append(std::string(16, '\0')).ok());

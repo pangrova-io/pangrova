@@ -500,6 +500,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
          * EOF, early close or a failed read. Each entered Native range still checks its own fence.
          */
         java.io.InputStream openStream(ConnectorSession session, long offset, long length, int windowBytes) {
+            return openOwnedRange(session, (checkpoint, release) -> RetainedBlobTransfer.open(size(), offset, length,
+                    windowBytes, (position, count) -> read(session, position, count), checkpoint, release));
+        }
+
+        /** Private seekable view of the same exact admitted extent and its fixed Native read byte allowance. */
+        java.nio.channels.SeekableByteChannel openChannel(ConnectorSession session, long offset, long length,
+                int windowBytes) {
+            return openOwnedRange(session, (checkpoint, release) -> RetainedBlobTransfer.openChannel(size(), offset,
+                    length, windowBytes, (position, count) -> read(session, position, count), checkpoint, release));
+        }
+
+        private <T> T openOwnedRange(ConnectorSession session,
+                java.util.function.BiFunction<Runnable, Runnable, T> open) {
             var query = session.getQueryAuthority().orElseThrow();
             var operation = query.enterOperation();
             try {
@@ -512,8 +525,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     }
                 };
                 checkpoint.run();
-                return RetainedBlobTransfer.open(size(), offset, length, windowBytes,
-                        (position, count) -> read(session, position, count), checkpoint, operation::close);
+                return open.apply(checkpoint, operation::close);
             } catch (RuntimeException | Error failure) {
                 try {
                     operation.close();

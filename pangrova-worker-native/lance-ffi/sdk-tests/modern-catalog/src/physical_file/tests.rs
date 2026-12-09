@@ -223,6 +223,69 @@ fn actual_modern_v2_0_writer_reader_preserve_old_wire_grammar_projection_and_c_d
 }
 
 #[test]
+fn actual_physical_versions_project_literal_media_field_names_in_requested_order() {
+    runtime().block_on(async {
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("frame", DataType::Int64, false)),
+            Arc::new(Int64Array::from(vec![101, 102, 103])) as arrow_array::ArrayRef,
+        )]);
+        let expected = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef),
+            ("media`label", Arc::new(StringArray::from(vec!["rgb", "depth", "sound"]))),
+            ("payload,raw", Arc::new(StringArray::from(vec!["near", "far", "quiet"]))),
+            ("sample", Arc::new(nested)),
+        ]).unwrap();
+        for version in [ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1] {
+            let stage = crate::physical_stage::FileStage::new(
+                &std::env::temp_dir(), FILE_BOUND as u64,
+            ).unwrap();
+            let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+                stage.bounded_store(Arc::new(LocalFileSystem::new())),
+            ));
+            let path = stage.object().clone();
+            let mut writer = versions::create_writer(
+                version,
+                store.create(&path).await.unwrap(),
+                Schema::try_from(expected.schema().as_ref()).unwrap(),
+                FileWriterOptions {
+                    data_cache_bytes: Some(IO_BUDGET),
+                    max_page_bytes: Some(IO_BUDGET),
+                    keep_original_array: Some(false),
+                },
+            ).unwrap();
+            writer.write_batch(&expected).await.unwrap();
+            let summary = writer.finish().await.unwrap();
+            assert_eq!(summary.num_rows, 3);
+            let reader = open_exact_file(
+                receipt(store.inner.clone(), &path).await,
+                version, 3,
+                Some(legacy_digest(expected.schema().as_ref()).unwrap()),
+                METADATA_BUDGET,
+            ).await.unwrap();
+
+            let projection = ["payload,raw", "sample", "media`label"];
+            let batches = read_projected(&reader, &projection, 1..3, 1)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let expected = expected.project(&[2, 3, 1]).unwrap().slice(1, 2);
+            assert_eq!(batches.len(), 2);
+            for (index, batch) in batches.iter().enumerate() {
+                assert_eq!(batch.num_rows(), 1);
+                assert_eq!(batch.num_columns(), projection.len());
+                for (ordinal, name) in projection.iter().enumerate() {
+                    assert_eq!(batch.schema().field(ordinal).name().as_str(), *name);
+                    assert_eq!(
+                        batch.column(ordinal).to_data(),
+                        expected.column(ordinal).slice(index, 1).to_data(),
+                    );
+                }
+            }
+            drop(reader);
+            stage.close().unwrap();
+        }
+    });
+}
+
+#[test]
 fn modern_writer_abort_does_not_publish_fixture_object() {
     runtime().block_on(async {
         let stage = crate::physical_stage::FileStage::new(

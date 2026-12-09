@@ -16,6 +16,8 @@ import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.MultipartPartManifest;
 import org.pangrova.filesystem.api.object.UploadedPart;
+import org.pangrova.filesystem.oss.transfer.OssMultipartAbort;
+import org.pangrova.filesystem.oss.transfer.OssMultipartAcknowledgement;
 
 /** Immutable, never-versioned content publication, using only the official SDK.
  * An acknowledged upload is joined and settled within its publication call. */

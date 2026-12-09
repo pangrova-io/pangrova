@@ -1,0 +1,70 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.ByteArraySerializer;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.postgresql.ds.PGSimpleDataSource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+/** Real committed Kafka MERGE, original SDK Worker lifecycle and durable successor publication. */
+@Testcontainers
+class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
+    @Container
+    private static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.0")
+            .withEnv("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+            .withEnv("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1");
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recoverCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)
+            throws Exception {
+        verify((PGSimpleDataSource) MigratedPostgres.create(), directory, published, KAFKA.getBootstrapServers());
+    }
+
+    static void verify(PGSimpleDataSource db, Path directory, boolean published, String bootstrap) throws Exception {
+        String topic = "cdc-worker-recovery-" + UUID.randomUUID();
+        try (var admin = AdminClient.create(Map.of("bootstrap.servers", bootstrap))) {
+            admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get(30, TimeUnit.SECONDS);
+        }
+        try (var producer = new KafkaProducer<byte[], byte[]>(Map.of(
+                "bootstrap.servers", bootstrap, "transactional.id", "fixture-" + UUID.randomUUID(),
+                "key.serializer", ByteArraySerializer.class.getName(),
+                "value.serializer", ByteArraySerializer.class.getName()))) {
+            producer.initTransactions();
+            producer.beginTransaction();
+            send(producer, topic, (byte) 1, """
+                    {"type":"UPDATE","database":"raw","table":"events","es":1700000000000,
+                     "data":[{"id":1,"region":"q","value":9}],"old":[{"region":"x","value":4}]}
+                    """);
+            send(producer, topic, (byte) 2, """
+                    {"type":"DELETE","database":"raw","table":"events","es":1700000001000,
+                     "data":[{"id":2,"region":"x","value":8}]}
+                    """);
+            producer.commitTransaction();
+        }
+        CdcPreparedSdkRecoveryIntegrationTest.verify(db, directory, published,
+                Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest"));
+    }
+
+    private static void send(KafkaProducer<byte[], byte[]> producer, String topic, byte key, String value)
+            throws Exception {
+        producer.send(new ProducerRecord<>(topic, 0, new byte[] {key}, value.getBytes(StandardCharsets.UTF_8)))
+                .get(30, TimeUnit.SECONDS);
+    }
+}

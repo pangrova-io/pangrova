@@ -404,8 +404,35 @@ pub(crate) async fn read_projected(
             "Invalid bounded physical row interval or projection",
         ));
     }
+    // The C ABI requests exact top-level names, not SDK nested path expressions.
+    // Keep the physical field IDs and full child trees from the opened file.
+    let full = reader.schema();
+    let fields = columns
+        .iter()
+        .map(|column| {
+            full.fields
+                .iter()
+                .find(|field| field.name.as_str() == *column)
+                .cloned()
+                .ok_or_else(|| Error::invalid_input(format!("Unknown physical field: {column}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let selected = Schema {
+        fields,
+        metadata: full.metadata.clone(),
+    };
+    // This is the official SDK mapping for the opened version's complete schema.
+    // Structural layouts use -1 for virtual parent fields, not physical columns.
+    let (field_ids, column_indices) = versions::data_file_columns(reader.version(), full);
+    let mapping = field_ids
+        .into_iter()
+        .zip(column_indices)
+        .filter_map(|(field_id, column_index)| {
+            (column_index >= 0).then_some((field_id as u32, column_index as u32))
+        })
+        .collect();
     let projection =
-        versions::reader_projection_from_column_names(reader.version(), reader.schema(), columns)?;
+        versions::reader_projection_from_field_ids(reader.version(), &selected, &mapping)?;
     let ranges: Arc<[Range<u64>]> = Arc::from(vec![interval]);
     let stream = reader
         .read_stream_projected(

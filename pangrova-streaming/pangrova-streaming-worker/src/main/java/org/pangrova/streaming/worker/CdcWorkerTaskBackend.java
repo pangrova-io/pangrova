@@ -16,6 +16,8 @@ import org.pangrova.streaming.cdc.CdcRangeIngestResult;
 import org.pangrova.streaming.cdc.CdcRangeIngestSpec;
 import org.pangrova.streaming.cdc.CdcRangeIngestor;
 import org.pangrova.streaming.cdc.CdcTaskRange;
+import org.pangrova.streaming.cdc.CdcRangeBatchWriter;
+import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -169,6 +171,52 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
         return session;
     }
 
+    /** Retains the admitted operation check for both batch and existing ordered streaming writers. */
+    private record TaskRangeWriter(CdcRangeBatchWriter delegate, Set<CdcWriteOperation> allowed)
+            implements CdcRangeBatchWriter {
+        @Override
+        public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
+            requireAllowedOperations(envelopes);
+            return delegate.writeBatch(envelopes);
+        }
+
+        @Override
+        public boolean requiresSingleRange() {
+            return delegate.requiresSingleRange();
+        }
+
+        @Override
+        public Optional<OrderedRange> openOrderedRange() {
+            return delegate.openOrderedRange().map(range -> new OrderedRange() {
+                @Override
+                public void append(List<CdcEnvelope> envelopes) {
+                    requireAllowedOperations(envelopes);
+                    range.append(envelopes);
+                }
+
+                @Override
+                public List<byte[]> finish() {
+                    return range.finish();
+                }
+
+                @Override
+                public void close() {
+                    range.close();
+                }
+            });
+        }
+
+        private void requireAllowedOperations(List<CdcEnvelope> envelopes) {
+            for (var envelope : envelopes) {
+                var operation = CdcWriteOperation.valueOf(
+                        "CDC_WRITE_OPERATION_" + envelope.operation().name());
+                if (!allowed.contains(operation)) {
+                    throw new IllegalArgumentException("CDC stream is not authorized for " + envelope.operation());
+                }
+            }
+        }
+    }
+
     private final class Session {
         private final TaskRequest request;
         private final CdcRangeIngestSpec spec;
@@ -245,17 +293,9 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
                         throw new IllegalArgumentException("CDC Worker converter differs from its admitted format");
                     }
                     Set<CdcWriteOperation> allowed = Set.copyOf(request.getCdcIngest().getAllowedOperationsList());
-                    result = new CdcRangeIngestor(spec, opened.sourceReader(), opened.converter(), envelopes -> {
-                        for (var envelope : envelopes) {
-                            var operation = CdcWriteOperation.valueOf(
-                                    "CDC_WRITE_OPERATION_" + envelope.operation().name());
-                            if (!allowed.contains(operation)) {
-                                throw new IllegalArgumentException(
-                                        "CDC stream is not authorized for " + envelope.operation());
-                            }
-                        }
-                        return opened.writer().writeBatch(envelopes);
-                    }, cancelled::get).ingest(opened.writer().requiresSingleRange());
+                    var writer = new TaskRangeWriter(opened.writer(), allowed);
+                    result = new CdcRangeIngestor(spec, opened.sourceReader(), opened.converter(), writer,
+                            cancelled::get).ingest();
                 }
                 report = WorkerTerminalTaskReports.workerExecuted(request, CdcWorkerEventTimeReport.from(result));
                 fragments = result.commitFragments();

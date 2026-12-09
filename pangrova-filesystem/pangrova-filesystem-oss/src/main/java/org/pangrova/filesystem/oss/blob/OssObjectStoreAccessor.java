@@ -54,6 +54,9 @@ import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.blob.exception.InitialRevisionAbsence;
+import org.pangrova.filesystem.oss.transfer.OssMultipartAbort;
+import org.pangrova.filesystem.oss.transfer.OssMultipartAcknowledgement;
+import org.pangrova.filesystem.oss.transfer.OssMutationOutcome;
 
 /** Versioned OSS file-plane adapter. Every data mutation is bound to a real acknowledged generation. */
 final class OssObjectStoreAccessor implements ObjectStoreAccessor {

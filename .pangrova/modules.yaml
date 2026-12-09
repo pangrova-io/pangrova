@@ -393,7 +393,7 @@ artifacts:
   pangrova-filesystem-oss:
     path: pangrova-filesystem/pangrova-filesystem-oss
     moduleName: org.pangrova.filesystem.oss
-    packageRoots: [org.pangrova.filesystem.oss.blob]
+    packageRoots: [org.pangrova.filesystem.oss.blob, org.pangrova.filesystem.oss.transfer]
     exports: [org.pangrova.filesystem.oss.blob]
     allowedImports: [pangrova-filesystem-api, pangrova-common]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-ai-worker, pangrova-ai-control]

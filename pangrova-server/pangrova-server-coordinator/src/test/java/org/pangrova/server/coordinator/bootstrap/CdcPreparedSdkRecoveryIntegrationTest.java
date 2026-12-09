@@ -7,6 +7,8 @@ import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.coordinator.query.task.DefaultWriteCommitReconciler;
 import org.pangrova.coordinator.query.task.report.CanonicalTaskReportValidator;
 import org.pangrova.coordinator.query.task.write.WriteCommitRecoveryService;
@@ -54,6 +56,10 @@ import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
 import org.pangrova.streaming.worker.CdcWorkerTaskBackend;
 import org.pangrova.streaming.worker.CdcWorkerTaskOptions;
 import org.pangrova.streaming.worker.CdcWorkerTaskResources;
+import org.pangrova.streaming.worker.CdcWorkerTaskResourcesProvider;
+import org.pangrova.streaming.worker.ConfiguredCdcWorkerTaskResourcesProvider;
+import org.pangrova.streaming.coordinator.CdcSourceRegistry;
+import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.testfixtures.tableformat.PaimonCdcSdkTestTable;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -67,17 +73,20 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Actual JDBC Paimon publication, original Worker-JVM join, and PostgreSQL successor recovery.
- * Source records and transport are local component fixtures; this does not qualify remote or Native placement.
+ * Transport is a local component fixture; source records can use an independently configured live Kafka broker.
+ * This does not qualify remote or Native placement.
  */
 class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     private static final String CATALOG = "lake";
@@ -98,6 +107,11 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     }
 
     static void verify(PGSimpleDataSource db, Path directory, boolean published) throws Exception {
+        verify(db, directory, published, Map.of());
+    }
+
+    static void verify(PGSimpleDataSource db, Path directory, boolean published,
+            Map<String, String> kafkaProperties) throws Exception {
         var table = new PaimonCdcSdkTestTable(directory, db.getURL(), db.getUser(),
                 db.getPassword() == null ? "" : db.getPassword());
         long base = table.initialize();
@@ -107,7 +121,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         try {
             var worker = openCatalog(table, descriptor);
             try {
-                recoverSdkPublication(db, table, coordinator, worker, base, published);
+                recoverSdkPublication(db, table, coordinator, worker, base, published, kafkaProperties);
             } finally {
                 worker.shutdown();
             }
@@ -121,49 +135,59 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
     }
 
     private static void recoverSdkPublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
-            ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published)
-            throws Exception {
+            ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
+            Map<String, String> kafkaProperties) throws Exception {
+        boolean kafka = !kafkaProperties.isEmpty();
         var stream = new StreamState("stream-" + UUID.randomUUID(), TENANT, "checkpoint-" + UUID.randomUUID(),
-                StreamLifecycleState.RUNNING, "lake.raw.events", "fixture", Map.of("topic", "orders"),
+                StreamLifecycleState.RUNNING, "lake.raw.events", kafka ? "kafka" : "fixture",
+                kafka ? kafkaProperties : Map.of("topic", "orders"),
                 "canal-json", Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT,UPDATE,DELETE"),
                 PRINCIPAL, COORDINATOR, 1L, 1, null, 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
+        var sources = CdcSourceRegistry.discover(CdcPreparedSdkRecoveryIntegrationTest.class.getClassLoader());
+        try (var observer = kafka ? sources.open(stream) : null) {
+            var initial = kafka ? observer.initialPositions(observer.partitions())
+                    : Map.of(PARTITION, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 2, 0));
+            Supplier<CdcSourceInventory> inventory = () -> kafka ? observer.exactInventory().orElseThrow() : INVENTORY;
+            var observation = new SourceObservation(stream, inventory.get(), initial, inventory);
+            recoverObservedPublication(db, table, catalog, worker, base, published, observation, sources);
+        }
+    }
+
+    private record SourceObservation(StreamState stream, CdcSourceInventory inventory,
+            Map<TopicPartitionOffset, CdcInitialPosition> initial, Supplier<CdcSourceInventory> current) { }
+
+    private static void recoverObservedPublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
+            ConnectorCatalogHandle catalog, ConnectorCatalogHandle worker, long base, boolean published,
+            SourceObservation observation, CdcSourceRegistry sources) throws Exception {
+        var stream = observation.stream();
         var offsets = new JdbcStreamOffsetStore(db);
         var writes = new JdbcWriteCommitJournal(db);
         var prepared = new JdbcCdcPreparedExecutionStore(db);
         var anchors = new JdbcExecutionAnchorStore(db);
         assertThat(new JdbcStreamStateStore(db).createState(stream)).isTrue();
-        assertThat(offsets.freezeObservedPositions(stream, INVENTORY,
-                Map.of(PARTITION, new CdcInitialPosition(CdcInitialPositionOrigin.EARLIEST, 0, 2, 0))))
-                .isEqualTo(Map.of(PARTITION, 0L));
+        assertThat(observation.inventory().partitions()).hasSize(1);
+        var extent = observation.inventory().partitions().get(0);
+        var partition = new TopicPartitionOffset(extent.topic(), extent.partition());
+        var starts = Map.of(partition, 0L);
+        var ends = Map.of(partition, extent.endOffset());
+        assertThat(extent.beginOffset()).isZero();
+        assertThat(extent.endOffset()).isEqualTo("kafka".equals(stream.sourceProvider()) ? 3L : 2L);
+        assertThat(offsets.freezeObservedPositions(stream, observation.inventory(), observation.initial()))
+                .isEqualTo(starts);
         var leases = new JdbcDistributedLease(db);
         var leader = leases.tryAcquire("coordinator_leader", COORDINATOR, Duration.ofMinutes(5)).orElseThrow();
         var anchor = anchors.tryAcquire("cdc-" + UUID.randomUUID(), COORDINATOR,
                 UUID.randomUUID().toString(), Duration.ofMinutes(5)).orElseThrow();
 
         var session = new Session();
-        var writePlan = CdcWriteAuthority.allocate(stream, catalog, session, request -> {
-            // This isolated fixture's named principal holds these exact declared rights.
-            // The compiled declaration and canonical receipt are real, not a fabricated production grant.
-            assertThat(request.session().getUser()).isEqualTo(PRINCIPAL);
-            assertThat(request.requiredWritePrivileges()).containsExactlyInAnyOrder(
-                    Privilege.INSERT, Privilege.UPDATE, Privilege.DELETE);
-            var permissions = request.requiredWritePrivileges().stream().map(operation ->
-                    new DeferredAuthorizationScope.TablePermission(request.table(), Set.of(), operation,
-                            AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())).toList();
-            return DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(permissions,
-                    Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(
-                            request.compiledDeclaration(), List.of()))));
-        });
-        assertThat(writePlan.outputHandle().writeBaseSnapshotId()).hasValue(base);
-        assertThat(writePlan.writeBinding()).isEqualTo(ConnectorWriteBindingFactory.create(catalog,
-                writePlan.outputHandle()));
+        var writePlan = allocateMerge(stream, catalog, session, base);
         var attempt = TaskAttemptId.newBuilder().setTaskId(anchor.executionId() + "-task")
                 .setQueryOrJobId(anchor.executionId()).setPlanEpoch(1).setControlEpoch(1)
                 .setFencingToken(anchor.fencingToken()).setExecutionOwner(ExecutionOwnerIdentity.newBuilder()
                         .setOwnerId(anchor.ownerId()).setOwnerIncarnation(anchor.ownerIncarnation())
                         .setFencingToken(anchor.fencingToken())).build();
-        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(INVENTORY), writePlan,
-                Map.of(PARTITION, 0L), 2, 2, 1, attempt,
+        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(observation.inventory()), writePlan,
+                starts, extent.endOffset(), extent.endOffset(), 1, attempt,
                 SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL).build(),
                 StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
                         .setNativeMemoryBytes(1_048_576).setJvmHeapBytes(128L * 1024 * 1024).build(),
@@ -172,17 +196,21 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
         assertThat(plan.tasks()).hasSize(1);
 
         var closed = new AtomicBoolean();
+        CdcWorkerTaskResourcesProvider provider = "kafka".equals(stream.sourceProvider())
+                ? configuredWorkerResources(worker, sources, stream.sourceProperties(), closed)
+                : request -> resources(worker, request, closed);
         var workerId = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
         var tracker = new CoordinatorTaskTracker();
         var completions = new CdcTaskCompletionRegistry(tracker);
         var validator = new CanonicalTaskReportValidator();
         try (var taskJournal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 100));
-                var backend = new CdcWorkerTaskBackend(request -> resources(worker, request, closed),
-                        new CdcWorkerTaskOptions(10, Duration.ofMillis(1), Duration.ofSeconds(2)))) {
+                var backend = new CdcWorkerTaskBackend(provider,
+                        new CdcWorkerTaskOptions("kafka".equals(stream.sourceProvider()) ? 1 : 10,
+                                Duration.ofMillis(250), Duration.ofSeconds(30)))) {
             var preparedIntent = new AtomicReference<WriteCommitEntry>();
             var execution = new CdcStreamExecution(CdcPreparedWorkerExecutionTest.joinedWorkerDispatch(anchor,
                     workerId, tracker, completions, validator, taskJournal, backend,
-                    () -> assertThat(closed.get()).isTrue()), completions, writes, intent -> {
+                    30_000, () -> assertThat(closed.get()).isTrue()), completions, writes, intent -> {
                         assertThat(writes.getEntry(intent.queryId()).orElseThrow().state())
                                 .isEqualTo(WriteCommitState.PENDING);
                         CdcPreparedWorkerExecutionTest.assertReceipt(db, intent.queryId(), intent.commitFingerprint());
@@ -199,7 +227,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                     }, Duration.ofSeconds(30), Optional.empty(), prepared::record);
             assertThatThrownBy(() -> execution.execute(plan, writePlan, stream, session, base,
                     System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
-                    () -> INVENTORY)).hasMessageContaining("fixture original publisher response interrupted");
+                    observation.current())).hasMessageContaining("fixture original publisher response interrupted");
 
             var intent = preparedIntent.get();
             assertThat(intent).isNotNull();
@@ -208,7 +236,7 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
             var originallyPublished = table.publishedSnapshot(intent.commitFingerprint());
             assertThat(originallyPublished.isPresent()).isEqualTo(published);
             assertThat(table.rows(base)).containsExactlyInAnyOrderElementsOf(BEFORE);
-            assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(PARTITION, 0L));
+            assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(starts);
             assertThat(anchors.yield(anchor)).isTrue();
             leases.release(leader.leaseKey(), leader.holderId(), leader.epoch());
             // The original Worker is joined and both original SDK connector instances exit.
@@ -216,45 +244,118 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
             catalog.shutdown();
 
             CdcPreparedWorkerExecutionTest.recoverPrepared(db, anchors, taskJournal, prepared, offsets, stream,
-                    anchor, intent, (ha, claim) -> {
-                        var successor = openCatalog(table, catalog.getDescriptor());
-                        try {
-                            var journal = new JdbcWriteCommitJournal(db);
-                            var quarantine = new JdbcWriteCommitQuarantineStore(db);
-                            var recovery = new WriteCommitRecoveryService(journal,
-                                    new DefaultWriteCommitReconciler(journal, name ->
-                                            CATALOG.equals(name) ? successor : null), quarantine);
-                            var tokens = Map.of(claim.executionId(), claim.fencingToken());
-                            var report = recovery.recover(tokens, ha::validateDurableExecutionToken);
-                            assertThat(report.pending()).isOne();
-                            assertThat(report.committed()).isOne();
-                            assertThat(report.aborted()).isZero();
-                            assertThat(report.quarantined()).isZero();
-                            assertThat(report.deferredExecutionIds()).isEmpty();
-                            assertThat(quarantine.exists(intent.queryId(), intent.commitFingerprint())).isFalse();
-                            assertThat(journal.getReceipt(intent.queryId()).orElseThrow().cdcSource())
-                                    .isEqualTo(intent.cdcSource());
-                            assertThat(recovery.recover(tokens, ha::validateDurableExecutionToken).pending()).isZero();
-                            assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(PARTITION, 0L));
-                        } finally {
-                            successor.shutdown();
-                        }
+                    anchor, intent, new CdcPreparedWorkerExecutionTest.CheckpointOffsets(starts, ends), (ha, claim) -> {
+                        reconcilePublication(db, table, catalog, offsets, stream, intent, starts, ha, claim);
                     });
 
-            assertThat(anchors.isQueryRetired(anchor.executionId())).isTrue();
-            assertThat(prepared.observe(anchor.executionId())).isEmpty();
-            var recovered = new JdbcWriteCommitJournal(db).getReceipt(intent.queryId()).orElseThrow();
-            assertThat(recovered.commitFingerprint()).isEqualTo(intent.commitFingerprint());
-            assertThat(recovered.cdcSource()).isEqualTo(intent.cdcSource());
-            assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(PARTITION, 2L));
-            long selected = table.publishedSnapshot(intent.commitFingerprint()).orElseThrow();
-            if (originallyPublished.isPresent()) {
-                assertThat(selected).isEqualTo(originallyPublished.orElseThrow());
-            }
-            assertThat(table.latestSnapshot()).isEqualTo(selected);
-            assertThat(table.rows(base)).containsExactlyInAnyOrderElementsOf(BEFORE);
-            assertThat(table.rows(selected)).containsExactlyInAnyOrderElementsOf(AFTER);
+            assertRecoveredPublication(db, table, base, originallyPublished, anchor, intent, stream, ends);
         }
+    }
+
+    private static void assertRecoveredPublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
+            long base, OptionalLong originallyPublished, ExecutionAnchor anchor, WriteCommitEntry intent,
+            StreamState stream, Map<TopicPartitionOffset, Long> ends) throws Exception {
+        assertThat(new JdbcExecutionAnchorStore(db).isQueryRetired(anchor.executionId())).isTrue();
+        assertThat(new JdbcCdcPreparedExecutionStore(db).observe(anchor.executionId())).isEmpty();
+        var recovered = new JdbcWriteCommitJournal(db).getReceipt(intent.queryId()).orElseThrow();
+        assertThat(recovered.commitFingerprint()).isEqualTo(intent.commitFingerprint());
+        assertThat(recovered.cdcSource()).isEqualTo(intent.cdcSource());
+        assertThat(new JdbcStreamOffsetStore(db).loadOffsets(stream.streamName())).isEqualTo(ends);
+        long selected = table.publishedSnapshot(intent.commitFingerprint()).orElseThrow();
+        if (originallyPublished.isPresent()) {
+            assertThat(selected).isEqualTo(originallyPublished.orElseThrow());
+        }
+        assertThat(table.latestSnapshot()).isEqualTo(selected);
+        assertThat(table.rows(base)).containsExactlyInAnyOrderElementsOf(BEFORE);
+        assertThat(table.rows(selected)).containsExactlyInAnyOrderElementsOf(AFTER);
+    }
+
+    private static CdcWriteAuthority.CdcWritePlan allocateMerge(StreamState stream, ConnectorCatalogHandle catalog,
+            ConnectorSession session, long base) {
+        var writePlan = CdcWriteAuthority.allocate(stream, catalog, session, request -> {
+            // This isolated fixture's named principal holds these exact declared rights.
+            // The compiled declaration and canonical receipt are real, not a fabricated production grant.
+            assertThat(request.session().getUser()).isEqualTo(PRINCIPAL);
+            assertThat(request.requiredWritePrivileges()).containsExactlyInAnyOrder(
+                    Privilege.INSERT, Privilege.UPDATE, Privilege.DELETE);
+            var permissions = request.requiredWritePrivileges().stream().map(operation ->
+                    new DeferredAuthorizationScope.TablePermission(request.table(), Set.of(), operation,
+                            AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())).toList();
+            return DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(permissions,
+                    Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(
+                            request.compiledDeclaration(), List.of()))));
+        });
+        assertThat(writePlan.outputHandle().writeBaseSnapshotId()).hasValue(base);
+        assertThat(writePlan.writeBinding()).isEqualTo(ConnectorWriteBindingFactory.create(catalog,
+                writePlan.outputHandle()));
+        return writePlan;
+    }
+
+    private static void reconcilePublication(PGSimpleDataSource db, PaimonCdcSdkTestTable table,
+            ConnectorCatalogHandle catalog, JdbcStreamOffsetStore offsets, StreamState stream, WriteCommitEntry intent,
+            Map<TopicPartitionOffset, Long> starts, HighAvailabilityCoordinationService ha, ExecutionAnchor claim) {
+        var successor = openCatalog(table, catalog.getDescriptor());
+        try {
+            var journal = new JdbcWriteCommitJournal(db);
+            var quarantine = new JdbcWriteCommitQuarantineStore(db);
+            var recovery = new WriteCommitRecoveryService(journal,
+                    new DefaultWriteCommitReconciler(journal, name ->
+                            CATALOG.equals(name) ? successor : null), quarantine);
+            var tokens = Map.of(claim.executionId(), claim.fencingToken());
+            var report = recovery.recover(tokens, ha::validateDurableExecutionToken);
+            assertThat(report.pending()).isOne();
+            assertThat(report.committed()).isOne();
+            assertThat(report.aborted()).isZero();
+            assertThat(report.quarantined()).isZero();
+            assertThat(report.deferredExecutionIds()).isEmpty();
+            assertThat(quarantine.exists(intent.queryId(), intent.commitFingerprint())).isFalse();
+            assertThat(journal.getReceipt(intent.queryId()).orElseThrow().cdcSource())
+                    .isEqualTo(intent.cdcSource());
+            assertThat(recovery.recover(tokens, ha::validateDurableExecutionToken).pending()).isZero();
+            assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(starts);
+        } finally {
+            successor.shutdown();
+        }
+    }
+
+    private static CdcWorkerTaskResourcesProvider configuredWorkerResources(ConnectorCatalogHandle worker,
+            CdcSourceRegistry sources, Map<String, String> properties, AtomicBoolean released) {
+        var resolver = new CatalogResourceResolver() {
+            private CatalogResources bound;
+            private String taskId;
+
+            @Override
+            public void bindTask(String id, TaskRequest request) {
+                assertThat(bound).isNull();
+                assertThat(request.getAttempt().getTaskId()).isEqualTo(id);
+                var binding = request.getCdcIngest().getWrite();
+                var output = binding.getConnector().getOutputHandle();
+                var handle = worker.getOutputHandleCodec().deserialize(output.getCodecVersion(),
+                        output.getPayload().toByteArray());
+                assertThat(ConnectorWriteBindingFactory.create(worker, handle)).isEqualTo(binding);
+                bound = new CatalogResources(worker.getPageSinkProvider(), new Session(), handle,
+                        output.getWriteColumnNamesList());
+                taskId = id;
+            }
+
+            @Override
+            public CatalogResources resolve(String id) {
+                assertThat(taskId).isEqualTo(id);
+                assertThat(bound).isNotNull();
+                return bound;
+            }
+
+            @Override
+            public void releaseTask(String id) {
+                assertThat(taskId).isEqualTo(id);
+                assertThat(bound).isNotNull();
+                bound = null;
+                taskId = null;
+                assertThat(released.compareAndSet(false, true)).isTrue();
+            }
+        };
+        return new ConfiguredCdcWorkerTaskResourcesProvider(sources, CdcRecordConverterRegistry.discover(
+                CdcPreparedSdkRecoveryIntegrationTest.class.getClassLoader()), resolver, ignored -> properties);
     }
 
     private static CdcWorkerTaskResources resources(ConnectorCatalogHandle worker, TaskRequest request,

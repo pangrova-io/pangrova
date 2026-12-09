@@ -8,10 +8,12 @@ import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import org.pangrova.persistence.catalog.api.exception.LanceSnapshotConflictException;
+import org.pangrova.persistence.catalog.api.source.LanceSnapshotRegistry;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
-import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
 
 /**
  * JAX-RS resource exposing external Lance snapshot registration.
@@ -45,37 +47,29 @@ public final class LanceSnapshotResource {
     /** Registers an external Lance snapshot. */
     @POST
     public Response registerSnapshot(SnapshotRegistrationRequest request) {
-        if (request == null || !request.isValid()) {
-            return Response.status(Response.Status.BAD_REQUEST)
-                    .entity("{\"error\":\"datasetUri, version, manifestPath, "
-                            + "manifestSha256 and schemaSha256 are required\"}")
-                    .build();
+        if (request == null) {
+            return Response.status(Response.Status.BAD_REQUEST).entity(Map.of("error", "request is required")).build();
         }
-        var snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
-                request.datasetUri, request.version, request.manifestPath,
-                request.manifestSha256, request.schemaSha256);
+        LanceSnapshotRegistry.RegisteredSnapshot snapshot;
+        try {
+            snapshot = LanceSnapshotRegistry.RegisteredSnapshot.fromExternal(
+                    request.datasetUri(), request.version(), request.manifestPath(),
+                    request.manifestSha256(), request.schemaSha256());
+        } catch (IllegalArgumentException invalid) {
+            return Response.status(Response.Status.BAD_REQUEST).entity(Map.of("error", invalid.getMessage())).build();
+        }
         LanceSnapshotRegistry.RegisteredSnapshot persisted;
         try {
             persisted = registry.register(snapshot);
-        } catch (SnapshotConflictException conflict) {
-            return Response.status(Response.Status.CONFLICT)
-                    .entity("{\"error\":\"" + conflict.getMessage().replace("\"", "'") + "\"}")
-                    .build();
+        } catch (LanceSnapshotConflictException conflict) {
+            return Response.status(Response.Status.CONFLICT).entity(Map.of("error", conflict.getMessage())).build();
         }
         return Response.status(Response.Status.CREATED)
                 .entity(SnapshotResponse.from(persisted)).build();
     }
 
     public record SnapshotRegistrationRequest(String datasetUri, long version, String manifestPath,
-            String manifestSha256, String schemaSha256) {
-        boolean isValid() {
-            return datasetUri != null && !datasetUri.isBlank()
-                    && version > 0
-                    && manifestPath != null && !manifestPath.isBlank()
-                    && manifestSha256 != null && !manifestSha256.isBlank()
-                    && schemaSha256 != null && !schemaSha256.isBlank();
-        }
-    }
+            String manifestSha256, String schemaSha256) {}
 
     public record SnapshotResponse(String datasetUri, long version, String manifestPath,
             String manifestSha256, String schemaSha256, long registeredAtMs) {

@@ -114,11 +114,11 @@ class CdcStreamExecutionTest {
         var execution = new CdcStreamExecution(task -> {
             widths.add(completions.activeWaiterCount());
             if (widths.size() == 2) {
-                // The first terminal arrives after the second, but before the third is dispatched.
+                // The second terminal must release its slot while the first is still running.
                 completeAppend(tracker, completions, task);
-                completeAppend(tracker, completions, plan.tasks().get(0));
             } else if (widths.size() == 3) {
                 completeAppend(tracker, completions, task);
+                completeAppend(tracker, completions, plan.tasks().get(0));
             }
         }, completions, journal, published::add, (actual, hash) -> acked.add(actual),
                 Duration.ofSeconds(2), Optional.empty());
@@ -126,6 +126,48 @@ class CdcStreamExecutionTest {
                 "coordinator", "process", 7, () -> source);
         assertThat(widths).containsExactly(1, 2, 2);
         assertThat(entry.fragments()).extracting(bytes -> (int) bytes[0]).containsExactly(0, 1, 2);
+        assertThat(published).containsExactly(entry);
+        assertThat(acked).containsExactly(entry.cdcSource());
+        assertThat(completions.activeWaiterCount()).isZero();
+    }
+
+    @Test
+    void blockedPartitionDoesNotStopIndependentRangesAndPublicationKeepsOriginalOrder() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var append = appendPlan();
+        var stream = appendStream();
+        var source = new CdcSourceInventory("kafka", "fixture-physical-source", List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 4),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 2),
+                new CdcSourceInventory.PartitionExtent("orders", 2, 0, 2)));
+        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(source), append,
+                Map.of(new TopicPartitionOffset("orders", 0), 0L, new TopicPartitionOffset("orders", 1), 0L,
+                        new TopicPartitionOffset("orders", 2), 0L), 2, 10, 1, attempt(), security(), grant(),
+                TEST_DEADLINE, "uuid", 42L);
+        assertThat(plan.tasks()).hasSize(4);
+        var dispatched = new java.util.ArrayList<Integer>();
+        var widths = new java.util.ArrayList<Integer>();
+        var published = new java.util.ArrayList<WriteCommitEntry>();
+        var acked = new java.util.ArrayList<CdcSourceCommitIdentity>();
+        var execution = new CdcStreamExecution(task -> {
+            int ordinal = task.getAttempt().getPartitionId();
+            dispatched.add(ordinal);
+            widths.add(completions.activeWaiterCount());
+            if (ordinal == 2 || ordinal == 1) {
+                completeAppend(tracker, completions, task);
+            } else if (ordinal == 3) {
+                completeAppend(tracker, completions, task);
+                completeAppend(tracker, completions, plan.tasks().get(0));
+            }
+        }, completions, journal, published::add, (actual, hash) -> acked.add(actual),
+                Duration.ofSeconds(2), Optional.empty());
+        var entry = execution.execute(plan, append, stream, new Session(), 42, 1_000,
+                "coordinator", "process", 7, () -> source);
+        assertThat(dispatched).containsExactly(0, 2, 3, 1);
+        assertThat(widths).containsExactly(1, 2, 2, 2);
+        assertThat(entry.fragments()).extracting(bytes -> (int) bytes[0]).containsExactly(0, 1, 2, 3);
         assertThat(published).containsExactly(entry);
         assertThat(acked).containsExactly(entry.cdcSource());
         assertThat(completions.activeWaiterCount()).isZero();
