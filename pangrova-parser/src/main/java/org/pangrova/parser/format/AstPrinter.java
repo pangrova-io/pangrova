@@ -540,32 +540,7 @@ public final class AstPrinter {
             return sb.toString();
         }
         if (ref.isTableFunction()) {
-            var funcRef = ref.tableFunctionRef().orElseThrow();
-            var sb = new StringBuilder();
-            if (funcRef.functionType() == TableFunctionType.UNNEST
-                    || funcRef.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
-                sb.append("UNNEST(").append(printExpr(funcRef.argument())).append(")");
-                if (funcRef.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
-                    sb.append(" WITH ORDINALITY");
-                }
-            } else {
-                if (ref.lateral()) {
-                    sb.append("LATERAL ");
-                }
-                sb.append("TABLE(");
-                sb.append(funcRef.functionType().name());
-                sb.append("(").append(printExpr(funcRef.argument()));
-                funcRef.endArgument().ifPresent(end ->
-                        sb.append(", ").append(printExpr(end)));
-                sb.append("))");
-            }
-            if (funcRef.alias().isPresent()) {
-                sb.append(" AS ").append(quote(funcRef.alias().get()));
-                if (!funcRef.columnAliases().isEmpty()) {
-                    sb.append("(").append(String.join(", ", funcRef.columnAliases())).append(")");
-                }
-            }
-            return sb.toString();
+            return printTableFunctionRef(ref);
         }
         if (ref.isDerived()) {
             var sb = new StringBuilder();
@@ -593,6 +568,38 @@ public final class AstPrinter {
         ref.pivotClause().ifPresent(pivot -> sb.append(' ').append(printPivot(pivot)));
         ref.unpivotClause().ifPresent(unpivot -> sb.append(' ').append(printUnpivot(unpivot)));
         ref.alias().ifPresent(a -> sb.append(" AS ").append(quote(a)));
+        return sb.toString();
+    }
+
+    private String printTableFunctionRef(TableRef ref) {
+        var function = ref.tableFunctionRef().orElseThrow();
+        var sb = new StringBuilder();
+        if (function.functionType() == TableFunctionType.UNNEST
+                || function.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
+            sb.append("UNNEST(").append(printExpr(function.argument())).append(")");
+            if (function.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
+                sb.append(" WITH ORDINALITY");
+            }
+        } else if (function.functionType() == TableFunctionType.GENERATE_SERIES) {
+            sb.append("GENERATE_SERIES(").append(printExpr(function.argument()));
+            function.endArgument().ifPresent(end -> sb.append(", ").append(printExpr(end)));
+            function.stepArgument().ifPresent(step -> sb.append(", ").append(printExpr(step)));
+            sb.append(')');
+        } else {
+            if (ref.lateral()) {
+                sb.append("LATERAL ");
+            }
+            sb.append("TABLE(").append(function.functionType().name());
+            sb.append("(").append(printExpr(function.argument()));
+            function.endArgument().ifPresent(end -> sb.append(", ").append(printExpr(end)));
+            sb.append("))");
+        }
+        function.alias().ifPresent(alias -> {
+            sb.append(" AS ").append(quote(alias));
+            if (!function.columnAliases().isEmpty()) {
+                sb.append("(").append(joinIdentifiers(function.columnAliases())).append(")");
+            }
+        });
         return sb.toString();
     }
 

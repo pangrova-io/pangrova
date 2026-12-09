@@ -148,20 +148,45 @@ class IcebergIndependentCompactionWireTest {
     static void exerciseS3(DataSource db, Path directory) throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
             fixture.wire().allowOrdinaryCurrentReads("warehouse/compact_db/independent_items/");
-            var properties = s3Properties(db, fixture.wire().endpoint());
+            var properties = storageProperties(db, fixture.wire().endpoint(), "s3", "us-west-1");
             var catalog = declareCatalog(db, properties);
             Path trust = directory.resolve("s3-worker-trust.jks");
             fixture.wire().writeTrustStore(trust, "test-fixture".toCharArray());
             exercise(db, FileFormat.PARQUET, InputCohort.ROWS,
                     Collections.nCopies(4, FileFormat.PARQUET), catalog,
-                    () -> IcebergIndependentCompactionWorker.scopedS3Catalog(properties),
-                    location -> IcebergIndependentCompactionWorker.startScopedS3(directory.resolve("worker"),
+                    () -> IcebergIndependentCompactionWorker.scopedCatalog(properties),
+                    location -> IcebergIndependentCompactionWorker.startScoped(directory.resolve("worker"),
                             properties, trust, location, catalog));
             assertThat(fixture.wire().requests().stream().filter(request ->
                     request.path().contains("/warehouse/compact_db/independent_items/data/")))
                     .isNotEmpty().allSatisfy(request ->
                             assertThat(request.authorization()).startsWith("AWS4-HMAC-SHA256 "));
         });
+    }
+
+    @Test
+    @Timeout(180)
+    void independentOfficialOssV1SdkWorkerSettlesOriginalPagesBeforeAtomicPublication() throws Exception {
+        exerciseOss(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseOss(DataSource db, Path directory) throws Exception {
+        IcebergOrdinaryOssV1WireFixture.exercise(directory,
+                "/fixture-bucket/warehouse/compact_db/independent_items/", fixture -> {
+                    var properties = storageProperties(db, fixture.endpoint(), "oss", "cn-hangzhou");
+                    var catalog = declareCatalog(db, properties);
+                    Path trust = directory.resolve("ordinary-oss-v1-trust.jks");
+                    exercise(db, FileFormat.PARQUET, InputCohort.ROWS,
+                            Collections.nCopies(4, FileFormat.PARQUET), catalog,
+                            () -> IcebergIndependentCompactionWorker.scopedCatalog(properties),
+                            location -> IcebergIndependentCompactionWorker.startScoped(directory.resolve("worker"),
+                                    properties, trust, location, catalog));
+                    assertThat(fixture.requests()).isNotEmpty().allSatisfy(request ->
+                            assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256"));
+                    assertThat(fixture.requests().stream().filter(request ->
+                            request.path().contains("/warehouse/compact_db/independent_items/data/")))
+                            .extracting(IcebergOrdinaryOssV1WireFixture.Request::method).contains("PUT", "GET");
+                });
     }
 
     static void exercise(DataSource db, Path directory) throws Exception {
@@ -341,6 +366,10 @@ class IcebergIndependentCompactionWireTest {
             assertThat(rows).extracting(row -> row.getField("id"))
                     .containsExactlyInAnyOrderElementsOf(cohort.visibleRows());
         }
+        try (var oldRows = IcebergGenerics.read(table).useSnapshot(originalSnapshot).build()) {
+            assertThat(oldRows).extracting(row -> row.getField("id"))
+                    .containsExactlyInAnyOrderElementsOf(cohort.visibleRows());
+        }
         try (var old = table.newScan().useSnapshot(originalSnapshot).planFiles();
              var current = table.newScan().planFiles()) {
             var originalFormats = new ArrayList<>(rowFileFormats);
@@ -504,15 +533,17 @@ class IcebergIndependentCompactionWireTest {
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
     }
 
-    private static Map<String, String> s3Properties(DataSource db, String endpoint) throws Exception {
+    private static Map<String, String> storageProperties(DataSource db, String endpoint, String scheme, String region)
+            throws Exception {
+        String prefix = "native.storage." + scheme + ".";
         var properties = new java.util.HashMap<>(Map.ofEntries(
-                Map.entry("type", "jdbc"), Map.entry("warehouse", "s3://fixture-bucket/warehouse"),
-                Map.entry("native.storage.s3.endpoint", endpoint),
-                Map.entry("native.storage.s3.region", "us-west-1"),
-                Map.entry("native.storage.s3.path-style-access", "true"),
-                Map.entry("native.storage.s3.tls-enabled", "true"),
-                Map.entry("native.storage.s3.access-key", "fixture"),
-                Map.entry("native.storage.s3.secret-key", "fixture")));
+                Map.entry("type", "jdbc"), Map.entry("warehouse", scheme + "://fixture-bucket/warehouse"),
+                Map.entry(prefix + "endpoint", endpoint),
+                Map.entry(prefix + "region", region),
+                Map.entry(prefix + "path-style-access", "true"),
+                Map.entry(prefix + "tls-enabled", "true"),
+                Map.entry(prefix + "access-key", "fixture"),
+                Map.entry(prefix + "secret-key", "fixture")));
         try (var connection = db.getConnection()) {
             properties.put("uri", connection.getMetaData().getURL().split("\\?", 2)[0]);
             properties.put("jdbc.user", connection.getMetaData().getUserName());

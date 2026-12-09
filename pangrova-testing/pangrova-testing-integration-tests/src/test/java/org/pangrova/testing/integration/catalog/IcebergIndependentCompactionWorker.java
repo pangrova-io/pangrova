@@ -108,7 +108,7 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
         return start(directory, warehouse.toString(), tableLocation, catalog, Optional.empty());
     }
 
-    static IcebergIndependentCompactionWorker startScopedS3(Path directory, Map<String, String> properties,
+    static IcebergIndependentCompactionWorker startScoped(Path directory, Map<String, String> properties,
             Path trust, String tableLocation, CatalogExecutionBinding catalog) throws Exception {
         return start(directory, properties.get("warehouse"), tableLocation, catalog,
                 Optional.of(new ScopedFixture(properties, trust)));
@@ -238,8 +238,9 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
     static CompactionMaintenance maintenance(Catalog sdk, String schema, String table,
             ConnectorMaintenanceRun run) {
         var metadata = new IcebergMetadata(sdk, "iceberg_local");
-        var handle = metadata.getTableHandle(session(schema), new SchemaTableName(schema, table));
-        return metadata.compactionMaintenance(session(schema), handle, run).orElseThrow();
+        var session = session(schema);
+        var handle = metadata.getTableHandle(session, new SchemaTableName(schema, table));
+        return metadata.compactionMaintenance(session, handle, run).orElseThrow();
     }
 
     private static ConnectorSession session(String schema) {
@@ -270,7 +271,7 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
         });
     }
 
-    static FixtureCatalog scopedS3Catalog(Map<String, String> properties) {
+    static FixtureCatalog scopedCatalog(Map<String, String> properties) {
         var connector = new IcebergConnectorFactory().create("iceberg_local", properties, Optional::empty);
         try {
             var metadata = (IcebergMetadata) connector.getMetadata(session("compact_db"));
@@ -348,7 +349,7 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
                 }
                 var resolved = new HashMap<String, String>();
                 properties.stringPropertyNames().forEach(key -> resolved.put(key, properties.getProperty(key)));
-                catalogOwner = () -> scopedS3Catalog(resolved);
+                catalogOwner = () -> scopedCatalog(resolved);
             } else {
                 catalogOwner = () -> localCatalog(Path.of(args[1]));
             }

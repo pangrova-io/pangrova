@@ -10,6 +10,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.RowType;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -79,6 +80,11 @@ public final class PaimonPartitionExtractor {
             case FLOAT -> String.valueOf(row.getFloat(index));
             case DOUBLE -> String.valueOf(row.getDouble(index));
             case BOOLEAN -> String.valueOf(row.getBoolean(index));
+            case DECIMAL -> {
+                var decimal = (DecimalType) field.type();
+                yield row.getDecimal(index, decimal.getPrecision(), decimal.getScale())
+                        .toBigDecimal().toPlainString();
+            }
             case DATE -> String.valueOf(row.getInt(index));
             // SDK TIME is milliseconds since midnight; the ordinary connector
             // TIME column maps to the canonical planner TIME(6) microseconds.

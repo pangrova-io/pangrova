@@ -8,6 +8,7 @@ import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.disk.IOManagerImpl;
@@ -20,6 +21,7 @@ import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -126,6 +128,65 @@ class PaimonPhysicalSchemaIntegrationTest {
                     values.put(row.getLong(0), row.getInt(1));
                 }
                 assertThat(values).containsExactlyInAnyOrderEntriesOf(expected);
+            }
+        }
+    }
+
+    @Test
+    void decimalPartitionsPreserveSignedUnscaledValuesAndScaleFromActualSdkRows() throws Exception {
+        Options options = new Options();
+        options.setString("warehouse", directory.resolve("warehouse").toUri().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase("db", false);
+            var id = Identifier.create("db", "measurements");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                    .column("short_decimal", DataTypes.DECIMAL(12, 3))
+                    .column("long_decimal", DataTypes.DECIMAL(38, 12))
+                    .partitionKeys("short_decimal", "long_decimal")
+                    .option("bucket", "1").option("bucket-key", "id")
+                    .option("file.format", "parquet").build(), false);
+            var shortValues = Map.of(1L, new BigDecimal("-123456789.012"),
+                    2L, new BigDecimal("999999999.999"), 3L, new BigDecimal("0.000"));
+            var longValues = Map.of(1L, new BigDecimal("-12345678901234567890123456.123456789012"),
+                    2L, new BigDecimal("99999999999999999999999999.999999999999"),
+                    3L, new BigDecimal("0.000000000001"));
+            var table = (FileStoreTable) catalog.getTable(id);
+            var write = table.newBatchWriteBuilder();
+            try (var io = new IOManagerImpl(directory.resolve("spill").toString());
+                    var writer = write.newWrite(); var commit = write.newCommit()) {
+                writer.withIOManager(io);
+                for (var row : shortValues.entrySet()) {
+                    writer.write(GenericRow.of(row.getKey(), Decimal.fromBigDecimal(row.getValue(), 12, 3),
+                            Decimal.fromBigDecimal(longValues.get(row.getKey()), 38, 12)));
+                }
+                commit.commit(writer.prepareCommit());
+            }
+            var reopened = (FileStoreTable) catalog.getTable(id);
+            var builder = reopened.newReadBuilder();
+            var plan = builder.newScan().plan();
+            var partitions = new HashSet<Map<String, String>>();
+            for (var split : plan.splits()) {
+                var data = (DataSplit) split;
+                var shortValue = data.partition().getDecimal(0, 12, 3).toBigDecimal();
+                var longValue = data.partition().getDecimal(1, 38, 12).toBigDecimal();
+                var extracted = PaimonPartitionExtractor.extractPartitionValues(data, reopened);
+                assertThat(extracted).containsExactlyInAnyOrderEntriesOf(Map.of(
+                        "short_decimal", shortValue.toPlainString(), "long_decimal", longValue.toPlainString()));
+                partitions.add(extracted);
+            }
+            assertThat(partitions).containsExactlyInAnyOrderElementsOf(shortValues.entrySet().stream()
+                    .map(row -> Map.of("short_decimal", row.getValue().toPlainString(),
+                            "long_decimal", longValues.get(row.getKey()).toPlainString())).toList());
+            try (var rows = builder.newRead().createReader(plan).toCloseableIterator()) {
+                Map<Long, BigDecimal> actualShort = new HashMap<>();
+                Map<Long, BigDecimal> actualLong = new HashMap<>();
+                while (rows.hasNext()) {
+                    var row = rows.next();
+                    actualShort.put(row.getLong(0), row.getDecimal(1, 12, 3).toBigDecimal());
+                    actualLong.put(row.getLong(0), row.getDecimal(2, 38, 12).toBigDecimal());
+                }
+                assertThat(actualShort).containsExactlyInAnyOrderEntriesOf(shortValues);
+                assertThat(actualLong).containsExactlyInAnyOrderEntriesOf(longValues);
             }
         }
     }

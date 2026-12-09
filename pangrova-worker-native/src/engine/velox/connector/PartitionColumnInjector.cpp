@@ -4,12 +4,14 @@
 
 #include "engine/velox/connector/PartitionColumnInjector.h"
 
+#include <bit>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "arrow/util/decimal.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/ConstantVector.h"
@@ -45,14 +47,48 @@ VectorPtr parseAndCreateConstant(
   }
 }
 
+// The format SDKs supply decimal text, not an integer or floating point
+// approximation. Arrow's exact parser and rescale preserve both the signed
+// unscaled value and the declared physical scale.
+int128_t parseExactDecimal(const std::string& value, int32_t precision, int32_t scale) {
+  arrow::Decimal128 parsed;
+  int32_t source_precision = 0;
+  int32_t source_scale = 0;
+  const auto status = arrow::Decimal128::FromString(
+      value, &parsed, &source_precision, &source_scale);
+  if (!status.ok() || source_precision > 38 || source_scale < 0 || source_scale > 38) {
+    throw std::invalid_argument("PartitionColumnInjector: invalid DECIMAL text");
+  }
+  if (source_scale < scale && parsed != arrow::Decimal128(0)) {
+    const int32_t remaining = precision - (scale - source_scale);
+    if (remaining <= 0 || !parsed.FitsInPrecision(remaining)) {
+      throw std::invalid_argument("PartitionColumnInjector: DECIMAL exceeds declared precision");
+    }
+  }
+  auto scaled = parsed.Rescale(source_scale, scale);
+  if (!scaled.ok() || !scaled->FitsInPrecision(precision)) {
+    throw std::invalid_argument("PartitionColumnInjector: DECIMAL exceeds declared precision or scale");
+  }
+  const __uint128_t bits =
+      (static_cast<__uint128_t>(static_cast<uint64_t>(scaled->high_bits())) << 64)
+      | scaled->low_bits();
+  return std::bit_cast<int128_t>(bits);
+}
+
 // Parse a string partition value into a Velox constant vector of the target
 // type. Supports: BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, REAL, DOUBLE,
-// VARCHAR, DATE, TIMESTAMP.
+// VARCHAR, DATE, TIMESTAMP, DECIMAL.
 VectorPtr parsePartitionValue(
     const std::string& value,
     const TypePtr& target_type,
     vector_size_t num_rows,
     memory::MemoryPool* pool) {
+  if (target_type->isDecimal()) {
+    const auto [precision, scale] = getDecimalPrecisionScale(*target_type);
+    const auto unscaled = parseExactDecimal(value, precision, scale);
+    return BaseVector::createConstant(target_type, target_type->isShortDecimal()
+        ? variant(static_cast<int64_t>(unscaled)) : variant(unscaled), num_rows, pool);
+  }
   switch (target_type->kind()) {
     case TypeKind::BOOLEAN: {
       std::string lower_val = value;
