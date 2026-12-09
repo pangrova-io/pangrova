@@ -47,8 +47,11 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         var actualPartition = page.getPartitionsList().stream().filter(partition -> partition.getPartitionId() == 42)
                 .findFirst().orElseThrow();
         assertThat(actualPartition.getPhysicalRows()).isEqualTo(9);
+        assertThat(actualPartition.hasVisibleRows()).isTrue();
+        assertThat(actualPartition.getVisibleRows()).isEqualTo(9);
         var catalog = fixture.catalog();
-        var split = new LanceDataSplit(pinned, new NativeDatasetScanPage.Partition(actualPartition.getPartitionId(), actualPartition.getPhysicalRows()),
+        var split = new LanceDataSplit(pinned, new NativeDatasetScanPage.Partition(actualPartition.getPartitionId(),
+                actualPartition.getPhysicalRows(), java.util.OptionalLong.of(actualPartition.getVisibleRows())),
                 catalog.toByteArray(), accepted.getManifestSha256().getDigest().toByteArray(),
                 org.pangrova.protocol.source.SourceSnapshotCodec.decode(accepted, catalog));
         var proto = DataSplit.parseFrom(CanonicalConnectorSplit.from(split).toByteArray());
@@ -56,6 +59,8 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         assertThat(proto.getOpaqueLocation()).isEqualTo(pinned.datasetUri());
         assertThat(DataSplitProtoCodec.fileDetail(proto).getFileFormat()).isEqualTo(FileFormat.FILE_FORMAT_LANCE);
         assertThat(DataSplitProtoCodec.fileDetail(proto).getScanPartition().getPartitionId()).isEqualTo(42);
+        assertThat(DataSplitProtoCodec.fileDetail(proto).getScanPartition().getPhysicalRows()).isEqualTo(9);
+        assertThat(DataSplitProtoCodec.fileDetail(proto).getScanPartition().hasVisibleRows()).isFalse();
         assertThat(DataSplitProtoCodec.fileDetail(proto).getScanPartition().getAcceptedSnapshot()).isEqualTo(accepted);
         assertThat(proto.getCatalog()).isEqualTo(catalog);
         assertThat(proto.getStartOffset()).isZero();
@@ -89,7 +94,9 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
                         result.getManifestSha256().getDigest().toByteArray(),
                         result.getPhysicalSchemaSha256().getDigest().toByteArray(), catalog.toByteArray(),
                         result.getTotalPartitions(), result.getPartitionsList().stream().map(partition ->
-                                new NativeDatasetScanPage.Partition(partition.getPartitionId(), partition.getPhysicalRows()))
+                                new NativeDatasetScanPage.Partition(partition.getPartitionId(), partition.getPhysicalRows(),
+                                        partition.hasVisibleRows() ? java.util.OptionalLong.of(partition.getVisibleRows())
+                                                : java.util.OptionalLong.empty()))
                                 .toList(), result.getHasMore() ? java.util.OptionalLong.of(result.getNextPartitionId())
                                         : java.util.OptionalLong.empty());
             } catch (Exception failure) {
@@ -116,6 +123,7 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
             assertThat(calls).hasValue(before + 1);
             var ids = new java.util.HashSet<Long>();
             long rows = 0;
+            long visibleRows = 0;
             while (!historicalSplits.isFinished()) {
                 var next = historicalSplits.getNextBatch(16);
                 assertThat(next).hasSizeLessThanOrEqualTo(16);
@@ -128,10 +136,15 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
                     assertThat(member.snapshot().membershipId()).isEqualTo(original.getMembershipId());
                     assertThat(ids.add(member.partition().id())).isTrue();
                     rows = Math.addExact(rows, member.partition().physicalRows());
+                    visibleRows = Math.addExact(visibleRows, member.partition().visibleRows().orElseThrow());
+                    var physical = DataSplitProtoCodec.fileDetail(member.toDataSplit()).getScanPartition();
+                    assertThat(physical.getPhysicalRows()).isEqualTo(member.partition().physicalRows());
+                    assertThat(physical.hasVisibleRows()).isFalse();
                 }
             }
             assertThat(ids).hasSize(43);
             assertThat(rows).isEqualTo(historical.table().rowCount()).isEqualTo(43 * 9L);
+            assertThat(visibleRows).isEqualTo(rows);
         } finally {
             historicalSplits.close();
             fixture.authority().unpinRetainedSnapshot(key, 1, identity, held);

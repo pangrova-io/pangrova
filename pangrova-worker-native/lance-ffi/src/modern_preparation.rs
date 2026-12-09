@@ -1238,6 +1238,72 @@ mod tests {
             publication
         }
 
+        #[cfg(feature = "official-candidate")]
+        fn scan_partition_counts(&self, reference: &wire::AcceptedSourceSnapshotRef)
+                -> Vec<(u64, u64, u64)> {
+            use crate::modern_managed_read::lance_ffi_scan_partitions;
+            use crate::modern_storage_ffi::lance_ffi_buffer_free;
+
+            let mut after = None;
+            let mut counts = Vec::new();
+            let mut total = None;
+            loop {
+                let deadline = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .unwrap().as_millis() as u64 + 60_000;
+                let request = wire::DatasetScanPartitionsRequest {
+                    catalog: Some(self.catalog.clone()),
+                    security: Some(wire::SecurityContext {
+                        tenant_id: "tenant".into(), principal: "principal".into(), ..Default::default()
+                    }),
+                    dataset_uri: self.uri.clone(),
+                    version: reference.version,
+                    physical_schema_sha256: reference.physical_schema_sha256.clone(),
+                    deadline_epoch_ms: deadline,
+                    // One entry per page, including sparse fragment IDs.
+                    page_size: 1,
+                    has_cursor: after.is_some(),
+                    after_partition_id: after.unwrap_or(0),
+                    accepted_snapshot: Some(reference.clone()),
+                    ..Default::default()
+                }.encode_to_vec();
+                let mut output = LanceCBuffer::empty();
+                assert_eq!(unsafe {
+                    lance_ffi_scan_partitions(self.native, request.as_ptr(), request.len(), &mut output)
+                }, 0);
+                let bytes = unsafe { std::slice::from_raw_parts(output.data, output.len) }.to_vec();
+                unsafe { lance_ffi_buffer_free(output); }
+                let page = wire::DatasetScanPartitionsResult::decode(bytes.as_slice()).unwrap();
+                assert_eq!(page.version, reference.version);
+                assert_eq!(page.accepted_snapshot.as_ref(), Some(reference));
+                assert_eq!(page.manifest_sha256, reference.manifest_sha256);
+                assert_eq!(page.physical_schema_sha256, reference.physical_schema_sha256);
+                if let Some(previous) = total {
+                    assert_eq!(page.total_partitions, previous);
+                } else {
+                    total = Some(page.total_partitions);
+                }
+                assert_eq!(page.partitions.len(), 1);
+                let partition = &page.partitions[0];
+                assert_eq!(partition.accepted_snapshot.as_ref(), Some(reference));
+                assert_eq!(partition.manifest_sha256, reference.manifest_sha256);
+                assert_eq!(partition.physical_schema_sha256, reference.physical_schema_sha256);
+                assert!(!partition.exact_read_receipts.is_some());
+                assert!(after.is_none_or(|prior| partition.partition_id > prior));
+                let visible = partition.visible_rows.expect("manifest-only visibility evidence");
+                assert!(visible <= partition.physical_rows);
+                counts.push((partition.partition_id, partition.physical_rows, visible));
+                if !page.has_more {
+                    assert_eq!(page.next_partition_id, 0);
+                    break;
+                }
+                assert_eq!(page.next_partition_id, partition.partition_id);
+                assert!((counts.len() as u64) < page.total_partitions);
+                after = Some(page.next_partition_id);
+            }
+            assert_eq!(counts.len() as u64, total.unwrap());
+            counts
+        }
+
         fn snapshot(&self, publication: &wire::PreparedSourcePublication) -> Manifest {
             let runtime = crate::modern_read_ffi::runtime().expect("runtime");
             runtime.block_on(managed::open(&self.storage, publication.candidate.as_ref().unwrap()))
@@ -1428,6 +1494,14 @@ mod tests {
         let survivors = BTreeMap::from([(10, before[&10]), (20, before[&20])]);
         assert_eq!(fixture.rows_at(&child), survivors);
         assert_eq!(fixture.rows_at(parent), before, "the old reference must still read all original rows");
+        let parent_partitions = fixture.scan_partition_counts(parent);
+        assert_eq!(parent_partitions.iter().map(|(_, physical, _)| physical).sum::<u64>(), 5);
+        for (_, physical, visible) in &parent_partitions {
+            assert_eq!(visible, physical);
+        }
+        let deleted_partitions = fixture.scan_partition_counts(&child);
+        assert_eq!(deleted_partitions.len(), 1);
+        assert_eq!((deleted_partitions[0].1, deleted_partitions[0].2), (3, 2));
 
         let appended = fixture.prepare("append-after-delete", LanceWriteOperation::Append,
             Some(&child), &[&[60, 70]]);
@@ -1447,6 +1521,11 @@ mod tests {
             &[(10, Some(10.0)), (20, None), (60, Some(60.0)), (70, None)], &expected_ids);
         assert_eq!(appended_rows[&10], survivors[&10]);
         assert_eq!(appended_rows[&20], survivors[&20]);
+        let appended_ref = appended.candidate.as_ref().unwrap();
+        let appended_partitions = fixture.scan_partition_counts(appended_ref);
+        assert_eq!(appended_partitions.len(), 2);
+        assert_eq!(appended_partitions[0], deleted_partitions[0]);
+        assert_eq!((appended_partitions[1].1, appended_partitions[1].2), (2, 2));
 
         // A full replacement of this now visibility-qualified exact version
         // owns no old data and still preserves the previous unused-ID mark.
@@ -1458,6 +1537,12 @@ mod tests {
         assert_sdk_row_ids(&fixture.snapshot(&replaced), &[7], 8);
         assert_visible_rows(&fixture.rows(&replaced), &[(80, Some(80.0))], &[7]);
 
+        let replaced_partitions = fixture.scan_partition_counts(replaced.candidate.as_ref().unwrap());
+        assert_eq!(replaced_partitions.len(), 1);
+        assert_eq!((replaced_partitions[0].1, replaced_partitions[0].2), (1, 1));
+        assert_eq!(fixture.scan_partition_counts(appended_ref), appended_partitions);
+        assert_eq!(fixture.scan_partition_counts(&child), deleted_partitions);
+        assert_eq!(fixture.scan_partition_counts(parent), parent_partitions);
         assert_eq!(fixture.rows(&appended), appended_rows);
         assert_eq!(fixture.rows_at(&child), survivors);
         assert_eq!(fixture.rows_at(parent), before);
