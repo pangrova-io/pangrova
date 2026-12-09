@@ -1,10 +1,10 @@
 package org.pangrova.parser.build;
 
-import org.pangrova.parser.api.enums.CteSearchOrder;
+import org.pangrova.parser.api.ast.query.enums.CteSearchOrder;
 import org.pangrova.parser.api.enums.SetOperatorType;
 import org.pangrova.parser.api.enums.SqlJoinType;
 import org.pangrova.parser.api.enums.TableFunctionType;
-import org.pangrova.parser.api.enums.TableSamplingMethod;
+import org.pangrova.parser.api.ast.table.enums.TableSamplingMethod;
 import org.pangrova.parser.api.enums.UnpivotNullHandling;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.enums.SqlDialect;

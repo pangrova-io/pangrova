@@ -1,4 +1,4 @@
-package org.pangrova.parser.api.enums;
+package org.pangrova.parser.api.ast.table.enums;
 
 /**
  * Sampling method for TABLESAMPLE clause.

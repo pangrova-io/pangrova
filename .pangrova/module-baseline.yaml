@@ -2400,12 +2400,14 @@ artifacts:
     mainPackages:
       - org.pangrova.parser.api.ast
       - org.pangrova.parser.api.ast.expression
+      - org.pangrova.parser.api.ast.query.enums
       - org.pangrova.parser.api.ast.statement
       - org.pangrova.parser.api.ast.statement.dml
       - org.pangrova.parser.api.ast.statement.maintenance
       - org.pangrova.parser.api.ast.statement.privilege
       - org.pangrova.parser.api.ast.statement.stream
       - org.pangrova.parser.api.ast.statement.tenant
+      - org.pangrova.parser.api.ast.table.enums
       - org.pangrova.parser.api.ast.type
       - org.pangrova.parser.api.diagnostic
       - org.pangrova.parser.api.enums

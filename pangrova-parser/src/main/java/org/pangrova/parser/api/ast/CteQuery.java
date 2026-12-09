@@ -1,6 +1,6 @@
 package org.pangrova.parser.api.ast;
 
-import org.pangrova.parser.api.enums.CteSearchOrder;
+import org.pangrova.parser.api.ast.query.enums.CteSearchOrder;
 import org.pangrova.parser.api.enums.StatementType;
 
 import java.util.List;
