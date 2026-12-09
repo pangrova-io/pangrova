@@ -579,7 +579,13 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
     }
 
     record RangeFixture(List<String> payloads, List<String> expectedRows,
-            long envelopeCount, Optional<Instant> earliest, Optional<Instant> latest, int recordsPerPoll) {
+            long envelopeCount, Optional<Instant> earliest, Optional<Instant> latest, int recordsPerPoll,
+            String sourceFormat) {
+        RangeFixture(List<String> payloads, List<String> expectedRows, long envelopeCount,
+                Optional<Instant> earliest, Optional<Instant> latest, int recordsPerPoll) {
+            this(payloads, expectedRows, envelopeCount, earliest, latest, recordsPerPoll, "canal-json");
+        }
+
         RangeFixture(List<String> payloads, List<String> expectedRows, long envelopeCount,
                 Optional<Instant> earliest, Optional<Instant> latest) {
             this(payloads, expectedRows, envelopeCount, earliest, latest, Integer.MAX_VALUE);
@@ -630,7 +636,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
             ConnectorOutputHandleCodec codec, String mode, RangeFixture batch, java.util.function.LongSupplier snapshot,
             OptionalInt unsupportedSdkVersion) throws IOException {
         var name = "cdc-invisible-" + UUID.randomUUID();
-        var stream = stream(false).toBuilder().streamName(name).checkpointId(name)
+        var stream = stream(false).toBuilder().streamName(name).checkpointId(name).sourceFormat(batch.sourceFormat())
                 .streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY,
                         "INSERT".equals(mode) ? "INSERT" : "INSERT,UPDATE,DELETE")).build();
         var states = new JdbcStreamStateStore(db);

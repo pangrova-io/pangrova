@@ -35,6 +35,22 @@ bool canWidenVariableOffsets(const arrow::DataType& physical, const arrow::DataT
       (physical.id() == arrow::Type::STRING && logical.id() == arrow::Type::LARGE_STRING);
 }
 
+// A repeated field may change only the representation of its existing
+// children, never its own offset width, map key ordering or container kind.
+bool sameRepeatedLayout(const arrow::DataType& physical, const arrow::DataType& logical) {
+  if (physical.id() != logical.id()) return false;
+  switch (physical.id()) {
+    case arrow::Type::LIST:
+    case arrow::Type::LARGE_LIST:
+      return true;
+    case arrow::Type::MAP:
+      return static_cast<const arrow::MapType&>(physical).keys_sorted() ==
+          static_cast<const arrow::MapType&>(logical).keys_sorted();
+    default:
+      return false;
+  }
+}
+
 bool compatible(const arrow::Field& physical, const arrow::Field& logical,
     bool allowBlobDataWiden, bool allowBlobStruct, bool topLevel, bool ordinaryAncestors) {
   if (physical.name() != logical.name() ||
@@ -44,7 +60,7 @@ bool compatible(const arrow::Field& physical, const arrow::Field& logical,
   }
   const auto& from = *physical.type();
   const auto& to = *logical.type();
-  // Recurse through an ordinary SQL ROW using its exact field tree. An
+  // Recurse through ordinary SQL containers using their exact field tree. An
   // extension-owned field does not gain any new representation rule; the
   // official logical Blob data child keeps its existing explicit conversion.
   const bool ordinary = ordinaryAncestors && (!logical.metadata() ||
@@ -52,12 +68,13 @@ bool compatible(const arrow::Field& physical, const arrow::Field& logical,
   if ((ordinary || (allowBlobDataWiden && from.id() == arrow::Type::BINARY)) &&
       canWidenVariableOffsets(from, to)) return true;
   const bool structLayout = from.id() == arrow::Type::STRUCT && to.id() == arrow::Type::STRUCT;
-  if (!from.Equals(to) && !(structLayout && (allowBlobStruct || ordinary))) return false;
+  const bool ordinaryContainer = ordinary && (structLayout || sameRepeatedLayout(from, to));
+  if (!from.Equals(to) && !(structLayout && allowBlobStruct) && !ordinaryContainer) return false;
   if (from.num_fields() != to.num_fields()) return false;
   for (int i = 0; i < from.num_fields(); ++i) {
     const bool blobData = allowBlobStruct && i == 0 && to.field(i)->name() == "data";
     if (!compatible(*from.field(i), *to.field(i), blobData, false, false,
-        ordinary && structLayout)) return false;
+        ordinaryContainer)) return false;
   }
   return true;
 }
@@ -72,6 +89,41 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> visibleValidity(
     return arrow::SliceBuffer(bitmap, from.offset / 8, (from.length + 7) / 8);
   }
   return arrow::internal::CopyBitmap(pool, bitmap->data(), from.offset, from.length);
+}
+
+arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
+    const std::shared_ptr<arrow::ArrayData>& from,
+    const std::shared_ptr<arrow::DataType>& to, arrow::MemoryPool* pool);
+
+// Retain only the visible child interval when restoring an ordinary List or
+// Map's existing logical child representation. The parent offset width stays
+// unchanged and no payload data are copied beyond required validity bits.
+template <typename Offset>
+arrow::Status bindRepeatedWindow(const std::shared_ptr<arrow::ArrayData>& from,
+    arrow::ArrayData& output, const std::shared_ptr<arrow::DataType>& to, arrow::MemoryPool* pool) {
+  constexpr int64_t width = sizeof(Offset);
+  if (from->length >= static_cast<int64_t>(blob_input::kMaxBatchBytes / width)) {
+    return arrow::Status::CapacityError("Original repeated offsets exceed the logical batch grant");
+  }
+  const int64_t bytes = (from->length + 1) * width;
+  const auto* original = from->GetValues<Offset>(1);
+  const auto begin = original[0];
+  const auto end = original[from->length];
+  if (begin == 0) {
+    if (from->offset != 0 || from->buffers.at(1)->size() != bytes) {
+      output.buffers[1] = arrow::SliceBuffer(from->buffers.at(1), from->offset * width, bytes);
+    }
+  } else {
+    ARROW_ASSIGN_OR_RAISE(auto offsets, arrow::AllocateBuffer(bytes, pool));
+    auto* values = reinterpret_cast<Offset*>(offsets->mutable_data());
+    for (int64_t row = 0; row <= from->length; ++row) values[row] = original[row] - begin;
+    output.buffers[1] = std::move(offsets);
+  }
+  ARROW_ASSIGN_OR_RAISE(output.buffers[0], visibleValidity(*from, pool));
+  output.offset = 0;
+  auto child = from->child_data.at(0)->Slice(begin, end - begin);
+  ARROW_ASSIGN_OR_RAISE(output.child_data.at(0), bindData(child, to->field(0)->type(), pool));
+  return arrow::Status::OK();
 }
 
 arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
@@ -103,6 +155,18 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
     ARROW_ASSIGN_OR_RAISE(result->buffers[0], visibleValidity(*from, pool));
     result->buffers[1] = std::move(offsets);
     result->offset = 0;
+    return result;
+  }
+  if (sameRepeatedLayout(*from->type, *to)) {
+    if (from->length == 0 && !from->buffers.at(1)) {
+      ARROW_ASSIGN_OR_RAISE(auto empty, arrow::MakeArrayOfNull(to, 0, pool));
+      return empty->data();
+    }
+    if (from->type->id() == arrow::Type::LARGE_LIST) {
+      ARROW_RETURN_NOT_OK(bindRepeatedWindow<int64_t>(from, *result, to, pool));
+    } else {
+      ARROW_RETURN_NOT_OK(bindRepeatedWindow<int32_t>(from, *result, to, pool));
+    }
     return result;
   }
   const bool structWindow = from->type->id() == arrow::Type::STRUCT;
