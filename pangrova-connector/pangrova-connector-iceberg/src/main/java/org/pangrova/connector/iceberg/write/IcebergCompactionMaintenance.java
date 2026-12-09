@@ -151,7 +151,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             this.table = table;
             this.plan = plan;
             var admitted = limits.forAdmission(plan.budget());
-            pages = new PageGroups(table, snapshot, CompactionPlanPage.Cursor.start(plan), page -> {
+            pages = new PageGroups(table, CompactionPlanPage.Cursor.start(plan), page -> {
                 if (ready.size() == 2) {
                     throw new IllegalStateException("Iceberg metadata lookahead exceeded its page window");
                 }
@@ -337,7 +337,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             Predicate<CompactionPlanPage> receiver, Runnable checkpoint) {
         var budget = cursor.plan().budget();
         var admitted = limits.forAdmission(budget);
-        var pages = new PageGroups(table, snapshot, cursor, receiver, admitted.targetFileBytes());
+        var pages = new PageGroups(table, cursor, receiver, admitted.targetFileBytes());
         try (var groups = IcebergCompactionGroupPlanner.openCursor(table, snapshot, admitted, window,
                 maxGroupWireBytes(budget), checkpoint)) {
             // Point reads still validate the complete original ordered SDK
@@ -366,8 +366,6 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
      * Owns one bounded page and one lookahead group, never a page queue.
      */
     private final class PageGroups {
-        private final Table table;
-        private final long snapshot;
         private final Predicate<CompactionPlanPage> receiver;
         private final List<CompactionPlan.Group> collected = new ArrayList<>();
         private final String layout;
@@ -378,10 +376,8 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         private CompactionPlan.Group pending;
         private boolean stopped;
 
-        private PageGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
+        private PageGroups(Table table, CompactionPlanPage.Cursor cursor,
                 Predicate<CompactionPlanPage> receiver, long targetFileBytes) {
-            this.table = table;
-            this.snapshot = snapshot;
             this.cursor = cursor;
             this.receiver = receiver;
             this.layout = layoutFingerprint(table);
@@ -403,7 +399,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                     if (stopped) return;
                 }
             }
-            pending = toSpiGroup(current, table, snapshot, plannerGroup, layout, targetFileBytes);
+            pending = toSpiGroup(current, plannerGroup, layout, targetFileBytes);
         }
 
         private void finish() {
@@ -465,42 +461,16 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static String partitionFingerprint(Table table, FileScanTask task) {
-        var digest = Sha256Digests.sha256();
-        for (String part : new String[] {
-            "pangrova-iceberg-compaction-partition-v1",
-            Integer.toString(task.spec().specId()),
-            task.file().partition().toString()
-        }) {
-            Sha256Digests.updateUtf8Frame(digest, part);
-        }
-        return HexFormat.of().formatHex(digest.digest());
-    }
-
-    private CompactionPlan.Group toSpiGroup(long ordinal, Table table, long snapshot,
-            IcebergCompactionGroupPlanner.Group plannerGroup, String layoutFingerprint, long targetFileBytes) {
+    private static CompactionPlan.Group toSpiGroup(long ordinal, IcebergCompactionGroupPlanner.Group plannerGroup,
+            String layoutFingerprint, long targetFileBytes) {
         byte[] bytes = plannerGroup.metadata().bytes();
         String reference = Base64.getEncoder().encodeToString(bytes);
-        String partitionFingerprint = partitionFingerprintFromEncoded(bytes, table, snapshot);
-        var scope = new CompactionPlan.Scope(layoutFingerprint, partitionFingerprint, OptionalInt.empty());
+        var scope = new CompactionPlan.Scope(layoutFingerprint, plannerGroup.partitionFingerprint(),
+                OptionalInt.empty());
         long workingSet = Math.max(plannerGroup.inputBytes(),
                 Math.multiplyExact((long) plannerGroup.inputFiles(), targetFileBytes));
         return new CompactionPlan.Group(ordinal, scope, plannerGroup.metadata().sha256(),
                 reference, plannerGroup.inputFiles(), plannerGroup.inputBytes(), workingSet);
-    }
-
-    private String partitionFingerprintFromEncoded(byte[] wire, Table table, long snapshot) {
-        try {
-            var tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire,
-                    Sha256Digests.sha256Hex(wire), lenientLimits());
-            if (tasks.isEmpty()) {
-                return Sha256Digests.sha256Hex(
-                        "pangrova-iceberg-compaction-partition-v1".getBytes(StandardCharsets.UTF_8));
-            }
-            return partitionFingerprint(table, tasks.get(0));
-        } catch (IOException failure) {
-            throw new UncheckedIOException("Iceberg partition fingerprint failed", failure);
-        }
     }
 
     @Override

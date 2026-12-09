@@ -5,6 +5,7 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SnapshotSummary;
 import org.apache.iceberg.Table;
@@ -12,6 +13,7 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.parquet.Parquet;
@@ -20,6 +22,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -29,9 +32,13 @@ import org.pangrova.connector.iceberg.HadoopTestGuard;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -129,6 +136,7 @@ class IcebergCompactionPaginationTest {
                         + page.next().flatMap(CompactionPlanPage.Cursor::token).map(String::length).orElse(0);
                 assertThat(wireBytes).isLessThanOrEqualTo(pageBytes);
                 observed.addAll(page.groups());
+                assertOriginalScopeFingerprint(table, before.snapshotId(), page.groups().get(0), limits);
                 var attempt = new CompactionStage.Attempt(plan, page.groups().get(0), UUID.randomUUID());
                 var receipt = recovery.stage(attempt, () -> {});
                 settlements.add(new CompactionMaintenance.Settlement(page,
@@ -156,6 +164,84 @@ class IcebergCompactionPaginationTest {
             assertThat(newFiles).hasSize(3);
         }
         verifyOriginalReplay(id, table, before.snapshotId(), plan, limits, window, settlements);
+    }
+
+    @Test
+    void compactableTypedPartitionsRetainTheOriginalEncodedScopeFingerprint() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "typed_partition_scope");
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "day", Types.DateType.get()),
+                Types.NestedField.optional(3, "amount", Types.DecimalType.of(10, 2)),
+                Types.NestedField.optional(4, "label", Types.StringType.get()),
+                Types.NestedField.optional(5, "region", Types.IntegerType.get()));
+        var spec = PartitionSpec.builderFor(schema).identity("day").identity("amount")
+                .identity("label").bucket("region", 16).build();
+        var table = catalog.createTable(id, schema, spec, Map.of("format-version", "2"));
+        for (long group = 0; group < 2; group++) {
+            writeTypedPartitionFile(table, group, 2 * group + 1);
+            writeTypedPartitionFile(table, group, 2 * group + 2);
+        }
+        long snapshot = table.currentSnapshot().snapshotId();
+        var metadata = ((HasTableOperations) table).operations().current();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                IcebergTableIdentity.currentVersion(metadata).token());
+        long bytes = 4L * 1024 * 1024;
+        var limits = new IcebergCompactionDataStage.Limits(2, bytes, 1, bytes, bytes / 2);
+        var scratch = Files.createDirectory(warehouse.resolve("typed-scope-scratch"));
+        var window = new IcebergCompactionGroupPlanner.Window(4, 2, 1_000_000, 32 * 1024, scratch);
+        var maintenance = new IcebergCompactionMaintenance(() -> table, limits, window, () -> {});
+        var plan = maintenance.plan(run, IcebergTableIdentity.of(metadata),
+                new CompactionPlan.Budget(4, 1_000_000, 2, bytes, bytes, 1, bytes), () -> {});
+        var page = maintenance.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+        assertThat(page.groups()).hasSize(2);
+        for (var group : page.groups()) {
+            assertOriginalScopeFingerprint(table, snapshot, group, limits);
+        }
+        try (var independent = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            var reopened = independent.loadTable(id);
+            var recovery = new IcebergCompactionMaintenance(() -> reopened, limits, window, () -> {});
+            assertThat(recovery.nextPage(page.cursor(), () -> {})).isEqualTo(page);
+        }
+        var settlements = stageOriginalPages(maintenance, plan);
+        assertThat(maintenance.publish(plan, settlements::forEach, () -> {}))
+                .isEqualTo(new CompactionMaintenance.Publication(4, 2, false));
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(snapshot);
+        try (var rows = IcebergGenerics.read(table).build()) {
+            assertThat(rows).extracting(row -> row.getField("id")).containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
+        }
+    }
+
+    private static void assertOriginalScopeFingerprint(Table table, long snapshot, CompactionPlan.Group group,
+            IcebergCompactionDataStage.Limits limits) throws IOException {
+        // Independently reconstruct the original v4 implementation's scope from the final SDK wire.
+        var tasks = IcebergCompactionGroupCodec.decode(table, snapshot,
+                Base64.getDecoder().decode(group.inputReference()), group.inputInventorySha256(), limits);
+        var task = tasks.get(0);
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {"pangrova-iceberg-compaction-partition-v1",
+                Integer.toString(task.spec().specId()), task.file().partition().toString()}) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        assertThat(group.scope().partitionFingerprint()).isEqualTo(HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static void writeTypedPartitionFile(Table table, long group, long id) throws IOException {
+        var row = GenericRecord.create(table.schema());
+        row.setField("id", id);
+        row.setField("day", group == 0 ? LocalDate.of(1969, 12, 31) : LocalDate.of(2024, 1, 1));
+        row.setField("amount", new BigDecimal(group == 0 ? "-12.30" : "12.30"));
+        row.setField("label", group == 0 ? "café" : null);
+        row.setField("region", (int) group + 7);
+        var partition = new PartitionKey(table.spec(), table.schema());
+        partition.partition(new InternalRecordWrapper(table.schema().asStruct()).wrap(row));
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+        var writer = Parquet.writeData(output).schema(table.schema()).createWriterFunc(GenericParquetWriter::create)
+                .withSpec(table.spec()).withPartition(partition).build();
+        try (writer) {
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
     }
 
     private void publishWithoutPartialVisibility(TableIdentifier id, long before,

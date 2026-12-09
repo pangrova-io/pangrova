@@ -5,11 +5,13 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.actions.SizeBasedFileRewritePlanner;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -17,7 +19,7 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * Format-local bounded candidate grouping for whole, unsorted Parquet files without row deletes.
+ * Format-local bounded candidate grouping for whole, unsorted plain Parquet/ORC files without row deletes.
  * The SDK supplies snapshot metadata; this planner neither opens data files nor publishes a rewrite.
  * Deferred files are counted, not claimed as completed by this restricted planning path.
  * The window bounds pending SDK task count, active partitions, and framed metadata size;
@@ -52,7 +54,19 @@ public final class IcebergCompactionGroupPlanner {
 
     /** One format-local candidate, ready for a downstream owner to independently admit and execute. */
     public record Group(int inputFiles, long inputBytes, long inputRows,
-            IcebergCompactionGroupCodec.Encoded metadata) {}
+            IcebergCompactionGroupCodec.Encoded metadata, String partitionFingerprint) {}
+
+    private static String partitionFingerprint(FileScanTask task) {
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {
+            "pangrova-iceberg-compaction-partition-v1",
+            Integer.toString(task.spec().specId()),
+            task.file().partition().toString()
+        }) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
 
     /** Exact outcome of the scan and high-water marks of this planner's own buffers. */
     public record Summary(long scannedFiles, long selectedFiles, long eligibleButDeferredFiles,
@@ -316,7 +330,11 @@ public final class IcebergCompactionGroupPlanner {
                 return;
             }
             var encoded = IcebergCompactionGroupCodec.encode(table, snapshot, buffer.tasks, limits);
-            receiver.accept(new Group(buffer.tasks.size(), buffer.inputBytes, buffer.rows, encoded));
+            // The production cursor has already decoded these original SDK tasks
+            // from the canonical ordering wire. Preserve that same partition scope
+            // without decoding the finished group a second time.
+            receiver.accept(new Group(buffer.tasks.size(), buffer.inputBytes, buffer.rows, encoded,
+                    partitionFingerprint(buffer.tasks.get(0))));
             selected += buffer.tasks.size();
             groups++;
         }
