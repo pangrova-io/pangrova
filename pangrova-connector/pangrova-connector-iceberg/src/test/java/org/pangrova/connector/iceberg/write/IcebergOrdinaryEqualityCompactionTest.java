@@ -74,6 +74,8 @@ class IcebergOrdinaryEqualityCompactionTest {
         table.refresh();
         long original = table.currentSnapshot().snapshotId();
         var expected = readSdk(table, original);
+        assertThat(table.currentSnapshot().deleteManifests(table.io())).isNotEmpty();
+        assertThat(IcebergCompactionExecutor.countSourceFiles(table, table.currentSnapshot())).isEqualTo(3);
         assertThat(expected).containsExactlyInAnyOrder(0L, 3L, 4L, 5L, 6L, 2L, 9L);
         try (var tasks = table.newScan().useSnapshot(original).planFiles()) {
             for (var task : tasks) {
@@ -99,14 +101,18 @@ class IcebergOrdinaryEqualityCompactionTest {
                 expected);
         assertThat(readSdk(table, original)).containsExactlyInAnyOrderElementsOf(expected);
 
+        assertThat(IcebergCompactionExecutor.countSourceFiles(table, table.snapshot(original))).isEqualTo(3);
         long physicalRows = 0;
+        int physicalFiles = 0;
         try (var tasks = table.newScan().planFiles()) {
             for (var task : tasks) {
                 assertThat(task.deletes()).isEmpty();
                 physicalRows += task.file().recordCount();
+                physicalFiles++;
             }
         }
         assertThat(physicalRows).isEqualTo(expected.size());
+        assertThat(IcebergCompactionExecutor.countSourceFiles(table, table.currentSnapshot())).isEqualTo(physicalFiles);
     }
 
     private static String appendRows(Table table, long... values) throws IOException {

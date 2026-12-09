@@ -7,6 +7,7 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.Schema;
@@ -306,7 +307,7 @@ public final class IcebergCompactionExecutor {
         if (baseSnapshot == null) {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
-        requireWithinCommitCeiling(countSourceFiles(table, baseSnapshot.snapshotId()));
+        requireWithinCommitCeiling(countSourceFiles(table, baseSnapshot));
         var output = new RewriteOutput(targetFileSizeBytes,
                 IcebergCompactionOutputPolicy.configuredFormat(table), stagedPathPrefix, stagedPathPrefix == null);
 
@@ -368,15 +369,24 @@ public final class IcebergCompactionExecutor {
                 totalBytesRewritten, bytesSaved, oldDeleteFiles.size());
     }
 
-    /** Counts the immutable snapshot's source files without staging anything. */
-    private static int countSourceFiles(Table table, long snapshotId) {
+    /**
+     * Counts the same live data-file inventory as the unfiltered SDK scan, without
+     * constructing FileScanTasks or building a duplicate delete index. The actual
+     * rewrite still lets the SDK plan tasks and determine delete applicability.
+     */
+    static int countSourceFiles(Table table, Snapshot snapshot) {
         int count = 0;
-        try (var tasks = table.newScan().useSnapshot(snapshotId).planFiles()) {
-            for (FileScanTask ignored : tasks) {
-                count++;
+        // DataTableScan's ManifestGroup also deduplicates the selected data manifests.
+        var manifests = new HashSet<>(snapshot.dataManifests(table.io()));
+        for (var manifest : manifests) {
+            if (!manifest.hasAddedFiles() && !manifest.hasExistingFiles()) continue;
+            try (var files = ManifestFiles.readPaths(manifest, table.io(), table.specs())) {
+                for (String ignored : files) {
+                    count = Math.incrementExact(count);
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to count compaction source files", e);
             }
-        } catch (IOException e) {
-            throw new UncheckedIOException("Failed to count compaction source files", e);
         }
         return count;
     }

@@ -76,6 +76,7 @@ class IcebergCompactionPartitionEvolutionTest {
         assertThat(currentSpec).isNotEqualTo(sourceSpec);
         long original = table.currentSnapshot().snapshotId();
         var expected = snapshotRows(table, original);
+        assertThat(IcebergCompactionExecutor.countSourceFiles(table, table.currentSnapshot())).isEqualTo(5);
         assertThat(expected).hasSize(5 * partitions);
 
         var result = new IcebergMaintenanceProcedures(catalog)
@@ -88,6 +89,9 @@ class IcebergCompactionPartitionEvolutionTest {
         assertThat(snapshotRows(reopened, reopened.currentSnapshot().snapshotId()))
                 .containsExactlyInAnyOrderElementsOf(expected);
         verifyCurrentFiles(reopened, currentSpec, partitions, result.getLong("files_produced"));
+        assertThat(IcebergCompactionExecutor.countSourceFiles(reopened, reopened.snapshot(original))).isEqualTo(5);
+        assertThat((long) IcebergCompactionExecutor.countSourceFiles(reopened, reopened.currentSnapshot()))
+                .isEqualTo(result.getLong("files_produced"));
         try (var tasks = reopened.newScan().useSnapshot(original).planFiles()) {
             assertThat(tasks).hasSize(5).allSatisfy(task -> assertThat(task.spec().specId()).isEqualTo(sourceSpec));
         }

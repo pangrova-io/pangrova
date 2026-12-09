@@ -499,13 +499,20 @@ pub(crate) async fn read_accepted_indices(
             "Invalid bounded accepted physical selection",
         ));
     }
+    // Ordered visible pages without gaps are already a single exact range.
+    // Keep that representation for the SDK's range scheduler instead of
+    // allocating one index per row (then the decoder's u64 index vector).
+    // The strict increasing and terminal-bound checks above prove that this
+    // range contains exactly the original selected offsets and no others.
+    let start = u64::from(offsets[0]);
+    let stop = u64::from(*offsets.last().unwrap()) + 1;
+    let selection = if stop - start == offsets.len() as u64 {
+        ReadBatchParams::Ranges(Arc::from(vec![start..stop]))
+    } else {
+        ReadBatchParams::Indices(arrow_array::UInt32Array::from(offsets.to_vec()))
+    };
     let stream = reader
-        .read_stream(
-            ReadBatchParams::Indices(arrow_array::UInt32Array::from(offsets.to_vec())),
-            1024,
-            1,
-            FilterExpression::no_filter(),
-        )
+        .read_stream(selection, 1024, 1, FilterExpression::no_filter())
         .await?;
     let schema = stream.schema();
     Ok((
