@@ -115,12 +115,23 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         requireText(pinOwner, "pinOwner");
         requireExpected(expected);
         FileStoreTable table = load(source);
-        long snapshotId = parseToken(expected.snapshotToken(), source, table);
-        if (!table.snapshotManager().snapshotExists(snapshotId)) {
-            throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
-                    "Paimon snapshot " + snapshotId + " of " + source.canonicalName()
-                            + " is no longer available");
+        String token = expected.snapshotToken();
+        long snapshotId = tokenSnapshotId(token, source);
+        PinnedSource pinned = new PinnedSource(tenant, source, expected, pinOwner);
+        String tag = tagName(pinOwner, snapshotId);
+        var existing = table.tagManager().get(tag);
+        if (exactToken(token) && existing.isPresent()) {
+            // A completed acquisition may outlive the ordinary snapshot metadata.
+            // Only its exact original, still-held tag can replay that acquisition.
+            parseHeldToken(token, source, table);
+        } else {
+            parseToken(token, source, table);
+            if (!table.snapshotManager().snapshotExists(snapshotId)) {
+                throw new MaterializationSourceException(
+                        MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
+                        "Paimon snapshot " + snapshotId + " of " + source.canonicalName()
+                                + " is no longer available");
+            }
         }
         String actualSchema = schemaFingerprint(table.schema());
         if (!actualSchema.equals(expected.schemaFingerprint())) {
@@ -129,9 +140,6 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
                     "Paimon source " + source.canonicalName()
                             + " changed schema since planning");
         }
-        PinnedSource pinned = new PinnedSource(tenant, source, expected, pinOwner);
-        String tag = tagName(pinOwner, snapshotId);
-        var existing = table.tagManager().get(tag);
         if (existing.isPresent()) {
             requireHeldTag(table, pinned, snapshotId, tag, existing.orElseThrow());
         } else {
@@ -143,7 +151,12 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
                         "Could not pin Paimon snapshot " + snapshotId + " of "
                                 + source.canonicalName(), failure);
             }
-            snapshotId(pinned, load(source));
+            var reopened = load(source);
+            if (exactToken(token)) {
+                retainedTag(pinned, reopened);
+            } else {
+                snapshotId(pinned, reopened);
+            }
         }
         return pinned;
     }

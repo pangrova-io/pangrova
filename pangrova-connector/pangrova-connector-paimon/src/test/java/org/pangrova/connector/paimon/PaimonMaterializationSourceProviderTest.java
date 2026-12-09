@@ -249,7 +249,11 @@ class PaimonMaterializationSourceProviderTest {
         }
         try (Catalog reopened = catalogs.get()) {
             var provider = new PaimonMaterializationSourceProvider("lake", reopened);
-            var retained = provider.resolveExactSnapshot(original);
+            var originalReplay = provider.pin(original.source(), original.tenant(),
+                    original.snapshot(), original.pinOwner());
+            assertThat(originalReplay).isEqualTo(original);
+            assertThat(holds(reopened)).containsExactlyInAnyOrder(originalTag, peerTag);
+            var retained = provider.resolveExactSnapshot(originalReplay);
             assertThat(retained.snapshotId()).hasValue(1L);
             assertThat(retained.sourceIdentity()).isEqualTo(originalIdentity);
             assertThat(((PaimonTableHandle) retained.handle()).retainedTag()).isPresent();

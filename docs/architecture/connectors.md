@@ -64,6 +64,18 @@ temporary candidate is discarded. This does not change the shipped runtime
 layout, qualify a durable catalog or Native operation, or enable isolated
 first-party serving by default.
 
+The Paimon module independently records its Maven runtime closure as well.
+The stager's `--qualify-isolated-paimon` option exercises separate staged
+Coordinator, Worker and Standalone candidate inventories with the pinned
+official Paimon SDK. The Coordinator creates a schema and table in a
+temporary local filesystem catalog; the Worker and both Standalone roles
+reopen that same declaration through the normal connector metadata SPI.
+The probe also checks artifact-owned internal format service discovery and an
+SDK-authored initial schema, shared API identity, private SDK class origin,
+restored thread context and physical classloader shutdown. This qualification
+leaves the original role manifests and bundled production admission unchanged;
+it does not qualify authoritative production publication or Native execution.
+
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
 and cleanup to the same state-bound query owner. Metadata consumers require that

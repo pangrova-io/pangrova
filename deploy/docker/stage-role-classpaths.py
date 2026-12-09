@@ -439,9 +439,134 @@ public class ReleaseIsolatedLanceProbe {
 """
 
 
-def lance_runtime_closure(project):
-    """Use the plugin's resolved Maven runtime rather than its server-mediated classpath."""
-    target = project / LANCE_MODULE / "target"
+PAIMON_MODULE = Path("pangrova-connector/pangrova-connector-paimon")
+ISOLATED_PAIMON_PROBE = """import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.types.enums.PangrovaType;
+
+public class ReleaseIsolatedPaimonProbe {
+    private static final String FACTORY = "org.pangrova.connector.paimon.PaimonConnectorFactory";
+    private static final String CATALOG = "release_isolated_paimon";
+    private static final SchemaTableName TABLE = new SchemaTableName("release_probe", "events");
+    private static final ConnectorTableMetadata DEFINITION = new ConnectorTableMetadata(TABLE,
+            List.of("id", "value"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
+            new ConnectorTableMetadata.Column("value", PangrovaType.VARCHAR)), Map.of());
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new IllegalStateException(message);
+    }
+
+    private static ClassLoader requirePluginLoader(ClassLoader host, Path pluginArtifact, String sdkVersion) {
+        ClassLoader plugin = Thread.currentThread().getContextClassLoader();
+        require(plugin != host, "Paimon did not enter its installed plugin scope");
+        try {
+            require(plugin.loadClass(ConnectorFactory.class.getName()) == ConnectorFactory.class
+                            && plugin.loadClass(PaimonCatalogFormat.class.getName()) == PaimonCatalogFormat.class,
+                    "Paimon does not share the host API and format service identity");
+            Class<?> factory = plugin.loadClass(FACTORY);
+            Path origin = Path.of(factory.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+            require(origin.equals(pluginArtifact), "Paimon factory resolved outside its staged artifact");
+            Class<?> sdk = plugin.loadClass("org.apache.paimon.catalog.CatalogFactory");
+            Path sdkOrigin = Path.of(sdk.getProtectionDomain().getCodeSource().getLocation().toURI()).toRealPath();
+            require(sdk.getClassLoader() == plugin && sdkOrigin.getParent().equals(pluginArtifact.getParent())
+                            && sdkOrigin.getFileName().toString().equals("paimon-core-" + sdkVersion + ".jar"),
+                    "Paimon SDK did not resolve to the independently packaged official module: " + sdkOrigin);
+            return plugin;
+        } catch (ReflectiveOperationException | java.net.URISyntaxException | java.io.IOException failure) {
+            throw new IllegalStateException("Cannot verify Paimon private loader", failure);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path pluginRoot = Path.of(args[0]).toRealPath();
+        Path pluginArtifact = Path.of(args[1]).toRealPath();
+        Path warehouse = Path.of(args[2]).toRealPath();
+        boolean seed = Boolean.parseBoolean(args[3]);
+        String sdkVersion = args[4];
+        ClassLoader host = ConnectorPluginInventory.class.getClassLoader();
+        ClassLoader caller = Thread.currentThread().getContextClassLoader();
+        try {
+            host.loadClass(FACTORY);
+            throw new IllegalStateException("Paimon is still bundled in the candidate host");
+        } catch (ClassNotFoundException expected) {
+            // Only the actual installed artifact supplies this factory.
+        }
+        ConnectorSession session = new ConnectorSession() {
+            public String getUser() { return "release-probe"; }
+            public Optional<String> getCatalog() { return Optional.of(CATALOG); }
+            public Optional<String> getSchema() { return Optional.empty(); }
+            public Map<String, String> getProperties() { return Map.of("tenant_id", "release-probe"); }
+            public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
+        };
+        ClassLoader previousRole = null;
+        for (int i = 5; i < args.length; i++) {
+            ConnectorRole role = ConnectorRole.valueOf(args[i]);
+            ClassLoader owner;
+            try (var inventory = ConnectorPluginInventory.open(host, role, Optional.of(pluginRoot))) {
+                var factory = inventory.registry().require("paimon");
+                Map<String, String> properties = Map.of("warehouse", warehouse.toUri().toString(),
+                        "metastore", "filesystem", "temp-dir", warehouse.resolve("draft").toString());
+                factory.validateConfiguration(properties);
+                require(factory.storageContract().provider().equals("paimon"), "Unexpected Paimon storage contract");
+                // Qualify discovery of the exact artifact-scoped internal format service as well.
+                // Its schema-only SDK call has no publication or task admission authority.
+                try (var service = inventory.acquireService("paimon", PaimonCatalogFormat.class).orElseThrow()) {
+                    owner = service.call(format -> {
+                        var plugin = requirePluginLoader(host, pluginArtifact, sdkVersion);
+                        var initial = format.initialSchema(DEFINITION, "s3://release-probe/warehouse/events");
+                        require(initial.objectUri().endsWith("/schema/schema-0") && initial.wire().length > 0,
+                                "Actual Paimon SDK did not return an initial schema");
+                        return plugin;
+                    });
+                }
+                require(Thread.currentThread().getContextClassLoader() == caller, "Format context was not restored");
+                require(owner != previousRole && owner != host, "Roles reused a connector loader");
+                previousRole = owner;
+                var connector = factory.create(CATALOG, properties, Optional::empty);
+                try {
+                    var metadata = connector.getMetadata(session);
+                    if (seed) {
+                        require(role == ConnectorRole.COORDINATOR, "Only the Coordinator qualification seeds metadata");
+                        metadata.createSchema(session, TABLE.schema(), Map.of());
+                        metadata.createTable(session, DEFINITION);
+                        seed = false;
+                    }
+                    require(metadata.listSchemaNames(session).contains(TABLE.schema()),
+                            "Actual Paimon filesystem catalog could not reopen the schema");
+                    var handle = metadata.getTableHandle(session, TABLE);
+                    require(handle != null && metadata.getTableMetadata(session, handle).columns()
+                            .equals(DEFINITION.columns()), "Paimon did not reopen the actual table declaration");
+                    require(connector.getOutputHandleCodec().codecVersion() > 0
+                                    && connector.getSplitManager() != null,
+                            "Paimon did not initialize its runtime SPI");
+                } finally {
+                    connector.shutdown();
+                }
+                require(Thread.currentThread().getContextClassLoader() == caller,
+                        "Paimon metadata did not restore host context");
+            }
+            require(owner.getResource("META-INF/services/" + ConnectorFactory.class.getName()) == null,
+                    "Paimon role did not physically close its installed loader");
+            System.out.println("Isolated Paimon official SDK and local catalog verified: " + role);
+        }
+    }
+}
+"""
+
+
+def connector_runtime_closure(project, module, provider):
+    """Use a plugin's resolved Maven runtime rather than its server-mediated classpath."""
+    target = project / module / "target"
     properties = dict(line.split("=", 1) for line in
                       (target / "maven-archiver/pom.properties").read_text().splitlines()
                       if line and not line.startswith("#"))
@@ -453,20 +578,20 @@ def lance_runtime_closure(project):
         if (not artifact.is_file() or artifact.suffix != ".jar" or artifact.name in names
                 or artifact.name.startswith(("pangrova-testing-", "pangrova-server-", "pangrova-worker-"))
                 or any(character in artifact.name for character in ":\r\n")):
-            raise ValueError(f"Invalid Lance plugin runtime dependency: {artifact}")
+            raise ValueError(f"Invalid {provider} plugin runtime dependency: {artifact}")
         names.add(artifact.name)
     return closure
 
 
-def lance_role_host(role, role_dir, application):
+def connector_role_host(role, role_dir, application, provider):
     names = (role_dir / "classpath.list").read_text().splitlines()
     if application.name not in names or not filecmp.cmp(application, role_dir / application.name, shallow=False):
-        raise ValueError(f"Lance plugin module differs from the staged {role} artifact")
+        raise ValueError(f"{provider} plugin module differs from the staged {role} artifact")
     return [name for name in names if name != application.name]
 
 
-def stage_lance_plugin(root, closure):
-    plugin = root / "lance"
+def stage_connector_plugin(root, closure, provider):
+    plugin = root / provider
     plugin.mkdir(parents=True)
     for artifact in closure:
         target = plugin / artifact.name
@@ -477,28 +602,58 @@ def stage_lance_plugin(root, closure):
     return plugin / closure[0].name
 
 
-def probe_isolated_lance(role, role_dir, names, root, plugin_artifact):
+def probe_isolated_connector(role_dir, names, root, plugin_artifact, class_name, source_text, arguments):
     host = os.pathsep.join(str(role_dir / name) for name in names)
     env = dict(os.environ)
     for key in ("CLASSPATH", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
         env.pop(key, None)
     java = str(Path(env["JAVA_HOME"]) / "bin/java") if env.get("JAVA_HOME") else "java"
-    with tempfile.TemporaryDirectory(prefix="pangrova-lance-plugin-probe-") as work:
-        source = Path(work) / "ReleaseIsolatedLanceProbe.java"
-        source.write_text(ISOLATED_LANCE_PROBE)
-        subprocess.run([java, "-cp", host, str(source), str(root), str(plugin_artifact),
-                        *CONNECTOR_ROLES[role]], env=env, cwd=work, check=True, timeout=120)
+    with tempfile.TemporaryDirectory(prefix="pangrova-isolated-plugin-probe-") as work:
+        source = Path(work) / f"{class_name}.java"
+        source.write_text(source_text)
+        subprocess.run([java, "-cp", host, str(source), str(root), str(plugin_artifact), *arguments],
+                       env=env, cwd=work, check=True, timeout=120)
+
+
+def lance_runtime_closure(project):
+    return connector_runtime_closure(project, LANCE_MODULE, "Lance")
+
+
+def probe_isolated_lance(role, role_dir, names, root, plugin_artifact):
+    probe_isolated_connector(role_dir, names, root, plugin_artifact,
+                             "ReleaseIsolatedLanceProbe", ISOLATED_LANCE_PROBE, CONNECTOR_ROLES[role])
 
 
 def verify_isolated_lance(project, role_dir):
     """Qualify a temporary private candidate using the actual standalone role and module closure."""
     role_dir = role_dir.resolve()
     closure = lance_runtime_closure(project)
-    names = lance_role_host("standalone", role_dir, closure[0])
+    names = connector_role_host("standalone", role_dir, closure[0], "Lance")
     with tempfile.TemporaryDirectory(prefix="pangrova-lance-plugin-candidate-") as work:
         root = Path(work) / "plugins"
-        artifact = stage_lance_plugin(root, closure)
+        artifact = stage_connector_plugin(root, closure, "lance")
         probe_isolated_lance("standalone", role_dir, names, root, artifact)
+
+
+def verify_isolated_paimon(project, library):
+    """Separate actual role inventories, sharing only the SDK-authored local catalog."""
+    closure = connector_runtime_closure(project, PAIMON_MODULE, "Paimon")
+    properties = ET.parse(project / "pom.xml").getroot().find("{*}properties")
+    version = properties.findtext("{*}paimon.version") if properties is not None else None
+    if not version or f"paimon-core-{version}.jar" not in {artifact.name for artifact in closure}:
+        raise ValueError("Missing pinned Paimon core in independently resolved plugin runtime")
+    with tempfile.TemporaryDirectory(prefix="pangrova-paimon-plugin-candidate-") as work:
+        warehouse = Path(work) / "warehouse"
+        warehouse.mkdir()
+        for role in ("coordinator", "worker", "standalone"):
+            role_dir = (library / role).resolve()
+            names = connector_role_host(role, role_dir, closure[0], "Paimon")
+            root = Path(work) / role
+            artifact = stage_connector_plugin(root, closure, "paimon")
+            probe_isolated_connector(role_dir, names, root, artifact,
+                                     "ReleaseIsolatedPaimonProbe", ISOLATED_PAIMON_PROBE,
+                                     (str(warehouse), str(role == "coordinator").lower(),
+                                      version, *CONNECTOR_ROLES[role]))
 
 
 def install_isolated_lance_role(role, role_dir, closure):
@@ -510,9 +665,9 @@ def install_isolated_lance_role(role, role_dir, closure):
     """
     role_dir = role_dir.resolve()
     application = closure[0]
-    names = lance_role_host(role, role_dir, application)
+    names = connector_role_host(role, role_dir, application, "Lance")
     root = role_dir / "plugins"
-    artifact = stage_lance_plugin(root, closure)
+    artifact = stage_connector_plugin(root, closure, "lance")
     # Remove the bundled provider from both the host inventory and role directory.
     # The independently resolved plugin closure now owns the provider artifact.
     manifest = role_dir / "classpath.list"
@@ -527,7 +682,7 @@ def install_isolated_lance_role(role, role_dir, closure):
     return root
 
 
-def stage(project, library, qualify_lance=False, install_lance=False):
+def stage(project, library, qualify_lance=False, install_lance=False, qualify_paimon=False):
     iceberg = IcebergRelease(project)
     library.mkdir(parents=True, exist_ok=True)
     for role, module in ROLES.items():
@@ -577,6 +732,8 @@ def stage(project, library, qualify_lance=False, install_lance=False):
         verify_filesystem_roles(role, role_dir, names)
     if qualify_lance:
         verify_isolated_lance(project, library / "standalone")
+    if qualify_paimon:
+        verify_isolated_paimon(project, library)
     if install_lance:
         closure = lance_runtime_closure(project)
         for role in ROLES:
@@ -593,5 +750,9 @@ if __name__ == "__main__":
     lance.add_argument("--install-isolated-lance", action="store_true",
                        help="Stage an isolated Lance qualification layout in each role; "
                             "configure connector.plugin-directory to that role's plugins directory")
+    parser.add_argument("--qualify-isolated-paimon", action="store_true",
+                        help="Verify independently packaged Paimon with the actual Coordinator/Worker/standalone "
+                             "role inventories; leave the default release layout unchanged")
     args = parser.parse_args()
-    stage(args.project, args.library, args.qualify_isolated_lance, args.install_isolated_lance)
+    stage(args.project, args.library, args.qualify_isolated_lance, args.install_isolated_lance,
+          args.qualify_isolated_paimon)
