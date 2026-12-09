@@ -2060,6 +2060,7 @@ artifacts:
       - org.pangrova.metadata.api.event
       - org.pangrova.metadata.api.exception
       - org.pangrova.metadata.api.object
+      - org.pangrova.metadata.api.object.enums
       - org.pangrova.metadata.api.relation
       - org.pangrova.metadata.api.resolution
       - org.pangrova.metadata.api.schema

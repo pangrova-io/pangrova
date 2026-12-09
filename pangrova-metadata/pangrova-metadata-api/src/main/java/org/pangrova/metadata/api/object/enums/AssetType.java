@@ -1,10 +1,11 @@
-package org.pangrova.metadata.api.enums;
+package org.pangrova.metadata.api.object.enums;
 
 /**
  * Catalog-managed asset kind.
  *
  * <p>Pangrova's "universal catalog" surfaces multiple object types beyond plain
- * tables. Each {@link Asset} declares its kind via {@link Asset#type()} so a
+ * tables. Each {@link org.pangrova.metadata.api.object.Asset} declares its kind via
+ * {@link org.pangrova.metadata.api.object.Asset#type()} so a
  * single registry, listing, governance, and sync pipeline can fan out by type
  * instead of switching on instanceof at every call site.</p>
  */

@@ -1,4 +1,4 @@
-package org.pangrova.metadata.api.enums;
+package org.pangrova.metadata.api.object.enums;
 
 /** Kind of catalog function. */
 public enum FunctionKind {

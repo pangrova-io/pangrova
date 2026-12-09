@@ -2,8 +2,8 @@ package org.pangrova.metadata.api.object;
 
 import org.pangrova.metadata.api.enums.ViewSecurityMode;
 import org.pangrova.metadata.api.enums.VolumeType;
-import org.pangrova.metadata.api.enums.FunctionKind;
-import org.pangrova.metadata.api.enums.AssetType;
+import org.pangrova.metadata.api.object.enums.FunctionKind;
+import org.pangrova.metadata.api.object.enums.AssetType;
 
 import org.junit.jupiter.api.Test;
 
