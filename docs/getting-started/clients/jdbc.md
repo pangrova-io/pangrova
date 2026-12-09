@@ -226,19 +226,39 @@ Coordinator's domain code as data:
 
 | Accessor | Content |
 |----------|---------|
-| `errorCode()` | Pangrova error code reported by the Coordinator, for example `AI-0001` |
+| `errorCode()` | Pangrova error code, either a Coordinator domain code such as `AI-0001` or a client-originated code such as `TRANSPORT_UNAVAILABLE` |
 | `errorType()` | Server-side failure type, when the Coordinator reported one |
-| `getSQLState()` | Transport class: `08001` connection, `08P01` protocol, `HY000` server or client failure |
+| `getSQLState()` | Failure family chosen by the driver, listed below |
 | `getCause()` | The original `PangrovaClientException` subclass, for transport failures |
+
+Every code a driver can originate on its own behalf is one constant of
+`org.pangrova.common.client.enums.ClientFailureCode`, and the driver maps each constant to exactly one
+SQLSTATE family. A code that reaches the client from the Coordinator is relayed with its own value
+instead of being reclassified, because the driver cannot know the meaning of a domain code.
+
+| `getSQLState()` | Family | Representative codes |
+|-----------------|--------|----------------------|
+| `08001` | No usable connection | `CONNECTION_REFUSED`, `CONNECTION_TIMEOUT`, `DNS_RESOLUTION_FAILED`, `TRANSPORT_UNAVAILABLE`, `TRANSPORT_TLS_REQUIRED` |
+| `08006` | Connection broke mid-exchange | `CONNECTION_INTERRUPTED`, `TRANSPORT_IDLE_TIMEOUT`, `TRANSPORT_ERROR` |
+| `08P01` | The peer contradicted the result contract | `DECODE_FAILED`, `TRANSPORT_RESULT_SCHEMA_MISMATCH`, `TRANSPORT_RESULT_SCHEMA_MISSING`, `INVALID_QUERY_RESULT_DISPOSITION`, `RESULT_ENDPOINT_MISSING` |
+| `HY008` | The operation was cancelled | `QUERY_CANCELLED` |
+| `28000` | Authority for the call was refused | `TRANSPORT_UNAUTHORIZED`, `TRANSPORT_UNAUTHENTICATED` |
+| `HYT00` | A budget expired, raised as `java.sql.SQLTimeoutException` | `REQUEST_TIMEOUT`, `QUERY_STATUS_DEADLINE_EXCEEDED`, `TRANSPORT_TIMED_OUT`, `TRANSPORT_QUERY_DEADLINE_EXCEEDED` |
+| `HY000` | Everything else, including any relayed Coordinator domain code | `RESULT_UNAVAILABLE`, `RESULT_ROW_LIMIT_EXCEEDED`, `DATASET_RETENTION_EXPIRED`, `TRANSPORT_RESOURCE_EXHAUSTED`, `AI-0001` |
+
+A driver-enforced `Statement.setQueryTimeout` and a Coordinator-confirmed cancellation are therefore
+distinguishable both by exception type (`SQLTimeoutException`) and by `errorCode()`, without reading the
+message.
 
 `SQLException.getErrorCode()` remains `0` because Pangrova codes are strings rather than vendor
 integers, so a retry or error-mapping policy reads `errorCode()`. The code is still prefixed to the
 message as `[CODE] message` for log readers.
 
-Branch on the code rather than the message, and only retry what is worth retrying:
-`COORDINATOR-0001` means no active Worker currently serves the required capability and can succeed
-once the topology converges, while `AI-0001`, `AI-0009`, and a privilege denial are permanent for the
-query and repeat identically on every attempt. See
+Branch on the code rather than the message, and only retry what can actually converge: a `08001`
+topology condition or an expired budget can succeed on a later attempt once the cluster or the caller's
+deadline changes, while `08P01`, `HY008`, `28000` and a domain code such as `AI-0001` describe a
+decision the server already made and repeat identically on every attempt. A statement timeout cancels
+the query it was guarding, so re-issuing it re-executes the work rather than resuming it. See
 [Model Resolution and Failure Semantics](../../sql-reference/functions/ai-functions.md#model-resolution-and-failure-semantics).
 
 ### Client Dependency Boundary
@@ -423,5 +443,5 @@ schema arguments.
 | Connection pooling | Use HikariCP or similar; Pangrova connections are lightweight |
 | Timeout configuration | Tune `connectTimeoutMs`/`requestTimeoutMs` for production |
 | Catalog selection | Use the URL catalog, or JDBC catalog/schema setters for subsequent stateless queries |
-| Error handling | Catch `SQLException`, cast to `PangrovaSQLException`, and branch on `errorCode()` for retry logic |
+| Error handling | Catch `SQLException`, cast to `PangrovaSQLException`, and branch on `errorCode()`; retry only a connection or `HYT00` condition |
 | SSL in production | Always enable `ssl=true` when security is enabled |

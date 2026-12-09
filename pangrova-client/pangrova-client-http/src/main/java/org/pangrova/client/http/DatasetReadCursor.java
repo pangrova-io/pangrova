@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
 import org.pangrova.common.client.metadata.DatasetVersionStatus;
@@ -152,7 +153,7 @@ public final class DatasetReadCursor implements ResultCursor {
         closeSource();
         checkActive();
         QueryStatusResponse status = observation.awaitStatus(statuses, QueryWaitTarget.TERMINAL);
-        if (!"FINISHED".equals(status.state())) {
+        if (status.lifecycleState() != QueryLifecycleState.FINISHED) {
             throw new PangrovaClientException("DATASET_READ_FAILED", "Dataset read did not finish successfully");
         }
         checkActive();

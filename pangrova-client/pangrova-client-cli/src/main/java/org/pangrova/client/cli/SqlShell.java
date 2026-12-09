@@ -6,6 +6,7 @@ import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.http.QueryObservation;
 import org.pangrova.common.client.query.SqlSessionSelection;
 import org.pangrova.common.client.exception.PangrovaClientException;
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.enums.QueryWaitTarget;
@@ -201,14 +202,14 @@ final class SqlShell {
             QueryStatusResponse ready = readableSubmission(submitResp);
             if (ready == null) ready = observation.await(query, QueryWaitTarget.RESULT_OR_TERMINAL);
             ResultDisplay result = null;
-            if (ready.resultDisposition() == ResultDisposition.STREAM && !isFailedOrCancelled(ready.state())) {
+            if (ready.resultDisposition() == ResultDisposition.STREAM && !isFailedOrCancelled(ready.lifecycleState())) {
                 result = consumeResult(query, ready, observation);
                 observation.checkActive();
             }
-            QueryStatusResponse terminal = isTerminalState(ready.state())
+            QueryStatusResponse terminal = ready.lifecycleState().terminal()
                     ? ready : observation.await(query, QueryWaitTarget.TERMINAL);
             handleQueryResult(terminal, result);
-            success = "FINISHED".equalsIgnoreCase(terminal.state());
+            success = terminal.lifecycleState() == QueryLifecycleState.FINISHED;
         } catch (PangrovaClientException failure) {
             if ("TRANSPORT_QUERY_DEADLINE_EXCEEDED".equals(failure.errorCode())
                     || "QUERY_STATUS_DEADLINE_EXCEEDED".equals(failure.errorCode())) {
@@ -228,9 +229,9 @@ final class SqlShell {
 
     private static QueryStatusResponse readableSubmission(SubmitQueryResponse receipt) {
         boolean streamReady = receipt.resultDisposition() == ResultDisposition.STREAM
-                && (readable(receipt.state()) || "FINISHED".equalsIgnoreCase(receipt.state()));
+                && (readable(receipt.lifecycleState()) || receipt.lifecycleState() == QueryLifecycleState.FINISHED);
         boolean noResultReady = receipt.resultDisposition() == ResultDisposition.NONE
-                && "FINISHED".equalsIgnoreCase(receipt.state());
+                && receipt.lifecycleState() == QueryLifecycleState.FINISHED;
         if (streamReady || noResultReady) {
             return QueryStatusResponse.of(receipt.queryId(), receipt.state(), null,
                     receipt.resultDisposition(), receipt.resultEndpoint());
@@ -239,7 +240,7 @@ final class SqlShell {
     }
 
     private void handleQueryResult(QueryStatusResponse status, ResultDisplay result) {
-        if (isFailedOrCancelled(status.state())) {
+        if (isFailedOrCancelled(status.lifecycleState())) {
             throw queryFailure(status, null);
         }
         if (result != null) {
@@ -271,12 +272,12 @@ final class SqlShell {
 
     private PangrovaClientException resultFailure(QueryExecution query, QueryStatusResponse ready,
             QueryObservation observation, PangrovaClientException failure) {
-        if (!"TRANSPORT_UNAUTHORIZED".equals(failure.errorCode()) || isTerminalState(ready.state())) {
+        if (!"TRANSPORT_UNAUTHORIZED".equals(failure.errorCode()) || ready.lifecycleState().terminal()) {
             return failure;
         }
         // A failed task can release Flight authority before the Coordinator publishes its terminal state.
         QueryStatusResponse status = readStatusAfterRevocation(query, observation, failure);
-        if (status != null && isFailedOrCancelled(status.state())) {
+        if (status != null && isFailedOrCancelled(status.lifecycleState())) {
             return queryFailure(status, failure);
         }
         return failure;
@@ -288,7 +289,7 @@ final class SqlShell {
         try {
             var probe = observation.capped(REVOCATION_STATUS_BUDGET);
             QueryStatusResponse status = query.awaitStatus(QueryWaitTarget.TERMINAL, probe.deadlineEpochMillis());
-            if (!isTerminalState(status.state())) {
+            if (!status.lifecycleState().terminal()) {
                 return query.awaitStatus(QueryWaitTarget.TERMINAL, probe.deadlineEpochMillis());
             }
             return status;
@@ -299,7 +300,7 @@ final class SqlShell {
     }
 
     private static PangrovaClientException queryFailure(QueryStatusResponse status, Throwable cause) {
-        if ("CANCELLED".equalsIgnoreCase(status.state())) {
+        if (status.lifecycleState() == QueryLifecycleState.CANCELLED) {
             return new PangrovaClientException("QUERY_CANCELLED", "Query cancelled", cause);
         }
         var error = status.error();
@@ -307,12 +308,12 @@ final class SqlShell {
                 error == null ? "Query failed without error detail" : error.message(), cause);
     }
 
-    private static boolean readable(String state) {
-        return "RUNNING".equalsIgnoreCase(state) || "FINISHING".equalsIgnoreCase(state);
+    private static boolean readable(QueryLifecycleState state) {
+        return state == QueryLifecycleState.RUNNING || state == QueryLifecycleState.FINISHING;
     }
 
-    private static boolean isFailedOrCancelled(String state) {
-        return "FAILED".equalsIgnoreCase(state) || "CANCELLED".equalsIgnoreCase(state);
+    private static boolean isFailedOrCancelled(QueryLifecycleState state) {
+        return state == QueryLifecycleState.FAILED || state == QueryLifecycleState.CANCELLED;
     }
 
     private void bestEffortCancel(QueryExecution query) {
@@ -371,12 +372,6 @@ final class SqlShell {
 
     static boolean isQuitCommand(String input) {
         return "\\q".equals(input) || "exit".equalsIgnoreCase(input);
-    }
-
-    static boolean isTerminalState(String state) {
-        return "FINISHED".equalsIgnoreCase(state)
-                || "FAILED".equalsIgnoreCase(state)
-                || "CANCELLED".equalsIgnoreCase(state);
     }
 
     static String stripTrailingSemicolon(String sql) {

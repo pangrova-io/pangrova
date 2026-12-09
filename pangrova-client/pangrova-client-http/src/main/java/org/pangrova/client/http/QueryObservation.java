@@ -105,14 +105,11 @@ public final class QueryObservation {
             case TERMINAL -> terminal(status);
             case DRAINED -> terminal(status) && Boolean.TRUE.equals(status.drained());
             case RESULT_OR_TERMINAL -> terminal(status) || status.resultDisposition() == ResultDisposition.STREAM
-                    && ("RUNNING".equals(status.state()) || "FINISHING".equals(status.state()));
+                    && status.lifecycleState().streamReadable();
         };
     }
 
     static boolean terminal(QueryStatusResponse status) {
-        return switch (status.state()) {
-            case "FINISHED", "FAILED", "CANCELLED" -> true;
-            default -> false;
-        };
+        return status.lifecycleState().terminal();
     }
 }

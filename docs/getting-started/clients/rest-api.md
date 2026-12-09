@@ -318,6 +318,10 @@ Submit → QUEUED → PLANNING → SCHEDULING → RUNNING → FINISHING → FINI
 ```
 
 States `FAILED` and `CANCELLED` can be reached from any non-terminal state.
+The `state` field carries these values exactly, in upper case. The bundled Java
+clients expose them as `org.pangrova.common.client.enums.QueryLifecycleState`,
+whose `terminal()`, `streamReadable()`, and `unsuccessful()` predicates are the
+same facts the wait loops use, so a client never compares a spelling of its own.
 
 ### Get Query State
 

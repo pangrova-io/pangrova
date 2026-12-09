@@ -456,7 +456,7 @@ public final class CatalogMetadataClient {
         boolean failedTerminal = false;
         try {
             var status = observation.await(query, QueryWaitTarget.RESULT_OR_TERMINAL);
-            failedTerminal = "FAILED".equals(status.state()) || "CANCELLED".equals(status.state());
+            failedTerminal = status.lifecycleState().unsuccessful();
             if (failedTerminal) throw CatalogMetadataCursor.queryFailure(status);
             if (status.resultDisposition() != ResultDisposition.STREAM || status.resultEndpoint() == null) {
                 throw CatalogMetadataPlan.invalid();

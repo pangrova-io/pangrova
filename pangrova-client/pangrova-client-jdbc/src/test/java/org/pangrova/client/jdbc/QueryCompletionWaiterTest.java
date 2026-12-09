@@ -85,9 +85,14 @@ class QueryCompletionWaiterTest {
         try (var client = client()) {
             var query = client.resumeQuery(receipt);
             long deadline = QueryCompletionWaiter.deadlineFor(5);
-            assertThatThrownBy(() -> QueryCompletionWaiter.awaitResult(query, deadline, 5))
-                    .isInstanceOf(SQLException.class)
-                    .hasMessageContaining("Query result is no longer available");
+            // A result the Coordinator can no longer open is neither a connection failure nor a
+            // protocol defect, so the catalog code is the only channel that distinguishes it.
+            PangrovaSQLException failure = catchThrowableOfType(
+                    () -> QueryCompletionWaiter.awaitResult(query, deadline, 5),
+                    PangrovaSQLException.class);
+            assertThat(failure.errorCode()).isEqualTo("RESULT_UNAVAILABLE");
+            assertThat(failure.getSQLState()).isEqualTo("HY000");
+            assertThat((Throwable) failure).hasMessageContaining("Query result is no longer available");
             assertThat(QueryCompletionWaiter.awaitTerminalSuccess(query, deadline, 5).recovered()).isTrue();
         }
     }
@@ -135,14 +140,14 @@ class QueryCompletionWaiterTest {
 
         try (PangrovaRestClient client = client()) {
             var query = client.beginQuery("SELECT AI_EMBED('catalog.embed', 'x')", Map.of());
-            SQLException failure = catchThrowableOfType(
+            PangrovaSQLException failure = catchThrowableOfType(
                     () -> QueryCompletionWaiter.awaitResult(
                             query, QueryCompletionWaiter.deadlineFor(5), 5),
                     PangrovaSQLException.class);
             assertThat(failure.errorCode()).isEqualTo("AI-0001");
             assertThat(failure.errorType()).isEqualTo("ModelNotFoundException");
             assertThat(failure.getSQLState()).isEqualTo("HY000");
-            assertThat(failure).hasMessageContaining("Embedding model not found: catalog.embed");
+            assertThat((Throwable) failure).hasMessageContaining("Embedding model not found: catalog.embed");
         }
     }
 

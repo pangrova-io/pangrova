@@ -4,6 +4,8 @@ import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.jdbc.exception.PangrovaSQLException;
+import org.pangrova.client.jdbc.exception.PangrovaSQLTimeoutException;
+import org.pangrova.client.jdbc.exception.QueryCancelledException;
 import org.pangrova.common.client.exception.PangrovaServerException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -67,7 +69,7 @@ class JdbcExceptionClassificationTest {
                         assertThat(sqlEx.getSQLState()).isEqualTo("HY000");
                         assertThat(sqlEx.getCause()).isInstanceOf(PangrovaServerException.class);
                         // The reported code is data, not only message text a caller must parse.
-                        assertThat(sqlEx).isInstanceOf(PangrovaSQLException.class);
+                        assertThat((Throwable) sqlEx).isInstanceOf(PangrovaSQLException.class);
                         assertThat(((PangrovaSQLException) sqlEx).errorCode())
                                 .isEqualTo("INTERNAL_ERROR");
                     });
@@ -105,6 +107,104 @@ class JdbcExceptionClassificationTest {
         } finally {
             server.stop(0);
         }
+    }
+
+    /**
+     * An owner projection always reports its live version and drain evidence, so a status that
+     * claims durable retirement on the live route is a wire defect rather than a result state.
+     * The retired outcome is only admissible on the receipt-recovery route, where the waiter
+     * turns it into {@code RESULT_UNAVAILABLE}; that classification is asserted there.
+     */
+    @Test
+    @DisplayName("A live status that carries recovered evidence is refused as a protocol defect")
+    void liveStatusRejectsRecoveredEvidence() throws Exception {
+        com.sun.net.httpserver.HttpServer server = startServer("q-gone", """
+                {"query_id":"q-gone","state":"FINISHED","drained":true,
+                 "result_disposition":"UNAVAILABLE"}
+                """);
+        try {
+            PangrovaStatement stmt = createStatement("127.0.0.1", server.getAddress().getPort());
+            assertThatThrownBy(() -> stmt.executeQuery("SELECT 1"))
+                    .isInstanceOf(PangrovaSQLException.class)
+                    .satisfies(ex -> {
+                        PangrovaSQLException failure = (PangrovaSQLException) ex;
+                        assertThat(failure.getSQLState()).isEqualTo("08P01");
+                        assertThat(failure.errorCode()).isEqualTo("QUERY_STATUS_INVALID");
+                    });
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /** A confirmed cancellation and a driver-detected deadline must be distinguishable as data. */
+    @Test
+    @DisplayName("A confirmed cancellation reports SQL state HY008 with the cancellation code")
+    void confirmedCancellationReportsCancelledFamily() throws Exception {
+        com.sun.net.httpserver.HttpServer server = startServer("q-killed", """
+                {"query_id":"q-killed","state":"CANCELLED","version":2,"drained":true,
+                 "result_disposition":"NONE"}
+                """);
+        try {
+            PangrovaStatement stmt = createStatement("127.0.0.1", server.getAddress().getPort());
+            assertThatThrownBy(() -> stmt.executeQuery("SELECT 1"))
+                    .isInstanceOf(QueryCancelledException.class)
+                    .satisfies(ex -> {
+                        QueryCancelledException failure = (QueryCancelledException) ex;
+                        assertThat(failure.getSQLState()).isEqualTo("HY008");
+                        assertThat(failure.errorCode()).isEqualTo("QUERY_CANCELLED");
+                    });
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    /**
+     * {@code java.sql} requires a driver-enforced timeout to surface as {@code SQLTimeoutException};
+     * the code lets a caller tell the observation deadline apart from a cancelled or failed query.
+     */
+    @Test
+    @DisplayName("A driver query timeout raises SQLTimeoutException with SQL state HYT00")
+    void driverTimeoutReportsTimeoutFamily() throws Exception {
+        com.sun.net.httpserver.HttpServer server = startServer("q-slow", """
+                {"query_id":"q-slow","state":"RUNNING","version":1,"drained":true,
+                 "result_disposition":"PENDING"}
+                """);
+        try {
+            PangrovaStatement stmt = createStatement("127.0.0.1", server.getAddress().getPort());
+            stmt.setQueryTimeout(2);
+            assertThatThrownBy(() -> stmt.executeQuery("SELECT 1"))
+                    .isInstanceOf(PangrovaSQLTimeoutException.class)
+                    .satisfies(ex -> {
+                        PangrovaSQLTimeoutException failure = (PangrovaSQLTimeoutException) ex;
+                        assertThat(failure.getSQLState()).isEqualTo("HYT00");
+                        assertThat(failure.errorCode()).isEqualTo("QUERY_STATUS_DEADLINE_EXCEEDED");
+                    });
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private com.sun.net.httpserver.HttpServer startServer(String queryId, String statusBody) throws Exception {
+        com.sun.net.httpserver.HttpServer server =
+                com.sun.net.httpserver.HttpServer.create(
+                        new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/query/submit", exchange -> {
+            byte[] body = ("{\"query_id\":\"" + queryId + "\",\"state\":\"RUNNING\","
+                    + "\"result_disposition\":\"PENDING\"}").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.createContext("/v1/query/" + queryId + "/state", exchange -> {
+            byte[] body = statusBody.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            exchange.getResponseBody().write(body);
+            exchange.close();
+        });
+        server.start();
+        return server;
     }
 
     private PangrovaStatement createStatement(String host, int port) {

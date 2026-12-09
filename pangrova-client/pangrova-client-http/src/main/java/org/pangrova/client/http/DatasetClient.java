@@ -1,6 +1,7 @@
 package org.pangrova.client.http;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.metadata.DatasetPage;
 import org.pangrova.common.client.metadata.DatasetRangeRequest;
@@ -188,7 +189,7 @@ public final class DatasetClient {
             rows = read.export();
             admission.checkActive();
             var status = admission.observation().awaitStatus(admission.status(), QueryWaitTarget.TERMINAL);
-            if (!"FINISHED".equals(status.state())) {
+            if (status.lifecycleState() != QueryLifecycleState.FINISHED) {
                 throw new PangrovaClientException("DATASET_READ_FAILED", "Dataset read did not finish successfully");
             }
             admission.checkActive();

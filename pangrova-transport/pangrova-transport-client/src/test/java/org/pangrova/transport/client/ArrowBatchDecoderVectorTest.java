@@ -1,5 +1,6 @@
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.enums.VectorElementType;
 import org.pangrova.transport.client.exception.TransportException;
 
 import org.apache.arrow.memory.RootAllocator;
