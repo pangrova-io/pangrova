@@ -25,15 +25,30 @@ class PythonSdkContractGateTest(unittest.TestCase):
             for name in names:
                 (root / name).write_text(PASSING)
 
-    def run_gate(self):
-        return subprocess.run(
-            [sys.executable, str(RUNNER), str(self.core), str(self.acceptance)],
-            capture_output=True, text=True, check=False)
+    def run_gate(self, *, isolated=False):
+        command = [sys.executable] + (["-I"] if isolated else [])
+        command.extend([str(RUNNER), str(self.core), str(self.acceptance)])
+        return subprocess.run(command, capture_output=True, text=True, check=False)
 
     def test_all_suites_execute(self):
         result = self.run_gate()
         self.assertEqual(0, result.returncode, result.stderr)
-        self.assertIn("Ran 9 tests", result.stderr)
+        self.assertIn("Ran 1 test ", result.stderr)
+        self.assertIn("Ran 8 tests ", result.stderr)
+        self.assertEqual(9, result.stderr.count("test_contract ("))
+
+    def test_file_consumer_runs_in_fresh_interpreter_with_same_isolation_mode(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for root, name in ((self.core, "test_client.py"),
+                               (self.acceptance, gate.FILE_CONSUMER_SUITE)):
+                target = Path(temp) / name
+                (root / name).write_text(PASSING.replace("import unittest", "import unittest, os, sys\nfrom pathlib import Path")
+                    .replace("self.assertTrue(True)", "self.assertTrue(sys.flags.isolated); "
+                             f"Path({str(target)!r}).write_text(str(os.getpid()))"))
+            result = self.run_gate(isolated=True)
+            self.assertEqual(0, result.returncode, result.stderr)
+            self.assertNotEqual((Path(temp) / "test_client.py").read_text(),
+                                (Path(temp) / gate.FILE_CONSUMER_SUITE).read_text())
 
     def test_every_empty_core_is_rejected(self):
         for name in sorted(gate.CORE_SUITES):
@@ -46,7 +61,8 @@ class PythonSdkContractGateTest(unittest.TestCase):
                 path.write_text(PASSING)
 
     def test_missing_core_and_acceptance_are_rejected(self):
-        for root, name in ((self.core, "test_client.py"), (self.acceptance, "test_consumer_contract.py")):
+        for root, name in ((self.core, "test_client.py"), (self.acceptance, "test_consumer_contract.py"),
+                           (self.acceptance, gate.FILE_CONSUMER_SUITE)):
             with self.subTest(name=name):
                 path = root / name
                 path.unlink()
@@ -66,10 +82,11 @@ class PythonSdkContractGateTest(unittest.TestCase):
                 path.write_text(PASSING)
 
     def test_failed_or_skipped_test_is_rejected(self):
-        path = self.core / "test_client.py"
-        for statement in ("self.fail('ordinary failure')", "self.skipTest('required dependency missing')"):
-            with self.subTest(statement=statement):
-                path.write_text(PASSING.replace("self.assertTrue(True)", statement))
-                result = self.run_gate()
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn("SDK contract tests failed or skipped", result.stderr)
+        for path in (self.core / "test_client.py", self.acceptance / gate.FILE_CONSUMER_SUITE):
+            for statement in ("self.fail('ordinary failure')", "self.skipTest('required dependency missing')"):
+                with self.subTest(suite=path.name, statement=statement):
+                    path.write_text(PASSING.replace("self.assertTrue(True)", statement))
+                    result = self.run_gate()
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn("SDK contract tests failed or skipped", result.stderr)
+                    path.write_text(PASSING)
