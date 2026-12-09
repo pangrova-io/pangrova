@@ -902,6 +902,23 @@ def install_isolated_lance_role(role, role_dir, closure):
     return root
 
 
+def install_selected_connector_roles(project, library, selected):
+    """Install the chosen role owners and prove the final co-resident inventory."""
+    catalog_modules = {"iceberg": ICEBERG_MODULE, "paimon": PAIMON_MODULE}
+    catalogs = [(catalog_modules[name], name) for name in selected if name in catalog_modules]
+    if catalogs:
+        qualify_catalog_roles(project, library, catalogs, install=True)
+    if "lance" in selected:
+        closure = lance_runtime_closure(project)
+        for role in ROLES:
+            install_isolated_lance_role(role, library / role, closure)
+        if catalogs:
+            # Catalog qualification preceded the Lance installation. Replay
+            # all selected owners in the final role inventory, not only the
+            # last installed connector's probe.
+            verify_installed_isolated_roles(project, library, selected)
+
+
 def stage(project, library, qualify_lance=False, install_lance=False, qualify_paimon=False,
           qualify_iceberg=False, qualify_catalogs=False, install_iceberg=False, install_paimon=False):
     iceberg = IcebergRelease(project)
@@ -960,16 +977,10 @@ def stage(project, library, qualify_lance=False, install_lance=False, qualify_pa
             verify_isolated_paimon(project, library)
         if qualify_iceberg:
             verify_isolated_iceberg(project, library)
-    if install_iceberg and install_paimon:
-        install_co_resident_catalogs(project, library)
-    elif install_iceberg:
-        install_isolated_iceberg(project, library)
-    elif install_paimon:
-        install_isolated_paimon(project, library)
-    if install_lance:
-        closure = lance_runtime_closure(project)
-        for role in ROLES:
-            install_isolated_lance_role(role, library / role, closure)
+    selected = tuple(name for name, enabled in (("iceberg", install_iceberg), ("paimon", install_paimon),
+                                                  ("lance", install_lance)) if enabled)
+    if selected:
+        install_selected_connector_roles(project, library, selected)
 
 
 if __name__ == "__main__":
