@@ -4,6 +4,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import java.util.Optional;
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.planner.metadata.PlanTable;
+import org.pangrova.planner.type.CalciteTimeValues;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.prepare.RelOptTableImpl;
@@ -29,7 +30,6 @@ import org.slf4j.LoggerFactory;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -321,7 +321,7 @@ public final class PlanSplitSourceExtractor {
         }
         if (raw instanceof TimeString time) {
             return columnType == SqlTypeName.TIME && operands.literal().getTypeName() == columnType
-                    ? LocalTime.parse(time.toString()) : null;
+                    ? CalciteTimeValues.decode(time) : null;
         }
         if (raw instanceof TimestampString timestamp) {
             if (columnType == SqlTypeName.TIMESTAMP && operands.literal().getTypeName() == columnType) {

@@ -1,8 +1,8 @@
 package org.pangrova.client.http;
 
-import org.pangrova.client.http.enums.CatalogFileStorage;
-import org.pangrova.client.http.enums.CatalogVolumeType;
-import org.pangrova.client.http.enums.CatalogStageType;
+import org.pangrova.client.http.catalog.enums.CatalogFileStorage;
+import org.pangrova.client.http.catalog.enums.CatalogVolumeType;
+import org.pangrova.client.http.catalog.enums.CatalogStageType;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.flight.FlightServer;

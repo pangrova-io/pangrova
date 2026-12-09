@@ -13,7 +13,9 @@
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/ConstantVector.h"
 #include "velox/vector/FlatVector.h"
+#include "velox/vector/LazyVector.h"
 
 namespace pangrova::merge::test {
 namespace {
@@ -498,6 +500,60 @@ TEST_F(PartialUpdateMergeReaderTest, OutputIsSortedByPrimaryKey) {
   EXPECT_EQ(keys->valueAt(1), 2);
   EXPECT_EQ(keys->valueAt(2), 3);
   EXPECT_EQ(keys->valueAt(3), 4);
+}
+
+class MergePayloadLoader final : public VectorLoader {
+ public:
+  MergePayloadLoader(VectorPtr values, size_t& loads)
+      : values_(std::move(values)), loads_(loads) {}
+
+ protected:
+  void loadInternal(RowSet, ValueHook* hook, vector_size_t size, VectorPtr* result) override {
+    VELOX_CHECK(!hook && size <= values_->size());
+    ++loads_;
+    *result = values_;
+  }
+
+ private:
+  VectorPtr values_;
+  size_t& loads_;
+};
+
+TEST_F(PartialUpdateMergeReaderTest, LazyDictionaryAndConstantPayloadResolveExactSparseColumns) {
+  auto type = makeSchema();
+  size_t dictionaryLoads = 0;
+  size_t constantLoads = 0;
+  auto values = makeFlatVectorNullable<int64_t>({0, 10, 30}, {true, false, false});
+  auto lazyDictionary = std::make_shared<LazyVector>(pool_.get(), BIGINT(), values->size(),
+      std::make_unique<MergePayloadLoader>(values, dictionaryLoads));
+  auto indices = AlignedBuffer::allocate<vector_size_t>(3, pool_.get());
+  indices->asMutable<vector_size_t>()[0] = 1;
+  indices->asMutable<vector_size_t>()[1] = 2;
+  indices->asMutable<vector_size_t>()[2] = 0;
+  auto dictionary = BaseVector::wrapInDictionary(nullptr, indices, 3, lazyDictionary);
+  auto constants = makeFlatVector<int64_t>({55, 77});
+  auto lazyConstant = std::make_shared<LazyVector>(pool_.get(), BIGINT(), constants->size(),
+      std::make_unique<MergePayloadLoader>(constants, constantLoads));
+  auto constant = std::make_shared<ConstantVector<int64_t>>(pool_.get(), 3, 1, lazyConstant);
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 3,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({1, 1, 1}), makeFlatVector<int64_t>({1, 2, 3}),
+          dictionary, constant});
+  ASSERT_EQ(dictionaryLoads, 0);
+  ASSERT_EQ(constantLoads, 0);
+  std::vector<std::unique_ptr<RowReaderWrapper>> sources;
+  sources.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  PartialUpdateMergeReader reader({0}, 1, type, MergeDeletePolicy{});
+  reader.initialize(std::move(sources));
+  auto result = reader.next(10, pool_.get());
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 1);
+  EXPECT_EQ(dictionaryLoads, 1);
+  EXPECT_EQ(constantLoads, 1);
+  EXPECT_EQ(result->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 3);
+  EXPECT_FALSE(result->childAt(2)->isNullAt(0));
+  EXPECT_EQ(result->childAt(2)->asFlatVector<int64_t>()->valueAt(0), 30);
+  EXPECT_FALSE(result->childAt(3)->isNullAt(0));
+  EXPECT_EQ(result->childAt(3)->asFlatVector<int64_t>()->valueAt(0), 77);
 }
 
 TEST_F(PartialUpdateMergeReaderTest, FirstRetractSeedsSparseReinsertLikePaimonSdk) {

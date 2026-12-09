@@ -7,10 +7,10 @@ import org.apache.calcite.schema.ColumnStrategy;
 import org.apache.calcite.sql2rel.InitializerContext;
 import org.apache.calcite.sql2rel.NullInitializerExpressionFactory;
 import org.apache.calcite.util.DateString;
-import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.types.value.ColumnValue;
+import org.pangrova.planner.type.CalciteTimeValues;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -61,7 +61,7 @@ final class MetadataColumnInitializer extends NullInitializerExpressionFactory {
         Object raw = ColumnValue.toRaw(value);
         if (raw instanceof LocalDate date) return new DateString(date.toString());
         if (raw instanceof LocalTime time) {
-            return new TimeString(time.getHour(), time.getMinute(), time.getSecond()).withNanos(time.getNano());
+            return CalciteTimeValues.encode(time);
         }
         if (raw instanceof LocalDateTime time) {
             return new TimestampString(time.getYear(), time.getMonthValue(), time.getDayOfMonth(),

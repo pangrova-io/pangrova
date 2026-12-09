@@ -14,6 +14,8 @@ import org.apache.calcite.util.DateString;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.connector.api.metadata.Domain;
 import org.pangrova.planner.type.PlannerTypeSystem;
 
@@ -77,6 +79,25 @@ class PlanSplitSourceTypedDomainTest {
         assertThat(domains.get("received")).isEqualTo(equal(Instant.parse("2026-12-09T00:30:00.123456789Z")));
         assertThat(domains.get("amount")).isEqualTo(new Domain.InList(Set.of(
                 new BigDecimal("-2.1234"), new BigDecimal("12.3456"))));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"00:00:00.000000", "12:34:56.000000", "12:34:56.123457"})
+    void exactTimeComparisonKeepsItsNeutralConnectorValue(String text) {
+        var factory = new JavaTypeFactoryImpl(PlannerTypeSystem.INSTANCE);
+        var rex = new RexBuilder(factory);
+        var cluster = RelOptCluster.create(new VolcanoPlanner(), rex);
+        var rowType = factory.builder().add("clock", SqlTypeName.TIME, 6).build();
+        var table = RelOptTableImpl.create(null, rowType, List.of("catalog", "schema", "events"), null);
+        var scan = LogicalTableScan.create(cluster, table, List.of());
+        var input = rex.makeInputRef(rowType.getFieldList().get(0).getType(), 0);
+        // Ordinary Rex producers are not required to use the SQL syntax builder.
+        var condition = rex.makeCall(SqlStdOperatorTable.EQUALS, input,
+                rex.makeTimeLiteral(new TimeString(text), 6));
+        var extracted = PlanSplitSourceExtractor.extract(LogicalFilter.create(scan, condition));
+        assertThat(extracted).singleElement().satisfies(source ->
+                assertThat(source.constraint().getDomains().values())
+                        .containsExactly(equal(LocalTime.parse(text))));
     }
 
     private static Domain.Range equal(Comparable<?> value) {

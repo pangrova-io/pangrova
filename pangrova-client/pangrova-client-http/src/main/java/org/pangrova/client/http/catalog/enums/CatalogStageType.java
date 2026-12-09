@@ -1,4 +1,4 @@
-package org.pangrova.client.http.enums;
+package org.pangrova.client.http.catalog.enums;
 
 /** Stage classification in catalog metadata. */
 public enum CatalogStageType { INTERNAL, EXTERNAL }

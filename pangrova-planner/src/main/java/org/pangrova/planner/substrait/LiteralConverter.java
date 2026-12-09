@@ -1,6 +1,7 @@
 package org.pangrova.planner.substrait;
 
 import org.pangrova.planner.exception.SubstraitConversionException;
+import org.pangrova.planner.type.CalciteTimeValues;
 
 import io.substrait.expression.Expression;
 import io.substrait.expression.ExpressionCreator;
@@ -16,7 +17,6 @@ import org.apache.calcite.util.TimeString;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.time.LocalTime;
 
 /**
  * Converts Calcite RexLiteral values to Substrait Expression literals.
@@ -187,12 +187,7 @@ final class LiteralConverter {
     private Expression convertTimeLiteral(RexLiteral literal, RelDataType fieldType) {
         TimeString time = requireValue(literal, TimeString.class);
         int precision = temporalPrecision(fieldType);
-        // Calcite's string constructor can leave a trailing point for all-zero
-        // fractions. Read the actual value rather than its broken padded/millis
-        // representation, then convert exactly to the declared units.
-        String text = time.toString();
-        if (text.endsWith(".")) text = text.substring(0, text.length() - 1);
-        var local = LocalTime.parse(text);
+        var local = CalciteTimeValues.decode(time);
         long value = BigDecimal.valueOf(local.toNanoOfDay(), 9)
                 .scaleByPowerOfTen(precision).longValueExact();
         return new CanonicalPrecisionTimeLiteral(fieldType.isNullable(), value, precision);

@@ -94,7 +94,9 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::next(
     auto origins = partialUpdateColumnOrigins(versions, output_type_->size(),
         delete_policy_.ignore_delete, delete_policy_.remove_record_on_delete, persistedValueKind,
         [](const auto& version, size_t column) {
-          return version.batch->childAt(column)->isNullAt(version.row);
+          // Velox requires wrapper initialization before null access, not
+          // only loading the underlying LazyVector. Preserve its row mapping.
+          return version.batch->childAt(column)->loadedVector()->isNullAt(version.row);
         },
         [this](size_t column) { return isKeyOrSequenceColumn(column); });
     if (origins) {
@@ -222,10 +224,13 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::copySelectedRow(
 
   for (size_t i = 0; i < origins.size(); ++i) {
     const auto& entry = *origins[i];
-    auto source = entry.batch->childAt(i);
+    const auto& source = entry.batch->childAt(i);
+    // The selected first/constant column might not have been inspected
+    // while resolving origins. Initialize its wrapper before copying.
+    const auto* loaded = source->loadedVector();
     children[i] = facebook::velox::BaseVector::create(
-        source->type(), 1, pool);
-    children[i]->copy(source.get(), 0, entry.row, 1);
+        loaded->type(), 1, pool);
+    children[i]->copy(loaded, 0, entry.row, 1);
   }
 
   return std::make_shared<facebook::velox::RowVector>(

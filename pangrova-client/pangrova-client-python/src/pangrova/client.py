@@ -17,13 +17,15 @@ from urllib.parse import quote, urlencode
 from urllib.error import URLError
 
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
-from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, DEFAULT_COLLECTION_LIMITS,
-                      MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES, collect, remaining, require_schema_bounds, sorted_unique)
+from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
+                      DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
+                      collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
 from ._sql import bind_parameters
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
 from .sql_session import SqlSessionSelection, SqlSessionRevision, canonical_id, session_key, session_properties as _sql_properties
-from .models import BranchSelection, ExtendedColumnDescription, QueryHistoryStatus, QueryOwner, QueryStatus, ResultEndpoint, authority, integer, object_value, text
+from .models import (BranchSelection, QueryHistoryStatus, QueryOwner, QueryStatus, ResultEndpoint,
+                     authority, integer, object_value, text)
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch

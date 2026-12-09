@@ -3,19 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal, TypedDict
+from typing import Any
 from urllib.parse import urlsplit
 
 from .errors import ProtocolError
-
-class ExtendedColumnDescription(TypedDict):
-    """Selected column FILE ownership and textual write default; absent values are None."""
-
-    column_name: str
-    data_type: str
-    file_storage: Literal["MANAGED", "EXTERNAL"] | None
-    write_default: str | None
-
 
 TERMINAL = frozenset({"FINISHED", "FAILED", "CANCELLED"})
 STATES = TERMINAL | {"QUEUED", "PLANNING", "SCHEDULING", "RUNNING", "FINISHING"}

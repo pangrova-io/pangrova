@@ -1,8 +1,8 @@
 package org.pangrova.client.http;
 
-import org.pangrova.client.http.enums.CatalogFileStorage;
-import org.pangrova.client.http.enums.CatalogVolumeType;
-import org.pangrova.client.http.enums.CatalogStageType;
+import org.pangrova.client.http.catalog.enums.CatalogFileStorage;
+import org.pangrova.client.http.catalog.enums.CatalogVolumeType;
+import org.pangrova.client.http.catalog.enums.CatalogStageType;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.metadata.MetadataNamePattern;

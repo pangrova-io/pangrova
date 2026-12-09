@@ -375,6 +375,7 @@ artifacts:
     mainPackages:
       - org.pangrova.client.http
       - org.pangrova.client.http.authentication
+      - org.pangrova.client.http.catalog.enums
       - org.pangrova.client.http.constants
       - org.pangrova.client.http.enums
       - org.pangrova.client.http.exception

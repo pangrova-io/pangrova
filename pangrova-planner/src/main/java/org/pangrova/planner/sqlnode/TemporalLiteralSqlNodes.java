@@ -4,9 +4,9 @@ import org.apache.calcite.sql.SqlLiteral;
 import org.apache.calcite.sql.SqlNode;
 import org.apache.calcite.sql.parser.SqlParserPos;
 import org.apache.calcite.util.DateString;
-import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
 import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.planner.type.CalciteTimeValues;
 
 /** Converts validated temporal literals without truncating their declared fractional precision. */
 final class TemporalLiteralSqlNodes {
@@ -21,11 +21,7 @@ final class TemporalLiteralSqlNodes {
     }
 
     static SqlNode time(LiteralValue.TimeValue literal) {
-        // The Calcite string constructor retains a trailing decimal point for
-        // all-zero fractional input. The typed constructor + withNanos owns
-        // exact normalization while the SQL literal retains declared precision.
-        var time = literal.parsedValue();
-        var exact = new TimeString(time.getHour(), time.getMinute(), time.getSecond()).withNanos(time.getNano());
+        var exact = CalciteTimeValues.encode(literal.parsedValue());
         return SqlLiteral.createTime(exact, literal.precision(), SqlParserPos.ZERO);
     }
 
