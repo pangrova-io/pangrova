@@ -99,10 +99,12 @@ final class PaimonCompaction {
         }
 
         // Maintenance targets the captured current snapshot, not a query's historical,
-        // incremental, or latest-delta startup selection. Preserve the other SDK layouts
-        // until they have their own exact qualified planning path.
-        Set<PartitionBucket> planned = table.bucketMode() == BucketMode.HASH_FIXED
-                ? fixedSnapshotBuckets(compactTable, before) : queryBuckets(compactTable);
+        // incremental, or latest-delta startup selection. The official hash bucket modes
+        // share physical partition/bucket identity; other SDK layouts remain separate.
+        Set<PartitionBucket> planned = switch (table.bucketMode()) {
+            case HASH_FIXED, HASH_DYNAMIC -> snapshotBuckets(compactTable, before);
+            default -> queryBuckets(compactTable);
+        };
         if (planned.isEmpty()) {
             return noWork(0, Optional.empty());
         }
@@ -130,7 +132,7 @@ final class PaimonCompaction {
     }
 
     /** Enumerate unique physical groups from the exact immutable SDK manifest selection. */
-    private static Set<PartitionBucket> fixedSnapshotBuckets(FileStoreTable table, Snapshot source) {
+    private static Set<PartitionBucket> snapshotBuckets(FileStoreTable table, Snapshot source) {
         var entries = table.store().newScan().withSnapshot(source).withKind(ScanMode.ALL).readFileIterator();
         Set<PartitionBucket> groups = new LinkedHashSet<>();
         while (entries.hasNext()) {
