@@ -7,6 +7,7 @@ import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
@@ -23,9 +24,16 @@ public final class IcebergFilesSystemTable implements ConnectorSystemTable {
             "content", "file_path", "file_format", "record_count", "file_size_in_bytes");
 
     private final Table table;
+    private final Snapshot selected;
 
     public IcebergFilesSystemTable(Table table) {
+        this(table, null);
+    }
+
+    /** The connector passes a snapshot from its frozen SDK catalog view. */
+    public IcebergFilesSystemTable(Table table, Snapshot selected) {
         this.table = table;
+        this.selected = selected;
     }
 
     @Override
@@ -35,7 +43,7 @@ public final class IcebergFilesSystemTable implements ConnectorSystemTable {
 
     @Override
     public List<TypedRow> rows() {
-        var snapshot = table.currentSnapshot();
+        var snapshot = selected == null ? table.currentSnapshot() : selected;
         if (snapshot == null) return List.of();
         IcebergManifestCompatibility.requireSelected(table, snapshot);
         // A normal data scan attaches each applicable delete to a data task.

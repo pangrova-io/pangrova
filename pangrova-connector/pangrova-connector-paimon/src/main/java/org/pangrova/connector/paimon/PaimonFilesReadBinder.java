@@ -26,6 +26,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -77,10 +78,8 @@ final class PaimonFilesReadBinder {
             long snapshotId, List<ManifestFileMeta> sources,
             java.util.Collection<PaimonManifestSourceEntry> active) throws IOException {
         var snapshot = pin(table, table.snapshotManager().snapshotPath(snapshotId));
-        var schemaIds = new TreeSet<Long>();
-        schemaIds.add(table.schema().id());
         Map<String, List<PaimonManifestSourceEntry>> groups = new LinkedHashMap<>();
-        var bucketCounts = new java.util.HashMap<org.apache.paimon.data.BinaryRow, Integer>();
+        var bucketCounts = new HashMap<org.apache.paimon.data.BinaryRow, Integer>();
         for (var source : active) {
             if (source.kind() != FileKind.ADD) continue;
             if (selector.partitionEntries()) {
@@ -89,26 +88,34 @@ final class PaimonFilesReadBinder {
                     throw new IllegalArgumentException("Paimon partition spans different bucket counts");
                 }
             }
-            schemaIds.add(source.entry().file().schemaId());
             groups.computeIfAbsent(source.manifestName(), ignored -> new ArrayList<>()).add(source);
         }
         String defaultName = selector.partitionEntries() ? table.coreOptions().partitionDefaultName() : null;
-        var schemas = schemaIds.stream().map(id -> PaimonFilesReadContext.Schema.newBuilder()
-                .setSchemaId(id).setSchemaJson(schemaDeclaration(table.schemaManager().schema(id), defaultName))
-                .build()).toList();
+        long readSchemaId = table.schema().id();
+        // Each independent Native manifest needs only its selected file schemas and the read schema.
+        // Cache each declaration once rather than copying the entire schema inventory into every split.
+        Map<Long, PaimonFilesReadContext.Schema> schemaDeclarations = new HashMap<>();
         var manifests = new ArrayList<PaimonFilesTableHandle.Manifest>();
         for (var source : sources) {
             var selected = groups.remove(source.fileName());
             if (selected == null) continue;
-            var context = PaimonFilesReadContext.newBuilder().setSnapshot(snapshot)
-                    .setReadSchemaId(table.schema().id()).addAllSchemas(schemas);
+            var context = PaimonFilesReadContext.newBuilder().setSnapshot(snapshot).setReadSchemaId(readSchemaId);
+            var requiredSchemas = new TreeSet<Long>();
+            requiredSchemas.add(readSchemaId);
             for (var file : selected) {
+                requiredSchemas.add(file.entry().file().schemaId());
                 String uri = file.entry().file().externalPath().orElseGet(() ->
                         table.store().pathFactory().bucketPath(file.partition(), file.bucket())
                                 + "/" + file.fileName());
                 context.addFiles(PaimonFilesReadContext.FileSelection.newBuilder()
                         .setIdentifierSha256(ByteString.copyFrom(PaimonFileIdentifier.digest(file)))
                         .setFileUri(uri));
+            }
+            for (long id : requiredSchemas) {
+                context.addSchemas(schemaDeclarations.computeIfAbsent(id, schemaId ->
+                        PaimonFilesReadContext.Schema.newBuilder().setSchemaId(schemaId)
+                                .setSchemaJson(schemaDeclaration(table.schemaManager().schema(schemaId), defaultName))
+                                .build()));
             }
             var object = pin(table, table.store().pathFactory().toManifestFilePath(source.fileName()));
             manifests.add(new PaimonFilesTableHandle.Manifest(object.getUri(), object.getLength(),

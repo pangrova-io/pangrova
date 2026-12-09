@@ -1,7 +1,7 @@
 package org.pangrova.protocol;
 
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
-import org.pangrova.protocol.capability.inventory.CaptureProtocolIdentities;
+import org.pangrova.protocol.capability.inventory.CapturedCapabilityInventory;
 
 import org.pangrova.protocol.v2.CapabilityInventory;
 
@@ -26,7 +26,7 @@ public final class CanonicalCapabilityInventoryTestFixture {
 
     /** Recorded Native capabilities bound to the descriptor set compiled in this checkout. */
     public static CapabilityInventory inventory() {
-        return CaptureProtocolIdentities.refresh(captured());
+        return CapturedCapabilityInventory.bind(captured());
     }
 
     public static String encodedInventory() {

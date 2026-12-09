@@ -6,6 +6,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.scan.PaimonReadSchema;
 
@@ -30,9 +31,27 @@ final class PaimonSnapshotScanView {
             }
             PaimonReadSchema.requireBoundHistoricalSchema(handle, schema);
         }
+        return openSchema(table, schema, options);
+    }
+
+    /** The selected append interval has the same historical field contract as a snapshot read. */
+    static FileStoreTable openIncremental(FileStoreTable table, PaimonTableHandle handle,
+            Snapshot target, SnapshotRange range) {
+        var options = Options.fromMap(table.options());
+        options.set(CoreOptions.PATH, table.location().toString());
+        options.set(CoreOptions.SCAN_MODE, CoreOptions.StartupMode.INCREMENTAL);
+        options.set(CoreOptions.INCREMENTAL_BETWEEN, range.fromInclusive() + "," + range.toInclusive());
+        var schema = table.schemaManager().schema(target.schemaId());
+        if (schema.id() != table.schema().id()) {
+            restoreSelectedFieldOptions(options, schema);
+        }
+        PaimonReadSchema.requireBoundHistoricalSchema(handle, schema);
+        return openSchema(table, schema, options);
+    }
+
+    private static FileStoreTable openSchema(FileStoreTable table, TableSchema schema, Options options) {
         var scanSchema = schema.copy(options.toMap());
         SchemaValidation.validateTableSchema(scanSchema);
-
         return table.copy(scanSchema);
     }
 

@@ -15,6 +15,7 @@ namespace facebook::velox::memory { class MemoryPool; }
 namespace pangrova::resource {
 class NativeMultipartJournalFactory;
 class TaskObjectReadBudget;
+struct NativeMultipartWritePolicy;
 }
 
 namespace pangrova::artifact {
@@ -76,8 +77,7 @@ class ImmutableArtifactWriter final {
       facebook::velox::memory::MemoryPool* task_pool,
       const resource::NativeMultipartJournalFactory& journals,
       resource::TaskObjectReadBudget& read_budget,
-      const std::string& encryption,
-      const std::string& kms_key,
+      const resource::NativeMultipartWritePolicy& policy,
       const std::function<void()>& checkpoint);
 };
 

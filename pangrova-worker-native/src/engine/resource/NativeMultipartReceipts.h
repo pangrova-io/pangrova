@@ -1,9 +1,18 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace pangrova::resource {
+
+// Explicit metadata supplied by the original task owner, not authority or
+// credentials. Provider-specific interpretation remains with the SDK owner.
+struct NativeMultipartWritePolicy {
+  std::string encryption;
+  std::string kmsKey;
+  std::optional<std::string> expectedStorageOwner;
+};
 
 // Non-credential original acknowledgements. Reopening these identities is
 // not admission to write; the durable task owner must authorize each call.

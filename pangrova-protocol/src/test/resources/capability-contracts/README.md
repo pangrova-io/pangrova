@@ -458,7 +458,7 @@ earlier commits answered that by rewriting the identity fields inside the
 tracked binaries (`3ebcd587d`, `14ca63bc0`, `7a699e352`), which broke every
 byte hash recorded above and destroyed the evidentiary value of the fixture.
 
-`org.pangrova.protocol.capability.inventory.CaptureProtocolIdentities` is now the
+`org.pangrova.protocol.capability.inventory.CapturedCapabilityInventory` is now the
 single rule for that rewriting, applied at read time instead of in the stored
 bytes. It refreshes only the identities Native itself derives from the shared
 protocol sources: `protocol.descriptor_set_sha256`,
@@ -505,7 +505,7 @@ cmake --build pangrova-worker-native/build --target pangrova_function_export
 ```
 
 * `cmp /tmp/raw.bin function-contracts/actual-native-catalogue.bin` reports no
-  difference, so the identity fields `CaptureProtocolIdentities` derives are
+  difference, so the identity fields `CapturedCapabilityInventory` derives are
   exactly the fields this Native build emits.
 * `NativeCapabilityHandshakeE2ETest` passes against the packaged library, with
   `protocol.descriptor_set_sha256 = 01c40df8c3a554f6…` on both sides.

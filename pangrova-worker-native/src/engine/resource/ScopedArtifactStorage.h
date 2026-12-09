@@ -19,6 +19,7 @@ namespace facebook::velox::memory { class MemoryPool; }
 
 namespace pangrova::resource {
 class ScopedMultipartTransport;
+struct NativeMultipartWritePolicy;
 
 // Scoped, version-aware artifact owner SPI. Native task identity and root
 // membership are resolved before construction; credentials stay in Worker
@@ -129,9 +130,10 @@ std::unique_ptr<ScopedArtifactStorage> openScopedArtifactStorage(
     ArtifactObjectProvider provider, const std::string& binding);
 
 // Same scoped provider factory, with explicit original multipart transport
-// selection. An unsupported provider must never fall back to single PUT.
+// selection with the caller's explicit original policy. S3 uses the existing
+// runtime's initialized AWS SDK. No fallback to single PUT or inferred policy.
 std::unique_ptr<ScopedMultipartTransport> openScopedMultipartTransport(
     ArtifactObjectProvider provider, const std::string& binding, std::string_view uri,
-    const std::string& workerCaBundle = {});
+    const NativeMultipartWritePolicy& policy, const std::string& workerCaBundle = {});
 
 }  // namespace pangrova::resource

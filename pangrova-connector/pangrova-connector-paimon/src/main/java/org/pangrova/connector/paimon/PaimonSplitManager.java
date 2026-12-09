@@ -211,7 +211,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         LOG.debug("event=incremental_splits_start table={}.{} from_snapshot={} to_snapshot={}",
                 paimonTable.schemaName(), tableName, fromSnapshotId, toSnapshotId);
 
-        List<ConnectorSplit> splits = planIncrementalSplits(selectedTable, source.sourceId(), target, range,
+        List<ConnectorSplit> splits = planIncrementalSplits(selectedTable, source, target, range,
                 constraint, sdkReaderAuthority, planning, verified);
         PaimonReadBinder.validateSelected(selectedTable, paimonTable);
         planning.check(splits.size());
@@ -335,13 +335,13 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             LOG.debug("event=sequence_field_configured table={} sequence_field={}", tableName, sequenceField);
         }
 
-        String readMode = ctx.primaryKeys.isEmpty() ? "APPEND" : "PRIMARY_KEY";
+        var readMode = SplitReadMode.full(ctx.primaryKeys.isEmpty() ? "APPEND" : "PRIMARY_KEY");
         return convertSplits(tableName, ctx, table, readMode, planning.plan(table, paimonFilter, snapshot),
                 sdkReaderAuthority, planning, ctx.needsMerge);
     }
 
     private List<ConnectorSplit> convertSplits(String tableName, TableSplitContext ctx,
-            FileStoreTable table, String readMode, List<Split> paimonSplits,
+            FileStoreTable table, SplitReadMode readMode, List<Split> paimonSplits,
             ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning, boolean merge) {
         long count = 0;
         for (Split split : paimonSplits) {
@@ -364,15 +364,22 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         return List.copyOf(result);
     }
 
+    private record SplitReadMode(String name, long fromSnapshotId, long toSnapshotId) {
+        static SplitReadMode full(String name) {
+            return new SplitReadMode(name, 0L, 0L);
+        }
+
+        static SplitReadMode incremental(SnapshotRange range) {
+            return new SplitReadMode("INCREMENTAL", range.fromInclusive(), range.toInclusive());
+        }
+    }
+
     /** Plans an SQL append interval or an already verified internal materialization range. */
-    private List<ConnectorSplit> planIncrementalSplits(FileStoreTable table, String tableName,
+    private List<ConnectorSplit> planIncrementalSplits(FileStoreTable table, PhysicalReadSource source,
             Snapshot target, SnapshotRange range, Constraint constraint,
             ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning, boolean verified) {
-        Map<String, String> options = new java.util.HashMap<>(table.options());
-        options.put("path", table.location().toString());
-        options.put("scan.mode", "incremental");
-        options.put("incremental-between", range.fromInclusive() + "," + range.toInclusive());
-        FileStoreTable incrementalView = table.copy(table.schemaManager().schema(target.schemaId()).copy(options));
+        FileStoreTable incrementalView = PaimonSnapshotScanView.openIncremental(
+                table, source.handle(), target, range);
 
         Predicate paimonFilter = PaimonFilterBuilder.build(incrementalView.rowType(), constraint);
         List<Split> splits;
@@ -385,12 +392,12 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
         String changelogProducer = resolveChangelogProducer(incrementalView);
         TableSplitContext ctx = buildTableContext(incrementalView, changelogProducer);
-        return convertSplits(tableName, ctx, incrementalView, "INCREMENTAL",
+        return convertSplits(source.sourceId(), ctx, incrementalView, SplitReadMode.incremental(range),
                 splits, sdkReaderAuthority, planning, false);
     }
 
     private void expandPhysicalSplit(List<ConnectorSplit> splits, String tableName, Split paimonSplit,
-            TableSplitContext ctx, Table table, SchemaEvolution evolution, String readMode,
+            TableSplitContext ctx, Table table, SchemaEvolution evolution, SplitReadMode readMode,
             ConnectorQueryAuthority sdkReaderAuthority, PaimonScanBudget planning) {
         if (!(paimonSplit instanceof DataSplit dataSplit)) {
             splits.add(buildSplit(tableName, paimonSplit, ctx, table, evolution, readMode, sdkReaderAuthority));
@@ -427,7 +434,8 @@ public class PaimonSplitManager implements ConnectorSplitManager {
             splits.add(new PaimonSplit(
                     tableName, registryId, file.rowCount(),
                     bucketId, ctx.primaryKeys, ctx.mergeEngine, ctx.changelogProducer,
-                    dataSplit.snapshotId(), 0L, 0L, readMode, List.of(singleLevel),
+                    dataSplit.snapshotId(), readMode.fromSnapshotId(), readMode.toSnapshotId(), readMode.name(),
+                    List.of(singleLevel),
                     false, ctx.deletionVectorsEnabled,
                     ctx.aggregationSpecs, ctx.changelogMode, partitionValues,
                     schemaEvolution.columnMappings(), schemaEvolution.typePromotions(),
@@ -437,7 +445,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
 
     private ConnectorSplit buildSplit(
             String tableName, Split paimonSplit,
-            TableSplitContext ctx, Table table, SchemaEvolution evolution, String readMode,
+            TableSplitContext ctx, Table table, SchemaEvolution evolution, SplitReadMode readMode,
             ConnectorQueryAuthority sdkReaderAuthority) {
         DataSplit dataSplit = requireDataSplit(paimonSplit);
         int bucketId = dataSplit.bucket();
@@ -460,7 +468,7 @@ public class PaimonSplitManager implements ConnectorSplitManager {
         return new PaimonSplit(
                 tableName, registryId, paimonSplit.rowCount(),
                 bucketId, ctx.primaryKeys, ctx.mergeEngine, ctx.changelogProducer,
-                dataSplit.snapshotId(), 0L, 0L, readMode, lsmLevels,
+                dataSplit.snapshotId(), readMode.fromSnapshotId(), readMode.toSnapshotId(), readMode.name(), lsmLevels,
                 ctx.needsMerge, ctx.deletionVectorsEnabled,
                 ctx.aggregationSpecs, ctx.changelogMode, partitionValues,
                 schemaEvolution.columnMappings(), schemaEvolution.typePromotions(),
