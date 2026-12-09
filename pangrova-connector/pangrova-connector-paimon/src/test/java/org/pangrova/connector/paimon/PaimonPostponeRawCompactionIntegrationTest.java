@@ -86,6 +86,12 @@ class PaimonPostponeRawCompactionIntegrationTest {
             assertThat(PostponeUtils.getPostponeRowCounts(table, source).values()).containsExactlyInAnyOrder(4L, 1L, 1L);
             assertThat(PostponeUtils.getKnownNumBuckets(table, source).values()).containsExactlyInAnyOrder(2, 3, 4);
             assertThat(rows(table)).isEqualTo(FIXED_SOURCE);
+            var original = PaimonPostponeRawCompaction.plan(table, parent).orElseThrow();
+            var expectedFixed = PostponeUtils.getLevel0Buckets(table, source);
+            var plannedFixed = original.fixedBuckets().values().stream().flatMap(Set::stream).toList();
+            assertThat(plannedFixed).containsExactlyInAnyOrderElementsOf(expectedFixed);
+            assertThat(plannedFixed).extracting(PostponeUtils.CompactBucket::totalBuckets)
+                    .containsExactlyInAnyOrder(2, 3, 4);
             // Compute intended physical bucket coverage independently with the official routing API.
             planned = plannedBuckets(table, source, List.of(first, other, delete, finalEast, west, north));
             assertThat(planned).isEqualTo(4);

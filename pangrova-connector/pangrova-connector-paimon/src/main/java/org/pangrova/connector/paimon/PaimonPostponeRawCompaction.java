@@ -42,14 +42,23 @@ final class PaimonPostponeRawCompaction {
         Stage { messages = List.copyOf(messages); }
     }
 
-    record Plan(Snapshot snapshot, Map<BinaryRow, Set<RawFile>> inventory) {
+    record Plan(Snapshot snapshot, Map<BinaryRow, Set<RawFile>> inventory,
+                Map<BinaryRow, Set<PostponeUtils.CompactBucket>> fixedBuckets) {
         Plan {
-            var stable = new LinkedHashMap<BinaryRow, Set<RawFile>>();
-            inventory.forEach((partition, files) ->
-                    stable.put(partition.copy(), Collections.unmodifiableSet(new LinkedHashSet<>(files))));
-            inventory = Collections.unmodifiableMap(stable);
+            inventory = immutableGroups(inventory);
+            fixedBuckets = immutableGroups(fixedBuckets);
         }
     }
+
+    private static <T> Map<BinaryRow, Set<T>> immutableGroups(Map<BinaryRow, Set<T>> groups) {
+        var stable = new LinkedHashMap<BinaryRow, Set<T>>();
+        groups.forEach((partition, entries) ->
+                stable.put(partition.copy(), Collections.unmodifiableSet(new LinkedHashSet<>(entries))));
+        return Collections.unmodifiableMap(stable);
+    }
+
+    private record Inventory(Map<BinaryRow, Set<RawFile>> raw,
+                             Map<BinaryRow, Set<PostponeUtils.CompactBucket>> fixed) {}
 
     private record Bucket(BinaryRow partition, int bucket) {
         Bucket { partition = partition.copy(); }
@@ -67,7 +76,7 @@ final class PaimonPostponeRawCompaction {
         int limit = planningLimit(table);
         var raw = table.newSnapshotReader().withSnapshot(snapshot.id()).withBucket(BucketMode.POSTPONE_BUCKET)
                 .readFileIterator();
-        var inventory = rawFiles(raw, limit);
+        var inventory = scanInventory(raw, limit).raw();
         if (inventory.isEmpty()) return Optional.empty();
         var options = table.coreOptions();
         if (table.bucketMode() != BucketMode.POSTPONE_MODE || table.primaryKeys().isEmpty()
@@ -77,10 +86,13 @@ final class PaimonPostponeRawCompaction {
             throw new UnsupportedOperationException("Raw postpone COMPACT requires ordinary primary-key files");
         }
         var all = table.store().newScan().withSnapshot(snapshot).withKind(ScanMode.ALL).readFileIterator();
-        if (!inventory.equals(rawFiles(all, limit))) {
+        var selected = scanInventory(all, limit);
+        if (!inventory.equals(selected.raw())) {
             throw new IllegalStateException("Postpone raw plan differs from the original SDK snapshot scan");
         }
-        return Optional.of(new Plan(snapshot, inventory));
+        // The already-bounded complete SDK scan also carries every resolved level-zero group.
+        // Freeze it with the original raw inventory, rather than enumerate the table again at staging.
+        return Optional.of(new Plan(snapshot, inventory, selected.fixed()));
     }
 
     static Stage stage(FileStoreTable table, Plan original, String commitUser, IOManager io) throws Exception {
@@ -88,10 +100,7 @@ final class PaimonPostponeRawCompaction {
         var inventory = original.inventory();
         if (inventory.isEmpty()) throw new IllegalStateException("Original postpone input has no raw files");
         var resolver = PostponeUtils.createPostponeBucketNumResolver(table, snapshot.id());
-        var fixed = new LinkedHashMap<BinaryRow, List<PostponeUtils.CompactBucket>>();
-        for (var bucket : PostponeUtils.getLevel0Buckets(table, snapshot.id())) {
-            fixed.computeIfAbsent(bucket.partition().copy(), ignored -> new ArrayList<>()).add(bucket);
-        }
+        var fixed = original.fixedBuckets();
         var affected = new LinkedHashSet<>(inventory.keySet());
         affected.addAll(fixed.keySet());
         requireCurrent(table, snapshot);
@@ -103,7 +112,7 @@ final class PaimonPostponeRawCompaction {
             int total = resolver.numBuckets(partition);
             var view = PostponeUtils.tableForPostponeRewrite(table, total, snapshot.id());
             var expected = inventory.getOrDefault(partition, Set.of());
-            var existing = fixed.getOrDefault(partition, List.of());
+            var existing = fixed.getOrDefault(partition, Set.of());
             if (existing.stream().anyMatch(bucket -> bucket.totalBuckets() != total)) {
                 throw new UnsupportedOperationException("Postpone partition requires one resolved SDK bucket layout");
             }
@@ -119,9 +128,10 @@ final class PaimonPostponeRawCompaction {
     }
 
     /** Count the exact original SDK manifest entries before opening any data writer. */
-    private static Map<BinaryRow, Set<RawFile>> rawFiles(Iterator<ManifestEntry> entries, int limit) {
+    private static Inventory scanInventory(Iterator<ManifestEntry> entries, int limit) {
         int scanned = 0;
-        var inventory = new LinkedHashMap<BinaryRow, Set<RawFile>>();
+        var raw = new LinkedHashMap<BinaryRow, Set<RawFile>>();
+        var fixed = new LinkedHashMap<BinaryRow, Set<PostponeUtils.CompactBucket>>();
         while (entries.hasNext()) {
             checkInterrupted();
             if (++scanned > limit) {
@@ -131,17 +141,22 @@ final class PaimonPostponeRawCompaction {
             if (entry.kind() != FileKind.ADD) {
                 throw new IllegalStateException("Paimon postpone snapshot contains an unresolved file effect");
             }
-            if (entry.bucket() == BucketMode.POSTPONE_BUCKET && !inventory
-                    .computeIfAbsent(entry.partition().copy(), ignored -> new LinkedHashSet<>())
-                    .add(RawFile.of(entry.file()))) {
-                throw new IllegalStateException("Paimon postpone snapshot contains a duplicate raw file");
+            if (entry.bucket() == BucketMode.POSTPONE_BUCKET) {
+                if (!raw.computeIfAbsent(entry.partition().copy(), ignored -> new LinkedHashSet<>())
+                        .add(RawFile.of(entry.file()))) {
+                    throw new IllegalStateException("Paimon postpone snapshot contains a duplicate raw file");
+                }
+            } else if (entry.bucket() >= 0 && entry.totalBuckets() > 0 && entry.file().level() == 0) {
+                // Same complete physical key as SDK PostponeUtils.getLevel0Buckets.
+                var bucket = new PostponeUtils.CompactBucket(entry.partition(), entry.bucket(), entry.totalBuckets());
+                fixed.computeIfAbsent(entry.partition().copy(), ignored -> new LinkedHashSet<>()).add(bucket);
             }
         }
-        return inventory;
+        return new Inventory(raw, fixed);
     }
 
     private static int stagePartition(FileStoreTable view, Snapshot snapshot, BinaryRow partition,
-            Set<RawFile> expected, List<PostponeUtils.CompactBucket> fixed, String commitUser,
+            Set<RawFile> expected, Set<PostponeUtils.CompactBucket> fixed, String commitUser,
             int writerId, IOManager io, List<CommitMessage> messages) throws Exception {
         var splits = view.newSnapshotReader().withSnapshot(snapshot.id()).withPartitionFilter(List.of(partition))
                 .withBucket(BucketMode.POSTPONE_BUCKET).read().splits().stream()
