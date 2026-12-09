@@ -24,7 +24,6 @@ public final class GenerationMultipart {
     public record Draft(int ordinal, String sha256, long sizeBytes) {
         public Draft {
             if (ordinal < 0 || ordinal >= 1024 || !Sha256Digests.isSha256Hex(sha256)
-                    || !sha256.equals(sha256.toLowerCase(java.util.Locale.ROOT))
                     || sizeBytes <= PART_BYTES || sizeBytes > PART_BYTES * MAX_PARTS) {
                 throw new IllegalArgumentException("Invalid bounded multipart artifact draft");
             }
