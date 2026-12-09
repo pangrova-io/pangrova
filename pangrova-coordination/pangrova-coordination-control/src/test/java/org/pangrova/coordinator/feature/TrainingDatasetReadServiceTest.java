@@ -134,6 +134,45 @@ class TrainingDatasetReadServiceTest {
     }
 
     @Test
+    void physicalPageUsesAnAvailableAlternativeBeforeIssuingTheSameGrant() {
+        var first = TestWorkerInfoBuilder.active("first", "host-one", 8080, 9090);
+        var second = TestWorkerInfoBuilder.active("second", "host-two", 8081, 9091);
+        var checks = new java.util.HashMap<String, Integer>();
+        var selections = new java.util.ArrayList<String>();
+        var selector = new WorkerSelector() {
+            @Override public WorkerInfo select(String tenant) {
+                return selectMatching(tenant, candidate -> true);
+            }
+
+            @Override public WorkerInfo selectMatching(String tenant,
+                    java.util.function.Predicate<WorkerInfo> requirement) {
+                assertThat(tenant).isEqualTo("tenant");
+                var selected = List.of(first, second).stream().filter(requirement).findFirst().orElseThrow(
+                        () -> new NoAvailableWorkerException("No ordinary page Worker"));
+                selections.add(selected.workerId());
+                return selected;
+            }
+
+            @Override public StageResourceGrant computeResourceLimit(int parallelism, int stages, WorkerInfo worker) {
+                assertThat(parallelism).isOne();
+                assertThat(stages).isOne();
+                int observation = checks.merge(worker.workerId(), 1, Integer::sum);
+                long allowance = worker == first && observation == 2 ? 4 : 8;
+                return StageResourceGrant.newBuilder().setCpuSlots(2).setNativeMemoryBytes(64)
+                        .setShuffleBufferBytes(4).setObjectStoreReadBytes(allowance).setObjectStoreWriteBytes(7).build();
+            }
+        };
+        var chosen = TrainingDatasetReadService.selectPageWorker(selector, "tenant", 8,
+                PhysicalLocatorPagePlan::supportsPage);
+        assertThat(selections).containsExactly("first", "second");
+        assertThat(checks).containsEntry("first", 2).containsEntry("second", 2);
+        assertThat(chosen.worker()).isSameAs(second);
+        assertThat(chosen.grant().getCpuSlots()).isOne();
+        assertThat(chosen.grant().getObjectStoreReadBytes()).isEqualTo(8);
+        assertThat(chosen.grant().getObjectStoreWriteBytes()).isZero();
+    }
+
+    @Test
     void physicalReceiptRetainsTheExactActivatedReadAndPageScope() {
         var now = REQUEST.expiresAt();
         var lease = TrainingDatasetLifecycleStore.ReadRequest.snapshot(REQUEST.key(), MANIFEST, REQUEST.principal(),
