@@ -159,13 +159,16 @@ public final class AstToSqlNodeConverter {
         SqlNode where = query.where().map(this::convertExpression).orElse(null);
         SqlNodeList groupBy = convertGroupBy(query.groupBy());
         SqlNode having = query.having().map(this::convertExpression).orElse(null);
+        SqlNodeList windows = query.windowDefinitions().isEmpty() ? null
+                : new SqlNodeList(query.windowDefinitions().stream()
+                        .map(exprConverter::convertWindowDeclaration).toList(), POS);
         SqlNodeList orderBy = convertOrderBy(query.orderBy());
         SqlNode fetch = query.limit().map(this::convertExpression).orElse(null);
         SqlNode offset = query.offset().map(this::convertExpression).orElse(null);
 
         if (query.qualify().isEmpty()) {
             return new SqlSelect(POS, keywords, selectList, from, where,
-                    groupBy, having, null, orderBy, offset, fetch, null);
+                    groupBy, having, windows, orderBy, offset, fetch, null);
         }
 
         // QUALIFY rewrite: wrap query in a subquery that computes the qualify
@@ -186,7 +189,7 @@ public final class AstToSqlNodeConverter {
         SqlNodeList innerSelectList = new SqlNodeList(innerItems, POS);
 
         SqlSelect inner = new SqlSelect(POS, keywords, innerSelectList, from, where,
-                groupBy, having, null, null, null, null, null);
+                groupBy, having, windows, null, null, null, null);
 
         // Outer: SELECT <original_cols> FROM (inner) __qsub WHERE __qualify__
         SqlNode outerFrom = SqlStdOperatorTable.AS.createCall(POS, inner,

@@ -7,6 +7,8 @@ import org.pangrova.parser.api.ast.expression.DefaultValueExpression;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.parser.api.ast.NamedWindow;
+import org.pangrova.parser.api.ast.SortItem;
 import org.pangrova.parser.api.ast.WindowSpec;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.BinaryExpression;
@@ -262,23 +264,31 @@ final class ExpressionToSqlNodeConverter {
     // ── Window ──
 
     SqlNode buildOverCall(SqlNode agg, WindowSpec window) {
-        SqlNodeList partitionList = window.partitionBy().isEmpty() ? SqlNodeList.EMPTY
-                : new SqlNodeList(window.partitionBy().stream().map(this::convert).toList(), POS);
-        SqlNodeList orderList = window.orderBy().isEmpty() ? SqlNodeList.EMPTY
-                : parent.convertOrderBy(window.orderBy());
+        SqlNode specification = window.windowName().isPresent()
+                ? new SqlIdentifier(window.windowName().get(), POS)
+                : buildWindow(null, window.partitionBy(), window.orderBy(), window.frame());
+        return SqlStdOperatorTable.OVER.createCall(POS, agg, specification);
+    }
+
+    SqlNode convertWindowDeclaration(NamedWindow window) {
+        return buildWindow(new SqlIdentifier(window.name(), POS),
+                window.partitionBy(), window.orderBy(), window.frame());
+    }
+
+    private SqlWindow buildWindow(SqlIdentifier declarationName, List<Expression> partitionBy,
+            List<SortItem> orderBy, Optional<WindowSpec.WindowFrame> frame) {
+        SqlNodeList partitionList = partitionBy.isEmpty() ? SqlNodeList.EMPTY
+                : new SqlNodeList(partitionBy.stream().map(this::convert).toList(), POS);
+        SqlNodeList orderList = orderBy.isEmpty() ? SqlNodeList.EMPTY : parent.convertOrderBy(orderBy);
         SqlNode lowerBound = null;
         SqlNode upperBound = null;
-        if (window.frame().isPresent()) {
-            WindowSpec.WindowFrame frame = window.frame().get();
-            lowerBound = convertFrameBound(frame.lowerBound());
-            upperBound = convertFrameBound(frame.upperBound());
+        if (frame.isPresent()) {
+            lowerBound = convertFrameBound(frame.get().lowerBound());
+            upperBound = convertFrameBound(frame.get().upperBound());
         }
-        SqlWindow sqlWindow = SqlWindow.create(
-                null, null, partitionList, orderList, SqlLiteral.createBoolean(
-                        window.frame().map(frame -> frame.frameType() == WindowFrameType.ROWS)
-                                .orElse(false), POS),
+        return SqlWindow.create(declarationName, null, partitionList, orderList, SqlLiteral.createBoolean(
+                frame.map(value -> value.frameType() == WindowFrameType.ROWS).orElse(false), POS),
                 lowerBound, upperBound, null, POS);
-        return SqlStdOperatorTable.OVER.createCall(POS, agg, sqlWindow);
     }
 
     private SqlNode convertFrameBound(WindowSpec.FrameBound bound) {
