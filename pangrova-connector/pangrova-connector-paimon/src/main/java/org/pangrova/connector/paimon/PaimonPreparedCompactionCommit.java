@@ -29,7 +29,7 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
     private final String baseUuid;
     private final Snapshot original;
     private final PaimonManifestClosure.Selection originalSelection;
-    private final List<PaimonCompactionStageMessage.Encoded> stages;
+    private final List<PaimonCompactionStageMessage.FileEffect> stages;
     private final PaimonCompactionAuthority.Preparation owner;
     private final Candidate candidate;
     private final Runnable active;
@@ -38,7 +38,7 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
     private boolean entered;
 
     PaimonPreparedCompactionCommit(PaimonStagedObject.Plan plan, String baseUuid, Snapshot original,
-            PaimonManifestClosure.Selection originalSelection, List<PaimonCompactionStageMessage.Encoded> stages,
+            PaimonManifestClosure.Selection originalSelection, List<PaimonCompactionStageMessage.FileEffect> stages,
             PaimonCompactionAuthority.Preparation owner, Candidate candidate, Runnable active) {
         this.plan = plan;
         this.baseUuid = baseUuid;
