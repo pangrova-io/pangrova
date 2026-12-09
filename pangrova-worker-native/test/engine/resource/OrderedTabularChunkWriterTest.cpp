@@ -10,6 +10,7 @@
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/memory_pool.h>
+#include <arrow/util/key_value_metadata.h>
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
 

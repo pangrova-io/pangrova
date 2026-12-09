@@ -47,6 +47,7 @@
 #include "pangrova/protocol/v2/task.pb.h"
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/functions/prestosql/types/UuidType.h"
 #include "velox/type/Type.h"
 #include "velox/type/Filter.h"
 #include "velox/vector/BaseVector.h"
