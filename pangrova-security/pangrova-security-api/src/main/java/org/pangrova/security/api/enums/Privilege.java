@@ -57,6 +57,10 @@ public enum Privilege {
     READ_STAGE,
     /** Write or remove files in one stage. */
     WRITE_STAGE,
+    /** Invoke one governed AI model from a query. */
+    USAGE_MODEL,
+    /** Register, alter, or drop one governed AI model definition. */
+    MANAGE_MODEL,
     RENAME_TABLE,
     SHOW_SCHEMAS,
     SHOW_TABLES,

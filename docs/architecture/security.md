@@ -1061,16 +1061,20 @@ See [14 §7](./observability.md) for structured logging format.
 
 ```sql
 GRANT SELECT, INSERT ON TABLE lake.sales.orders TO ROLE analysts, loaders;
+GRANT USAGE_MODEL ON MODEL ranker TO ROLE analysts;
+REVOKE MANAGE_MODEL ON MODEL ranker FROM ROLE analysts CASCADE;
 GRANT SELECT ON SCHEMA lake.sales TO ROLE delegation_team WITH GRANT OPTION;
 REVOKE GRANT OPTION FOR SELECT ON SCHEMA lake.sales FROM ROLE delegation_team CASCADE;
 REVOKE SELECT ON TABLE lake.sales.orders FROM ROLE analysts RESTRICT;
 ```
 
-The supported scope kinds are CATALOG, SCHEMA, TABLE, VOLUME, STAGE, and
-STORAGE PROFILE (`STORAGE_PROFILE` is also accepted). Table/volume/stage names
-use the session catalog and schema when omitted. Schema names accept one or two
-components; catalog/profile names accept one. Quoted names preserve component
-boundaries and case. Literal wildcard targets are rejected. Privileges must be
+The supported scope kinds are CATALOG, SCHEMA, TABLE, VOLUME, STAGE,
+STORAGE PROFILE (`STORAGE_PROFILE` is also accepted), and MODEL. Table/volume/stage
+names use the session catalog and schema when omitted. Schema names accept one or two
+components; catalog/profile/model names accept one. Quoted names preserve component
+boundaries and case. Literal wildcard targets are rejected. Multi-word model
+privileges are single identifiers (`USAGE_MODEL`, `MANAGE_MODEL`), like
+`USAGE_STAGE`. Privileges must be
 valid for their scope; OWNER is managed through ownership operations, not GRANT.
 Column-specific grants, user recipients, role membership DDL and role inheritance
 are not exposed by this SQL grammar. Existing roles and trusted bootstrap grants
@@ -1145,6 +1149,31 @@ committed revoke. Compilation applies current policy before optimization; the
 legacy coordinator result-cache facade does not serve cached result bytes.
 This does not promise cancellation of queries already admitted before revocation.
 
+### Governed AI model authority
+
+`MODEL` is an exact-name scope carrying `USAGE_MODEL` (place a model deployment in
+a query) and `MANAGE_MODEL` (administer the model entry). A MODEL grant covers only
+models: it never covers a table, volume, stage, or column, and a namespace grant
+never covers a model. `Privilege.implies` remains OWNER > ALL > specific, so
+`MANAGE_MODEL` does not imply `USAGE_MODEL`; an administrator grants both explicitly.
+SQL targets must be exact names — `GRANT USAGE_MODEL ON MODEL "*" ...` is rejected —
+so broad model reach comes only from an administrative store grant.
+
+The Coordinator enforces `USAGE_MODEL` at the point a deployment is chosen, not only
+at provider egress. `DefaultWorkerSelector.resolveExactModel` checks the invoking
+principal for every governed model — including `AI_EMBED`, whose registry role check
+remains in force — and `RetrievalIntentCollector` resolves Cross-Encoder rerank
+through that same selector instead of scanning Worker inventories itself. A selector
+without an access-control authority, or a query without an authenticated principal,
+places no model at all.
+
+Inventory validation closes the loop: `CapabilityInventoryCodec` rejects a
+`CAPABILITY_KIND_MODEL_INVOCATION` or `CAPABILITY_KIND_RERANK` descriptor whose
+`required_privilege` is not `AI_MODEL_USAGE`. The privilege Native enforces on the
+Worker callback is therefore the same privilege the Coordinator checked at placement,
+and that field can no longer be decorative. Worker-side egress governance —
+`AI_MEDIA_EGRESS`, budgets, concurrency, secret resolution — is unchanged.
+
 Tests: `PrivilegeDdlParserTest`, `JdbcPrivilegeMutationRepositoryTest`, and
 `PrivilegeSqlExecutionTest` cover grammar/printing, real PostgreSQL transactions,
 current-role races, lost commit acknowledgement, audit rollback, dependency
@@ -1155,3 +1184,8 @@ proves the SQL-issued grant enables reads and a subsequent SQL revoke denies the
 same query, and rejects unauthenticated submission. Production OAuth2/LDAP checks
 remain separately exercised by `SecurityAuthFlowE2ETest`; the Native SQL test uses
 the fixture's explicit bearer authenticator, not a bypass or an assumed user name.
+Model authority is covered by `ModelGrantAuthorityTest` (scope containment),
+`PrivilegeDdlParserTest` (MODEL grant/revoke grammar and printing),
+`CapabilityInventoryCodecTest` (the `AI_MODEL_USAGE` descriptor rule), and
+`DefaultWorkerSelectorModelResolutionTest` plus `RetrievalRerankModelSelectionTest`
+(principal-checked placement of an exact deployment and of a Cross-Encoder reranker).

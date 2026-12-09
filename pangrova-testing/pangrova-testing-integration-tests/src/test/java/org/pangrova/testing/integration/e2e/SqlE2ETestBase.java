@@ -2373,7 +2373,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         sharedGeneratedValueCoordinator = E2eCurrentAuthority.generatedValues(new E2eCurrentAuthority.GeneratedServices(
                 stateStoreDataSource, metadataBootstrap.catalogRegistry(), sharedArtifactBuildStore,
                 sharedWriteCommitJournal, workerManager, scheduler, embeddingRegistry,
-                tempDir.resolve("generated-artifacts").toUri().toString()));
+                tempDir.resolve("generated-artifacts").toUri().toString(), currentAccessControl));
         var generatedCoordinator = sharedGeneratedValueCoordinator;
         generatedCoordinator.bindSourceCompiler((sql, actor) -> {
             QueryDispatcher dispatcher = queryDispatcherRef.get();

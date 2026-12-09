@@ -434,8 +434,15 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.workerManager(), deps.taskScheduler(), deps.cacheAffinityAssigner(),
                 deps.spillBudget() != null
                         ? deps.spillBudget() : new SpillBudget(0),
-                deps.embeddingModelRegistry(), deps.taskTracker()::placementLoad,
+                deps.embeddingModelRegistry(), modelAuthority(deps), deps.taskTracker()::placementLoad,
                 deps.taskTracker()::preparedWorkerGrants, deps.taskTracker()::retainsWorkerGrant);
+    }
+
+    /** Without an access-control enforcer no governed model can be placed. */
+    private static org.pangrova.security.api.authorization.ModelAccessControl modelAuthority(
+            QueryDispatcherContext deps) {
+        var enforcer = deps.accessControlEnforcer();
+        return enforcer == null ? null : enforcer.modelAuthority();
     }
 
     private static DAGDispatchEngine createDagEngine(

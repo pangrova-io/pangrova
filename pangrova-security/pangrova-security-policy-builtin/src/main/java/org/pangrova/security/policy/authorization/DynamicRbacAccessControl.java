@@ -209,6 +209,25 @@ public final class DynamicRbacAccessControl implements AccessControl {
     }
 
     @Override
+    public void checkCanUseModel(UserIdentity user, String modelName) {
+        requireModelGrant(user, modelName, Privilege.USAGE_MODEL);
+    }
+
+    @Override
+    public void checkCanManageModel(UserIdentity user, String modelName) {
+        requireModelGrant(user, modelName, Privilege.MANAGE_MODEL);
+    }
+
+    private void requireModelGrant(UserIdentity user, String modelName, Privilege required) {
+        boolean granted = resolveGrants(user).stream().anyMatch(grant ->
+                grant.privilege().implies(required) && grant.coversModel(modelName));
+        if (!granted) {
+            throw new AuthorizationDeniedException("User '%s' lacks %s on model '%s'"
+                    .formatted(user.principal(), required.name(), modelName));
+        }
+    }
+
+    @Override
     public void checkCanManageStorageProfile(UserIdentity user, String profileName) {
         boolean granted = resolveGrants(user).stream().anyMatch(grant ->
                 grant.privilege().implies(Privilege.MANAGE_STORAGE_PROFILE)

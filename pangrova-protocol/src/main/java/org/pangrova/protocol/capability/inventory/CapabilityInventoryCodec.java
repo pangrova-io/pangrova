@@ -267,6 +267,12 @@ public final class CapabilityInventoryCodec {
         }
     }
 
+    /** A capability that places an exact model deployment is model-governed. */
+    private static boolean requiresModelPrivilege(CapabilityKind kind) {
+        return kind == CapabilityKind.CAPABILITY_KIND_MODEL_INVOCATION
+                || kind == CapabilityKind.CAPABILITY_KIND_RERANK;
+    }
+
     private static boolean hasCompleteContract(ModelCapabilityContract contract) {
         return contract.hasCapability()
                 && contract.hasOutputType()
@@ -294,6 +300,12 @@ public final class CapabilityInventoryCodec {
                 || descriptor.getRequiredPrivilege().isBlank()) {
             throw new IllegalArgumentException(
                     "Capability has an incomplete execution contract: " + identity);
+        }
+        if (requiresModelPrivilege(descriptor.getKind())
+                && !BuiltInCapabilityIdentifiers.AI_MODEL_USAGE_PRIVILEGE.equals(
+                        descriptor.getRequiredPrivilege())) {
+            throw new IllegalArgumentException("Governed model capability must declare "
+                    + BuiltInCapabilityIdentifiers.AI_MODEL_USAGE_PRIVILEGE + ": " + identity);
         }
         Set<String> formats = new HashSet<>();
         for (ArtifactFormatRef format : descriptor.getSupportedArtifactFormatsList()) {

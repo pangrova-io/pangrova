@@ -59,6 +59,7 @@ final class GrantMutationAuthority {
         String kind = grant.objectType().toUpperCase(Locale.ROOT);
         boolean compatible = switch (scope.objectType()) {
             case STORAGE_PROFILE -> kind.equals("STORAGE_PROFILE");
+            case MODEL -> kind.equals("MODEL");
             case CATALOG -> kind.equals("CATALOG");
             case SCHEMA -> kind.equals("CATALOG") || kind.equals("SCHEMA");
             case TABLE -> kind.equals("CATALOG") || kind.equals("SCHEMA") || kind.equals("TABLE");

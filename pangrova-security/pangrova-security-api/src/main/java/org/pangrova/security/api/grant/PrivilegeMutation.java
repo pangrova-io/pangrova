@@ -49,6 +49,7 @@ public record PrivilegeMutation(UUID requestId, PrivilegeOperation operation, Se
                     .contains(privilege);
             case STORAGE_PROFILE -> Set.of(Privilege.MANAGE_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE,
                     Privilege.READ_STORAGE_PROFILE).contains(privilege);
+            case MODEL -> Set.of(Privilege.USAGE_MODEL, Privilege.MANAGE_MODEL).contains(privilege);
             case CATALOG, SCHEMA -> switch (privilege) {
                 case OWNER, MANAGE_STORAGE_PROFILE, VIEW_STORAGE_PROFILE, READ_STORAGE_PROFILE,
                         EXECUTE_QUERY, KILL_QUERY, VIEW_QUERY, SET_SESSION -> false;

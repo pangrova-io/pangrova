@@ -144,7 +144,7 @@ privilegeName
     ;
 
 privilegeObjectType
-    : TABLE | SCHEMA | CATALOG | VOLUME | STAGE | STORAGE PROFILE | STORAGE_PROFILE
+    : TABLE | SCHEMA | CATALOG | VOLUME | STAGE | STORAGE PROFILE | STORAGE_PROFILE | MODEL
     ;
 
 // --- Incremental Read ---

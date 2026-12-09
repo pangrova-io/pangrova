@@ -98,7 +98,7 @@ final class QuerySchedulingEngine {
         this.deps = deps;
         this.writeAuthorityResolver = writeAuthorityResolver;
         this.enricher = new DispatchContextEnricher(deps.indexAwareSplitFetcher());
-        this.retrievalIntents = new RetrievalIntentCollector(deps.workerManager());
+        this.retrievalIntents = new RetrievalIntentCollector(deps.workerSelector());
     }
 
     void setWriteCommitTracker(NativeWriteCommitTracker tracker) {
@@ -479,7 +479,8 @@ final class QuerySchedulingEngine {
         int clusterParallelismLimit = workerCount > Integer.MAX_VALUE / tasksPerWorker
                 ? Integer.MAX_VALUE : Math.max(1, workerCount * tasksPerWorker);
         var merge = retrievalIntents.collectRetrievalMergeIntent(ctx.vectorSearchNode(), ctx.rerankerPlan());
-        java.util.Optional<RerankIntent> rerank = retrievalIntents.collectRerankIntent(ctx.rerankerPlan());
+        java.util.Optional<RerankIntent> rerank =
+                retrievalIntents.collectRerankIntent(ctx.rerankerPlan(), session.userIdentity());
         boolean needsRetrievalReducer = merge.isPresent() || rerank.isPresent();
         boolean usesDefaultDrivers = !session.sessionProperties().containsKey("velox.max_drivers");
         boolean supportsBroadcastExchange = deps.dagEngine().supportsBroadcastExchange();

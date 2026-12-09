@@ -117,7 +117,7 @@ final class QueryMaterializationFactory {
         return new DefaultWorkerSelector(
                 dependencies.workerManager(), dependencies.taskScheduler(),
                 dependencies.cacheAffinityAssigner(), dependencies.config().spillBudget(),
-                dependencies.embeddingModelRegistry());
+                dependencies.embeddingModelRegistry(), dependencies.accessControl());
     }
 
     record Dependencies(

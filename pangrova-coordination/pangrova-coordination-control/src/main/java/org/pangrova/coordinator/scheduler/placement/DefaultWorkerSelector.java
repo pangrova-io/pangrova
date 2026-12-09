@@ -16,6 +16,8 @@ import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.ExactModelResolver;
 import org.pangrova.ai.control.model.EmbeddingModelExecutionAdmission;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
+import org.pangrova.security.api.authorization.ModelAccessControl;
+import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
@@ -37,6 +39,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     private final CacheAffinityAssigner cacheAffinityAssigner;
     private final SpillBudget spillBudget;
     private final EmbeddingModelRegistry embeddingModelRegistry;
+    private final ModelAccessControl modelAuthority;
     private final ToIntFunction<WorkerInfo> localPlacementLoad;
     private final Function<WorkerInfo, PreparedWorkerGrants> preparedGrants;
     private final Predicate<PreparedWorkerGrants.Attempt> retainedGrant;
@@ -77,7 +80,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
             ToLongFunction<WorkerInfo> preparedGrantBytes) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry, null,
                 localPlacementLoad, aggregateOnly(preparedGrantBytes), ignored -> true, null);
     }
 
@@ -92,8 +95,27 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             EmbeddingModelRegistry embeddingModelRegistry, ToIntFunction<WorkerInfo> localPlacementLoad,
             Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
             Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
-        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry, null,
                 localPlacementLoad, preparedGrants, retainedGrant, null);
+    }
+
+    /** Placement without local grant witnesses still requires the model authority. */
+    public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry, ModelAccessControl modelAuthority) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+                modelAuthority, worker -> 0, aggregateOnly(worker -> 0L), ignored -> true, null);
+    }
+
+    /** Requires the invoking principal to hold USAGE MODEL before a governed model is placed. */
+    public DefaultWorkerSelector(WorkerManager workerManager, TaskScheduler taskScheduler,
+            CacheAffinityAssigner cacheAffinityAssigner, SpillBudget spillBudget,
+            EmbeddingModelRegistry embeddingModelRegistry, ModelAccessControl modelAuthority,
+            ToIntFunction<WorkerInfo> localPlacementLoad,
+            Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
+            Predicate<PreparedWorkerGrants.Attempt> retainedGrant) {
+        this(workerManager, taskScheduler, cacheAffinityAssigner, spillBudget, embeddingModelRegistry,
+                modelAuthority, localPlacementLoad, preparedGrants, retainedGrant, null);
     }
 
     private DefaultWorkerSelector(
@@ -102,14 +124,17 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             CacheAffinityAssigner cacheAffinityAssigner,
             SpillBudget spillBudget,
             EmbeddingModelRegistry embeddingModelRegistry,
+            ModelAccessControl modelAuthority,
             ToIntFunction<WorkerInfo> localPlacementLoad,
             Function<WorkerInfo, PreparedWorkerGrants> preparedGrants,
-            Predicate<PreparedWorkerGrants.Attempt> retainedGrant, ClusterCapacity stageCapacity) {
+            Predicate<PreparedWorkerGrants.Attempt> retainedGrant,
+            ClusterCapacity stageCapacity) {
         this.workerManager = workerManager;
         this.taskScheduler = taskScheduler;
         this.cacheAffinityAssigner = cacheAffinityAssigner;
         this.spillBudget = spillBudget;
         this.embeddingModelRegistry = embeddingModelRegistry;
+        this.modelAuthority = modelAuthority;
         this.localPlacementLoad = java.util.Objects.requireNonNull(localPlacementLoad, "localPlacementLoad");
         this.preparedGrants = java.util.Objects.requireNonNull(preparedGrants, "preparedGrants");
         this.retainedGrant = java.util.Objects.requireNonNull(retainedGrant, "retainedGrant");
@@ -134,7 +159,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     @Override
     public WorkerSelector bindStagePlacement(String tenantId) {
         return new DefaultWorkerSelector(workerManager, taskScheduler.bindTenant(tenantId),
-                cacheAffinityAssigner, spillBudget, embeddingModelRegistry, localPlacementLoad,
+                cacheAffinityAssigner, spillBudget, embeddingModelRegistry, modelAuthority, localPlacementLoad,
                 preparedGrants, retainedGrant, measureCapacity());
     }
 
@@ -420,6 +445,7 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             String modelName,
             org.pangrova.protocol.v2.CapabilityRef capability,
             org.pangrova.security.api.identity.UserIdentity user) {
+        requireModelUsage(user, modelName);
         org.pangrova.ai.api.embedding.EmbeddingModelDescriptor descriptor = null;
         if (EmbeddingModelExecutionAdmission.isEmbeddingCapability(capability)) {
             if (embeddingModelRegistry == null) {
@@ -438,6 +464,22 @@ public final class DefaultWorkerSelector implements WorkerSelector {
             EmbeddingModelExecutionAdmission.requireCompatible(descriptor, availability);
         }
         return availability;
+    }
+
+    /**
+     * Every governed AI capability is advertised by Native with the model-usage
+     * privilege, so the invoking principal must hold it before a deployment is
+     * resolved. A selector without a model authority cannot invoke models.
+     */
+    private void requireModelUsage(org.pangrova.security.api.identity.UserIdentity user, String modelName) {
+        if (modelAuthority == null) {
+            throw new AccessDeniedException(
+                    "No model access control is configured; governed model invocation is denied");
+        }
+        if (user == null) {
+            throw new AccessDeniedException("Anonymous access to a governed model is not allowed");
+        }
+        modelAuthority.checkCanUseModel(user, modelName);
     }
 
     /**

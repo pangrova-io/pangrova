@@ -97,7 +97,11 @@ Admission is fail-closed:
 
 1. The Coordinator resolves catalog objects and immutable versions.
 2. It selects Workers whose canonical inventory contains every required exact
-   capability and compatible artifact format.
+   capability and compatible artifact format. For a governed model it first requires
+   the invoking principal to hold `USAGE_MODEL` on that exact model, and inventory
+   decoding rejects a model-invocation or rerank capability that does not declare
+   `AI_MODEL_USAGE` as its required privilege. See
+   [Governed AI model authority](./security.md#governed-ai-model-authority).
 3. The Worker validates task identity, ownership epoch, resource grant, model
    binding, and artifact binding before JNI execution.
 4. Native validates the same bindings before opening data or allocating an

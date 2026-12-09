@@ -33,6 +33,8 @@ import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
 import org.pangrova.ai.api.embedding.EmbeddingModelBindingIdentity;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
+import org.pangrova.security.api.authorization.ModelAccessControl;
+import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
@@ -50,6 +52,36 @@ class DefaultWorkerSelectorModelResolutionTest {
     private static final long ONE_GIB = 1024L * 1024 * 1024;
     private static final UserIdentity USER = new UserIdentity(
             "ai-user", Set.of("embedding_user"), null, Instant.EPOCH);
+
+    @Test
+    void exactModelPlacementRequiresTheInvokingPrincipalToHoldModelUsage() {
+        CapabilityRef advertised = BuiltInCapabilityCatalog.aiTextGenerationPlanRef().toBuilder()
+                .setImplementationBuildId("native-build-a").build();
+        WorkerManager workers = workerManager();
+        workers.registerWorker(worker("worker-a",
+                model("catalog.chat", "v7", signature(1), advertised, validLimits())));
+        var denied = new DefaultWorkerSelector(workers,
+                new TaskScheduler(new LoadBalancedStrategy(), ignored -> Optional.of("default")),
+                null, new SpillBudget(0), null, modelAuthority(false));
+
+        assertThatThrownBy(() -> denied.resolveExactModel("catalog.chat", advertised, USER))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("catalog.chat");
+    }
+
+    @Test
+    void selectorWithoutAModelAuthorityCannotPlaceGovernedModels() {
+        CapabilityRef advertised = BuiltInCapabilityCatalog.aiTextGenerationPlanRef().toBuilder()
+                .setImplementationBuildId("native-build-a").build();
+        WorkerManager workers = workerManager();
+        workers.registerWorker(worker("worker-a",
+                model("catalog.chat", "v7", signature(1), advertised, validLimits())));
+        var unconfigured = new DefaultWorkerSelector(workers,
+                new TaskScheduler(new LoadBalancedStrategy(), ignored -> Optional.of("default")),
+                null, new SpillBudget(0), null);
+
+        assertThatThrownBy(() -> unconfigured.resolveExactModel("catalog.chat", advertised, USER))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("denied");
+    }
 
     @Test
     void resolvesReplicatedExactModelAndPinsAdvertisedNativeBuild() {
@@ -202,7 +234,21 @@ class DefaultWorkerSelectorModelResolutionTest {
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.of("default")),
                 null,
                 new SpillBudget(0),
-                registry);
+                registry,
+                modelAuthority(true));
+    }
+
+    /** Placement without the model authority fails closed; with it the exact deployment resolves. */
+    private static ModelAccessControl modelAuthority(boolean allowed) {
+        return new ModelAccessControl() {
+            @Override
+            public void checkCanUseModel(org.pangrova.security.api.identity.UserIdentity user, String model) {
+                if (!allowed) {
+                    throw new org.pangrova.security.api.exception.AccessDeniedException(
+                            "USAGE MODEL is required on model '" + model + "'");
+                }
+            }
+        };
     }
 
     private static WorkerManager workerManager() {

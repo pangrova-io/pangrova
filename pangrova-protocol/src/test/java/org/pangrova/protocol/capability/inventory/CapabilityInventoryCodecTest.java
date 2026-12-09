@@ -9,6 +9,7 @@ import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import java.util.List;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.pangrova.protocol.v2.ArtifactFormatRef;
@@ -160,7 +161,11 @@ class CapabilityInventoryCodecTest {
     @EnumSource(value = CapabilityKind.class, names = {"CAPABILITY_KIND_RETRIEVAL_SOURCE",
             "CAPABILITY_KIND_RETRIEVAL_MERGE", "CAPABILITY_KIND_RERANK"})
     void retrievalStillRequiresCandidateBoundsAndTheTypedRelationContract(CapabilityKind kind) {
-        var descriptor = validCapability().toBuilder().setKind(kind).build();
+        var descriptor = validCapability().toBuilder().setKind(kind)
+                .setRequiredPrivilege(kind == CapabilityKind.CAPABILITY_KIND_RERANK
+                        ? org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.AI_MODEL_USAGE_PRIVILEGE
+                        : "CREATE INDEX")
+                .build();
         assertThatThrownBy(() -> CapabilityInventoryCodec.encode(
                 baseInventory().addCapabilities(descriptor).build()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("candidate bound");
@@ -169,6 +174,20 @@ class CapabilityInventoryCodecTest {
         assertThatThrownBy(() -> CapabilityInventoryCodec.encode(baseInventory()
                 .clearCandidateSchemaVersion().clearSupportedRelationTypeUrls().addCapabilities(bounded).build()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("typed relation contract");
+    }
+
+    @Test
+    void governedModelCapabilitiesMustDeclareTheModelUsagePrivilege() {
+        for (CapabilityKind kind : List.of(CapabilityKind.CAPABILITY_KIND_MODEL_INVOCATION,
+                CapabilityKind.CAPABILITY_KIND_RERANK)) {
+            var undeclared = validCapability().toBuilder().setKind(kind)
+                    .setRequiredPrivilege("CREATE INDEX").build();
+            assertThatThrownBy(() -> CapabilityInventoryCodec.encode(
+                    baseInventory().addCapabilities(undeclared).build()))
+                    .as("%s must declare the privilege the Coordinator enforces", kind)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("AI_MODEL_USAGE");
+        }
     }
 
     @Test
