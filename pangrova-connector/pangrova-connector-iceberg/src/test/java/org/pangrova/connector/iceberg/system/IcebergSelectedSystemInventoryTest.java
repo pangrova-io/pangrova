@@ -1,5 +1,7 @@
 package org.pangrova.connector.iceberg.system;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Schema;
@@ -14,6 +16,7 @@ import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
@@ -54,6 +57,40 @@ class IcebergSelectedSystemInventoryTest {
     void ordinaryFilesAndManifestsUseOriginalSelectedAndCapturedHead(String formatVersion) throws Exception {
         HadoopTestGuard.assumeHadoopCompatible();
         verify(() -> new HadoopCatalog(new Configuration(), warehouse.toString()), formatVersion);
+    }
+
+    @Test
+    void ordinaryInlineManifestPathsRetainTheOriginalSdkIoOwner() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            catalog.createNamespace(Namespace.of("db"));
+            var table = catalog.buildTable(TABLE, SCHEMA).withProperty("format-version", "1").create();
+            var file = append(table, 1);
+            var committed = table.currentSnapshot();
+            var committedManifests = committed.allManifests(table.io());
+            var node = (ObjectNode) new ObjectMapper().readTree(SnapshotParser.toJson(committed, false));
+            node.remove("manifest-list");
+            var paths = node.putArray("manifests");
+            committedManifests.forEach(manifest -> paths.add(manifest.path()));
+            // The SDK's supported v1 inline representation of the same real committed manifest paths.
+            var selected = SnapshotParser.fromJson(node.toString());
+            assertThat(selected.snapshotId()).isEqualTo(committed.snapshotId());
+            assertThat(selected.manifestListLocation()).isNull();
+            var files = new IcebergFilesSystemTable(table, selected).rows();
+            var manifests = new IcebergManifestsSystemTable(table, selected).rows();
+            assertThat(files).hasSize(1);
+            assertThat(files.get(0).getString("file_path")).isEqualTo(file.location());
+            assertThat(manifests).hasSize(1);
+            assertThat(manifests.get(0).getString("path")).isEqualTo(committedManifests.get(0).path());
+            // The caller's original SDK snapshot must keep the real I/O, not merely a readable private copy.
+            assertThat(selected.allManifests(table.io()).get(0).length())
+                    .isEqualTo(committedManifests.get(0).length());
+            var canonical = SnapshotParser.toJson(selected, false);
+            var copy = SnapshotParser.fromJson(canonical);
+            assertThat(new IcebergFilesSystemTable(table, copy).rows()).isEqualTo(files);
+            assertThat(new IcebergManifestsSystemTable(table, copy).rows()).isEqualTo(manifests);
+            assertThat(SnapshotParser.toJson(copy, false)).isEqualTo(canonical);
+        }
     }
 
     static <C extends Catalog & SupportsNamespaces & AutoCloseable> void verify(Supplier<C> catalogs,

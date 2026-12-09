@@ -8,7 +8,6 @@ import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Snapshot;
-import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.Table;
 import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
@@ -34,8 +33,7 @@ public final class IcebergFilesSystemTable implements ConnectorSystemTable {
     /** The connector passes a snapshot from its frozen SDK catalog view. */
     public IcebergFilesSystemTable(Table table, Snapshot selected) {
         this.table = table;
-        // Own an SDK snapshot reconstructed from its complete canonical metadata.
-        this.selected = selected == null ? null : SnapshotParser.fromJson(SnapshotParser.toJson(selected, false));
+        this.selected = IcebergSystemSnapshotCopy.copy(table, selected);
     }
 
     @Override
