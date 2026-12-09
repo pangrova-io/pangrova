@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
@@ -36,10 +37,12 @@ class PaimonPostponeRawCompactionIntegrationTest {
     private static final Map<String, String> COMPACT = Map.of("arg0", "db.postpone_raw");
     private static final Map<Long, Value> EXPECTED = Map.of(
             1L, new Value("east-final", 3, "east"), 3L, new Value("west-new", 2, "west"),
-            4L, new Value("north-new", 1, "north"), 5L, new Value("south-final", 2, "south"));
+            4L, new Value("north-new", 1, "north"), 5L, new Value("south-final", 2, "south"),
+            7L, new Value("south-second-final", 2, "south"));
     private static final Map<Long, Value> FIXED_SOURCE = Map.of(
             1L, new Value("east-old", 1, "east"), 3L, new Value("west-old", 1, "west"),
-            5L, new Value("south-final", 2, "south"));
+            5L, new Value("south-final", 2, "south"),
+            7L, new Value("south-second-final", 2, "south"));
 
     @TempDir java.nio.file.Path directory;
 
@@ -61,12 +64,17 @@ class PaimonPostponeRawCompactionIntegrationTest {
                     .column("region", DataTypes.STRING()).partitionKeys("region").primaryKey("region", "id")
                     .option("bucket", "-2").option("file.format", "parquet").option("sequence.field", "seq")
                     .option("postpone.default-bucket-num", "2").option("compaction.min.file-num", "2")
-                    .build(), false);
+                    .option(CoreOptions.WRITE_MAX_WRITERS_TO_SPILL.key(), "1").build(), false);
             appendFixed(reload(catalog), row(1, "east-old", 1, "east"), 2);
             readHint = reload(catalog).latestSnapshot().orElseThrow().id();
             appendFixed(reload(catalog), row(3, "west-old", 1, "west"), 3);
             appendFixed(reload(catalog), row(5, "south-old", 1, "south"), 4);
             appendFixed(reload(catalog), row(5, "south-final", 2, "south"), 4);
+            var southSecond = row(7, "south-second-old", 1, "south");
+            assertThat(physicalBucket(reload(catalog), southSecond, 4))
+                    .isNotEqualTo(physicalBucket(reload(catalog), row(5, "south-final", 2, "south"), 4));
+            appendFixed(reload(catalog), southSecond, 4);
+            appendFixed(reload(catalog), row(7, "south-second-final", 2, "south"), 4);
             var first = row(1, "east-new", 2, "east");
             var other = row(2, "east-discarded", 1, "east");
             var delete = row(2, "east-discarded", 2, "east");
@@ -81,6 +89,7 @@ class PaimonPostponeRawCompactionIntegrationTest {
             appendRaw(reload(catalog), List.of(north));
             var table = reload(catalog);
             assertThat(table.bucketMode()).isEqualTo(BucketMode.POSTPONE_MODE);
+            assertThat(table.coreOptions().writeMaxWritersToSpill()).isEqualTo(1);
             var parent = table.latestSnapshot().orElseThrow();
             source = parent.id();
             assertThat(PostponeUtils.getPostponeRowCounts(table, source).values()).containsExactlyInAnyOrder(4L, 1L, 1L);
@@ -91,10 +100,10 @@ class PaimonPostponeRawCompactionIntegrationTest {
             var plannedFixed = original.fixedBuckets().values().stream().flatMap(Set::stream).toList();
             assertThat(plannedFixed).containsExactlyInAnyOrderElementsOf(expectedFixed);
             assertThat(plannedFixed).extracting(PostponeUtils.CompactBucket::totalBuckets)
-                    .containsExactlyInAnyOrder(2, 3, 4);
+                    .containsExactlyInAnyOrder(2, 3, 4, 4);
             // Compute intended physical bucket coverage independently with the official routing API.
             planned = plannedBuckets(table, source, List.of(first, other, delete, finalEast, west, north));
-            assertThat(planned).isEqualTo(4);
+            assertThat(planned).isEqualTo(5);
             catalog.alterTable(TABLE, SchemaChange.setOption("scan.snapshot-id", Long.toString(readHint)), false);
             table = reload(catalog);
             assertThat(rows(table)).containsOnlyKeys(1L);
@@ -183,6 +192,14 @@ class PaimonPostponeRawCompactionIntegrationTest {
             for (var row : rows) writer.write(row);
             commit.commit(writer.prepareCommit());
         }
+    }
+
+    private static int physicalBucket(FileStoreTable table, GenericRow row, int total) {
+        var extractor = table.createRowKeyExtractor();
+        extractor.setRecord(row);
+        var partition = extractor.partition().copy();
+        var router = PostponeUtils.createPostponeBucketRouter(table, Map.of(partition, total));
+        return router.bucket(partition, row);
     }
 
     private static void appendFixed(FileStoreTable table, GenericRow row, int total) throws Exception {

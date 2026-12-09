@@ -21,6 +21,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.ScanMode;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -116,8 +117,21 @@ final class PaimonPostponeRawCompaction {
             if (existing.stream().anyMatch(bucket -> bucket.totalBuckets() != total)) {
                 throw new UnsupportedOperationException("Postpone partition requires one resolved SDK bucket layout");
             }
-            buckets = Math.addExact(buckets, stagePartition(view, snapshot, partition, expected, existing,
-                    commitUser, writerId++, io, messages));
+            if (expected.isEmpty()) {
+                // Resolved-only buckets are disjoint; no raw replay state needs to survive
+                // across their writer windows. All messages still belong to the original commit.
+                var layout = List.copyOf(existing);
+                int writerWindow = Math.max(1, view.coreOptions().writeMaxWritersToSpill());
+                for (int first = 0; first < layout.size();) {
+                    int end = first + Math.min(writerWindow, layout.size() - first);
+                    buckets = Math.addExact(buckets, stagePartition(view, snapshot, partition, expected,
+                            layout.subList(first, end), commitUser, writerId++, io, messages));
+                    first = end;
+                }
+            } else {
+                buckets = Math.addExact(buckets, stagePartition(view, snapshot, partition, expected, existing,
+                        commitUser, writerId++, io, messages));
+            }
         }
         if (messages.isEmpty()) throw new IllegalStateException("Original postpone compaction has no file effect");
         return new Stage(buckets, messages);
@@ -156,11 +170,13 @@ final class PaimonPostponeRawCompaction {
     }
 
     private static int stagePartition(FileStoreTable view, Snapshot snapshot, BinaryRow partition,
-            Set<RawFile> expected, Set<PostponeUtils.CompactBucket> fixed, String commitUser,
+            Set<RawFile> expected, Collection<PostponeUtils.CompactBucket> fixed, String commitUser,
             int writerId, IOManager io, List<CommitMessage> messages) throws Exception {
-        var splits = view.newSnapshotReader().withSnapshot(snapshot.id()).withPartitionFilter(List.of(partition))
-                .withBucket(BucketMode.POSTPONE_BUCKET).read().splits().stream()
-                .map(DataSplit.class::cast).toList();
+        // The exact frozen inventory already proves resolved-only partitions contain no raw files.
+        List<DataSplit> splits = expected.isEmpty() ? List.of()
+                : view.newSnapshotReader().withSnapshot(snapshot.id()).withPartitionFilter(List.of(partition))
+                        .withBucket(BucketMode.POSTPONE_BUCKET).read().splits().stream()
+                        .map(DataSplit.class::cast).toList();
         var pending = new LinkedHashSet<>(expected);
         var buckets = new LinkedHashSet<Bucket>();
         try (var writer = view.newWrite(commitUser, writerId).withIOManager(io)) {
