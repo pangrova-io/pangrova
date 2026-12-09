@@ -330,12 +330,40 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 .setSdkJoined(true).build();
         assertThat(fixture.catalog().joinSchemaMutation(intent, issued, result).joined()).contains(result);
         fixture.moveOwner();
-        var recovered = fixture.catalog().reopenSchemaMutation(intent).orElseThrow();
+        var reopenedCatalog = newCatalog(source, fixture.owner());
+        var proposal = reopenedCatalog.reopenSchemaEvolutionIntent(intent.executionId(), base).orElseThrow();
+        assertThat(proposal.change()).isEqualTo(intent.change());
+        assertThat(proposal.target().payload()).containsExactly(target.payload());
+        var recovered = reopenedCatalog.reopenSchemaMutation(proposal).orElseThrow();
         assertThat(recovered.request()).isEqualTo(request);
         assertThat(recovered.joined()).contains(result);
         assertThat(recovered.firstDispatch()).isFalse();
         assertThat(fixture.catalog().load(KEY).orElseThrow().version()).isOne();
         requireStored(fixture.source(), intent.executionId(), "RENAME_COLUMN", null);
+    }
+
+    @Test
+    void dropProposalReopensFromItsExactOriginalMetadata() throws Exception {
+        verifyDropProposal(MigratedPostgres.create());
+    }
+
+    static void verifyDropProposal(DataSource source) throws Exception {
+        var fixture = fixture("drop-proposal", source);
+        var base = fixture.catalog().snapshot(fixture.catalog().load(KEY).orElseThrow());
+        var target = new SourceTableState(KEY, "table-id", ROOT, 1, 3, 2, base.table().rows(),
+                Sha256Digests.sha256().digest(bytes("ordinary dropped field schema")), new byte[]{2});
+        var intent = new SourceSchemaEvolutionIntent(fixture.owner().get().executionId(), base, target,
+                new SourceSchemaEvolutionIntent.DropColumn(7, "label"));
+        assertThat(fixture.catalog().reopenSchemaEvolutionIntent(intent.executionId(), base)).isEmpty();
+        fixture.catalog().recordSchemaEvolutionIntent(intent);
+        fixture.moveOwner();
+        var reopened = newCatalog(source, fixture.owner());
+        var selected = reopened.snapshot(reopened.load(KEY).orElseThrow());
+        var proposal = reopened.reopenSchemaEvolutionIntent(intent.executionId(), selected).orElseThrow();
+        assertThat(proposal.change()).isEqualTo(intent.change());
+        assertThat(proposal.target().schemaSha256()).containsExactly(target.schemaSha256());
+        assertThat(proposal.target().payload()).containsExactly(target.payload());
+        assertThat(reopened.load(KEY).orElseThrow().version()).isOne();
     }
 
     @Test
@@ -358,9 +386,11 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         fixture.catalog().recordSchemaEvolutionIntent(intent);
         fixture.moveOwner();
         var reopened = newCatalog(source, fixture.owner());
-        var replay = new SourceSchemaEvolutionIntent(intent.executionId(), base, target,
-                new SourceSchemaEvolutionIntent.AddNullableColumn(7, "quality", field.clone()));
+        var originalBase = reopened.snapshot(reopened.load(KEY).orElseThrow());
+        var replay = reopened.reopenSchemaEvolutionIntent(intent.executionId(), originalBase).orElseThrow();
         assertThat(replay.change()).isEqualTo(intent.change());
+        assertThat(replay.target().payload()).containsExactly(target.payload());
+        assertThat(replay.target().schemaSha256()).containsExactly(target.schemaSha256());
         assertThat(replay.fieldAllocationId()).isEqualTo(allocation);
         reopened.recordSchemaEvolutionIntent(replay);
         // Bind the exact recorded allocation to canonical wire metadata without entering SDK dispatch.

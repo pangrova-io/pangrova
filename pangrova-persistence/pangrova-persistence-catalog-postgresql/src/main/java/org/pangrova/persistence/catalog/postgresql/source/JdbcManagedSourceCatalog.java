@@ -400,31 +400,54 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override public void recordSchemaEvolutionIntent(SourceSchemaEvolutionIntent intent) {
-        var base = intent.base().table();
-        if (!deployment.equals(intent.base().reference().deployment())) {
-            throw new IllegalArgumentException("Schema evolution intent belongs to another catalog deployment");
-        }
-        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
-        if (!expected.executionId().equals(intent.executionId())) {
-            throw new IllegalStateException("Schema evolution intent execution owner differs");
-        }
+        var expected = schemaIntentOwner(intent.executionId(), intent.base());
         transaction(connection -> {
             AuthorizationTransactionGate.lockPublication(connection);
             requireExecutionOwner(connection, expected);
-            guard.requireCatalog(connection, base.key().tenant());
-            var current = head(connection, base.key(), true);
-            requireBase(current, base);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
-            var accepted = exactSnapshot(connection, base);
-            if (!sameReference(accepted.reference(), intent.base().reference())
-                    || accepted.table().revision() != base.revision() || accepted.table().rows() != base.rows()
-                    || current.rows() != base.rows() || !Arrays.equals(accepted.table().payload(), base.payload())) {
-                throw new IllegalStateException("Schema evolution intent differs from the exact accepted base");
-            }
+            requireSchemaIntentBase(connection, intent.base());
             JdbcSourceMutationIntents.record(connection, intent, expected);
             requireExecutionOwner(connection, expected);
             return null;
         });
+    }
+
+    @Override public Optional<SourceSchemaEvolutionIntent> reopenSchemaEvolutionIntent(String executionId,
+            SourceSnapshot base) {
+        var expected = schemaIntentOwner(executionId, base);
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            var accepted = requireSchemaIntentBase(connection, base);
+            var intent = JdbcSourceMutationIntents.reopenSchema(connection, executionId, accepted, expected);
+            requireExecutionOwner(connection, expected);
+            return intent;
+        });
+    }
+
+    private ExecutionAnchor schemaIntentOwner(String executionId, SourceSnapshot base) {
+        if (!deployment.equals(base.reference().deployment())) {
+            throw new IllegalArgumentException("Schema evolution intent belongs to another catalog deployment");
+        }
+        var expected = currentOwner.apply(executionId);
+        if (!expected.executionId().equals(executionId)) {
+            throw new IllegalStateException("Schema evolution intent execution owner differs");
+        }
+        return expected;
+    }
+
+    private SourceSnapshot requireSchemaIntentBase(Connection connection, SourceSnapshot selected) throws SQLException {
+        var base = selected.table();
+        guard.requireCatalog(connection, base.key().tenant());
+        var current = head(connection, base.key(), true);
+        requireBase(current, base);
+        JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+        var accepted = exactSnapshot(connection, base);
+        if (!sameReference(accepted.reference(), selected.reference())
+                || accepted.table().revision() != base.revision() || accepted.table().rows() != base.rows()
+                || current.rows() != base.rows() || !Arrays.equals(accepted.table().payload(), base.payload())) {
+            throw new IllegalStateException("Schema evolution intent differs from the exact accepted base");
+        }
+        return accepted;
     }
 
     @Override public Issuance issueSchema(SourceSchemaEvolutionIntent intent,

@@ -12,6 +12,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 
 /** Immutable requested target evidence shared by typed source mutation operations. */
 final class JdbcSourceMutationIntents {
@@ -24,12 +25,13 @@ final class JdbcSourceMutationIntents {
             + "field_arrow_schema,field_allocation_id";
     private static final String INSERT_COLUMNS = COLUMNS + ",owner_id,owner_incarnation,owner_token";
     private static final String VALUES = String.join(",", Collections.nCopies(INSERT_COLUMNS.split(",").length, "?"));
-    private static final String MATCH = "execution_id=? AND catalog_name=? AND catalog_incarnation=? "
+    private static final String BASE_MATCH = "execution_id=? AND catalog_name=? AND catalog_incarnation=? "
             + "AND catalog_revision=? AND tenant_id=? AND schema_name=? AND table_name=? AND table_id=? "
             + "AND dataset_uri=? AND generation=? AND base_membership_id=? AND base_version=? AND base_revision=? "
             + "AND base_origin_catalog_revision=? AND base_manifest_sha256=? AND base_schema_sha256=? "
             + "AND base_manifest_size=? AND base_naming_scheme=? AND base_revision_scope_sha256=? "
-            + "AND base_payload_sha256=? AND target_version=? AND target_revision=? "
+            + "AND base_payload_sha256=?";
+    private static final String MATCH = BASE_MATCH + " AND target_version=? AND target_revision=? "
             + "AND target_schema_sha256=? AND target_payload=? "
             + "AND row_count=? AND operation=? AND field_id IS NOT DISTINCT FROM ? "
             + "AND source_name IS NOT DISTINCT FROM ? AND target_name IS NOT DISTINCT FROM ? "
@@ -73,6 +75,42 @@ final class JdbcSourceMutationIntents {
     static void record(Connection connection, SourceRowDeletionIntent intent, ExecutionAnchor owner)
             throws SQLException {
         record(connection, Intent.rows(intent), owner);
+    }
+
+    /** Reopen the exact immutable proposal, with no need to reconstruct the target from client state. */
+    static Optional<SourceSchemaEvolutionIntent> reopenSchema(Connection connection, String executionId,
+            SourceSnapshot base, ExecutionAnchor owner) throws SQLException {
+        var table = base.table();
+        SourceSchemaEvolutionIntent result;
+        try (var statement = connection.prepareStatement("SELECT target_version,target_revision,target_schema_sha256,"
+                + "target_payload,operation,field_id,source_name,target_name,field_arrow_schema "
+                + "FROM managed_source_mutation_intents WHERE " + BASE_MATCH
+                + " AND operation IN ('RENAME_COLUMN','DROP_COLUMN','ADD_NULL_COLUMN') FOR SHARE")) {
+            bindBase(statement, executionId, base);
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) {
+                    return Optional.empty();
+                }
+                int field = row.getInt("field_id");
+                SourceSchemaEvolutionIntent.Change change = switch (row.getString("operation")) {
+                    case "RENAME_COLUMN" -> new SourceSchemaEvolutionIntent.RenameColumn(field,
+                            row.getString("source_name"), row.getString("target_name"));
+                    case "DROP_COLUMN" -> new SourceSchemaEvolutionIntent.DropColumn(field,
+                            row.getString("source_name"));
+                    case "ADD_NULL_COLUMN" -> new SourceSchemaEvolutionIntent.AddNullableColumn(field,
+                            row.getString("target_name"), row.getBytes("field_arrow_schema"));
+                    default -> throw new IllegalStateException(
+                            "Stored schema evolution intent has an unknown operation");
+                };
+                var target = new SourceTableState(table.key(), table.tableId(), table.datasetUri(), table.generation(),
+                        row.getLong("target_revision"), row.getLong("target_version"), table.rows(),
+                        row.getBytes("target_schema_sha256"), row.getBytes("target_payload"));
+                result = new SourceSchemaEvolutionIntent(executionId, base, target, change);
+            }
+        }
+        // The complete original comparison also verifies persisted allocation identity and owner provenance.
+        requireRecorded(connection, result, owner);
+        return Optional.of(result);
     }
 
     private static void record(Connection connection, Intent intent, ExecutionAnchor owner) throws SQLException {
@@ -120,12 +158,12 @@ final class JdbcSourceMutationIntents {
         }
     }
 
-    private static int bind(PreparedStatement statement, Intent intent) throws SQLException {
-        var base = intent.base().table();
-        var reference = intent.base().reference();
-        var target = intent.target();
+    private static int bindBase(PreparedStatement statement, String executionId, SourceSnapshot snapshot)
+            throws SQLException {
+        var base = snapshot.table();
+        var reference = snapshot.reference();
         int parameter = 1;
-        statement.setString(parameter++, intent.executionId());
+        statement.setString(parameter++, executionId);
         statement.setString(parameter++, reference.deployment().catalog());
         statement.setString(parameter++, reference.deployment().incarnation());
         statement.setLong(parameter++, reference.deployment().revision());
@@ -145,6 +183,13 @@ final class JdbcSourceMutationIntents {
         statement.setString(parameter++, reference.namingScheme());
         statement.setString(parameter++, reference.exactRevisionScopeSha256());
         statement.setBytes(parameter++, Sha256Digests.sha256().digest(base.payload()));
+        return parameter;
+    }
+
+    private static int bind(PreparedStatement statement, Intent intent) throws SQLException {
+        var base = intent.base().table();
+        var target = intent.target();
+        int parameter = bindBase(statement, intent.executionId(), intent.base());
         statement.setLong(parameter++, target.version());
         statement.setLong(parameter++, target.revision());
         statement.setBytes(parameter++, target.schemaSha256());

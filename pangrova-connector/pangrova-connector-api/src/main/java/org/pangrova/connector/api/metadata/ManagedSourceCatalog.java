@@ -140,6 +140,14 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Managed source schema evolution intent is unsupported");
     }
 
+    /**
+     * Reopens the original requested schema transition for the current execution and exact still-current base.
+     * This is immutable proposal metadata, not a preparation receipt or publication authority.
+     */
+    default Optional<SourceSchemaEvolutionIntent> reopenSchemaEvolutionIntent(String executionId, SourceSnapshot base) {
+        throw new UnsupportedOperationException("Managed source schema evolution intent recovery is unsupported");
+    }
+
     /** Metadata only; the connector must supply actual exact-version Native observation before calling. */
     default void registerExternal(ExternalSourceRegistration registration) {
         throw new UnsupportedOperationException("External source registration is unsupported");
