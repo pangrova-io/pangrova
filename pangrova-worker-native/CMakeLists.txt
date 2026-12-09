@@ -688,10 +688,22 @@ if(PANGROVA_BUILD_TESTS)
   target_include_directories(pangrova_lance_original_member_test PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/test")
   target_link_libraries(pangrova_lance_original_member_test PRIVATE
-    pangrova_native_core_objects pangrova_native_lance_objects pangrova_native_deps)
+    pangrova_native_deps)
   foreach(_target IN LISTS PANGROVA_OBJECT_TARGETS)
     target_link_libraries(pangrova_lance_original_member_test PRIVATE ${_target})
   endforeach()
+  # The OBJECT targets reference Velox and its gflags, which only the force-loaded
+  # mono archive defines. Darwin and GNU ld need different force-load spellings.
+  if(VELOX_FOUND AND VELOX_MONO_LIB)
+    if(APPLE)
+      target_link_options(pangrova_lance_original_member_test PRIVATE
+        "-Wl,-force_load,${VELOX_MONO_LIB}")
+      target_link_libraries(pangrova_lance_original_member_test PRIVATE "-lc++abi")
+    else()
+      target_link_options(pangrova_lance_original_member_test PRIVATE
+        "-Wl,--whole-archive" "${VELOX_MONO_LIB}" "-Wl,--no-whole-archive")
+    endif()
+  endif()
   add_test(NAME LanceOriginalMemberTest COMMAND pangrova_lance_original_member_test)
 
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS
