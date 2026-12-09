@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -579,6 +580,48 @@ TEST_F(AggregationMergeReaderTest, LastNonNullValueAggregation) {
 // =============================================================================
 // AGGREGATION: SUM with DOUBLE type
 // =============================================================================
+
+TEST_F(AggregationMergeReaderTest, FloatingExtremaUsePaimonSdkOrderAndExactSelectedBits) {
+  auto type = ROW({"key", "seq", "fmin", "fmax", "dmin", "dmax"},
+      {BIGINT(), BIGINT(), REAL(), REAL(), DOUBLE(), DOUBLE()});
+  const auto nanF = std::bit_cast<float>(uint32_t{0x7fc00000});
+  const auto nextNanF = std::bit_cast<float>(uint32_t{0x7fc00003});
+  const auto nanD = std::bit_cast<double>(uint64_t{0x7ff8000000000000});
+  const auto nextNanD = std::bit_cast<double>(uint64_t{0x7ff8000000000003});
+  const auto infF = std::numeric_limits<float>::infinity();
+  const auto infD = std::numeric_limits<double>::infinity();
+  const std::vector<float> f{-0.0F, 0.0F, 0.0F, -0.0F, 12.0F, nanF,
+      nanF, 12.0F, nanF, nextNanF, -infF, infF};
+  const std::vector<double> d{-0.0, 0.0, 0.0, -0.0, 12.0, nanD,
+      nanD, 12.0, nanD, nextNanD, -infD, infD};
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 12, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6}),
+      makeFlatVector<int64_t>({1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2}),
+      makeFlatVector<float>(f), makeFlatVector<float>(f),
+      makeFlatVector<double>(d), makeFlatVector<double>(d)});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::MIN}, {3, AggFunction::MAX},
+      {4, AggFunction::MIN}, {5, AggFunction::MAX}}, MergeDeletePolicy{});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 6);
+  const std::vector<float> fmin{-0.0F, -0.0F, 12.0F, 12.0F, nextNanF, -infF};
+  const std::vector<float> fmax{0.0F, 0.0F, nanF, nanF, nanF, infF};
+  const std::vector<double> dmin{-0.0, -0.0, 12.0, 12.0, nextNanD, -infD};
+  const std::vector<double> dmax{0.0, 0.0, nanD, nanD, nanD, infD};
+  for (vector_size_t row = 0; row < result->size(); ++row) {
+    EXPECT_EQ(std::bit_cast<uint32_t>(result->childAt(2)->asFlatVector<float>()->valueAt(row)),
+        std::bit_cast<uint32_t>(fmin[row]));
+    EXPECT_EQ(std::bit_cast<uint32_t>(result->childAt(3)->asFlatVector<float>()->valueAt(row)),
+        std::bit_cast<uint32_t>(fmax[row]));
+    EXPECT_EQ(std::bit_cast<uint64_t>(result->childAt(4)->asFlatVector<double>()->valueAt(row)),
+        std::bit_cast<uint64_t>(dmin[row]));
+    EXPECT_EQ(std::bit_cast<uint64_t>(result->childAt(5)->asFlatVector<double>()->valueAt(row)),
+        std::bit_cast<uint64_t>(dmax[row]));
+  }
+}
 
 TEST_F(AggregationMergeReaderTest, SumDoubleAggregation) {
   auto type = makeDoubleSchema();

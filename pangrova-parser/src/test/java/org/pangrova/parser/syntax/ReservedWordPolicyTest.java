@@ -1,6 +1,6 @@
 package org.pangrova.parser.syntax;
 
-import org.pangrova.parser.api.enums.KeywordCategory;
+import org.pangrova.parser.api.syntax.enums.KeywordCategory;
 import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.lexical.ReservedWordPolicy;
 

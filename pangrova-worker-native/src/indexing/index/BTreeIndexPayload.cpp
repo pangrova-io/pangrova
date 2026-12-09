@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -11,6 +10,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include "engine/columnar/JavaFloatingOrder.h"
 
 namespace pangrova::index::btree {
 namespace {
@@ -252,19 +253,6 @@ std::optional<Key> parseKey(Input& input, bool allowComposite) {
   }
 }
 
-template <typename T>
-int compareFloating(T left, T right) {
-  if (std::isnan(left)) return std::isnan(right) ? 0 : 1;
-  if (std::isnan(right)) return -1;
-  if (left == right) {
-    if (left == T{0} && std::signbit(left) != std::signbit(right)) {
-      return std::signbit(left) ? -1 : 1;
-    }
-    return 0;
-  }
-  return left < right ? -1 : 1;
-}
-
 bool sameCompositeShape(const CompositeKey& left, const CompositeKey& right) {
   if (left.components.size() != right.components.size()) return false;
   for (size_t index = 0; index < left.components.size(); ++index) {
@@ -317,10 +305,10 @@ std::optional<int> compareStoredKeys(const Key& left, const Key& right) {
     return *a < b ? -1 : *a > b ? 1 : 0;
   }
   if (const auto* a = std::get_if<double>(&left)) {
-    return compareFloating(*a, *std::get_if<double>(&right));
+    return columnar::compareJavaFloating(*a, *std::get_if<double>(&right));
   }
   if (const auto* a = std::get_if<float>(&left)) {
-    return compareFloating(*a, *std::get_if<float>(&right));
+    return columnar::compareJavaFloating(*a, *std::get_if<float>(&right));
   }
   if (const auto* a = std::get_if<bool>(&left)) {
     const auto b = *std::get_if<bool>(&right);

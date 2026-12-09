@@ -1,7 +1,7 @@
 package org.pangrova.parser.syntax;
 
-import org.pangrova.parser.api.enums.IdentifierCaseSensitivity;
-import org.pangrova.parser.api.enums.IdentifierQuotingStyle;
+import org.pangrova.parser.api.syntax.enums.IdentifierCaseSensitivity;
+import org.pangrova.parser.api.syntax.enums.IdentifierQuotingStyle;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.api.ast.*;

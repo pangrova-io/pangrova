@@ -12,6 +12,7 @@
 #include "velox/type/DecimalUtil.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/FlatVector.h"
+#include "engine/columnar/JavaFloatingOrder.h"
 #include "engine/merge/SequenceNumberReader.h"
 #include "engine/merge/MergeVersionGroup.h"
 #include "engine/merge/PaimonListaggText.h"
@@ -82,6 +83,10 @@ void applyMaxTyped(
   if (target_flat->isNullAt(0)) {
     target_flat->setNull(0, false);
     target_flat->set(0, src_val);
+  } else if constexpr (std::is_floating_point_v<T>) {
+    if (columnar::compareJavaFloating(target_flat->valueAt(0), src_val) < 0) {
+      target_flat->set(0, src_val);
+    }
   } else if (src_val > target_flat->valueAt(0)) {
     target_flat->set(0, src_val);
   }
@@ -103,6 +108,12 @@ void applyMinTyped(
   if (target_flat->isNullAt(0)) {
     target_flat->setNull(0, false);
     target_flat->set(0, src_val);
+  } else if constexpr (std::is_floating_point_v<T>) {
+    // The SDK MIN selects the right value on an equal comparison (including
+    // equal NaNs with distinct physical payloads); MAX retains the left.
+    if (columnar::compareJavaFloating(target_flat->valueAt(0), src_val) >= 0) {
+      target_flat->set(0, src_val);
+    }
   } else if (src_val < target_flat->valueAt(0)) {
     target_flat->set(0, src_val);
   }

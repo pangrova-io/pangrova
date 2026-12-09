@@ -2414,6 +2414,7 @@ artifacts:
       - org.pangrova.parser.api.enums
       - org.pangrova.parser.api.exception
       - org.pangrova.parser.api.syntax
+      - org.pangrova.parser.api.syntax.enums
       - org.pangrova.parser.build
       - org.pangrova.parser.build.type
       - org.pangrova.parser.diagnostic
