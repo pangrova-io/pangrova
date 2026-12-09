@@ -3,6 +3,8 @@ package org.pangrova.testing.integration.catalog;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -16,6 +18,9 @@ import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.parquet.ParquetSchemaUtil;
+import org.apache.iceberg.parquet.ParquetUtil;
+import org.apache.parquet.hadoop.ParquetFileWriter;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -29,6 +34,8 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
+import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
+import org.pangrova.connector.iceberg.write.IcebergCompactionGroupCodec;
 import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunAdmission;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -74,6 +81,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -112,7 +120,45 @@ class IcebergIndependentCompactionWireTest {
         exercise(db, directory, FileFormat.PARQUET);
     }
 
+    @Test
+    @Timeout(180)
+    void independentOfficialIcebergWorkerPublishesAZeroRowOriginalGroup() throws Exception {
+        exercise(MigratedPostgres.create(), directory, FileFormat.PARQUET, InputCohort.EMPTY_ONLY);
+    }
+
+    @Test
+    @Timeout(180)
+    void independentOfficialIcebergWorkerConservesRowsAcrossMixedAndEmptyGroups() throws Exception {
+        exercise(MigratedPostgres.create(), directory, FileFormat.ORC, InputCohort.MIXED);
+    }
+
+    enum InputCohort {
+        ROWS(true, false), EMPTY_ONLY(false, true), MIXED(true, true);
+
+        private final boolean rows;
+        private final boolean empty;
+
+        InputCohort(boolean rows, boolean empty) {
+            this.rows = rows;
+            this.empty = empty;
+        }
+
+        int inputFiles() { return (rows ? 4 : 0) + (empty ? 2 : 0); }
+        int outputFiles() { return rows ? 2 : 0; }
+        int pages() { return (rows ? 2 : 0) + (empty ? 1 : 0); }
+        List<Long> visibleRows() { return rows ? List.of(1L, 2L, 3L, 4L) : List.of(); }
+
+        CompactionMaintenance.Publication publication(boolean replay) {
+            return new CompactionMaintenance.Publication(inputFiles(), outputFiles(), replay);
+        }
+    }
+
     static void exercise(DataSource db, Path directory, FileFormat outputFormat) throws Exception {
+        exercise(db, directory, outputFormat, InputCohort.ROWS);
+    }
+
+    static void exercise(DataSource db, Path directory, FileFormat outputFormat, InputCohort cohort)
+            throws Exception {
         var warehouse = Files.createDirectory(directory.resolve("warehouse"));
         var catalog = declareCatalog(db, warehouse);
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
@@ -121,10 +167,16 @@ class IcebergIndependentCompactionWireTest {
                     Map.of("format-version", "2", TableProperties.DEFAULT_FILE_FORMAT,
                             outputFormat.name().toLowerCase(Locale.ROOT), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
                             Long.toString(IcebergIndependentCompactionWorker.TARGET_BYTES)));
-            writeFile(table, "blue", 1);
-            writeFile(table, "blue", 2);
-            writeFile(table, "red", 3);
-            writeFile(table, "red", 4);
+            if (cohort.rows) {
+                writeFile(table, "blue", 1);
+                writeFile(table, "blue", 2);
+                writeFile(table, "red", 3);
+                writeFile(table, "red", 4);
+            }
+            if (cohort.empty) {
+                writeEmptyFile(table);
+                writeEmptyFile(table);
+            }
             var metadata = ((HasTableOperations) table).operations().current();
             long originalSnapshot = metadata.currentSnapshot().snapshotId();
             var identity = IcebergTableIdentity.of(metadata);
@@ -149,7 +201,7 @@ class IcebergIndependentCompactionWireTest {
 
             var plan = maintenance(sdk, run).plan(run, identity, BUDGET, () -> {});
             assertConfiguredPlanIdentity(sdk, table, plan, outputFormat);
-            prepare(db, sdk, plan);
+            prepare(db, sdk, plan, cohort.pages());
             var completed = new ArrayList<CompactionPageAuthority.State>();
             try (var worker = IcebergIndependentCompactionWorker.start(directory.resolve("worker"),
                     warehouse, table.location(), catalog)) {
@@ -159,7 +211,8 @@ class IcebergIndependentCompactionWireTest {
                     var page = new JdbcCompactionPageAuthority(db).planPreparation(plan).orElseThrow().page(cursor);
                     assertThat(page.groups()).hasSize(1);
                     assertThat(page.groups().get(0).workingSetBytes()).isEqualTo(4 * MIB);
-                    var settled = executePage(db, worker, anchor, catalog, page, deadline);
+                    var settled = executePage(db, worker, anchor, catalog, page, deadline,
+                            plannedRows(table, originalSnapshot, page.groups().get(0)));
                     completed.add(settled);
                     table.refresh();
                     assertThat(table.currentSnapshot().snapshotId()).isEqualTo(originalSnapshot);
@@ -167,7 +220,7 @@ class IcebergIndependentCompactionWireTest {
                     cursor = page.next().orElseThrow();
                 }
             }
-            assertThat(completed).hasSize(2);
+            assertThat(completed).hasSize(cohort.pages());
             // A separate SDK catalog and fresh persistence objects consume only the
             // original settled Worker receipts. The actual Worker JVM has exited.
             try (var successor = new HadoopCatalog(new Configuration(), warehouse.toString())) {
@@ -181,21 +234,21 @@ class IcebergIndependentCompactionWireTest {
                 }
                 var source = replay.seal(pages).open(() -> {});
                 var publication = maintenance(successor, run).publish(plan, source, () -> {});
-                assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(4, 2, false));
+                assertThat(publication).isEqualTo(cohort.publication(false));
                 assertThat(maintenance(successor, run).publish(plan, source, () -> {}).alreadyPublished()).isTrue();
                 // An ordinary later table policy update does not erase an already accepted REPLACE.
                 reopened.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
                         Long.toString(8 * MIB)).commit();
                 assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
-                        .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
+                        .isEqualTo(cohort.publication(true));
                 reopened.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT,
                         alternate(outputFormat).name().toLowerCase(Locale.ROOT)).commit();
                 assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
-                        .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
+                        .isEqualTo(cohort.publication(true));
                 reopened.updateSpec().addField("id").commit();
                 assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
-                        .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
-                assertPublishedOutput(reopened, originalSnapshot, outputFormat);
+                        .isEqualTo(cohort.publication(true));
+                assertPublishedOutput(reopened, originalSnapshot, outputFormat, cohort);
                 var after = IcebergTableIdentity.currentVersion(((HasTableOperations) reopened)
                         .operations().current()).token();
                 var history = new TableControlMaintenanceService(store);
@@ -209,18 +262,18 @@ class IcebergIndependentCompactionWireTest {
         }
     }
 
-    private static void assertPublishedOutput(Table table, long originalSnapshot, FileFormat outputFormat)
-            throws IOException {
+    private static void assertPublishedOutput(Table table, long originalSnapshot, FileFormat outputFormat,
+            InputCohort cohort) throws IOException {
         table.refresh();
         assertThat(table.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
         try (var rows = IcebergGenerics.read(table).build()) {
             assertThat(rows).extracting(row -> row.getField("id"))
-                    .containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
+                    .containsExactlyInAnyOrderElementsOf(cohort.visibleRows());
         }
         try (var old = table.newScan().useSnapshot(originalSnapshot).planFiles();
              var current = table.newScan().planFiles()) {
-            assertThat(old).hasSize(4).allMatch(task -> task.file().format() == FileFormat.PARQUET);
-            assertThat(current).hasSize(2).allMatch(task -> task.file().format() == outputFormat);
+            assertThat(old).hasSize(cohort.inputFiles()).allMatch(task -> task.file().format() == FileFormat.PARQUET);
+            assertThat(current).hasSize(cohort.outputFiles()).allMatch(task -> task.file().format() == outputFormat);
         }
     }
 
@@ -263,7 +316,7 @@ class IcebergIndependentCompactionWireTest {
         return outputFormat == FileFormat.PARQUET ? FileFormat.ORC : FileFormat.PARQUET;
     }
 
-    private static void prepare(DataSource db, Catalog sdk, CompactionPlan plan) {
+    private static void prepare(DataSource db, Catalog sdk, CompactionPlan plan, int expectedPages) {
         var authority = new JdbcCompactionPageAuthority(db);
         var start = CompactionPlanPage.Cursor.start(plan);
         try (var preparation = new CompactionPlanPreparation(plan, maintenance(sdk, plan.run()), authority)) {
@@ -272,14 +325,14 @@ class IcebergIndependentCompactionWireTest {
                 visits++;
                 assertThat(authority.load(start)).isEmpty();
             }
-            assertThat(visits).isEqualTo(2);
+            assertThat(visits).isEqualTo(expectedPages);
         }
         assertThat(authority.planPreparation(plan).orElseThrow().sealed()).isTrue();
     }
 
     private static CompactionPageAuthority.State executePage(DataSource db,
             IcebergIndependentCompactionWorker worker, ExecutionAnchor anchor, CatalogExecutionBinding catalog,
-            CompactionPlanPage page, Instant deadline) throws Exception {
+            CompactionPlanPage page, Instant deadline, long expectedRows) throws Exception {
         var physical = new JdbcCompactionPageAuthority(db);
         var issued = physical.issue(page).issued();
         var attempt = issued.attempts().get(0);
@@ -299,8 +352,14 @@ class IcebergIndependentCompactionWireTest {
         assertThat(authority.enroll(event, request.toByteArray())).isTrue();
         var report = worker.stage(request);
         var receipt = CompactionStageCodec.requireStageReport(request, report);
-        assertThat(receipt.outputFiles()).isOne();
-        assertThat(receipt.outputBytes()).isPositive();
+        if (expectedRows == 0) {
+            assertThat(receipt.outputFiles()).isZero();
+            assertThat(receipt.outputBytes()).isZero();
+            assertThat(receipt.receiptReference()).isEqualTo("[]");
+        } else {
+            assertThat(receipt.outputFiles()).isOne();
+            assertThat(receipt.outputBytes()).isPositive();
+        }
         assertThat(report.getExecutionDrainState())
                 .isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
         assertThat(physical.load(page.cursor()).orElseThrow().settled()).isEmpty();
@@ -324,6 +383,15 @@ class IcebergIndependentCompactionWireTest {
         assertThat(authority.original(attempt.plan().run().runId(), page.cursor().ordinal(), attempt.group().ordinal(),
                 attempt.attemptId()).orElseThrow().drained()).isTrue();
         return state;
+    }
+
+    private static long plannedRows(Table table, long snapshot, CompactionPlan.Group group) throws IOException {
+        var limits = new IcebergCompactionDataStage.Limits(
+                BUDGET.maxInputFilesPerGroup(), BUDGET.maxInputBytesPerGroup(),
+                BUDGET.maxOutputFilesPerGroup(), BUDGET.maxOutputBytesPerGroup(),
+                IcebergIndependentCompactionWorker.TARGET_BYTES);
+        return IcebergCompactionGroupCodec.decode(table, snapshot, Base64.getDecoder().decode(group.inputReference()),
+                group.inputInventorySha256(), limits).stream().mapToLong(task -> task.file().recordCount()).sum();
     }
 
     private static TaskRequest taskRequest(CompactionStageCodec.Work work, IcebergIndependentCompactionWorker.Endpoint worker,
@@ -382,6 +450,27 @@ class IcebergIndependentCompactionWireTest {
 
     private static CompactionMaintenance maintenance(Catalog sdk, ConnectorMaintenanceRun run) {
         return IcebergIndependentCompactionWorker.maintenance(sdk, ID.namespace().toString(), ID.name(), run);
+    }
+
+    /** A real externally produced empty Parquet footer with SDK-derived original metadata, not an empty descriptor. */
+    private static void writeEmptyFile(Table table) throws IOException {
+        var row = GenericRecord.create(SCHEMA);
+        row.setField("name", "empty");
+        var partition = new PartitionKey(table.spec(), SCHEMA);
+        partition.partition(row);
+        String path = table.location() + "/data/" + UUID.randomUUID() + ".parquet";
+        try (var writer = new ParquetFileWriter(new Configuration(), ParquetSchemaUtil.convert(SCHEMA, "empty"),
+                new org.apache.hadoop.fs.Path(path), ParquetFileWriter.Mode.CREATE)) {
+            writer.start();
+            writer.end(Map.of());
+        }
+        var input = table.io().newInputFile(path);
+        var file = DataFiles.builder(table.spec()).withInputFile(input)
+                .withMetrics(ParquetUtil.fileMetrics(input, MetricsConfig.forTable(table)))
+                .withPartition(partition).build();
+        assertThat(file.recordCount()).isZero();
+        assertThat(file.fileSizeInBytes()).isPositive().isEqualTo(input.getLength());
+        table.newAppend().appendFile(file).commit();
     }
 
     private static void writeFile(Table table, String name, long id) throws IOException {
