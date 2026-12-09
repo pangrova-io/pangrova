@@ -11,9 +11,11 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -51,6 +53,37 @@ class DatasetPhysicalMemberSpoolTest {
                     .isEqualTo(fixture.member(expected.getAndIncrement(), 20_000).memberId()));
             assertThat(expected.get()).isEqualTo(count);
         }
+    }
+
+    @Test
+    void replaysTheFullDurableRootWithoutMaterializingItsDescriptors() {
+        var fixture = fixture();
+        int count = DatasetPhysicalManifest.MAX_ROOT_MEMBERS;
+        var captured = Sha256Digests.sha256();
+        try (var spool = DatasetPhysicalMemberSpool.open()) {
+            spool.capture(consumer -> {
+                for (int index = 0; index < count; index++) {
+                    var member = fixture.member(index, 1);
+                    frameMember(captured, member);
+                    consumer.accept(member);
+                }
+            }, fixture.verifier());
+            assertThat(spool.segmentCount()).isGreaterThanOrEqualTo(5);
+            var replayed = Sha256Digests.sha256();
+            var rows = new AtomicInteger();
+            spool.visit(member -> {
+                frameMember(replayed, member);
+                rows.incrementAndGet();
+            });
+            assertThat(rows.get()).isEqualTo(count);
+            assertThat(replayed.digest()).isEqualTo(captured.digest());
+        }
+    }
+
+    private static void frameMember(MessageDigest digest, DatasetPhysicalManifest.Member member) {
+        Sha256Digests.updateUtf8Frame(digest, member.memberId());
+        Sha256Digests.updateUtf8Frame(digest, member.split().dataObjectId());
+        Sha256Digests.updateUtf8Frame(digest, member.split().splitSha256());
     }
 
     @Test

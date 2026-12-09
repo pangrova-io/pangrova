@@ -288,10 +288,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         var admitted = limits.forAdmission(budget);
         var format = IcebergCompactionOutputPolicy.configuredFormat(table);
         var digest = Sha256Digests.sha256();
-        // The exact existing Parquet plan identity is unchanged. A newly
-        // qualified ORC writer is an explicitly different original policy.
-        String planVersion = format == FileFormat.PARQUET
-                ? "pangrova-iceberg-compaction-plan-v2" : "pangrova-iceberg-compaction-plan-v3";
+        // This policy includes supported whole ORC input files as well as
+        // Parquet. An older traversal cannot silently reinterpret its cohorts.
+        String planVersion = "pangrova-iceberg-compaction-plan-v4";
         for (String part : new String[] {
             planVersion, identity.formatTableUuid(), identity.location(),
             identity.schemaFingerprint(), Long.toString(snapshot),

@@ -15,8 +15,12 @@ import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.orc.GenericOrcWriter;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.hadoop.HadoopCatalog;
+import org.apache.iceberg.io.DataWriter;
+import org.apache.iceberg.orc.ORC;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.parquet.ParquetSchemaUtil;
 import org.apache.iceberg.parquet.ParquetUtil;
@@ -81,6 +85,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Base64;
 import java.util.List;
 import java.util.Locale;
@@ -114,6 +119,20 @@ class IcebergIndependentCompactionWireTest {
     @Timeout(180)
     void independentOfficialIcebergWorkerUsesTheOriginalOrcOutputPolicy() throws Exception {
         exercise(MigratedPostgres.create(), directory, FileFormat.ORC);
+    }
+
+    @Test
+    @Timeout(180)
+    void independentOfficialIcebergWorkerCompactsPreviouslyWrittenOrcFiles() throws Exception {
+        exercise(MigratedPostgres.create(), directory, FileFormat.ORC, InputCohort.ROWS,
+                List.of(FileFormat.ORC, FileFormat.ORC, FileFormat.ORC, FileFormat.ORC));
+    }
+
+    @Test
+    @Timeout(180)
+    void independentOfficialIcebergWorkerCompactsMixedPlainFileFormats() throws Exception {
+        exercise(MigratedPostgres.create(), directory, FileFormat.ORC, InputCohort.ROWS,
+                List.of(FileFormat.PARQUET, FileFormat.ORC, FileFormat.ORC, FileFormat.PARQUET));
     }
 
     static void exercise(DataSource db, Path directory) throws Exception {
@@ -159,6 +178,12 @@ class IcebergIndependentCompactionWireTest {
 
     static void exercise(DataSource db, Path directory, FileFormat outputFormat, InputCohort cohort)
             throws Exception {
+        exercise(db, directory, outputFormat, cohort,
+                Collections.nCopies(cohort.rows ? 4 : 0, FileFormat.PARQUET));
+    }
+
+    static void exercise(DataSource db, Path directory, FileFormat outputFormat, InputCohort cohort,
+            List<FileFormat> rowFileFormats) throws Exception {
         var warehouse = Files.createDirectory(directory.resolve("warehouse"));
         var catalog = declareCatalog(db, warehouse);
         try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
@@ -168,10 +193,10 @@ class IcebergIndependentCompactionWireTest {
                             outputFormat.name().toLowerCase(Locale.ROOT), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
                             Long.toString(IcebergIndependentCompactionWorker.TARGET_BYTES)));
             if (cohort.rows) {
-                writeFile(table, "blue", 1);
-                writeFile(table, "blue", 2);
-                writeFile(table, "red", 3);
-                writeFile(table, "red", 4);
+                writeFile(table, "blue", 1, rowFileFormats.get(0));
+                writeFile(table, "blue", 2, rowFileFormats.get(1));
+                writeFile(table, "red", 3, rowFileFormats.get(2));
+                writeFile(table, "red", 4, rowFileFormats.get(3));
             }
             if (cohort.empty) {
                 writeEmptyFile(table);
@@ -248,7 +273,7 @@ class IcebergIndependentCompactionWireTest {
                 reopened.updateSpec().addField("id").commit();
                 assertThat(maintenance(successor, run).publish(plan, source, () -> {}))
                         .isEqualTo(cohort.publication(true));
-                assertPublishedOutput(reopened, originalSnapshot, outputFormat, cohort);
+                assertPublishedOutput(reopened, originalSnapshot, outputFormat, cohort, rowFileFormats);
                 var after = IcebergTableIdentity.currentVersion(((HasTableOperations) reopened)
                         .operations().current()).token();
                 var history = new TableControlMaintenanceService(store);
@@ -263,7 +288,7 @@ class IcebergIndependentCompactionWireTest {
     }
 
     private static void assertPublishedOutput(Table table, long originalSnapshot, FileFormat outputFormat,
-            InputCohort cohort) throws IOException {
+            InputCohort cohort, List<FileFormat> rowFileFormats) throws IOException {
         table.refresh();
         assertThat(table.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
         try (var rows = IcebergGenerics.read(table).build()) {
@@ -272,7 +297,10 @@ class IcebergIndependentCompactionWireTest {
         }
         try (var old = table.newScan().useSnapshot(originalSnapshot).planFiles();
              var current = table.newScan().planFiles()) {
-            assertThat(old).hasSize(cohort.inputFiles()).allMatch(task -> task.file().format() == FileFormat.PARQUET);
+            var originalFormats = new ArrayList<>(rowFileFormats);
+            if (cohort.empty) originalFormats.addAll(List.of(FileFormat.PARQUET, FileFormat.PARQUET));
+            assertThat(old).hasSize(cohort.inputFiles()).extracting(task -> task.file().format())
+                    .containsExactlyInAnyOrderElementsOf(originalFormats);
             assertThat(current).hasSize(cohort.outputFiles()).allMatch(task -> task.file().format() == outputFormat);
         }
     }
@@ -473,15 +501,21 @@ class IcebergIndependentCompactionWireTest {
         table.newAppend().appendFile(file).commit();
     }
 
-    private static void writeFile(Table table, String name, long id) throws IOException {
+    private static void writeFile(Table table, String name, long id, FileFormat format) throws IOException {
         var row = GenericRecord.create(SCHEMA);
         row.setField("id", id);
         row.setField("name", name);
         var partition = new PartitionKey(table.spec(), SCHEMA);
         partition.partition(row);
-        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
-        var writer = Parquet.writeData(output).schema(SCHEMA).createWriterFunc(GenericParquetWriter::create)
-                .withSpec(table.spec()).withPartition(partition).build();
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID()
+                + "." + format.name().toLowerCase(Locale.ROOT));
+        DataWriter<Record> writer = switch (format) {
+            case PARQUET -> Parquet.writeData(output).schema(SCHEMA).createWriterFunc(GenericParquetWriter::create)
+                    .withSpec(table.spec()).withPartition(partition).build();
+            case ORC -> ORC.writeData(output).schema(SCHEMA).createWriterFunc(GenericOrcWriter::buildWriter)
+                    .withSpec(table.spec()).withPartition(partition).build();
+            default -> throw new IllegalArgumentException("Unsupported fixture input " + format);
+        };
         try (writer) {
             writer.write(row);
         }

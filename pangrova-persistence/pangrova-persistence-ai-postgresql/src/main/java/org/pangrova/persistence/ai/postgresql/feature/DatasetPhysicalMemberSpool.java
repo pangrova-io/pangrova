@@ -3,9 +3,13 @@ package org.pangrova.persistence.ai.postgresql.feature;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.generation.api.page.GenerationSplit;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.ByteBuffer;
+import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -27,6 +31,8 @@ final class DatasetPhysicalMemberSpool implements AutoCloseable {
     // A closed segment is full by member count, retained bytes, or encoded bytes. There
     // are at most five count-full, sixteen near-full segments for each byte bound, and a tail.
     private static final int MAX_SEGMENTS = 40;
+    // Only the active segment owns a write buffer; a replay owns one read buffer.
+    private static final int IO_BUFFER_BYTES = 64 * 1024;
     private final List<Segment> segments = new ArrayList<>();
     private long retainedBytes;
     private long encodedBytes;
@@ -89,30 +95,34 @@ final class DatasetPhysicalMemberSpool implements AutoCloseable {
             throw new IllegalStateException("Physical Dataset member staging exceeds its configured root budget");
         }
         try {
-            var segment = segments.isEmpty() ? null : segments.get(segments.size() - 1);
-            if (segment == null || !segment.fits(cost, bytes)) {
-                if (segments.size() == MAX_SEGMENTS) {
-                    throw new IllegalStateException("Physical Dataset staging segment capacity exhausted");
-                }
-                segment = Segment.open();
-                try {
-                    segments.add(segment);
-                } catch (RuntimeException | Error failure) {
-                    try {
-                        segment.channel.close();
-                    } catch (IOException cleanup) {
-                        failure.addSuppressed(cleanup);
-                    }
-                    throw failure;
-                }
-            }
-            segment.append(id, objectId, descriptor, cost, bytes);
+            writableSegment(cost, bytes).append(id, objectId, descriptor, cost, bytes);
             retainedBytes += cost;
             encodedBytes += bytes;
             members++;
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot stage physical Dataset descriptor", failure);
         }
+    }
+
+    private Segment writableSegment(long cost, long bytes) throws IOException {
+        var segment = segments.isEmpty() ? null : segments.get(segments.size() - 1);
+        if (segment != null && segment.fits(cost, bytes)) return segment;
+        if (segment != null) segment.verifySize();
+        if (segments.size() == MAX_SEGMENTS) {
+            throw new IllegalStateException("Physical Dataset staging segment capacity exhausted");
+        }
+        segment = Segment.open();
+        try {
+            segments.add(segment);
+        } catch (RuntimeException | Error failure) {
+            try {
+                segment.channel.close();
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+        return segment;
     }
 
     /** Number of local bounded replay segments; no payload inventory or handle escapes. */
@@ -149,11 +159,16 @@ final class DatasetPhysicalMemberSpool implements AutoCloseable {
 
     private static final class Segment {
         private final FileChannel channel;
+        private DataOutputStream output;
         private long retainedBytes;
         private long encodedBytes;
         private int members;
 
-        private Segment(FileChannel channel) { this.channel = channel; }
+        private Segment(FileChannel channel) {
+            this.channel = channel;
+            output = new DataOutputStream(new BufferedOutputStream(Channels.newOutputStream(channel),
+                    IO_BUFFER_BYTES));
+        }
 
         static Segment open() throws IOException {
             // The generated private path is never persisted or reopened by this process.
@@ -178,7 +193,7 @@ final class DatasetPhysicalMemberSpool implements AutoCloseable {
         }
 
         void append(byte[] id, byte[] objectId, byte[] descriptor, long cost, long bytes) throws IOException {
-            if (!fits(cost, bytes)) {
+            if (output == null || !fits(cost, bytes)) {
                 throw new IllegalStateException("Physical Dataset staging segment exceeds its bound");
             }
             writeFrame(id);
@@ -190,48 +205,45 @@ final class DatasetPhysicalMemberSpool implements AutoCloseable {
         }
 
         void verifySize() throws IOException {
+            if (output != null) {
+                // Seal the exact byte sequence and release this segment's buffer.
+                // Closing the wrapper here would also close the retained channel.
+                output.flush();
+                output = null;
+            }
             if (channel.size() != encodedBytes) throw new IOException("Physical Dataset spool size differs");
         }
 
         void visit(Consumer<DatasetPhysicalManifest.Member> visitor) throws IOException {
             channel.position(0);
+            // Keep ownership with the segment: each replay gets an independent
+            // bounded reader, and closing the spool closes the actual channel.
+            var input = new DataInputStream(new BufferedInputStream(Channels.newInputStream(channel),
+                    IO_BUFFER_BYTES));
             for (int index = 0; index < members; index++) {
-                String memberId = new String(readFrame(64), StandardCharsets.US_ASCII);
-                String objectId = new String(readFrame(DatasetPhysicalManifest.MAX_DESCRIPTOR_BYTES),
+                String memberId = new String(readFrame(input, 64), StandardCharsets.US_ASCII);
+                String objectId = new String(readFrame(input, DatasetPhysicalManifest.MAX_DESCRIPTOR_BYTES),
                         StandardCharsets.UTF_8);
                 visitor.accept(new DatasetPhysicalManifest.Member(memberId, GenerationSplit.of(objectId,
-                        readFrame(DatasetPhysicalManifest.MAX_DESCRIPTOR_BYTES))));
+                        readFrame(input, DatasetPhysicalManifest.MAX_DESCRIPTOR_BYTES))));
             }
-            if (channel.position() != channel.size()) {
+            // Buffered reads may have consumed trailing data from the channel
+            // already, so prove EOF on the wrapper as well as the physical extent.
+            if (input.read() != -1 || channel.position() != channel.size()) {
                 throw new IOException("Unexpected physical Dataset staging bytes");
             }
         }
 
         private void writeFrame(byte[] bytes) throws IOException {
-            var length = ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length);
-            length.flip();
-            writeFully(length);
-            writeFully(ByteBuffer.wrap(bytes));
+            output.writeInt(bytes.length);
+            output.write(bytes);
         }
 
-        private void writeFully(ByteBuffer buffer) throws IOException {
-            while (buffer.hasRemaining()) channel.write(buffer);
-        }
-
-        private void readFully(ByteBuffer buffer) throws IOException {
-            while (buffer.hasRemaining()) {
-                if (channel.read(buffer) < 0) throw new IOException("Truncated physical Dataset staging frame");
-            }
-        }
-
-        private byte[] readFrame(int maxBytes) throws IOException {
-            var prefix = ByteBuffer.allocate(Integer.BYTES);
-            readFully(prefix);
-            prefix.flip();
-            int length = prefix.getInt();
+        private byte[] readFrame(DataInputStream input, int maxBytes) throws IOException {
+            int length = input.readInt();
             if (length <= 0 || length > maxBytes) throw new IOException("Invalid physical Dataset staging frame");
             byte[] frame = new byte[length];
-            readFully(ByteBuffer.wrap(frame));
+            input.readFully(frame);
             return frame;
         }
     }
