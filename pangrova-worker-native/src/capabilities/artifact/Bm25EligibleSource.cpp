@@ -59,7 +59,7 @@ resource::OwnerVector<EligibleBm25Row> Bm25EligibleSource::search(
   }
   const auto positions = eligibility_.positions();
   const auto mask = eligibility_.mask();
-  auto ranked = segment_->searchEligiblePhysicalRows(query.prepared_, limit, positions, mask);
+  auto ranked = segment_->searchEligiblePhysicalRows(query.prepared_, limit, positions, mask, owner_);
   resource::OwnerVector<EligibleBm25Row> result(&owner_);
   result.reserve(ranked.size());
   for (const auto& row : ranked) {

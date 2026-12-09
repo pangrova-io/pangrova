@@ -120,6 +120,20 @@ std::vector<uint64_t> RowLocatorSidecar::readPhysicalRowPositions(
   return positions;
 }
 
+resource::OwnerVector<uint64_t> RowLocatorSidecar::readOwnedPhysicalRowPositions(
+    const std::string& path, uint64_t max_entries, resource::OwnerMemoryResource& owner,
+    const std::function<void()>& checkpoint) {
+  if (checkpoint) checkpoint();
+  auto opened = openLocators(path, max_entries);
+  resource::OwnerVector<uint64_t> positions(&owner);
+  if (opened.count > positions.max_size()) {
+    throw std::runtime_error("Row-locator sidecar exceeds addressable allocation");
+  }
+  positions.resize(static_cast<size_t>(opened.count));
+  readPositions(opened, positions, checkpoint);
+  return positions;
+}
+
 void RowLocatorSidecar::readExactPhysicalRowPositions(
     const std::string& path, std::span<uint64_t> destination,
     const std::function<void()>& checkpoint) {

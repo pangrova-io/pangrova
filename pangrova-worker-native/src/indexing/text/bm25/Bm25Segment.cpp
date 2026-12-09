@@ -95,8 +95,9 @@ struct PhysicalRankOrder final {
 // A single bounded ranking owner shared by both posting traversal paths.
 class PostingTopK final {
  public:
-  PostingTopK(uint64_t limit, std::span<const uint64_t> row_positions)
-      : limit_(limit), better_{row_positions} {}
+  PostingTopK(uint64_t limit, std::span<const uint64_t> row_positions,
+      resource::OwnerMemoryResource& owner)
+      : limit_(limit), better_{row_positions}, top_(&owner) {}
 
   void retain(uint32_t document, double score) {
     Bm25SearchResult candidate{document, score};
@@ -110,7 +111,7 @@ class PostingTopK final {
     }
   }
 
-  std::vector<Bm25SearchResult> finish() {
+  resource::OwnerVector<Bm25SearchResult> finish() {
     // The heap already contains the complete bounded result. Order that
     // storage in place instead of extracting and then sorting a second vector.
     std::sort(top_.begin(), top_.end(), better_);
@@ -120,7 +121,7 @@ class PostingTopK final {
  private:
   uint64_t limit_;
   PhysicalRankOrder better_;
-  std::vector<Bm25SearchResult> top_;
+  resource::OwnerVector<Bm25SearchResult> top_;
 };
 
 void addPostingContribution(double& score, const Bm25Posting& posting,
@@ -132,12 +133,12 @@ void addPostingContribution(double& score, const Bm25Posting& posting,
 }
 
 template <bool Filtered>
-std::vector<Bm25SearchResult> searchSinglePosting(
+resource::OwnerVector<Bm25SearchResult> searchSinglePosting(
     const PostingCursor& cursor, const std::vector<Bm25Posting>& postings,
     const std::vector<uint32_t>& lengths, uint64_t limit,
     double k1, double b, double average_length, std::span<const uint64_t> row_positions,
-    std::span<const uint8_t> document_eligibility) {
-  PostingTopK top(limit, row_positions);
+    std::span<const uint8_t> document_eligibility, resource::OwnerMemoryResource& owner) {
+  PostingTopK top(limit, row_positions, owner);
   // Each document appears once in this sorted term stream. No window scratch
   // or second pass over touched rows is required before bounded Top-K.
   for (uint64_t offset = cursor.offset; offset < cursor.end; ++offset) {
@@ -154,22 +155,22 @@ std::vector<Bm25SearchResult> searchSinglePosting(
 }
 
 template <bool ReuseNormalization, bool Filtered>
-std::vector<Bm25SearchResult> searchPostingWindows(
-    std::vector<PostingCursor> cursors, const std::vector<Bm25Posting>& postings,
+resource::OwnerVector<Bm25SearchResult> searchPostingWindows(
+    resource::OwnerVector<PostingCursor> cursors, const std::vector<Bm25Posting>& postings,
     const std::vector<uint32_t>& lengths, uint64_t limit,
     double k1, double b, double average_length, std::span<const uint64_t> row_positions,
-    std::span<const uint8_t> document_eligibility) {
+    std::span<const uint8_t> document_eligibility, resource::OwnerMemoryResource& owner) {
   constexpr size_t kDocumentWindow = 4096;
   const size_t window_size = std::min(kDocumentWindow, lengths.size());
-  std::vector<double> scores(window_size);
-  std::vector<uint8_t> present(window_size);
-  std::vector<uint32_t> touched;
+  resource::OwnerVector<double> scores(window_size, &owner);
+  resource::OwnerVector<uint8_t> present(window_size, &owner);
+  resource::OwnerVector<uint32_t> touched(&owner);
   touched.reserve(window_size);
-  std::vector<double> normalized_lengths;
+  resource::OwnerVector<double> normalized_lengths(&owner);
   if constexpr (ReuseNormalization) {
     normalized_lengths.resize(window_size);
   }
-  PostingTopK top(limit, row_positions);
+  PostingTopK top(limit, row_positions, owner);
   // Complete every matching term in the original iteration order. Fixed
   // scratch holds one window and sorted postings skip empty document gaps.
   while (!cursors.empty()) {
@@ -253,7 +254,8 @@ struct CorpusScoring final {
 };
 
 std::span<const uint64_t> physicalRankKeys(
-    size_t document_count, std::span<const uint64_t> row_positions) {
+    size_t document_count, std::span<const uint64_t> row_positions,
+    resource::OwnerMemoryResource& owner) {
   if (row_positions.size() != document_count) {
     throw std::runtime_error("BM25 row locator count differs from document count");
   }
@@ -270,7 +272,7 @@ std::span<const uint64_t> physicalRankKeys(
   // unordered locators are legal; a compact temporary sort (released before
   // scoring) proves exact uniqueness without one hash-table node per row.
   if (!increasing) {
-    std::vector<uint64_t> ordered(row_positions.begin(), row_positions.end());
+    resource::OwnerVector<uint64_t> ordered(row_positions.begin(), row_positions.end(), &owner);
     std::sort(ordered.begin(), ordered.end());
     if (std::adjacent_find(ordered.begin(), ordered.end()) != ordered.end()) {
       throw std::runtime_error("BM25 row locators are not unique");
@@ -282,7 +284,7 @@ std::span<const uint64_t> physicalRankKeys(
 }
 
 template <bool Filtered, typename VisitTerms>
-std::vector<Bm25SearchResult> searchWithWeights(
+resource::OwnerVector<Bm25SearchResult> searchWithWeights(
     const std::vector<Bm25Segment::TermEntry>& dictionary,
     const std::vector<Bm25Posting>& postings,
     const std::vector<uint32_t>& lengths,
@@ -292,20 +294,20 @@ std::vector<Bm25SearchResult> searchWithWeights(
     uint64_t limit,
     std::span<const uint64_t> row_positions,
     std::span<const uint8_t> document_eligibility,
-    VisitTerms visit_terms) {
+    resource::OwnerMemoryResource& owner, VisitTerms visit_terms) {
   if (limit == 0) {
     throw std::invalid_argument("BM25 search parameters are outside safe bounds");
   }
   requireScoringParameters(scoring.k1, scoring.b);
   if (lengths.empty() || query_empty) {
-    return {};
+    return resource::OwnerVector<Bm25SearchResult>(&owner);
   }
   if (scoring.document_count < lengths.size() ||
       scoring.total_document_length < segment_total_length) {
     throw std::invalid_argument(
         "BM25 corpus statistics contain fewer documents or tokens than the segment");
   }
-  std::vector<PostingCursor> cursors;
+  resource::OwnerVector<PostingCursor> cursors(&owner);
   const auto append = [&](const std::string& query, auto load_weight) {
     auto term = std::lower_bound(
         dictionary.begin(), dictionary.end(), query,
@@ -329,10 +331,10 @@ std::vector<Bm25SearchResult> searchWithWeights(
   visit_terms(append, [&](size_t count) {
     cursors.reserve(std::min(count, dictionary.size()));
   });
-  if (cursors.empty()) return {};
+  if (cursors.empty()) return resource::OwnerVector<Bm25SearchResult>(&owner);
   if (cursors.size() == 1) {
     return searchSinglePosting<Filtered>(cursors.front(), postings, lengths,
-        limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility);
+        limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility, owner);
   }
   uint64_t matching_postings = 0;
   for (const auto& cursor : cursors) matching_postings += cursor.end - cursor.offset;
@@ -340,10 +342,10 @@ std::vector<Bm25SearchResult> searchWithWeights(
   constexpr uint64_t kNormalizationReuseMultiplicity = 4;
   if (matching_postings / lengths.size() >= kNormalizationReuseMultiplicity) {
     return searchPostingWindows<true, Filtered>(std::move(cursors), postings, lengths,
-        limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility);
+        limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility, owner);
   }
   return searchPostingWindows<false, Filtered>(std::move(cursors), postings, lengths,
-      limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility);
+      limit, scoring.k1, scoring.b, scoring.average_length, row_positions, document_eligibility, owner);
 }
 
 struct Header final {
@@ -593,13 +595,13 @@ uint64_t Bm25Segment::residentBytesFromDisk(const std::string& path) {
   return readHeader(input).resident_bytes;
 }
 
-std::vector<Bm25SearchResult> Bm25Segment::search(
+resource::OwnerVector<Bm25SearchResult> Bm25Segment::search(
     const std::vector<std::string>& query_tokens,
     uint64_t limit,
     double k1,
     double b,
-    const Bm25CorpusStats& corpus_stats) const {
-  return searchRanked(query_tokens, limit, k1, b, corpus_stats, {});
+    const Bm25CorpusStats& corpus_stats, resource::OwnerMemoryResource& owner) const {
+  return searchRanked(query_tokens, limit, k1, b, corpus_stats, {}, owner);
 }
 
 Bm25PreparedQuery Bm25PreparedQuery::prepare(
@@ -626,29 +628,29 @@ Bm25PreparedQuery Bm25PreparedQuery::prepare(
   return query;
 }
 
-std::vector<Bm25SearchResult> Bm25Segment::searchPhysicalRows(
+resource::OwnerVector<Bm25SearchResult> Bm25Segment::searchPhysicalRows(
     const std::vector<std::string>& query_tokens,
     uint64_t limit,
     double k1,
     double b,
     const Bm25CorpusStats& corpus_stats,
-    std::span<const uint64_t> row_positions) const {
+    std::span<const uint64_t> row_positions, resource::OwnerMemoryResource& owner) const {
   return searchRanked(query_tokens, limit, k1, b, corpus_stats,
-      physicalRankKeys(document_lengths_.size(), row_positions));
+      physicalRankKeys(document_lengths_.size(), row_positions, owner), owner);
 }
 
-std::vector<Bm25SearchResult> Bm25Segment::searchPhysicalRows(
+resource::OwnerVector<Bm25SearchResult> Bm25Segment::searchPhysicalRows(
     Bm25PreparedQuery& query,
     uint64_t limit,
-    std::span<const uint64_t> row_positions) const {
-  return searchPrepared<false>(query, limit, row_positions, {});
+    std::span<const uint64_t> row_positions, resource::OwnerMemoryResource& owner) const {
+  return searchPrepared<false>(query, limit, row_positions, {}, owner);
 }
 
-std::vector<Bm25SearchResult> Bm25Segment::searchEligiblePhysicalRows(
+resource::OwnerVector<Bm25SearchResult> Bm25Segment::searchEligiblePhysicalRows(
     Bm25PreparedQuery& query,
     uint64_t limit,
     std::span<const uint64_t> row_positions,
-    std::span<const uint8_t> document_eligibility) const {
+    std::span<const uint8_t> document_eligibility, resource::OwnerMemoryResource& owner) const {
   if (document_eligibility.size() != document_lengths_.size()) {
     throw std::invalid_argument("BM25 eligibility count differs from document count");
   }
@@ -657,24 +659,24 @@ std::vector<Bm25SearchResult> Bm25Segment::searchEligiblePhysicalRows(
     if (membership > 1) throw std::invalid_argument("BM25 eligibility must contain only 0 or 1");
     all_eligible &= membership != 0;
   }
-  if (all_eligible) return searchPrepared<false>(query, limit, row_positions, {});
-  return searchPrepared<true>(query, limit, row_positions, document_eligibility);
+  if (all_eligible) return searchPrepared<false>(query, limit, row_positions, {}, owner);
+  return searchPrepared<true>(query, limit, row_positions, document_eligibility, owner);
 }
 
 template <bool Filtered>
-std::vector<Bm25SearchResult> Bm25Segment::searchPrepared(
+resource::OwnerVector<Bm25SearchResult> Bm25Segment::searchPrepared(
     Bm25PreparedQuery& query,
     uint64_t limit,
     std::span<const uint64_t> row_positions,
-    std::span<const uint8_t> document_eligibility) const {
+    std::span<const uint8_t> document_eligibility, resource::OwnerMemoryResource& owner) const {
   if (!query.corpus_) {
     throw std::invalid_argument("BM25 prepared query has no retained corpus statistics");
   }
-  const auto keys = physicalRankKeys(document_lengths_.size(), row_positions);
+  const auto keys = physicalRankKeys(document_lengths_.size(), row_positions, owner);
   return searchWithWeights<Filtered>(terms_, postings_, document_lengths_, total_document_length_,
       CorpusScoring{query.document_count_, query.total_document_length_,
           query.average_length_, query.k1_, query.b_},
-      query.terms_.empty(), limit, keys, document_eligibility,
+      query.terms_.empty(), limit, keys, document_eligibility, owner,
       [&](auto append, auto reserve) {
         reserve(query.terms_.size());
         for (auto& term : query.terms_) {
@@ -691,18 +693,18 @@ std::vector<Bm25SearchResult> Bm25Segment::searchPrepared(
       });
 }
 
-std::vector<Bm25SearchResult> Bm25Segment::searchRanked(
+resource::OwnerVector<Bm25SearchResult> Bm25Segment::searchRanked(
     const std::vector<std::string>& query_tokens,
     uint64_t limit,
     double k1,
     double b,
     const Bm25CorpusStats& corpus_stats,
-    std::span<const uint64_t> row_positions) const {
+    std::span<const uint64_t> row_positions, resource::OwnerMemoryResource& owner) const {
   // Retain lazy corpus lookup for one source object (including absent terms).
   return searchWithWeights<false>(terms_, postings_, document_lengths_, total_document_length_,
       CorpusScoring{corpus_stats.documentCount(), corpus_stats.totalDocumentLength(),
           corpus_stats.documentCount() == 0 ? 0.0 : corpus_stats.averageDocumentLength(), k1, b},
-      query_tokens.empty(), limit, row_positions, {},
+      query_tokens.empty(), limit, row_positions, {}, owner,
       [&](auto append, auto reserve) {
         visitUniqueQueryTerms(query_tokens, [&](const std::string& term) {
           append(term, [&] { return corpusTermWeight(corpus_stats, term); });

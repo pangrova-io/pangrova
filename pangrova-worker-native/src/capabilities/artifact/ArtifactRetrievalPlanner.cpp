@@ -572,14 +572,15 @@ ArtifactRetrievalPlanner::prepare(
           throw std::runtime_error(
               "BM25 segment metadata differs from its binding");
         }
-        auto row_positions = RowLocatorSidecar::readPhysicalRowPositions(
-            locators.local_path, bundle.locators->row_count(), checkpoint);
+        auto& ranking_owner = scratchOwner ? scratchOwner() : resource::standaloneHeapResource();
+        auto row_positions = RowLocatorSidecar::readOwnedPhysicalRowPositions(
+            locators.local_path, bundle.locators->row_count(), ranking_owner, checkpoint);
         auto candidates = prepared_query
             ? segment->searchPhysicalRows(
-                *prepared_query, detail.exact_rescore_limit(), row_positions)
+                *prepared_query, detail.exact_rescore_limit(), row_positions, ranking_owner)
             : segment->searchPhysicalRows(
                 query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
-                *corpus_stats, row_positions);
+                *corpus_stats, row_positions, ranking_owner);
         std::vector<uint64_t> positions;
         split::RetrievalCandidateRows::Scores scores;
         positions.reserve(candidates.size());

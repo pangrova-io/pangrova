@@ -208,6 +208,69 @@ TEST(Bm25SegmentTest, PhysicalRowTiesUseCanonicalPositionsBeforeTopK) {
       std::array<uint64_t, 4>{0, 1, 2, std::numeric_limits<uint64_t>::max()}), std::runtime_error);
 }
 
+TEST(Bm25SegmentTest, PhysicalRankingUsesTaskOwnerAndReleasesPostingScratch) {
+  class MeasuredOwner final : public resource::OwnerMemoryResource {
+   public:
+    size_t current = 0;
+    size_t peak = 0;
+   private:
+    void* do_allocate(size_t bytes, size_t alignment) override {
+      auto* value = resource::standaloneHeapResource().allocate(bytes, alignment);
+      current += bytes;
+      peak = std::max(peak, current);
+      return value;
+    }
+    void do_deallocate(void* value, size_t bytes, size_t alignment) override {
+      current -= bytes;
+      resource::standaloneHeapResource().deallocate(value, bytes, alignment);
+    }
+    bool do_is_equal(const resource::OwnerMemoryResource& other) const noexcept override {
+      return this == &other;
+    }
+  } owner;
+  Bm25SegmentBuilder builder;
+  constexpr size_t count = 8193;
+  std::vector<uint64_t> positions;
+  std::vector<uint8_t> mask;
+  for (size_t index = 0; index < count; ++index) {
+    builder.addDocument(index % 2 == 0 ? "alpha beta gamma delta epsilon" : "alpha beta");
+    positions.push_back(100 + count - index);
+    mask.push_back(index % 3 != 0);
+  }
+  TestFile segment_file;
+  TestFile stats_file;
+  builder.write(segment_file.path());
+  builder.writeStatistics(stats_file.path());
+  auto segment = Bm25Segment::load(segment_file.path(), Bm25Segment::residentBytesFromDisk(segment_file.path()));
+  auto corpus = std::make_shared<Bm25CorpusStats>(Bm25CorpusStats::load(
+      stats_file.path(), Bm25CorpusStats::residentBytesFromDisk(stats_file.path())));
+  const std::vector<std::string> terms{"alpha", "beta", "gamma", "delta", "epsilon"};
+  auto query = Bm25PreparedQuery::prepare(terms, 1.2, 0.75, corpus);
+  auto expected = segment.searchPhysicalRows(query, 127, positions);
+  {
+    auto actual = segment.searchPhysicalRows(query, 127, positions, owner);
+    ASSERT_EQ(actual.size(), expected.size());
+    EXPECT_GE(owner.peak, count * sizeof(uint64_t));
+    EXPECT_EQ(owner.current, actual.capacity() * sizeof(Bm25SearchResult));
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_EQ(actual[i].document, expected[i].document);
+      EXPECT_EQ(std::bit_cast<uint64_t>(actual[i].score), std::bit_cast<uint64_t>(expected[i].score));
+    }
+  }
+  EXPECT_EQ(owner.current, 0);
+  auto expectedFiltered = segment.searchEligiblePhysicalRows(query, 127, positions, mask);
+  {
+    auto actual = segment.searchEligiblePhysicalRows(query, 127, positions, mask, owner);
+    ASSERT_EQ(actual.size(), expectedFiltered.size());
+    EXPECT_EQ(owner.current, actual.capacity() * sizeof(Bm25SearchResult));
+    for (size_t i = 0; i < actual.size(); ++i) {
+      EXPECT_EQ(actual[i].document, expectedFiltered[i].document);
+      EXPECT_EQ(std::bit_cast<uint64_t>(actual[i].score), std::bit_cast<uint64_t>(expectedFiltered[i].score));
+    }
+  }
+  EXPECT_EQ(owner.current, 0);
+}
+
 TEST(Bm25SegmentTest, PhysicalRankingMatchesExhaustiveScoresAcrossPostingWindowsAndTies) {
   const std::vector<std::string> samples{"", "alpha beta", "alpha alpha beta", "gamma",
       "alpha beta", "beta 世界", "unrelated", "alpha beta gamma"};

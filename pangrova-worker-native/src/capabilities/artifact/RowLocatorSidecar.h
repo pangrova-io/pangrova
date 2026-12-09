@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "engine/resource/OwnerMemoryResource.h"
+
 namespace pangrova::artifact {
 
 /**
@@ -33,6 +35,12 @@ class RowLocatorSidecar final {
       const std::string& path,
       uint64_t max_entries,
       const std::function<void()>& checkpoint = {});
+
+  // The same on-disk metadata/size checks precede allocation in the actual
+  // query task owner. The owner outlives the returned immutable positions.
+  static resource::OwnerVector<uint64_t> readOwnedPhysicalRowPositions(
+      const std::string& path, uint64_t max_entries,
+      resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint = {});
 
   // Exact selected-source count, directly into the original caller's admitted
   // array. No temporary payload or per-row stream allocation.
