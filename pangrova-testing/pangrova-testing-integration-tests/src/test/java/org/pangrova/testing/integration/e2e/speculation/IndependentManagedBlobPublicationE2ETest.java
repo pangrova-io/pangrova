@@ -26,6 +26,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.HexFormat;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -75,7 +77,18 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                             .atMost(Duration.ofMinutes(3)).until(() -> Files.isRegularFile(receiptPath));
                     var receipt = JsonMapperFactory.shared().readValue(
                             receiptPath.toFile(), ManagedBlobQualificationMain.Receipt.class);
-                    verifyPublication(processes.metadataDataSource(), receipt, s3);
+                    var registrations = processes.reports().registrations().stream()
+                            .filter(delivery -> delivery.response().get() != null
+                                    && delivery.response().get().statusCode() == 200)
+                            .map(delivery -> delivery.request()).toList();
+                    assertThat(registrations.stream().map(worker -> worker.workerExecutionIdentity()).distinct())
+                            .hasSize(2);
+                    var registered = registrations.stream()
+                            .map(worker -> "http://" + worker.httpHost() + ":" + worker.httpPort()
+                                    + "/v1/native-dataset/control")
+                            .collect(Collectors.toSet());
+                    assertThat(registered).hasSize(2);
+                    verifyPublication(processes.metadataDataSource(), receipt, s3, registered);
                     assertThat(processes.reports().forwardingFailures()).isEmpty();
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
@@ -86,8 +99,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3)
-            throws Exception {
+    private static void verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
+            Set<String> registeredWorkers) throws Exception {
         var entry = new JdbcWriteCommitJournal(db).getEntry(receipt.executionId()).orElseThrow();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(entry.commitFingerprint()).isEqualTo(receipt.fingerprint());
@@ -100,11 +113,13 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         verifyReleasedRead(db, receipt);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT h.visible_version,h.row_count,p.state,b.member_count,b.candidate_observation_bytes,
-                       b.retirement_bytes,s.candidate_observation_sha256,s.data_count
+                       b.retirement_bytes,s.candidate_observation_sha256,s.data_count,
+                       b.candidate_observer_endpoint,i.worker_endpoint
                 FROM managed_source_heads h JOIN managed_source_publications p
                     ON p.catalog_name=h.catalog_name AND p.table_id=h.table_id
                 JOIN managed_lance_blob_stages b USING(fingerprint)
-                JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                JOIN managed_source_prepare_invocations i ON i.invocation_id=b.invocation_id
+                JOIN managed_source_exact_closure_seals s ON s.fingerprint=p.fingerprint
                 WHERE p.fingerprint=? AND h.catalog_name=? AND h.table_name=?
                 """)) {
             query.setString(1, receipt.fingerprint());
@@ -117,6 +132,11 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 assertThat(row.getString("state")).isEqualTo("ACCEPTED");
                 assertThat(row.getLong("data_count")).isEqualTo(row.getInt("member_count") - 2);
                 assertThat(row.getBytes("retirement_bytes")).isNotEmpty();
+                String producer = row.getString("worker_endpoint");
+                String observer = row.getString("candidate_observer_endpoint");
+                assertThat(producer).isNotBlank();
+                assertThat(observer).isNotBlank().isNotEqualTo(producer);
+                assertThat(Set.of(producer, observer)).isEqualTo(registeredWorkers);
                 byte[] observationBytes = row.getBytes("candidate_observation_bytes");
                 assertThat(row.getBytes("candidate_observation_sha256"))
                         .isEqualTo(Sha256Digests.sha256().digest(observationBytes));

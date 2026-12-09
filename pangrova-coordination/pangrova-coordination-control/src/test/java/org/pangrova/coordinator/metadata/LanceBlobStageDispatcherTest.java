@@ -3,7 +3,11 @@ package org.pangrova.coordinator.metadata;
 import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpHandler;
 import org.junit.jupiter.api.Test;
+import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
@@ -45,10 +49,13 @@ import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
 /** Real loopback metadata transport; the authority/SDK inventory are recording fixtures, not Native execution. */
@@ -64,16 +71,18 @@ class LanceBlobStageDispatcherTest {
         var authority = new RecordingAuthority();
         var calls = java.util.Collections.synchronizedList(new ArrayList<RuntimeCommandType>());
         var requests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobStageControlRequest>());
-        var sourceAcks = new java.util.HashMap<Integer, ExactObjectRevision>();
+        var sourceAcks = new java.util.concurrent.ConcurrentHashMap<Integer, ExactObjectRevision>();
         var retireAcks = new java.util.concurrent.atomic.AtomicInteger();
         var ackUnavailable = new java.util.concurrent.atomic.AtomicBoolean();
         var ackCleared = new java.util.concurrent.atomic.AtomicBoolean();
         var candidateRequests = java.util.Collections.synchronizedList(new ArrayList<LanceBlobCandidateObserveRequest>());
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-        server.createContext("/v1/native-dataset/control", exchange -> {
+        var observerServer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        HttpHandler stageAndReadFixture = exchange -> {
             try (exchange) {
                 var command = RuntimeCommand.parseFrom(exchange.getRequestBody().readAllBytes());
                 if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE) {
+                    assertThat(exchange.getLocalAddress().getPort()).isEqualTo(observerServer.getAddress().getPort());
                     var candidate = command.getPayload().unpack(LanceBlobCandidateObserveRequest.class);
                     LanceBlobCandidateCodec.requireRequest(candidate);
                     candidateRequests.add(candidate);
@@ -94,6 +103,10 @@ class LanceBlobStageDispatcherTest {
                     return;
                 }
                 if (LanceBlobStageMemberCodec.isMemberCommand(command.getCommandType())) {
+                    boolean verify = command.getCommandType()
+                            == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY;
+                    assertThat(exchange.getLocalAddress().getPort())
+                            .isEqualTo((verify ? observerServer : server).getAddress().getPort());
                     calls.add(command.getCommandType());
                     var request = command.getPayload().unpack(LanceBlobStageMemberRequest.class);
                     var target = LanceBlobStageMemberCodec.requireRequest(command.getCommandType(), request);
@@ -131,6 +144,7 @@ class LanceBlobStageDispatcherTest {
                     exchange.getResponseBody().write(memberBytes);
                     return;
                 }
+                assertThat(exchange.getLocalAddress().getPort()).isEqualTo(server.getAddress().getPort());
                 var request = command.getPayload().unpack(LanceBlobStageControlRequest.class);
                 LanceBlobStageControlCodec.requireRequest(command.getCommandType(), request);
                 calls.add(command.getCommandType());
@@ -169,8 +183,11 @@ class LanceBlobStageDispatcherTest {
                 exchange.sendResponseHeaders(status, bytes.length);
                 exchange.getResponseBody().write(bytes);
             }
-        });
+        };
+        server.createContext("/v1/native-dataset/control", stageAndReadFixture);
+        observerServer.createContext("/v1/native-dataset/control", stageAndReadFixture);
         server.start();
+        observerServer.start();
         try (var client = new NativeDatasetControlClient("fixture-internal-credential")) {
             var dispatcher = new LanceBlobStageDispatcher(authority, client);
             var reservation = reservation();
@@ -180,9 +197,15 @@ class LanceBlobStageDispatcherTest {
                     ExecutionOwnerIdentity.newBuilder().setOwnerId("owner").setOwnerIncarnation("incarnation")
                             .setFencingToken(1).build(), 1, System.currentTimeMillis() + 30_000);
             var endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/native-dataset/control");
+            var observerEndpoint = URI.create("http://127.0.0.1:" + observerServer.getAddress().getPort()
+                    + "/v1/native-dataset/control");
+            Function<URI, URI> observer = producer -> {
+                assertThat(producer).isEqualTo(endpoint);
+                return observerEndpoint;
+            };
             assertThat(dispatcher.reconcileRetirement(reservation, execution, () -> {})).isEmpty();
             assertThat(calls).isEmpty();
-            var first = dispatcher.complete(reservation, GRANT, execution, () -> endpoint, () -> {});
+            var first = dispatcher.complete(reservation, GRANT, execution, () -> endpoint, observer, () -> {});
             assertThat(first).isEmpty();
             assertThat(authority.issues).isEqualTo(1);
             var second = dispatcher.prepare(reservation, GRANT, execution,
@@ -199,9 +222,14 @@ class LanceBlobStageDispatcherTest {
             assertThat(requests.get(0).getInvocationId()).isEqualTo(requests.get(1).getInvocationId());
             assertThat(requests.get(0).getRequestSha256()).isEqualTo(requests.get(1).getRequestSha256());
             assertThat(authority.issues).isEqualTo(1);
-            assertThat(dispatcher.transferMembers(reservation, execution, () -> endpoint, () -> {})).isEmpty();
+            // Only the producer is currently available: preserve the original reserved cohort.
+            int beforeObserverJoins = calls.size();
+            assertThat(dispatcher.transferMembers(reservation, execution, original -> original, () -> {})).isEmpty();
+            assertThat(authority.reopenBlobMember(reservation, 0).state()).isEqualTo(CatalogWriteObjectState.RESERVED);
+            assertThat(calls).hasSize(beforeObserverJoins);
+            assertThat(dispatcher.transferMembers(reservation, execution, observer, () -> {})).isEmpty();
             assertThat(authority.reopenBlobMember(reservation, 0).state()).isEqualTo(CatalogWriteObjectState.STARTED);
-            assertThat(dispatcher.transferMembers(reservation, execution, () -> endpoint, () -> {})).isPresent();
+            assertThat(dispatcher.transferMembers(reservation, execution, observer, () -> {})).isPresent();
             assertThat(authority.memberStarts).isEqualTo(4);
             assertThat(authority.memberAcks).isEqualTo(4);
             assertThat(authority.memberVerifications).isEqualTo(4);
@@ -209,8 +237,8 @@ class LanceBlobStageDispatcherTest {
                     == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT).count()).isEqualTo(4);
             assertThat(calls.stream().filter(type -> type
                     == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE).count()).isEqualTo(1);
-            assertThat(dispatcher.transferMembers(reservation, execution, () -> endpoint, () -> {})).isPresent();
-            assertThat(dispatcher.observeCandidate(reservation, execution, () -> endpoint, () -> {})).isEmpty();
+            assertThat(dispatcher.transferMembers(reservation, execution, observer, () -> {})).isPresent();
+            assertThat(dispatcher.observeCandidate(reservation, execution, observer, () -> {})).isEmpty();
             assertThat(candidateRequests).isEmpty();
             int beforeRetire = calls.size();
             var retired = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
@@ -247,7 +275,11 @@ class LanceBlobStageDispatcherTest {
             assertThat(requests.get(4).getRetirementResponseSha256())
                     .isEqualTo(ProtocolChecksums.sha256(retired.receipt()).getDigest());
             assertThat(authority.retirements).isEqualTo(1);
-            var observed = dispatcher.observeCandidate(reservation, execution, () -> endpoint, () -> {}).orElseThrow();
+            // Candidate re-open may also wait for a second process without changing the retired proof.
+            assertThat(dispatcher.observeCandidate(reservation, execution, original -> original, () -> {})).isEmpty();
+            assertThat(candidateRequests).isEmpty();
+            assertThat(authority.retirement).isEqualTo(retired.receipt());
+            var observed = dispatcher.observeCandidate(reservation, execution, observer, () -> {}).orElseThrow();
             assertThat(observed.getRows()).isEqualTo(inventory().getRows());
             assertThat(observed.getSdkJoined()).isTrue();
             assertThat(candidateRequests).hasSize(1);
@@ -256,15 +288,17 @@ class LanceBlobStageDispatcherTest {
             assertThat(selected.getTransaction()).isEqualTo(recovered.candidate().transaction());
             assertThat(selected.getDataAndMediaList()).isEqualTo(recovered.candidate().dataAndMedia());
             assertThat(selected.getMetadataBudgetBytes()).isEqualTo(GRANT.metadataBytes());
-            assertThat(authority.candidateObservation.observerEndpoint()).isEqualTo(endpoint.toString());
+            assertThat(authority.candidateObservation.observerEndpoint()).isEqualTo(observerEndpoint.toString());
             assertThat(dispatcher.observeCandidate(reservation, execution,
-                    () -> { throw new AssertionError("Completed durable candidate must be reopened"); }, () -> {}))
+                    ignored -> { throw new AssertionError("Completed durable candidate must be reopened"); },
+                    () -> {}))
                     .contains(observed);
             assertThat(candidateRequests).hasSize(1);
             ackUnavailable.set(true);
             int attemptsBeforeReplay = retireAcks.get();
             assertThat(dispatcher.complete(reservation, GRANT, execution,
                     () -> { throw new AssertionError("Candidate recovery must not schedule another Worker"); },
+                    ignored -> { throw new AssertionError("Candidate must reuse its independent observation"); },
                     () -> {})).contains(observed);
             assertThat(retireAcks.get() - attemptsBeforeReplay).isEqualTo(2);
             // Permanent unreachability is not a successful ACK, but it does not invalidate
@@ -273,13 +307,31 @@ class LanceBlobStageDispatcherTest {
             ackUnavailable.set(false);
             assertThat(dispatcher.completePublication(reservation, GRANT, execution,
                     () -> { throw new AssertionError("Retired candidate must not schedule another Worker"); },
+                    ignored -> { throw new AssertionError("Retired candidate must reuse its observation"); },
                     () -> {})).hasValueSatisfying(prepared -> {
                         assertThat(prepared.rows()).isEqualTo(observed.getRows());
                         assertThat(prepared.candidate().manifestRelativePath()).isEqualTo(MANIFEST);
                     });
         } finally {
             server.stop(0);
+            observerServer.stop(0);
         }
+    }
+
+    @Test
+    void registeredIndependentWorkerIsSelectedEvenWhenProducerHasLowerLoad() {
+        var initial = TestWorkerInfoBuilder.withLoad("first", "host-a", 8080, 9090, 0);
+        var second = TestWorkerInfoBuilder.withLoad("second", "host-b", 8080, 9090, 2);
+        var third = TestWorkerInfoBuilder.withLoad("third", "host-c", 8080, 9090, 5);
+        var draining = TestWorkerInfoBuilder.withState("departing", "host-d", 8080, 9090,
+                HealthState.DECOMMISSIONING);
+        var producer = URI.create("http://host-a:8080/v1/native-dataset/control");
+        var next = URI.create("http://host-b:8080/v1/native-dataset/control");
+        assertThat(WorkerNativeDatasetControl.selectBlobObserver(List.of(initial, second, third, draining), producer))
+                .isEqualTo(next);
+        assertThat(WorkerNativeDatasetControl.selectBlobObserver(List.of(second, third), producer)).isEqualTo(next);
+        assertThatThrownBy(() -> WorkerNativeDatasetControl.selectBlobObserver(List.of(initial, draining), producer))
+                .isInstanceOf(NativeDatasetWorkerUnavailableException.class);
     }
 
     private static SourcePublicationReservation reservation() {

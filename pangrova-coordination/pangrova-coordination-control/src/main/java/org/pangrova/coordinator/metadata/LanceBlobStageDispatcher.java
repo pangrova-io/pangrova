@@ -5,6 +5,7 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
+import org.pangrova.coordinator.exception.NativeDatasetWorkerUnavailableException;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.protocol.catalog.LanceBlobRetirementProgress;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
@@ -33,6 +34,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.function.Function;
 import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
 /** Private V269 dispatch. An uncertain SDK invocation is observed on its original Worker, never reissued. */
@@ -53,7 +55,7 @@ final class LanceBlobStageDispatcher {
     /** Continue one durable private write from its original elected task cohort, not a fresh producer. */
     Optional<LanceBlobCandidateObserveResult> complete(SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected expected, Execution execution, Supplier<URI> worker,
-            Runnable requireCurrent) {
+            Function<URI, URI> observer, Runnable requireCurrent) {
         requireCurrent.run();
         var existing = authority.reopenBlobCandidate(reservation);
         if (existing.isPresent()) {
@@ -63,18 +65,18 @@ final class LanceBlobStageDispatcher {
             return existing.map(LanceBlobStageAuthority.ObservedCandidate::observation);
         }
         if (prepare(reservation, expected, execution, worker, requireCurrent).isEmpty()
-                || transferMembers(reservation, execution, worker, requireCurrent).isEmpty()
+                || transferMembers(reservation, execution, observer, requireCurrent).isEmpty()
                 || retire(reservation, execution, requireCurrent).isEmpty()) {
             return Optional.empty();
         }
-        return observeCandidate(reservation, execution, worker, requireCurrent);
+        return observeCandidate(reservation, execution, observer, requireCurrent);
     }
 
     /** Prepare source publication only after the original independent Native observation is durable. */
     Optional<org.pangrova.connector.api.metadata.PreparedSourcePublication> completePublication(
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected expected,
-            Execution execution, Supplier<URI> worker, Runnable requireCurrent) {
-        if (complete(reservation, expected, execution, worker, requireCurrent).isEmpty()) {
+            Execution execution, Supplier<URI> worker, Function<URI, URI> observer, Runnable requireCurrent) {
+        if (complete(reservation, expected, execution, worker, observer, requireCurrent).isEmpty()) {
             return Optional.empty();
         }
         requireCurrent.run();
@@ -125,7 +127,7 @@ final class LanceBlobStageDispatcher {
 
     /** Original one-shot member PUTs, followed by durable ACK and exact-version independent verification. */
     Optional<LanceBlobStageEvidence.StageReceipts> transferMembers(SourcePublicationReservation reservation,
-            Execution execution, Supplier<URI> verifyWorker, Runnable requireCurrent) {
+            Execution execution, Function<URI, URI> verifyWorker, Runnable requireCurrent) {
         requireCurrent.run();
         if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
             throw new IllegalArgumentException("Blob members differ from their original publication tenant");
@@ -142,7 +144,7 @@ final class LanceBlobStageDispatcher {
                 }
             }
             return Optional.of(authority.verifiedBlobStage(reservation));
-        } catch (NativeDatasetControlRpcException uncertain) {
+        } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException deferred) {
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob member outcome is unconfirmed", malformed);
@@ -150,12 +152,15 @@ final class LanceBlobStageDispatcher {
     }
 
     private boolean transferMember(SourcePublicationReservation reservation, LanceBlobStageAuthority.StageGrant issued,
-            LanceBlobStageMemberRequest request, Execution execution, Supplier<URI> verifyWorker,
+            LanceBlobStageMemberRequest request, Execution execution, Function<URI, URI> verifyWorker,
             Runnable requireCurrent) throws InvalidProtocolBufferException {
         int ordinal = request.getOrdinal();
         requireCurrent.run();
         var original = authority.reopenBlobMember(reservation, ordinal);
         if (original.state() == CatalogWriteObjectState.VERIFIED) return true;
+        // No new PUT before an independently registered verifier is available. Existing
+        // START/ACK evidence remains untouched while waiting for another Worker.
+        URI verifier = observer(issued, verifyWorker);
         if (original.acknowledged().isEmpty()) {
             boolean first = original.state() == CatalogWriteObjectState.RESERVED;
             if (first) authority.startBlobMember(reservation, ordinal);
@@ -173,7 +178,7 @@ final class LanceBlobStageDispatcher {
         var receipt = authority.reopenBlobMember(reservation, ordinal).acknowledged().orElseThrow();
         requireCurrent.run();
         var verification = request.toBuilder().setAcknowledgedRevision(ObjectRevisionCodec.encode(receipt)).build();
-        var verified = callMember(verifyWorker.get(),
+        var verified = callMember(verifier,
                 RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY,
                 verification, execution.deadline());
         authority.confirmBlobMember(reservation, ordinal, receipt,
@@ -290,7 +295,7 @@ final class LanceBlobStageDispatcher {
 
     /** Read the actual durable candidate independently of the original retired SDK Worker. */
     Optional<LanceBlobCandidateObserveResult> observeCandidate(SourcePublicationReservation reservation,
-            Execution execution, Supplier<URI> selectWorker, Runnable requireCurrent) {
+            Execution execution, Function<URI, URI> selectWorker, Runnable requireCurrent) {
         requireCurrent.run();
         if (!execution.security().getTenantId().equals(reservation.base().key().tenant())) {
             throw new IllegalArgumentException("Blob candidate differs from its original publication tenant");
@@ -309,7 +314,7 @@ final class LanceBlobStageDispatcher {
         LanceBlobCandidateCodec.requireRequest(request);
         requireCurrent.run();
         try {
-            URI observer = selectWorker.get();
+            URI observer = observer(issued, selectWorker);
             var response = client.call(observer, RuntimeCommand.newBuilder()
                     .setProtocol(CanonicalProtocolIdentity.current())
                     .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE)
@@ -320,11 +325,20 @@ final class LanceBlobStageDispatcher {
             var retained = authority.observeBlobCandidate(reservation, issued.invocation(), observer.toString(),
                     selection, response.getPayload().getValue().toByteArray());
             return Optional.of(retained.observation());
-        } catch (NativeDatasetControlRpcException uncertain) {
+        } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException deferred) {
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob candidate observation unconfirmed", malformed);
         }
+    }
+
+    private static URI observer(LanceBlobStageAuthority.StageGrant stage, Function<URI, URI> selector) {
+        URI producer = URI.create(stage.invocation().workerEndpoint());
+        URI selected = selector.apply(producer);
+        if (selected == null || producer.equals(selected)) {
+            throw new NativeDatasetWorkerUnavailableException();
+        }
+        return selected;
     }
 
     private LanceBlobStageControlResult call(LanceBlobStageAuthority.StageGrant issued, RuntimeCommandType type,

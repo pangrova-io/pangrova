@@ -42,6 +42,7 @@ import com.google.protobuf.Any;
 import com.google.protobuf.ByteString;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.planner.substrait.NativeDatasetSchemaCompiler;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
@@ -721,7 +722,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
         var dispatch = blobStageDispatch(session, reservation);
         var publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
-                this::endpoint, dispatch.current());
+                this::endpoint, this::blobObserverEndpoint, dispatch.current());
         // Only the existing catalog CAS can establish a committed source. Public
         // managed Blob CREATE admission remains independently gated.
         return publication.isPresent()
@@ -791,7 +792,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, SourcePublicationReservation reservation) {
         var context = blobStageDispatch(session, reservation);
         return context.dispatcher().transferMembers(
-                reservation, context.execution(), this::endpoint, context.current());
+                reservation, context.execution(), this::blobObserverEndpoint, context.current());
     }
 
     /** Complete local retirement only after durable exact member readback. Not a snapshot acceptance. */
@@ -824,7 +825,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, SourcePublicationReservation reservation) {
         var context = blobStageDispatch(session, reservation);
         return context.dispatcher().observeCandidate(
-                reservation, context.execution(), this::endpoint, context.current());
+                reservation, context.execution(), this::blobObserverEndpoint, context.current());
     }
 
     private record BlobStageDispatch(LanceBlobStageDispatcher dispatcher, LanceBlobStageDispatcher.Execution execution,
@@ -1304,6 +1305,23 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .thenComparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
         return workerEndpoint(worker);
+    }
+
+    /** Original Blob stage mutations stay on the producer; exact reopens use another active process. */
+    private URI blobObserverEndpoint(URI producer) {
+        return selectBlobObserver(dependencies.workers().get(), producer);
+    }
+
+    static URI selectBlobObserver(List<WorkerInfo> workers, URI producer) {
+        var original = workers.stream().filter(worker -> workerEndpoint(worker).equals(producer))
+                .map(WorkerInfo::workerExecutionIdentity).findFirst();
+        return workers.stream()
+                .filter(worker -> worker.healthState() == HealthState.ACTIVE)
+                .filter(worker -> !workerEndpoint(worker).equals(producer))
+                .filter(worker -> original.filter(worker.workerExecutionIdentity()::equals).isEmpty())
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .map(WorkerNativeDatasetControl::workerEndpoint)
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
     }
 
     private static URI workerEndpoint(WorkerInfo worker) {
