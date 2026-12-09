@@ -88,10 +88,24 @@ public final class OriginalArrowInputTaskPlan {
         var task = lance.getOriginalInputTask();
         var input = lance.getOriginalInputAllocation();
         var recovered = reopen(lance.toBuilder().clearOriginalInputTask().build(), task);
-        if (!recovered.equals(lance) || !task.getTaskAttempt().equals(request.getAttempt())
-                || request.getResourceGrant().getSpillBytes() < input.getMaximumTotalBytes()
-                || request.getResourceGrant().getObjectStoreWriteBytes() < input.getMaximumTotalBytes()) {
-            throw new IllegalArgumentException("Original Arrow input differs from its exact allocated task");
+        if (!recovered.equals(lance)) {
+            throw new IllegalArgumentException(
+                    "Original Arrow issuance does not reopen its allocation for this attempt");
+        }
+        if (!task.getTaskAttempt().equals(request.getAttempt())) {
+            throw new IllegalArgumentException(
+                    "Original Arrow issuance was sealed by a different task attempt");
+        }
+        var grant = request.getResourceGrant();
+        if (grant.getSpillBytes() < input.getMaximumTotalBytes()) {
+            throw new IllegalArgumentException("Original Arrow allocation requires "
+                    + input.getMaximumTotalBytes() + " task spill bytes but the admitted grant is "
+                    + grant.getSpillBytes());
+        }
+        if (grant.getObjectStoreWriteBytes() < input.getMaximumTotalBytes()) {
+            throw new IllegalArgumentException("Original Arrow allocation requires "
+                    + input.getMaximumTotalBytes() + " object-store write bytes but the admitted grant is "
+                    + grant.getObjectStoreWriteBytes());
         }
         return task;
     }
