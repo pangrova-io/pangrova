@@ -399,6 +399,42 @@ class ArrowBatchDecoderVectorTest {
                 .isInstanceOf(TransportException.class).hasMessageContaining("maximum 65535");
     }
 
+    /**
+     * Physical storage cannot represent a Pangrova logical type, so a declaration the client does not
+     * interpret must refuse rather than reach a driver as storage under the promised column name.
+     */
+    @Test
+    void unknownPangrovaExtensionIsRefusedBeforeRowsAreRead() throws Exception {
+        Field blob = new Field("payload", new FieldType(true, new ArrowType.LargeBinary(), null,
+                Map.of("ARROW:extension:name", "pangrova.blob")), null);
+        assertThatThrownBy(() -> ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(blob)))))
+                .isInstanceOf(TransportException.class)
+                .hasMessageContaining("pangrova.blob")
+                .satisfies(failure -> assertThat(((TransportException) failure).transportErrorCode())
+                        .isEqualTo("TRANSPORT_RESULT_SCHEMA_MISMATCH"));
+    }
+
+    /** A nested declaration is the same contract breach, so the guard cannot stop at top level. */
+    @Test
+    void unknownPangrovaExtensionIsRefusedInsideANestedField() throws Exception {
+        Field child = new Field("shape", new FieldType(true, new ArrowType.Int(32, true), null,
+                Map.of("ARROW:extension:name", "pangrova.geometry")), null);
+        Field row = new Field("geom_row", FieldType.nullable(new ArrowType.Struct()), List.of(child));
+        assertThatThrownBy(() -> ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(row)))))
+                .isInstanceOf(TransportException.class)
+                .hasMessageContaining("pangrova.geometry");
+    }
+
+    /** Arrow's extension contract lets a reader fall back to storage outside the Pangrova namespace. */
+    @Test
+    void foreignExtensionStillDecodesThroughItsStorageLayout() throws Exception {
+        Field blob = new Field("payload", new FieldType(true, new ArrowType.LargeBinary(), null,
+                Map.of("ARROW:extension:name", "lance.blob.v2")), null);
+        ResultBatch result = ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(blob))));
+        assertThat(result.columns()).hasSize(1);
+        assertThat(result.rows()).isEmpty();
+    }
+
     private static byte[] listBatch(
             String dimension, float[] coordinates, boolean withOrdinaryArray)
             throws Exception {

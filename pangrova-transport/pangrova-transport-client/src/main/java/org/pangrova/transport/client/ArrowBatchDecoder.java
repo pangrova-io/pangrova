@@ -51,6 +51,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -73,6 +74,9 @@ public final class ArrowBatchDecoder {
     private static final String EXTENSION_NAME_KEY = "ARROW:extension:name";
     private static final String EXTENSION_METADATA_KEY = "ARROW:extension:metadata";
     private static final String VECTOR_EXTENSION_NAME = "pangrova.vector";
+    /** Namespace whose declarations this client alone defines, so an unknown member is a defect here. */
+    private static final String PANGROVA_EXTENSION_PREFIX = "pangrova.";
+    private static final Set<String> INTERPRETABLE_PANGROVA_EXTENSIONS = Set.of(VECTOR_EXTENSION_NAME);
 
     static {
         ExtensionTypeRegistry.register(UuidType.INSTANCE);
@@ -381,6 +385,7 @@ public final class ArrowBatchDecoder {
     }
 
     private static ColumnDescriptor toDescriptor(Field field) {
+        requireInterpretableExtension(field);
         ArrowType type = field.getType();
         if (uuidDeclaration(field)) {
             return new ColumnDescriptor(field.getName(), Types.OTHER, "UUID", 0, 0,
@@ -409,6 +414,28 @@ public final class ArrowBatchDecoder {
                 type.toString(),
                 resolvePrecision(type),
                 resolveScale(type), field.isNullable(), Optional.empty(), Optional.empty());
+    }
+
+    /**
+     * Refuses a Pangrova extension this client cannot interpret, at any nesting depth.
+     *
+     * <p>Storage layout alone cannot represent a Pangrova logical type, so decoding it would hand a
+     * driver caller a value whose type name is the physical storage. A third-party extension keeps
+     * Arrow's own behavior of degrading to its storage, because its meaning is not this client's to
+     * define.</p>
+     */
+    private static void requireInterpretableExtension(Field field) {
+        Map<String, String> metadata = field.getMetadata();
+        String extension = metadata == null ? null : metadata.get(EXTENSION_NAME_KEY);
+        if (extension != null && extension.startsWith(PANGROVA_EXTENSION_PREFIX)
+                && !INTERPRETABLE_PANGROVA_EXTENSIONS.contains(extension)) {
+            throw new TransportException("TRANSPORT_RESULT_SCHEMA_MISMATCH",
+                    "Result field " + field.getName() + " declares the unsupported Pangrova extension "
+                            + extension, null);
+        }
+        for (Field child : field.getChildren()) {
+            requireInterpretableExtension(child);
+        }
     }
 
     /** A Flight reader may materialize physical storage before extension registration. */
