@@ -159,5 +159,39 @@ TEST(HnswConnectivityTest, PersistedEqualDistanceGraphReachesAllOrdinalsAndRebui
   }
 }
 
+TEST(HnswConnectivityTest, DistanceReusePreservesDeterministicGraphsAndMetricQueries) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 128, dimension = 64, connections = 8, ef = 32;
+  std::vector<float> vectors(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    for (int64_t d = 0; d < dimension; ++d) {
+      // Ordinary equal and distinct edges, including deterministic score ties.
+      vectors[row * dimension + d] = static_cast<float>(((row / 2 + 3) * (d + 7) % 101) - 50) / 17;
+    }
+  }
+  const auto grant = HnswIndex::estimatePeakBuildBytes(count, dimension, connections, ef);
+  for (const auto metric : {DistanceMetric::L2, DistanceMetric::COSINE, DistanceMetric::INNER_PRODUCT}) {
+    const HnswConfig config{dimension, connections, ef, metric};
+    HnswIndex first(config), second(config), reopened(config);
+    first.build(vectors.data(), count, dimension, grant);
+    second.build(vectors.data(), count, dimension, grant);
+    const auto first_path = (directory.path() / "first.graph").string();
+    const auto second_path = (directory.path() / "second.graph").string();
+    ASSERT_TRUE(first.save(first_path));
+    ASSERT_TRUE(second.save(second_path));
+    EXPECT_EQ(bytes(first_path), bytes(second_path));
+    ASSERT_TRUE(reopened.load(first_path, grant));
+    for (int64_t row : {int64_t{0}, int64_t{27}, count - 1}) {
+      const auto expected = first.search(vectors.data() + row * dimension, 16, ef);
+      const auto actual = reopened.search(vectors.data() + row * dimension, 16, ef);
+      ASSERT_EQ(actual.size(), expected.size());
+      for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(actual[i].node_id, expected[i].node_id);
+        EXPECT_EQ(actual[i].distance, expected[i].distance);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace pangrova::vector::hnsw::test

@@ -148,29 +148,37 @@ std::vector<HnswIndex::Neighbor> HnswIndex::searchLayer(
   return result;
 }
 
-void HnswIndex::prune(int64_t node, int32_t level, int64_t maximum) {
+void HnswIndex::prune(int64_t node, int32_t level, int64_t maximum,
+                      std::vector<Neighbor>& scratch) {
   auto& neighbors = links_[static_cast<size_t>(node)][static_cast<size_t>(level)];
-  std::sort(neighbors.begin(), neighbors.end(), [&](int64_t left, int64_t right) {
-    const double left_distance = vectorDistance(
-        vectorAt(node), vectorAt(left), static_cast<size_t>(config_.dimension));
-    const double right_distance = vectorDistance(
-        vectorAt(node), vectorAt(right), static_cast<size_t>(config_.dimension));
-    return left_distance < right_distance ||
-        (left_distance == right_distance && left < right);
+  scratch.clear();
+  const auto* base = vectorAt(node);
+  const auto dimension = static_cast<size_t>(config_.dimension);
+  // The old comparator repeatedly measured the same high-dimensional edge.
+  // Preserve its exact distance and node-id order, evaluating each edge once.
+  for (int64_t neighbor : neighbors) {
+    scratch.push_back({neighbor, vectorDistance(base, vectorAt(neighbor), dimension)});
+  }
+  std::sort(scratch.begin(), scratch.end(), [](const Neighbor& left, const Neighbor& right) {
+    return left.distance < right.distance ||
+        (left.distance == right.distance && left.node_id < right.node_id);
   });
-  neighbors.erase(std::unique(neighbors.begin(), neighbors.end()), neighbors.end());
-  if (neighbors.size() > static_cast<size_t>(maximum)) {
-    neighbors.resize(static_cast<size_t>(maximum));
+  neighbors.clear();
+  for (const auto& candidate : scratch) {
+    if (neighbors.size() == static_cast<size_t>(maximum)) break;
+    if (!neighbors.empty() && neighbors.back() == candidate.node_id) continue;
+    neighbors.push_back(candidate.node_id);
   }
 }
 
-void HnswIndex::connect(int64_t node, int64_t neighbor, int32_t level) {
+void HnswIndex::connect(int64_t node, int64_t neighbor, int32_t level,
+                        std::vector<Neighbor>& scratch) {
   links_[static_cast<size_t>(node)][static_cast<size_t>(level)].push_back(neighbor);
   links_[static_cast<size_t>(neighbor)][static_cast<size_t>(level)].push_back(node);
   prune(node, level, level == 0 ? config_.max_connections * 2
-                               : config_.max_connections);
+                               : config_.max_connections, scratch);
   prune(neighbor, level, level == 0 ? config_.max_connections * 2
-                                   : config_.max_connections);
+                                   : config_.max_connections, scratch);
 }
 
 uint64_t HnswIndex::estimatePeakBuildBytes(
@@ -265,8 +273,15 @@ void HnswIndex::build(
           vectorAt(node), entry, level, config_.ef_construction, node);
       const size_t selected = std::min(
           candidates.size(), static_cast<size_t>(config_.max_connections));
+      // Reuse one temporary edge list across connections on this level. The
+      // search queues and visited set have already been destroyed. Only the
+      // ef-sized result and at most 2*M+1 neighbors coexist, below the
+      // existing 96*ef scratch estimate (ef >= M >= 2).
+      static_assert(sizeof(Neighbor) <= 24);
+      std::vector<Neighbor> prune_scratch;
+      prune_scratch.reserve(static_cast<size_t>(config_.max_connections * 2 + 1));
       for (size_t index = 0; index < selected; ++index) {
-        connect(node, candidates[index].node_id, level);
+        connect(node, candidates[index].node_id, level, prune_scratch);
       }
       if (!candidates.empty()) {
         entry = candidates.front().node_id;

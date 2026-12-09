@@ -59,8 +59,10 @@ class HnswIndex final {
       int64_t visible_count) const;
   int64_t greedySearch(
       const float* query, int64_t entry, int32_t level) const;
-  void connect(int64_t node, int64_t neighbor, int32_t level);
-  void prune(int64_t node, int32_t level, int64_t maximum);
+  void connect(int64_t node, int64_t neighbor, int32_t level,
+               std::vector<Neighbor>& scratch);
+  void prune(int64_t node, int32_t level, int64_t maximum,
+             std::vector<Neighbor>& scratch);
   const float* vectorAt(int64_t node) const;
   double vectorDistance(const float* left, const float* right, size_t dimension) const {
     return metricDistance(config_.metric, left, right, dimension);
