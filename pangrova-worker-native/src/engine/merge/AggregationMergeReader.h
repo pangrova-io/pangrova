@@ -68,7 +68,7 @@ class AggregationMergeReader final : public MergeReader {
   int64_t extractSequenceNumber(const HeapEntry& entry) const;
   facebook::velox::RowVectorPtr copyRow(
       const HeapEntry& entry,
-      facebook::velox::memory::MemoryPool* pool) const;
+      facebook::velox::memory::MemoryPool* pool, bool initializeAggregates = false) const;
   void aggregateRow(
       const facebook::velox::RowVectorPtr& target,
       const HeapEntry& source, bool retract) const;

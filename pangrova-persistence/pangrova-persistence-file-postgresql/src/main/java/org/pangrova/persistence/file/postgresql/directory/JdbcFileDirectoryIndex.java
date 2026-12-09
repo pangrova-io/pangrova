@@ -156,20 +156,7 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
             if (!progress.complete()) {
                 throw invalid("An incomplete directory scan cannot be published");
             }
-            try (var delete = connection.prepareStatement("DELETE FROM file_directory_index "
-                    + "WHERE file_space_id=? AND (?='' OR relative_path=? OR starts_with(relative_path,?))")) {
-                delete.setObject(1, token.spaceId());
-                delete.setString(2, progress.subpath());
-                delete.setString(3, progress.subpath());
-                delete.setString(4, progress.subpath() + "/");
-                delete.executeUpdate();
-            }
-            long count;
-            try (var insert = connection.prepareStatement("INSERT INTO file_directory_index ("
-                    + COLUMNS + ") SELECT " + COLUMNS + " FROM file_directory_pending WHERE file_space_id=?")) {
-                insert.setObject(1, token.spaceId());
-                count = insert.executeLargeUpdate();
-            }
+            long count = publishRows(connection, token.spaceId(), progress.subpath());
             // The registry row is already locked by lockProgress. A complete full refresh
             // establishes the first generation; a scoped refresh cannot qualify untouched
             // historical observations. Once qualified, every publication replaces the identity.
@@ -186,6 +173,75 @@ public final class JdbcFileDirectoryIndex implements FileDirectoryIndex {
             deleteRefresh(connection, token.spaceId());
             return count;
         });
+    }
+
+    private static long publishRows(Connection connection, UUID spaceId, String subpath) throws SQLException {
+        // The actual published row set, not qualification/generation state, selects
+        // the empty-index optimization. Historical unqualified rows still take the delta path.
+        if (!hasPublishedRows(connection, spaceId)) {
+            try (var insert = connection.prepareStatement("INSERT INTO file_directory_index ("
+                    + COLUMNS + ") SELECT " + COLUMNS + " FROM file_directory_pending WHERE file_space_id=?")) {
+                insert.setObject(1, spaceId);
+                return insert.executeLargeUpdate();
+            }
+        }
+        // The completed pending inventory is exact under the existing registry/refresh locks.
+        // Keep physically identical published entries and replace only the actual delta.
+        try (var delete = connection.prepareStatement("""
+                DELETE FROM file_directory_index published
+                WHERE published.file_space_id=?
+                  AND (?='' OR published.relative_path=? OR starts_with(published.relative_path,?))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM file_directory_pending pending
+                      WHERE pending.file_space_id=published.file_space_id
+                        AND pending.relative_path=published.relative_path)
+                """)) {
+            delete.setObject(1, spaceId);
+            delete.setString(2, subpath);
+            delete.setString(3, subpath);
+            delete.setString(4, subpath + "/");
+            delete.executeUpdate();
+        }
+        try (var insert = connection.prepareStatement("INSERT INTO file_directory_index (" + COLUMNS + ") "
+                + "SELECT " + COLUMNS + " " + """
+                    FROM file_directory_pending pending WHERE pending.file_space_id=?
+                    AND NOT EXISTS (
+                        SELECT 1 FROM file_directory_index published
+                        WHERE published.file_space_id=pending.file_space_id
+                          AND published.relative_path=pending.relative_path
+                          AND ROW(published.size_bytes,published.last_modified,published.etag,
+                              published.content_type,published.provider_version,published.md5)
+                              IS NOT DISTINCT FROM ROW(pending.size_bytes,pending.last_modified,pending.etag,
+                              pending.content_type,pending.provider_version,pending.md5))
+                    ON CONFLICT (file_space_id,relative_path) DO UPDATE SET
+                        size_bytes=excluded.size_bytes,last_modified=excluded.last_modified,
+                        etag=excluded.etag,content_type=excluded.content_type,
+                        provider_version=excluded.provider_version,md5=excluded.md5
+                    """)) {
+            insert.setObject(1, spaceId);
+            insert.executeLargeUpdate();
+        }
+        // The public result counts every observed file, including retained identical entries.
+        long count;
+        try (var query = connection.prepareStatement(
+                "SELECT count(*) FROM file_directory_pending WHERE file_space_id=?")) {
+            query.setObject(1, spaceId);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new SQLException("Directory inventory count returned no row");
+                count = rows.getLong(1);
+            }
+        }
+        return count;
+    }
+
+    private static boolean hasPublishedRows(Connection connection, UUID spaceId) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "SELECT 1 FROM file_directory_index WHERE file_space_id=? LIMIT 1")) {
+            query.setObject(1, spaceId);
+            try (var rows = query.executeQuery()) {
+                return rows.next();
+            }
+        }
     }
 
     /** Abandons only this attempt, even if a newer refresh has already replaced it. */

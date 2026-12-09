@@ -21,7 +21,12 @@ final class TemporalLiteralSqlNodes {
     }
 
     static SqlNode time(LiteralValue.TimeValue literal) {
-        return SqlLiteral.createTime(new TimeString(literal.value()), literal.precision(), SqlParserPos.ZERO);
+        // The Calcite string constructor retains a trailing decimal point for
+        // all-zero fractional input. The typed constructor + withNanos owns
+        // exact normalization while the SQL literal retains declared precision.
+        var time = literal.parsedValue();
+        var exact = new TimeString(time.getHour(), time.getMinute(), time.getSecond()).withNanos(time.getNano());
+        return SqlLiteral.createTime(exact, literal.precision(), SqlParserPos.ZERO);
     }
 
     static SqlNode timestamp(LiteralValue.TimestampValue literal) {

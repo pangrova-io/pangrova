@@ -485,6 +485,23 @@ TEST_F(AggregationMergeReaderTest, ListaggSkipsEmptyInputsLikeTheSdkAccumulator)
   EXPECT_EQ(result->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(), "alice,bob,charlie");
 }
 
+TEST_F(AggregationMergeReaderTest, ListaggFirstBlankAndUnicodeWhitespaceMatchSdk) {
+  auto type = makeStringSchema();
+  auto batch = makeStringBatch(type, {1, 2, 2, 2, 2, 3}, {1, 1, 2, 3, 4, 1},
+      {" \xE3\x80\x80\t", "alice", "\xE2\x80\x83", " ", "bob", "\xC2\xA0"});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::LISTAGG}}, MergeDeletePolicy{});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 3);
+  auto* values = result->childAt(2)->asFlatVector<StringView>();
+  EXPECT_TRUE(values->isNullAt(0));
+  EXPECT_EQ(values->valueAt(1).str(), "alice,bob");
+  EXPECT_EQ(values->valueAt(2).str(), "\xC2\xA0");
+}
+
 // =============================================================================
 // AGGREGATION: LAST_VALUE — keeps the latest value (from winner)
 // =============================================================================
@@ -835,6 +852,37 @@ TEST_F(AggregationMergeReaderTest, MergeMapOverridesKeysAndRetractsExactKeys) {
   ASSERT_EQ(map->sizeAt(0), 1);
   EXPECT_EQ(map->mapKeys()->asFlatVector<int64_t>()->valueAt(map->offsetAt(0)), 2);
   EXPECT_EQ(map->mapValues()->asFlatVector<int64_t>()->valueAt(map->offsetAt(0)), 200);
+}
+
+TEST_F(AggregationMergeReaderTest, NestedUpdateFirstArrayFiltersNullRowsLikeSdk) {
+  auto elementType = ROW({"value"}, {BIGINT()});
+  auto type = ROW({"key", "seq", "value"}, {BIGINT(), BIGINT(), ARRAY(elementType)});
+  auto offsets = AlignedBuffer::allocate<vector_size_t>(1, pool_.get());
+  auto sizes = AlignedBuffer::allocate<vector_size_t>(1, pool_.get());
+  offsets->asMutable<vector_size_t>()[0] = 0;
+  sizes->asMutable<vector_size_t>()[0] = 3;
+  auto elements = std::make_shared<RowVector>(pool_.get(), elementType, nullptr, 3,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({10, 0, 20})});
+  elements->setNull(1, true);
+  auto values = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 1,
+      offsets, sizes, elements);
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 1, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({1}), values});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::NESTED_UPDATE}}, MergeDeletePolicy{});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 1);
+  auto* array = result->childAt(2)->as<ArrayVector>();
+  ASSERT_EQ(array->sizeAt(0), 2);
+  auto* rows = array->elements()->as<RowVector>();
+  auto* data = rows->childAt(0)->asFlatVector<int64_t>();
+  EXPECT_FALSE(rows->isNullAt(array->offsetAt(0)));
+  EXPECT_FALSE(rows->isNullAt(array->offsetAt(0) + 1));
+  EXPECT_EQ(data->valueAt(array->offsetAt(0)), 10);
+  EXPECT_EQ(data->valueAt(array->offsetAt(0) + 1), 20);
 }
 
 TEST_F(AggregationMergeReaderTest, CollectRetractsOneMatchingElementNotEveryDuplicate) {

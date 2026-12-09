@@ -14,6 +14,7 @@
 #include "velox/vector/FlatVector.h"
 #include "engine/merge/SequenceNumberReader.h"
 #include "engine/merge/MergeVersionGroup.h"
+#include "engine/merge/PaimonListaggText.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/SimpleVector.h"
 
@@ -223,7 +224,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
       const auto kind = persistedValueKind(version);
       deleted = delete_policy_.remove_record_on_delete && kind == 3;
       if (deleted) accumulated = copyRow(version, pool);
-      else if (!accumulated && (kind == 0 || kind == 2)) accumulated = copyRow(version, pool);
+      else if (!accumulated && (kind == 0 || kind == 2)) accumulated = copyRow(version, pool, true);
       else {
         if (!accumulated) {
           accumulated = copyRow(version, pool);
@@ -364,7 +365,7 @@ int64_t AggregationMergeReader::extractSequenceNumber(
 
 facebook::velox::RowVectorPtr AggregationMergeReader::copyRow(
     const HeapEntry& entry,
-    facebook::velox::memory::MemoryPool* pool) const {
+    facebook::velox::memory::MemoryPool* pool, bool initializeAggregates) const {
   auto num_children = entry.batch->childrenSize();
   std::vector<facebook::velox::VectorPtr> children(num_children);
 
@@ -374,7 +375,16 @@ facebook::velox::RowVectorPtr AggregationMergeReader::copyRow(
     source->loadedVector();
     children[i] = facebook::velox::BaseVector::create(
         source->type(), 1, pool);
-    children[i]->copy(source.get(), 0, entry.row, 1);
+    const auto function = getAggFunction(i);
+    if (initializeAggregates && !isKeyOrSequenceColumn(i) &&
+        (function == AggFunction::LISTAGG || function == AggFunction::NESTED_UPDATE)) {
+      // Unlike DELETE reset's literal row initialization, a first ordinary
+      // input passes through the SDK aggregator from a NULL accumulator.
+      children[i]->setNull(0, true);
+      applyAggFunction(function, children[i], source, entry.row);
+    } else {
+      children[i]->copy(source.get(), 0, entry.row, 1);
+    }
   }
 
   return std::make_shared<facebook::velox::RowVector>(
@@ -537,20 +547,26 @@ void applyListaggAgg(const facebook::velox::VectorPtr& target,
   auto target_flat = target->asFlatVector<StringView>();
   facebook::velox::DecodedVector decoded(*source);
   if (decoded.isNullAt(source_row)) return;
-  auto src_val = decoded.valueAt<StringView>(source_row).str();
-  if (src_val.empty() && !target_flat->isNullAt(0)) return;
-  if (target_flat->isNullAt(0)) {
-    target_flat->setNull(0, false);
-    // P1-TC-13: Use set() with std::string to let FlatVector manage buffer
-    // ownership, avoiding dangling pointer from temporary StringView.
-    target_flat->set(0, StringView(src_val));
-  } else if (target_flat->valueAt(0).empty()) {
-    target_flat->set(0, StringView(src_val));
-  } else {
-    auto combined = target_flat->valueAt(0).str() + "," + src_val;
-    // FlatVector::set with StringView copies data into the vector's
-    // string buffer arena, ensuring the data outlives the temporary.
-    target_flat->set(0, StringView(combined));
+  const auto src = decoded.valueAt<StringView>(source_row);
+  const std::string_view input(src.data(), src.size());
+  const bool wasNull = target_flat->isNullAt(0);
+  const auto current = wasNull ? StringView{} : target_flat->valueAt(0);
+  std::optional<std::string_view> previous;
+  if (!wasNull) previous.emplace(current.data(), current.size());
+  switch (listaggAction(previous, input)) {
+    case ListaggAction::IGNORE:
+      return;
+    case ListaggAction::REPLACE:
+      target_flat->setNull(0, false);
+      target_flat->set(0, src);
+      return;
+    case ListaggAction::APPEND: {
+      std::string combined(*previous);
+      combined.push_back(',');
+      combined.append(input);
+      target_flat->set(0, StringView(combined));
+      return;
+    }
   }
 }
 

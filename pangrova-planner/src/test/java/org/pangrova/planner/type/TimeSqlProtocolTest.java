@@ -15,7 +15,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TimeSqlProtocolTest {
     @ParameterizedTest
     @CsvSource({"00:00:00,0,0", "12:34:56.1,1,452961", "12:34:56.120,3,45296120",
-            "23:59:59.123456,6,86399123456"})
+            "00:00:00.000000,6,0", "12:34:56.000000,6,45296000000",
+            "12:34:56.123456,6,45296123456", "23:59:59.123456,6,86399123456",
+            "23:59:59.999999,6,86399999999"})
     void sqlTimeLiteralSurvivesActualPlannerAndWire(String text, int precision, long expected) throws Exception {
         var compiler = new SqlCompiler();
         String sql = "SELECT TIME '" + text + "' AS event_time";
