@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.iceberg.IcebergMetadata;
+import org.pangrova.connector.iceberg.IcebergConnectorFactory;
 import org.pangrova.observability.noop.NoOpMetricsProvider;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.protocol.http.TaskStatusAck;
@@ -54,22 +55,26 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
 /**
  * A genuine independent Worker JVM over the production task HTTP/SDK compaction
- * backend. Its trusted test resource is restricted to one local SDK table.
- * No Native inventory, production storage authority, or Worker JDBC access is installed.
+ * backend. Its fixture resource is restricted to one ordinary SDK table.
+ * No Native inventory or production retained-storage authority is installed.
  */
 final class IcebergIndependentCompactionWorker implements AutoCloseable {
     static final String WORKER = "iceberg-compaction-worker";
@@ -100,6 +105,19 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
 
     static IcebergIndependentCompactionWorker start(Path directory, Path warehouse, String tableLocation,
             CatalogExecutionBinding catalog) throws Exception {
+        return start(directory, warehouse.toString(), tableLocation, catalog, Optional.empty());
+    }
+
+    static IcebergIndependentCompactionWorker startScopedS3(Path directory, Map<String, String> properties,
+            Path trust, String tableLocation, CatalogExecutionBinding catalog) throws Exception {
+        return start(directory, properties.get("warehouse"), tableLocation, catalog,
+                Optional.of(new ScopedFixture(properties, trust)));
+    }
+
+    private record ScopedFixture(Map<String, String> properties, Path trust) {}
+
+    private static IcebergIndependentCompactionWorker start(Path directory, String warehouse, String tableLocation,
+            CatalogExecutionBinding catalog, Optional<ScopedFixture> scoped) throws Exception {
         Files.createDirectory(directory);
         String secret = UUID.randomUUID().toString();
         var reports = new CopyOnWriteArrayList<TaskStatusReport>();
@@ -119,9 +137,21 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
         Process process = null;
         try {
             String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-            var args = List.of("-Xmx768m", "-cp", cp, WorkerProcess.class.getName(), directory.toString(),
-                    warehouse.toString(), tableLocation, Base64.getEncoder().encodeToString(catalog.toByteArray()),
-                    secret, Integer.toString(collector.getAddress().getPort()));
+            var args = new ArrayList<String>();
+            if (scoped.isPresent()) {
+                var fixture = scoped.orElseThrow();
+                args.add("-Djavax.net.ssl.trustStore=" + fixture.trust());
+                args.add("-Djavax.net.ssl.trustStoreType=JKS");
+                args.add("-Djavax.net.ssl.trustStorePassword=test-fixture");
+                var properties = new Properties();
+                properties.putAll(fixture.properties());
+                try (var output = Files.newOutputStream(directory.resolve("catalog.properties"))) {
+                    properties.store(output, "Isolated ordinary SDK fixture configuration");
+                }
+            }
+            args.addAll(List.of("-Xmx768m", "-cp", cp, WorkerProcess.class.getName(), directory.toString(),
+                    warehouse, tableLocation, Base64.getEncoder().encodeToString(catalog.toByteArray()),
+                    secret, Integer.toString(collector.getAddress().getPort())));
             var argfile = directory.resolve("worker.args");
             Files.write(argfile, args.stream().map(IcebergIndependentCompactionWorker::quote).toList());
             process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -208,7 +238,12 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
     static CompactionMaintenance maintenance(Catalog sdk, String schema, String table,
             ConnectorMaintenanceRun run) {
         var metadata = new IcebergMetadata(sdk, "iceberg_local");
-        var session = new ConnectorSession() {
+        var handle = metadata.getTableHandle(session(schema), new SchemaTableName(schema, table));
+        return metadata.compactionMaintenance(session(schema), handle, run).orElseThrow();
+    }
+
+    private static ConnectorSession session(String schema) {
+        return new ConnectorSession() {
             @Override public String getUser() { return "alice"; }
             @Override public Optional<String> getCatalog() { return Optional.of("iceberg_local"); }
             @Override public Optional<String> getSchema() { return Optional.of(schema); }
@@ -218,12 +253,40 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
                 return Optional.empty();
             }
         };
-        var handle = metadata.getTableHandle(session, new SchemaTableName(schema, table));
-        return metadata.compactionMaintenance(session, handle, run).orElseThrow();
     }
 
-    /** Pure local test qualification; the independent Worker has no catalog persistence credentials. */
-    private record LocalResources(Path warehouse, String location, CatalogExecutionBinding catalog)
+    record FixtureCatalog(Catalog catalog, Runnable shutdown) implements AutoCloseable {
+        @Override public void close() { shutdown.run(); }
+    }
+
+    static FixtureCatalog localCatalog(Path warehouse) {
+        var sdk = new HadoopCatalog(new Configuration(), warehouse.toString());
+        return new FixtureCatalog(sdk, () -> {
+            try {
+                sdk.close();
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+        });
+    }
+
+    static FixtureCatalog scopedS3Catalog(Map<String, String> properties) {
+        var connector = new IcebergConnectorFactory().create("iceberg_local", properties, Optional::empty);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(session("compact_db"));
+            return new FixtureCatalog(metadata.catalog(), connector::shutdown);
+        } catch (RuntimeException | Error failure) {
+            try {
+                connector.shutdown();
+            } catch (RuntimeException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    /** Pure fixture qualification; catalog access is restricted to the original ordinary test table. */
+    private record LocalResources(Supplier<FixtureCatalog> openCatalog, String location, CatalogExecutionBinding catalog)
             implements CompactionWorkerResources {
         @Override
         public boolean supports(TaskRequest request, CompactionStageCodec.Work work) {
@@ -236,9 +299,9 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
         @Override
         public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
             if (!supports(request, work)) throw new IllegalStateException("Unqualified local Iceberg stage");
-            var sdk = new HadoopCatalog(new Configuration(), warehouse.toString());
+            var owner = openCatalog.get();
             try {
-                var maintenance = maintenance(sdk, work.schemaName(), work.tableName(),
+                var maintenance = maintenance(owner.catalog(), work.schemaName(), work.tableName(),
                         work.attempt().plan().run());
                 return new Lease() {
                     private boolean closed;
@@ -255,18 +318,14 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
 
                     @Override public void close() {
                         if (closed) return;
-                        try {
-                            sdk.close();
-                            closed = true;
-                        } catch (IOException failure) {
-                            throw new UncheckedIOException(failure);
-                        }
+                        owner.close();
+                        closed = true;
                     }
                 };
             } catch (RuntimeException | Error failure) {
                 try {
-                    sdk.close();
-                } catch (IOException cleanup) {
+                    owner.close();
+                } catch (RuntimeException cleanup) {
                     failure.addSuppressed(cleanup);
                 }
                 throw failure;
@@ -280,7 +339,20 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
 
         public static void main(String[] args) throws Exception {
             Path directory = Path.of(args[0]);
-            var sdk = new LocalResources(Path.of(args[1]), args[2],
+            var config = directory.resolve("catalog.properties");
+            Supplier<FixtureCatalog> catalogOwner;
+            if (Files.exists(config)) {
+                var properties = new Properties();
+                try (var input = Files.newInputStream(config)) {
+                    properties.load(input);
+                }
+                var resolved = new HashMap<String, String>();
+                properties.stringPropertyNames().forEach(key -> resolved.put(key, properties.getProperty(key)));
+                catalogOwner = () -> scopedS3Catalog(resolved);
+            } else {
+                catalogOwner = () -> localCatalog(Path.of(args[1]));
+            }
+            var sdk = new LocalResources(catalogOwner, args[2],
                     CatalogExecutionBinding.parseFrom(Base64.getDecoder().decode(args[3])));
             String secret = args[4];
             String coordinator = "http://127.0.0.1:" + args[5];

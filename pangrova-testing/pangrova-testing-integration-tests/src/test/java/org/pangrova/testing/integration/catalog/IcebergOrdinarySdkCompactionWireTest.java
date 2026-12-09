@@ -31,7 +31,7 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Official ordinary scoped JDBC and S3 SDK COMPACT; no retained-publication or Native admission. */
+/** Official ordinary scoped JDBC and object SDK COMPACT; no retained-publication or Native admission. */
 @Isolated
 class IcebergOrdinarySdkCompactionWireTest {
     private static final TableIdentifier TABLE = TableIdentifier.of("db", "ordinary");
@@ -62,55 +62,16 @@ class IcebergOrdinarySdkCompactionWireTest {
         exerciseS3(MigratedPostgres.create(), directory);
     }
 
+    @Test
+    @Timeout(180)
+    void ordinaryOssV1CompactionPreservesHistoricalRowsAcrossIndependentCatalogReopen() throws Exception {
+        exerciseOss(MigratedPostgres.create(), directory);
+    }
+
     static void exerciseS3(DataSource db, Path directory) throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
             fixture.wire().allowOrdinaryCurrentReads("warehouse/db/ordinary/");
-            var properties = config(db, fixture.wire().endpoint());
-            long original;
-            long compacted;
-            List<String> originalFiles;
-            var connector = new IcebergConnectorFactory().create("lake", properties, Optional::empty);
-            try {
-                var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
-                metadata.createSchema(SESSION, "db", Map.of());
-                var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
-                        Types.NestedField.required(2, "region", Types.StringType.get()));
-                var table = metadata.catalog().createTable(TABLE, schema,
-                        PartitionSpec.builderFor(schema).identity("region").build(),
-                        Map.of(TableProperties.FORMAT_VERSION, "2",
-                                TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, "1048576"));
-                // The official BinPack planner requires five small files per ordinary group.
-                for (long i = 1; i <= 10; i++) append(table, i);
-                original = table.currentSnapshot().snapshotId();
-                originalFiles = dataFiles(table, original);
-                assertThat(originalFiles).hasSize(10);
-                assertThat(rows(table, original)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
-
-                var result = metadata.executeProcedure(SESSION, "compact", Map.of("arg0", TABLE.toString()));
-                assertThat(result).singleElement().satisfies(row -> {
-                    assertThat(row.getString("result")).isEqualTo("compact succeeded");
-                    assertThat(row.getLong("files_compacted")).isEqualTo(10L);
-                    assertThat(row.getLong("files_produced")).isEqualTo(2L);
-                });
-                table.refresh();
-                compacted = table.currentSnapshot().snapshotId();
-                assertThat(table.currentSnapshot().parentId()).isEqualTo(original);
-                assertThat(dataFiles(table, compacted)).hasSize(2).doesNotContainAnyElementsOf(originalFiles);
-                assertThat(rows(table, compacted)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
-            } finally {
-                connector.shutdown();
-            }
-
-            var reopened = new IcebergConnectorFactory().create("lake", properties, Optional::empty);
-            try {
-                var table = ((IcebergMetadata) reopened.getMetadata(SESSION)).catalog().loadTable(TABLE);
-                assertThat(table.currentSnapshot().snapshotId()).isEqualTo(compacted);
-                assertThat(dataFiles(table, original)).isEqualTo(originalFiles);
-                assertThat(rows(table, original)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
-                assertThat(rows(table, compacted)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
-            } finally {
-                reopened.shutdown();
-            }
+            exercise(config(db, fixture.wire().endpoint(), "s3", "us-west-1"));
             assertThat(fixture.wire().requests().stream().filter(request ->
                     request.path().contains("/warehouse/db/ordinary/data/")))
                     .isNotEmpty().allSatisfy(request ->
@@ -118,15 +79,78 @@ class IcebergOrdinarySdkCompactionWireTest {
         });
     }
 
-    private static Map<String, String> config(DataSource db, String endpoint) throws Exception {
+    static void exerciseOss(DataSource db, Path directory) throws Exception {
+        IcebergOrdinaryOssV1WireFixture.exercise(directory, "/fixture-bucket/warehouse/db/ordinary/", fixture -> {
+            exercise(config(db, fixture.endpoint(), "oss", "cn-hangzhou"));
+            assertThat(fixture.requests()).isNotEmpty().allSatisfy(request ->
+                    assertThat(request.authorization()).startsWith("OSS4-HMAC-SHA256"));
+            assertThat(fixture.requests()).anyMatch(request ->
+                    "HEAD".equals(request.method()) && "objectMeta".equals(request.query()));
+            assertThat(fixture.requests().stream()
+                    .filter(request -> request.path().contains("/warehouse/db/ordinary/data/")))
+                    .extracting(IcebergOrdinaryOssV1WireFixture.Request::method).contains("PUT", "GET");
+        });
+    }
+
+    private static void exercise(Map<String, String> properties) throws Exception {
+        long original;
+        long compacted;
+        List<String> originalFiles;
+        var connector = new IcebergConnectorFactory().create("lake", properties, Optional::empty);
+        try {
+            var metadata = (IcebergMetadata) connector.getMetadata(SESSION);
+            metadata.createSchema(SESSION, "db", Map.of());
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.required(2, "region", Types.StringType.get()));
+            var table = metadata.catalog().createTable(TABLE, schema,
+                    PartitionSpec.builderFor(schema).identity("region").build(),
+                    Map.of(TableProperties.FORMAT_VERSION, "2",
+                            TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, "1048576"));
+            // The official BinPack planner requires five small files per ordinary group.
+            for (long i = 1; i <= 10; i++) append(table, i);
+            original = table.currentSnapshot().snapshotId();
+            originalFiles = dataFiles(table, original);
+            assertThat(originalFiles).hasSize(10);
+            assertThat(rows(table, original)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
+
+            var result = metadata.executeProcedure(SESSION, "compact", Map.of("arg0", TABLE.toString()));
+            assertThat(result).singleElement().satisfies(row -> {
+                assertThat(row.getString("result")).isEqualTo("compact succeeded");
+                assertThat(row.getLong("files_compacted")).isEqualTo(10L);
+                assertThat(row.getLong("files_produced")).isEqualTo(2L);
+            });
+            table.refresh();
+            compacted = table.currentSnapshot().snapshotId();
+            assertThat(table.currentSnapshot().parentId()).isEqualTo(original);
+            assertThat(dataFiles(table, compacted)).hasSize(2).doesNotContainAnyElementsOf(originalFiles);
+            assertThat(rows(table, compacted)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
+        } finally {
+            connector.shutdown();
+        }
+
+        var reopened = new IcebergConnectorFactory().create("lake", properties, Optional::empty);
+        try {
+            var table = ((IcebergMetadata) reopened.getMetadata(SESSION)).catalog().loadTable(TABLE);
+            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(compacted);
+            assertThat(dataFiles(table, original)).isEqualTo(originalFiles);
+            assertThat(rows(table, original)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
+            assertThat(rows(table, compacted)).containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
+        } finally {
+            reopened.shutdown();
+        }
+    }
+
+    private static Map<String, String> config(DataSource db, String endpoint, String scheme, String region)
+            throws Exception {
+        String prefix = "native.storage." + scheme + ".";
         var properties = new HashMap<>(Map.ofEntries(
-                Map.entry("type", "jdbc"), Map.entry("warehouse", "s3://fixture-bucket/warehouse"),
-                Map.entry("native.storage.s3.endpoint", endpoint),
-                Map.entry("native.storage.s3.region", "us-west-1"),
-                Map.entry("native.storage.s3.path-style-access", "true"),
-                Map.entry("native.storage.s3.tls-enabled", "true"),
-                Map.entry("native.storage.s3.access-key", "fixture"),
-                Map.entry("native.storage.s3.secret-key", "fixture")));
+                Map.entry("type", "jdbc"), Map.entry("warehouse", scheme + "://fixture-bucket/warehouse"),
+                Map.entry(prefix + "endpoint", endpoint),
+                Map.entry(prefix + "region", region),
+                Map.entry(prefix + "path-style-access", "true"),
+                Map.entry(prefix + "tls-enabled", "true"),
+                Map.entry(prefix + "access-key", "fixture"),
+                Map.entry(prefix + "secret-key", "fixture")));
         try (var connection = db.getConnection()) {
             properties.put("uri", connection.getMetaData().getURL().split("\\?", 2)[0]);
             properties.put("jdbc.user", connection.getMetaData().getUserName());

@@ -143,12 +143,25 @@ PaimonFilesMetadataReader::Schema PaimonFilesMetadataReader::schema(const std::s
   };
   result.partitions = positions("partitionKeys", false);
   result.keys = positions("primaryKeys", true);
+  // Historical field order need not follow IDs after an SDK column move.
+  // Retain only one compact ordinal per already validated, unique field ID.
+  result.sorted_by_id.resize(result.fields.size());
+  std::iota(result.sorted_by_id.begin(), result.sorted_by_id.end(), 0);
+  std::sort(result.sorted_by_id.begin(), result.sorted_by_id.end(), [&](int left, int right) {
+    return result.fields[left].id < result.fields[right].id;
+  });
   result.sorted.resize(result.fields.size());
   std::iota(result.sorted.begin(), result.sorted.end(), 0);
   std::sort(result.sorted.begin(), result.sorted.end(), [&](int left, int right) {
     return javaKey(result.fields[left].name) < javaKey(result.fields[right].name);
   });
   return result;
+}
+
+int PaimonFilesMetadataReader::Schema::fieldOrdinal(int64_t id) const {
+  const auto found = std::lower_bound(sorted_by_id.begin(), sorted_by_id.end(), id,
+      [&](int ordinal, int64_t expected) { return fields[ordinal].id < expected; });
+  return found != sorted_by_id.end() && fields[*found].id == id ? *found : -1;
 }
 
 PaimonFilesMetadataReader::PaimonFilesMetadataReader(const protocol::v2::PinnedMetadataObject& manifest,
@@ -307,15 +320,14 @@ std::array<std::string, 3> PaimonFilesMetadataReader::stats(const folly::dynamic
   for (int readIndex : read.sorted) {
     if (static_cast<size_t>(readIndex) >= length) continue;
     const auto& field = read.fields[readIndex];
-    auto origin = std::find_if(source.fields.begin(), source.fields.end(),
-        [&](const auto& old) { return old.id == field.id; });
-    int index = origin == source.fields.end() ? -1 : std::distance(source.fields.begin(), origin);
+    int index = source.fieldOrdinal(field.id);
+    const auto* origin = index < 0 ? nullptr : &source.fields[index];
     if (index >= 0 && !dense.isNull()) {
       auto position = std::find(dense.begin(), dense.end(), folly::dynamic(origin->name));
       index = position == dense.end() ? -1 : std::distance(dense.begin(), position);
     }
     std::optional<std::string> nulls, minimum, maximum;
-    if (origin == source.fields.end()) nulls = std::to_string(number(data, "_ROW_COUNT"));
+    if (!origin) nulls = std::to_string(number(data, "_ROW_COUNT"));
     else if (index >= 0) {
       minimum = low.text(index, origin->type, field.type);
       maximum = high.text(index, origin->type, field.type);

@@ -12,13 +12,13 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.orc.GenericOrcWriter;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
-import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.orc.ORC;
 import org.apache.iceberg.parquet.Parquet;
@@ -29,6 +29,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -92,10 +93,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
+import org.postgresql.ds.PGSimpleDataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Actual local SDK/HTTP Worker/PG qualification, not production storage or Native Worker installation. */
+/** Actual ordinary SDK/HTTP Worker/PG qualification, not production retained storage or Native installation. */
+@Isolated
 class IcebergIndependentCompactionWireTest {
     private static final long MIB = IcebergIndependentCompactionWorker.MIB;
     private static final Schema SCHEMA = new Schema(
@@ -133,6 +137,31 @@ class IcebergIndependentCompactionWireTest {
     void independentOfficialIcebergWorkerCompactsMixedPlainFileFormats() throws Exception {
         exercise(MigratedPostgres.create(), directory, FileFormat.ORC, InputCohort.ROWS,
                 List.of(FileFormat.PARQUET, FileFormat.ORC, FileFormat.ORC, FileFormat.PARQUET));
+    }
+
+    @Test
+    @Timeout(180)
+    void independentOfficialS3SdkWorkerSettlesOriginalPagesBeforeAtomicPublication() throws Exception {
+        exerciseS3(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseS3(DataSource db, Path directory) throws Exception {
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
+            fixture.wire().allowOrdinaryCurrentReads("warehouse/compact_db/independent_items/");
+            var properties = s3Properties(db, fixture.wire().endpoint());
+            var catalog = declareCatalog(db, properties);
+            Path trust = directory.resolve("s3-worker-trust.jks");
+            fixture.wire().writeTrustStore(trust, "test-fixture".toCharArray());
+            exercise(db, FileFormat.PARQUET, InputCohort.ROWS,
+                    Collections.nCopies(4, FileFormat.PARQUET), catalog,
+                    () -> IcebergIndependentCompactionWorker.scopedS3Catalog(properties),
+                    location -> IcebergIndependentCompactionWorker.startScopedS3(directory.resolve("worker"),
+                            properties, trust, location, catalog));
+            assertThat(fixture.wire().requests().stream().filter(request ->
+                    request.path().contains("/warehouse/compact_db/independent_items/data/")))
+                    .isNotEmpty().allSatisfy(request ->
+                            assertThat(request.authorization()).startsWith("AWS4-HMAC-SHA256 "));
+        });
     }
 
     static void exercise(DataSource db, Path directory) throws Exception {
@@ -185,9 +214,26 @@ class IcebergIndependentCompactionWireTest {
     static void exercise(DataSource db, Path directory, FileFormat outputFormat, InputCohort cohort,
             List<FileFormat> rowFileFormats) throws Exception {
         var warehouse = Files.createDirectory(directory.resolve("warehouse"));
-        var catalog = declareCatalog(db, warehouse);
-        try (var sdk = new HadoopCatalog(new Configuration(), warehouse.toString())) {
-            sdk.createNamespace(Namespace.of("compact_db"));
+        var catalog = declareCatalog(db, Map.of("warehouse", warehouse.toUri().toString(),
+                "catalog-type", "hadoop"));
+        exercise(db, outputFormat, cohort, rowFileFormats, catalog,
+                () -> IcebergIndependentCompactionWorker.localCatalog(warehouse),
+                location -> IcebergIndependentCompactionWorker.start(directory.resolve("worker"),
+                        warehouse, location, catalog));
+    }
+
+    @FunctionalInterface
+    private interface WorkerStarter {
+        IcebergIndependentCompactionWorker start(String location) throws Exception;
+    }
+
+    private static void exercise(DataSource db, FileFormat outputFormat, InputCohort cohort,
+            List<FileFormat> rowFileFormats, CatalogExecutionBinding catalog,
+            Supplier<IcebergIndependentCompactionWorker.FixtureCatalog> openCatalog, WorkerStarter workerStarter)
+            throws Exception {
+        try (var owner = openCatalog.get()) {
+            var sdk = owner.catalog();
+            ((SupportsNamespaces) sdk).createNamespace(Namespace.of("compact_db"));
             var table = sdk.createTable(ID, SCHEMA, PartitionSpec.builderFor(SCHEMA).identity("name").build(),
                     Map.of("format-version", "2", TableProperties.DEFAULT_FILE_FORMAT,
                             outputFormat.name().toLowerCase(Locale.ROOT), TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
@@ -228,8 +274,7 @@ class IcebergIndependentCompactionWireTest {
             assertConfiguredPlanIdentity(sdk, table, plan, outputFormat);
             prepare(db, sdk, plan, cohort.pages());
             var completed = new ArrayList<CompactionPageAuthority.State>();
-            try (var worker = IcebergIndependentCompactionWorker.start(directory.resolve("worker"),
-                    warehouse, table.location(), catalog)) {
+            try (var worker = workerStarter.start(table.location())) {
                 register(db, worker.endpoint());
                 var cursor = CompactionPlanPage.Cursor.start(plan);
                 while (true) {
@@ -248,7 +293,8 @@ class IcebergIndependentCompactionWireTest {
             assertThat(completed).hasSize(cohort.pages());
             // A separate SDK catalog and fresh persistence objects consume only the
             // original settled Worker receipts. The actual Worker JVM has exited.
-            try (var successor = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+            try (var successorOwner = openCatalog.get()) {
+                var successor = successorOwner.catalog();
                 var reopened = successor.loadTable(ID);
                 var pages = new JdbcCompactionPageAuthority(db);
                 var replay = new org.pangrova.coordinator.query.statement.CompactionSettlementReplay(plan);
@@ -439,14 +485,14 @@ class IcebergIndependentCompactionWireTest {
                 .setDeadlineEpochMs(deadline.toEpochMilli()).setCompactionStage(CompactionStageCodec.encode(work)).build();
     }
 
-    private static CatalogExecutionBinding declareCatalog(DataSource db, Path warehouse) throws Exception {
+    private static CatalogExecutionBinding declareCatalog(DataSource db, Map<String, String> properties)
+            throws Exception {
         // Real fixture tenant and durable deployment; not production Worker inventory.
         try (var conn = db.getConnection(); var sql = conn.createStatement()) {
             sql.executeUpdate("INSERT INTO tenants(tenant_id,name,status,created_at,updated_at)"
                     + " VALUES('tenant','tenant','ACTIVE',now(),now())");
             sql.executeUpdate("INSERT INTO tenant_user_memberships(user_principal,tenant_id) VALUES('alice','tenant')");
         }
-        var properties = Map.of("warehouse", warehouse.toUri().toString(), "catalog-type", "hadoop");
         var descriptor = new CatalogDescriptor("iceberg_local", CatalogType.CONNECTOR, "iceberg",
                 CatalogState.ACTIVE, properties, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
@@ -456,6 +502,27 @@ class IcebergIndependentCompactionWireTest {
         return CatalogExecutionBinding.newBuilder().setCatalogName("iceberg_local").setConnectorProvider("iceberg")
                 .setCatalogIncarnationId(descriptor.incarnationId()).setCatalogRevision(1)
                 .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration)).build();
+    }
+
+    private static Map<String, String> s3Properties(DataSource db, String endpoint) throws Exception {
+        var properties = new java.util.HashMap<>(Map.ofEntries(
+                Map.entry("type", "jdbc"), Map.entry("warehouse", "s3://fixture-bucket/warehouse"),
+                Map.entry("native.storage.s3.endpoint", endpoint),
+                Map.entry("native.storage.s3.region", "us-west-1"),
+                Map.entry("native.storage.s3.path-style-access", "true"),
+                Map.entry("native.storage.s3.tls-enabled", "true"),
+                Map.entry("native.storage.s3.access-key", "fixture"),
+                Map.entry("native.storage.s3.secret-key", "fixture")));
+        try (var connection = db.getConnection()) {
+            properties.put("uri", connection.getMetaData().getURL().split("\\?", 2)[0]);
+            properties.put("jdbc.user", connection.getMetaData().getUserName());
+            properties.put("jdbc.schema-version", "V1");
+            properties.put("jdbc.currentSchema", connection.getSchema());
+            if (db instanceof PGSimpleDataSource pg && pg.getPassword() != null) {
+                properties.put("jdbc.password", pg.getPassword());
+            }
+        }
+        return Map.copyOf(properties);
     }
 
     private static void register(DataSource db, IcebergIndependentCompactionWorker.Endpoint endpoint) throws Exception {

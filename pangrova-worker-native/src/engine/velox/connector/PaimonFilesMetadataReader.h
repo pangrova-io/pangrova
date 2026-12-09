@@ -32,6 +32,8 @@ class PaimonFilesMetadataReader final {
     std::optional<std::string> partition_default_name;
     std::vector<int> keys;
     std::vector<int> sorted;
+    std::vector<int> sorted_by_id;
+    int fieldOrdinal(int64_t id) const;
   };
   struct Selection { std::string uri; bool seen = false; };
   static Schema schema(const std::string& json, uint64_t id);
