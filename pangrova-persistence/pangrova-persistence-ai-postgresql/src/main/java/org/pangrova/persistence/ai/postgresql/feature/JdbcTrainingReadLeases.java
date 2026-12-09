@@ -476,6 +476,13 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
             WHERE read_purpose IN ('PUBLIC','MATERIALIZED_QUALIFICATION') AND state='CLOSING'
             """;
     private static final String CLOSING_READ_KEY = "(tenant_id COLLATE \"C\",read_id COLLATE \"C\")";
+    private static final String CLOSING_READ_WINDOW = CLOSING_DATA_READS
+            + " AND " + CLOSING_READ_KEY + " <= (?,?)";
+    private static final String CLOSING_READ_ORDER =
+            " ORDER BY tenant_id COLLATE \"C\",read_id COLLATE \"C\" LIMIT ?";
+    private static final String FIRST_CLOSING_READS = CLOSING_READ_WINDOW + CLOSING_READ_ORDER;
+    private static final String NEXT_CLOSING_READS = CLOSING_READ_WINDOW
+            + " AND " + CLOSING_READ_KEY + " > (?,?)" + CLOSING_READ_ORDER;
 
     ClosingReadPage closingDataReads(Optional<ClosingReadCursor> after, int limit) {
         Objects.requireNonNull(after, "Dataset closing read cursor");
@@ -506,11 +513,10 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
 
     private static List<ReadIdentity> closingReadWindow(Connection connection, Optional<ReadIdentity> after,
             ReadIdentity through, int limit) throws SQLException {
-        var sql = CLOSING_DATA_READS + " AND " + CLOSING_READ_KEY + " <= (?,?)"
-                + (after.isPresent() ? " AND " + CLOSING_READ_KEY + " > (?,?)" : "")
-                + " ORDER BY tenant_id COLLATE \"C\",read_id COLLATE \"C\" LIMIT ?";
         var identities = new ArrayList<ReadIdentity>(limit);
-        try (var query = connection.prepareStatement(sql)) {
+        try (var query = after.isPresent()
+                ? connection.prepareStatement(NEXT_CLOSING_READS)
+                : connection.prepareStatement(FIRST_CLOSING_READS)) {
             int index = 1;
             query.setString(index++, through.tenantId());
             query.setString(index++, through.readId());

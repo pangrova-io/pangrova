@@ -230,11 +230,10 @@ final class JdbcTrainingReadIndex {
         requireCompletePages(connection, version);
         var outputs = new ArrayList<GenerationOutput>();
         var pages = new HashMap<String, String>();
-        try (var query = connection.prepareStatement("""
-                SELECT o.page_id,%s
+        try (var query = connection.prepareStatement("SELECT o.page_id," + INDEX_OUTPUT_COLUMNS + "\n" + """
                 FROM artifact_build_outputs o WHERE tenant_id=? AND job_id=?
                 FOR SHARE
-                """.formatted(INDEX_OUTPUT_COLUMNS))) {
+                """)) {
             bind(query, version);
             query.setMaxRows(TabularOutputCohortContract.MAX_MANIFEST_OBJECTS + 1);
             try (var rows = query.executeQuery()) {
@@ -308,8 +307,8 @@ final class JdbcTrainingReadIndex {
             throw new IllegalArgumentException("Invalid Training Dataset indexed page bounds");
         }
         var accumulator = new PageAccumulator(start, stop, maxBytes, maxObjects);
-        try (var query = connection.prepareStatement("""
-                SELECT s.segment_index,s.row_start,s.row_stop,s.merkle_proof,%s
+        try (var query = connection.prepareStatement(
+                "SELECT s.segment_index,s.row_start,s.row_stop,s.merkle_proof," + INDEX_OUTPUT_COLUMNS + "\n" + """
                 FROM (SELECT * FROM training_dataset_read_segments
                     WHERE tenant_id=? AND job_id=? AND row_stop>?
                         AND row_stop<=COALESCE((SELECT terminal.row_stop
@@ -321,7 +320,7 @@ final class JdbcTrainingReadIndex {
                     WHERE o.tenant_id=s.tenant_id AND o.job_id=s.job_id
                         AND o.page_id=s.page_id AND o.object_id=s.object_id LIMIT 1) o ON TRUE
                 ORDER BY s.row_stop
-                """.formatted(INDEX_OUTPUT_COLUMNS))) {
+                """)) {
             bind(query, version);
             query.setLong(3, start);
             bind(query, version, 4);
