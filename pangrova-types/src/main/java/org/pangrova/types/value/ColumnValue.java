@@ -5,6 +5,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -50,6 +51,13 @@ public sealed interface ColumnValue {
     }
 
     record DateValue(LocalDate value) implements ColumnValue {
+    }
+
+    /** Time of day with its exact Java nanosecond value, independent of provider storage units. */
+    record TimeValue(LocalTime value) implements ColumnValue {
+        public TimeValue {
+            java.util.Objects.requireNonNull(value, "TIME value");
+        }
     }
 
     record TimestampValue(LocalDateTime value) implements ColumnValue {
@@ -258,6 +266,9 @@ public sealed interface ColumnValue {
         if (raw instanceof LocalDate value) {
             return new DateValue(value);
         }
+        if (raw instanceof LocalTime value) {
+            return new TimeValue(value);
+        }
         if (raw instanceof LocalDateTime value) {
             return new TimestampValue(value);
         }
@@ -309,6 +320,9 @@ public sealed interface ColumnValue {
             return value.value();
         }
         if (columnValue instanceof DateValue value) {
+            return value.value();
+        }
+        if (columnValue instanceof TimeValue value) {
             return value.value();
         }
         if (columnValue instanceof TimestampValue value) {

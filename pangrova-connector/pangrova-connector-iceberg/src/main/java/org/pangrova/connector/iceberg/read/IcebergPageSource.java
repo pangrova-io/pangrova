@@ -159,6 +159,7 @@ public class IcebergPageSource implements ConnectorPageSource {
             case DECIMAL -> java.math.BigDecimal.class;
             case BINARY, FIXED -> byte[].class;
             case DATE -> java.time.LocalDate.class;
+            case TIME -> java.time.LocalTime.class;
             case TIMESTAMP, TIMESTAMP_NANO -> java.time.LocalDateTime.class;
             case UUID -> java.util.UUID.class;
             default -> Object.class;

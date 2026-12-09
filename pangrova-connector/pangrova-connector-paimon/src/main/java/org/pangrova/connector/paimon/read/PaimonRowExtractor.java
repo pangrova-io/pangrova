@@ -24,6 +24,8 @@ import java.util.LinkedHashMap;
 @Internal
 public final class PaimonRowExtractor {
 
+    private static final long NANOS_PER_MILLISECOND = 1_000_000L;
+
     private PaimonRowExtractor() {}
 
     /** Extracts one exact SDK value without coercing its declared precision. */
@@ -43,6 +45,8 @@ public final class PaimonRowExtractor {
         if (values.isNullAt(ordinal)) return new ColumnValue.NullValue();
         return switch (type.getTypeRoot()) {
             case DATE -> new ColumnValue.DateValue(java.time.LocalDate.ofEpochDay(values.getInt(ordinal)));
+            case TIME_WITHOUT_TIME_ZONE -> new ColumnValue.TimeValue(
+                    java.time.LocalTime.ofNanoOfDay(values.getInt(ordinal) * NANOS_PER_MILLISECOND));
             case ARRAY -> array(values.getArray(ordinal), (ArrayType) type);
             case MAP -> map(values.getMap(ordinal), (MapType) type);
             case ROW -> {
@@ -88,7 +92,8 @@ public final class PaimonRowExtractor {
     static Class<?> canonicalValueClass(DataType type) {
         return switch (type.getTypeRoot()) {
             case BOOLEAN -> Boolean.class;
-            case TINYINT, SMALLINT, INTEGER, TIME_WITHOUT_TIME_ZONE -> Integer.class;
+            case TINYINT, SMALLINT, INTEGER -> Integer.class;
+            case TIME_WITHOUT_TIME_ZONE -> java.time.LocalTime.class;
             case DATE -> java.time.LocalDate.class;
             case BIGINT -> Long.class;
             case FLOAT -> Float.class;
