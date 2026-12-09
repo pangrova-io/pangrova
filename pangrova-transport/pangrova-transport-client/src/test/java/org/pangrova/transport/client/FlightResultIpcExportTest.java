@@ -10,6 +10,7 @@ import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.dictionary.Dictionary;
 import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
@@ -32,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -140,6 +142,42 @@ class FlightResultIpcExportTest {
         assertThat(decoded.columns().get(0).sqlType()).isEqualTo(java.sql.Types.VARCHAR);
         assertThat(decoded.rows()).extracting(row -> row[0])
                 .containsExactly("湖", null, "warehouse", "湖", "river", null, "harbor", "river");
+    }
+
+    @Test
+    void sequenceRetainsNestedDictionaryValuesWithPageLocalIds(@TempDir Path directory) throws Exception {
+        Path output = directory.resolve("nested-dictionary.arrow");
+        try (var allocator = new RootAllocator(WINDOW);
+                var first = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
+                        new NestedDictionaryProducer(allocator, 101, "湖", "warehouse")).build().start();
+                var second = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
+                        new NestedDictionaryProducer(allocator, 202, "river", "harbor")).build().start();
+                var fetcher = new FlightResultFetcher(ResultTransportSecurity.systemTrust(false), WINDOW);
+                var target = FileChannel.open(output, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                var sequence = fetcher.openArrowIpcSequence(target, List.of("items"))) {
+            assertThat(sequence.append(endpoint(first), deadline(), 2)).isEqualTo(2);
+            assertThat(sequence.append(endpoint(second), deadline(), 2)).isEqualTo(2);
+            sequence.finish();
+            target.force(true);
+            assertThat(fetcher.peakAllocatedBytes()).isLessThanOrEqualTo(WINDOW);
+        }
+        var rows = ArrowBatchDecoder.decode(Files.readAllBytes(output)).rows();
+        assertThat(rows).hasSize(4);
+        assertThat(rows.get(0)).containsExactly(Arrays.asList("湖", null, "warehouse"));
+        assertThat(rows.get(1)).containsExactly(List.of("warehouse"));
+        assertThat(rows.get(2)).containsExactly(Arrays.asList("river", null, "harbor"));
+        assertThat(rows.get(3)).containsExactly(List.of("harbor"));
+        try (var allocator = new RootAllocator(WINDOW); var input = Files.newInputStream(output);
+                var reader = new ArrowStreamReader(input, allocator)) {
+            var root = reader.getVectorSchemaRoot();
+            assertThat(root.getSchema().getCustomMetadata()).containsEntry("fixture", "logical-sequence");
+            var item = root.getSchema().getFields().get(0).getChildren().get(0);
+            assertThat(item.getDictionary().getId()).isEqualTo(101);
+            assertThat(item.getMetadata()).containsEntry("logical", "labels");
+            int count = 0;
+            while (reader.loadNextBatch()) count += root.getRowCount();
+            assertThat(count).isEqualTo(4);
+        }
     }
 
     @Test
@@ -328,6 +366,54 @@ class FlightResultIpcExportTest {
                 listener.putNext();
                 indexes.setSafe(0, 1);
                 indexes.setSafe(1, 0);
+                root.setRowCount(2);
+                listener.putNext();
+                listener.completed();
+            } catch (RuntimeException failure) {
+                listener.error(failure);
+            }
+        }
+    }
+
+    private static final class NestedDictionaryProducer extends NoOpFlightProducer {
+        private final RootAllocator allocator;
+        private final long id;
+        private final String first;
+        private final String second;
+
+        NestedDictionaryProducer(RootAllocator allocator, long id, String first, String second) {
+            this.allocator = allocator;
+            this.id = id;
+            this.first = first;
+            this.second = second;
+        }
+
+        @Override
+        public void getStream(CallContext context, Ticket ticket, ServerStreamListener listener) {
+            var encoding = new DictionaryEncoding(id, false, new ArrowType.Int(32, true));
+            var item = new Field("item", new FieldType(true, encoding.getIndexType(), encoding,
+                    Map.of("logical", "labels")), List.of());
+            var list = new Field("items", FieldType.nullable(ArrowType.List.INSTANCE), List.of(item));
+            var schema = new Schema(List.of(list), Map.of("fixture", "logical-sequence"));
+            var values = new VarCharVector("labels-" + id, allocator);
+            try (var provider = new DictionaryProvider.MapDictionaryProvider(new Dictionary(values, encoding));
+                    var root = VectorSchemaRoot.create(schema, allocator)) {
+                values.allocateNew();
+                values.setSafe(0, first.getBytes(StandardCharsets.UTF_8));
+                values.setSafe(1, second.getBytes(StandardCharsets.UTF_8));
+                values.setValueCount(2);
+                root.allocateNew();
+                listener.start(root, provider, new IpcOption());
+                var lists = (ListVector) root.getVector(0);
+                var indexes = (IntVector) lists.getDataVector();
+                int start = lists.startNewValue(0);
+                indexes.setSafe(start, 0);
+                indexes.setNull(start + 1);
+                indexes.setSafe(start + 2, 1);
+                lists.endValue(0, 3);
+                start = lists.startNewValue(1);
+                indexes.setSafe(start, 1);
+                lists.endValue(1, 1);
                 root.setRowCount(2);
                 listener.putNext();
                 listener.completed();

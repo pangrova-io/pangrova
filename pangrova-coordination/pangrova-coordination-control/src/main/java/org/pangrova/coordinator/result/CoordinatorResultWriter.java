@@ -6,6 +6,7 @@ import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
+import org.apache.arrow.vector.TimeMicroVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -21,6 +22,7 @@ import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 
 import java.nio.charset.StandardCharsets;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -124,6 +126,7 @@ public final class CoordinatorResultWriter {
             BigIntVector.class, (v, r, raw) -> ((BigIntVector) v).setSafe(r, ((Number) raw).longValue()),
             Float8Vector.class, (v, r, raw) -> ((Float8Vector) v).setSafe(r, ((Number) raw).doubleValue()),
             Float4Vector.class, (v, r, raw) -> ((Float4Vector) v).setSafe(r, ((Number) raw).floatValue()),
+            TimeMicroVector.class, (v, r, raw) -> ((TimeMicroVector) v).setSafe(r, timeMicros((LocalTime) raw)),
             BitVector.class, (v, r, raw) -> ((BitVector) v).setSafe(r, ((Boolean) raw) ? 1 : 0),
             VarBinaryVector.class, (v, r, raw) -> ((VarBinaryVector) v).setSafe(r, (byte[]) raw),
             VarCharVector.class, (v, r, raw) -> ((VarCharVector) v)
@@ -159,6 +162,7 @@ public final class CoordinatorResultWriter {
             PangrovaType.DOUBLE, new ArrowType.FloatingPoint(FloatingPointPrecision.DOUBLE),
             PangrovaType.BOOLEAN, ArrowType.Bool.INSTANCE,
             PangrovaType.VARCHAR, ArrowType.Utf8.INSTANCE,
+            PangrovaType.TIME, new ArrowType.Time(TimeUnit.MICROSECOND, 64),
             PangrovaType.VARBINARY, ArrowType.Binary.INSTANCE);
 
     private static final Map<Class<? extends ColumnValue>, java.util.function.Function<ColumnValue, ArrowType>>
@@ -172,12 +176,23 @@ public final class CoordinatorResultWriter {
             Map.entry(ColumnValue.BytesValue.class, cv -> declaredArrowType(PangrovaType.VARBINARY)),
             Map.entry(ColumnValue.DecimalValue.class, cv -> new ArrowType.Decimal(DECIMAL_PRECISION, 10, 128)),
             Map.entry(ColumnValue.DateValue.class, cv -> new ArrowType.Date(DateUnit.DAY)),
+            Map.entry(ColumnValue.TimeValue.class, cv -> declaredArrowType(PangrovaType.TIME)),
             Map.entry(ColumnValue.TimestampValue.class, cv -> new ArrowType.Timestamp(TimeUnit.MICROSECOND, null)),
             Map.entry(ColumnValue.VectorValue.class, cv -> {
                 int dim = ((ColumnValue.VectorValue) cv).value().length;
                 return new ArrowType.FixedSizeList(dim);
             })
     );
+
+    private static long timeMicros(LocalTime time) {
+        // The SQL type system supports TIME through precision six. Do not
+        // silently round a neutral value if a caller supplied finer data.
+        long nanos = time.toNanoOfDay();
+        if (nanos % 1_000 != 0) {
+            throw new IllegalArgumentException("TIME exceeds microsecond result precision");
+        }
+        return nanos / 1_000;
+    }
 
     private static ArrowType declaredArrowType(PangrovaType type) {
         ArrowType arrowType = SCALAR_ARROW_TYPES.get(type);

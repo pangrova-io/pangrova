@@ -7,6 +7,7 @@
 #include <arrow/buffer.h>
 #include <arrow/type.h>
 #include <arrow/util/byte_size.h>
+#include <arrow/util/bitmap_ops.h>
 #include <arrow/util/key_value_metadata.h>
 
 #include <stdexcept>
@@ -57,6 +58,18 @@ bool compatible(const arrow::Field& physical, const arrow::Field& logical,
   return true;
 }
 
+// A changed Struct/Blob offset buffer is rebased to the visible row window.
+// Validity may share a byte-aligned slice or copy just its unaligned bits.
+arrow::Result<std::shared_ptr<arrow::Buffer>> visibleValidity(
+    const arrow::ArrayData& from, arrow::MemoryPool* pool) {
+  const auto& bitmap = from.buffers.at(0);
+  if (!bitmap || from.offset == 0) return bitmap;
+  if (from.offset % 8 == 0) {
+    return arrow::SliceBuffer(bitmap, from.offset / 8, (from.length + 7) / 8);
+  }
+  return arrow::internal::CopyBitmap(pool, bitmap->data(), from.offset, from.length);
+}
+
 arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
     const std::shared_ptr<arrow::ArrayData>& from,
     const std::shared_ptr<arrow::DataType>& to, arrow::MemoryPool* pool) {
@@ -64,23 +77,41 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
   auto result = from->Copy();
   result->type = to;
   if (from->type->id() == arrow::Type::BINARY && to->id() == arrow::Type::LARGE_BINARY) {
-    // Keep the original Arrow element offset, including sliced children of a
-    // struct. ValidateFull has already checked the entire referenced extent.
-    const auto count = from->offset + from->length + 1;
+    // Widen only visible offsets, rebasing them against a zero-copy slice
+    // of the original payload. IPC writers then receive a normal zero-offset
+    // array, including for a slice far into a struct.
+    const auto count = from->length + 1;
     if (count <= 0 || count > static_cast<int64_t>(blob_input::kMaxBatchBytes / sizeof(int64_t))) {
       return arrow::Status::CapacityError("Original Blob offsets exceed the logical batch grant");
     }
     ARROW_ASSIGN_OR_RAISE(auto offsets, arrow::AllocateBuffer(count * sizeof(int64_t), pool));
     const auto* old = from->GetValues<int32_t>(1, 0);
     auto* widened = reinterpret_cast<int64_t*>(offsets->mutable_data());
+    const auto begin = old[from->offset];
+    const auto end = old[from->offset + from->length];
     for (int64_t index = 0; index < count; ++index) {
-      widened[index] = old[index];
+      widened[index] = old[from->offset + index] - begin;
     }
+    const auto& payload = from->buffers[2];
+    if (payload && (begin != 0 || end != payload->size())) {
+      result->buffers[2] = arrow::SliceBuffer(payload, begin, end - begin);
+    }
+    ARROW_ASSIGN_OR_RAISE(result->buffers[0], visibleValidity(*from, pool));
     result->buffers[1] = std::move(offsets);
+    result->offset = 0;
     return result;
   }
+  const bool structWindow = from->type->id() == arrow::Type::STRUCT;
+  if (structWindow) {
+    ARROW_ASSIGN_OR_RAISE(result->buffers[0], visibleValidity(*from, pool));
+    result->offset = 0;
+  }
   for (int i = 0; i < to->num_fields(); ++i) {
-    ARROW_ASSIGN_OR_RAISE(result->child_data[i], bindData(from->child_data[i], to->field(i)->type(), pool));
+    auto child = from->child_data[i];
+    if (structWindow && (from->offset != 0 || child->length != from->length)) {
+      child = child->Slice(from->offset, from->length);
+    }
+    ARROW_ASSIGN_OR_RAISE(result->child_data[i], bindData(child, to->field(i)->type(), pool));
   }
   return result;
 }

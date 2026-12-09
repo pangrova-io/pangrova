@@ -181,11 +181,12 @@ void runPhysicalProjection() {
   require(projected->schema()->Equals(*logical, true), "restore the complete frozen logical schema");
   auto originalBlob = std::static_pointer_cast<arrow::StructArray>(physical->column(1));
   auto logicalBlob = std::static_pointer_cast<arrow::StructArray>(projected->column(1));
-  auto originalData = originalBlob->field(0);
+  auto originalData = std::static_pointer_cast<arrow::BinaryArray>(originalBlob->field(0));
   auto logicalData = std::static_pointer_cast<arrow::LargeBinaryArray>(logicalBlob->field(0));
   require(logicalData->GetString(0) == "physical-3" && logicalData->GetString(93) == "physical-96",
       "preserve actual child offsets in sliced struct batches");
-  require(originalData->data()->buffers[2] == logicalData->data()->buffers[2] &&
+  require(originalData->data()->buffers[2]->data() + originalData->value_offset(0) ==
+          logicalData->data()->buffers[2]->data() &&
       physical->column(0)->data()->buffers[1] == projected->column(0)->data()->buffers[1],
       "reuse original media and scalar value buffers");
   require(originalData->data()->buffers[1] != logicalData->data()->buffers[1],
@@ -220,6 +221,91 @@ void runPhysicalProjection() {
     }
   }
   require(rowId == 97, "consumed both independently retained cohorts with a sliced physical source");
+}
+
+// A normal small slice of a larger task batch must not allocate offsets for
+// unselected rows or copy the original media payload, even with two NULL masks.
+void runVisibleOffsetWindow() {
+  constexpr int64_t baseRows = 65'536;
+  constexpr int64_t count = 31;
+  auto pool = arrow::default_memory_pool();
+  auto data = std::make_shared<arrow::BinaryBuilder>(pool);
+  auto uris = std::make_shared<arrow::StringBuilder>(pool);
+  const auto structType = arrow::struct_({arrow::field("data", arrow::binary()),
+      arrow::field("uri", arrow::utf8())});
+  arrow::StructBuilder blobs(structType, pool, {data, uris});
+  arrow::Int64Builder ids(pool);
+  for (int64_t row = 0; row < baseRows; ++row) {
+    checked(ids.Append(row));
+    if (row % 7 == 0) {
+      checked(blobs.AppendNull());
+    } else {
+      checked(blobs.Append());
+      if (row % 3 == 0) checked(data->AppendNull());
+      else checked(data->Append("media-" + std::to_string(row)));
+      checked(uris->AppendNull());
+    }
+  }
+  auto physicalSchema = arrow::schema({arrow::field("id", arrow::int64()),
+      arrow::field("payload", structType)});
+  auto full = arrow::RecordBatch::Make(physicalSchema, baseRows,
+      {checked(ids.Finish()), checked(blobs.Finish())});
+  auto logical = logicalSchema();
+  pangrova::lance::LanceBlobInputProjection projection(physicalSchema, logical);
+  for (const int64_t start : {40'000, 40'003}) {
+    auto batch = full->Slice(start, count);
+    arrow::ProxyMemoryPool projectionPool(pool);
+    auto projected = checked(projection.bind(batch, &projectionPool));
+    auto original = std::static_pointer_cast<arrow::StructArray>(batch->column(1));
+    auto restored = std::static_pointer_cast<arrow::StructArray>(projected->column(1));
+    auto originalData = std::static_pointer_cast<arrow::BinaryArray>(original->field(0));
+    auto restoredData = std::static_pointer_cast<arrow::LargeBinaryArray>(restored->field(0));
+    require(restored->offset() == 0 && restoredData->offset() == 0,
+        "visible Blob offsets and null bitmaps are rebased");
+    require(restoredData->data()->buffers[1]->size() == (count + 1) * sizeof(int64_t),
+        "only the visible Blob offsets are widened");
+    require(originalData->data()->buffers[2]->data() + originalData->value_offset(0) ==
+            restoredData->data()->buffers[2]->data(),
+        "the large original Blob payload remains shared");
+    require(projectionPool.max_memory() <= 512, "bounded offsets and at most two visible NULL bitmaps");
+    for (int64_t row = 0; row < count; ++row) {
+      require(original->IsNull(row) == restored->IsNull(row) &&
+          originalData->IsNull(row) == restoredData->IsNull(row), "preserve both NULL masks");
+      if (!originalData->IsNull(row)) {
+        require(originalData->GetString(row) == restoredData->GetString(row), "exact selected media bytes");
+      }
+    }
+    std::cout << "visible_blob_offsets base_rows=" << baseRows << " start=" << start
+        << " selected_rows=" << count << " offset_bytes=" << restoredData->data()->buffers[1]->size()
+        << " projection_peak_bytes=" << projectionPool.max_memory() << std::endl;
+
+    // Exercise actual serialization, retained version receipt and ordered
+    // local provider reopen, not only the Arrow array in memory.
+    pangrova::test::TestTempDirectory directory;
+    pangrova::test::TestTempDirectory reopened;
+    LanceBlobInputSpool spool(directory.path(), logical, pool, count, 8192, 16384, 4,
+        [] { return false; }, physicalSchema);
+    spool.appendPhysical(batch);
+    auto retained = retainAndRestore(spool.finish(), reopened.path(), "visible-" + std::to_string(start));
+    auto input = checked(LanceBlobInputReader::open(std::move(retained), logical, count, 16384,
+        std::shared_ptr<arrow::MemoryPool>(pool, [](auto*) {}), [] { return false; }));
+    auto reopenedBatch = checked(input->Next());
+    require(reopenedBatch && reopenedBatch->num_rows() == count, "reopen all selected Blob rows");
+    auto reopenedIds = std::static_pointer_cast<arrow::Int64Array>(reopenedBatch->column(0));
+    auto reopenedBlob = std::static_pointer_cast<arrow::StructArray>(reopenedBatch->column(1));
+    auto reopenedData = std::static_pointer_cast<arrow::LargeBinaryArray>(reopenedBlob->field(0));
+    for (int64_t row = 0; row < count; ++row) {
+      require(reopenedIds->Value(row) == start + row && reopenedBlob->IsNull(row) == original->IsNull(row),
+          "exact visible IDs and parent validity after IPC reopen");
+      if (!original->IsNull(row)) {
+        require(reopenedData->IsNull(row) == originalData->IsNull(row), "exact visible media validity");
+        if (!originalData->IsNull(row)) {
+          require(reopenedData->GetString(row) == originalData->GetString(row), "exact retained media bytes");
+        }
+      }
+    }
+    require(!checked(input->Next()), "read exactly the selected cohort");
+  }
 }
 
 // Real process-local file owner: this exercises the same lifetime slot used
@@ -374,6 +460,7 @@ int main() {
   try {
     run();
     runPhysicalProjection();
+    runVisibleOffsetWindow();
     runStageLifetime();
     std::cout << "Managed Blob frozen IPC schema, physical input, retained original versions, ordered Arrow replay and local stage lifetime passed\n";
     return 0;

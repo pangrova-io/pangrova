@@ -18,27 +18,18 @@
 #include <arrow/c/abi.h>
 
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/LazyVector.h"
+#include "velox/vector/SelectivityVector.h"
 #include "velox/vector/arrow/Bridge.h"
 
 #include "lance_c_ffi.h"
 #include "lance/LanceStorageContext.h"
 #include "engine/observability/PangrovaLog.h"
+#include "engine/write/WriteArrowExport.h"
 
 namespace pangrova::lance {
 
 namespace {
-
-// Materializes lazy-loaded vectors before Arrow export.
-// Velox vectors may be lazily loaded (e.g., from file readers). Arrow export
-// requires all data to be materialized in memory.
-void materializeLazyChildren(const facebook::velox::RowVectorPtr& row) {
-  for (facebook::velox::column_index_t i = 0; i < row->childrenSize(); ++i) {
-    auto child = row->childAt(i);
-    if (child && child->isLazy()) {
-      const_cast<facebook::velox::BaseVector*>(child.get())->loadedVector();
-    }
-  }
-}
 
 struct ExportedBatch {
   ArrowArray array{};
@@ -153,7 +144,10 @@ void LanceBatchWriter::exportSchemaToArrow() {
       facebook::velox::BaseVector::create(output_type_, 0, pool_.get());
 
   ExportedBatch exported;
-  facebook::velox::exportToArrow(emptyVector, exported.schema);
+  ArrowOptions options;
+  options.flattenDictionary = true;
+  options.flattenConstant = true;
+  facebook::velox::exportToArrow(emptyVector, exported.schema, options);
 
   LanceStorageContext storage(config_.storageBinding);
   auto* writer = lance_ffi_writer_open(storage.get(),
@@ -200,18 +194,20 @@ void LanceBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& batch) {
         "LanceBatchWriter::writeBatch: writer already finished");
   }
 
-  materializeLazyChildren(batch);
+  facebook::velox::LazyVector::ensureLoadedRows(
+      batch, facebook::velox::SelectivityVector(batch->size()));
+  auto normalized = write::prepareWriteArrowExport(batch);
 
   ExportedBatch exported;
 
-  // Export Velox RowVector to Arrow C Data Interface.
-  // flattenDictionary/flattenConstant ensures Lance receives plain arrays
-  // without Velox-specific encodings.
+  // Use the same recursive write normalization as the physical Lance writer
+  // and Java DML stream. Top-level Arrow flatten flags alone do not normalize
+  // every nested Velox encoding.
   ArrowOptions arrowOpts;
   arrowOpts.flattenDictionary = true;
   arrowOpts.flattenConstant = true;
-  facebook::velox::exportToArrow(batch, exported.array, pool_.get(), arrowOpts);
-  facebook::velox::exportToArrow(batch, exported.schema, arrowOpts);
+  facebook::velox::exportToArrow(normalized, exported.array, pool_.get(), arrowOpts);
+  facebook::velox::exportToArrow(normalized, exported.schema, arrowOpts);
 
   // lance_ffi_writer_write_batch takes ownership of arrowArray data.
   // The FFI clears its ownership slot on both success and failure.
