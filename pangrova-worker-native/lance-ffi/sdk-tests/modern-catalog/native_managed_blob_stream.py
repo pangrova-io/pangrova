@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ctypes
+import subprocess
 import sys
 from pathlib import Path
 
@@ -68,6 +69,75 @@ def main(root: Path, library: Path) -> None:
     print("Production C++ immutable Blob reader → Arrow C stream 64/2/64/2 → "
           "official Lance15 CREATE → retained version1: 132 exact stable IDs, "
           "original metadata, NULL/empty, media SHA-256 and ordinary seek ranges")
+
+    # The same logical VARCHAR/VARBINARY values may have either Arrow offset
+    # width. Preserve the SDK's frozen ordinary columns through the real
+    # physical-to-logical Native spool without changing their semantics.
+    wide_schema = SCHEMA.append(pa.field("caption", pa.large_string(),
+                                         metadata={b"role": b"description"})).append(
+        pa.field("thumbnail", pa.large_binary(), metadata={b"role": b"auxiliary-media"}))
+    blob_children = [child.with_type(pa.binary()) if child.name == "data" else child
+                     for child in SCHEMA.field(MEDIA).type.storage_type]
+    physical_schema = pa.schema([
+        pa.field("key", pa.int64()), pa.field(MEDIA, pa.struct(blob_children)),
+        pa.field("caption", pa.string()), pa.field("thumbnail", pa.binary()),
+    ])
+    captions = [None if key % 5 == 0 else "" if key % 7 == 0 else f"帧-{key}"
+                for key in range(len(values))]
+    thumbnails = [None if key % 9 == 0 else b"" if key % 3 == 0 else bytes([key]) * 31
+                  for key in range(len(values))]
+    wide_paths = [root / "physical-wide-0.arrow", root / "physical-wide-1.arrow"]
+    for ordinal, path in enumerate(wide_paths):
+        first = ordinal * 66
+        logical = pa.Table.from_arrays([
+            *table(first, values[first:first + 66]).columns,
+            pa.array(captions[first:first + 66], type=pa.large_string()),
+            pa.array(thumbnails[first:first + 66], type=pa.large_binary()),
+        ], schema=wide_schema)
+        with pa.OSFile(str(path), "wb") as sink, pa.ipc.new_stream(sink, physical_schema) as writer:
+            writer.write_table(logical.cast(physical_schema), max_chunksize=66)
+    schema_path = root / "wide-schema.arrow"
+    with pa.OSFile(str(schema_path), "wb") as sink, pa.ipc.new_stream(sink, wide_schema):
+        pass
+    def wide_reader(scratch: Path) -> pa.RecordBatchReader:
+        # Match the standalone production Native process: Arrow C++ imports
+        # the frozen metadata without PyArrow's registered Python BlobType.
+        # Then read the actual spooled originals from the official Python SDK.
+        subprocess.run([sys.executable, "-c", """
+import ctypes, sys
+stage = ctypes.CDLL(sys.argv[1]).stage_ordinary_wide_blob
+stage.argtypes = [ctypes.c_char_p] * 4
+stage.restype = ctypes.c_int
+raise SystemExit(stage(*(value.encode() for value in sys.argv[2:])) != 0)
+""", str(library.resolve()), *(str(path) for path in wide_paths),
+            str(schema_path), str(scratch)], check=True)
+        stream = ArrowArrayStream()
+        restored_paths = [scratch / f"input-{index}" / "segment-0.arrow" for index in range(2)]
+        assert open_blob(*(str(path).encode() for path in restored_paths), ctypes.byref(stream)) == 0
+        reader = pa.RecordBatchReader._import_from_c(ctypes.addressof(stream))
+        assert reader.schema.equals(wide_schema, check_metadata=True)
+        return reader
+
+    with wide_reader(root / "wide-read-spool") as reader:
+        restored = reader.read_all()
+        assert restored.column("key").to_pylist() == list(range(len(values)))
+        assert restored.column("caption").to_pylist() == captions
+        assert restored.column("thumbnail").to_pylist() == thumbnails
+    with wide_reader(root / "wide-write-spool") as reader:
+        wide_dataset = lance.write_dataset(reader, root / "wide-dataset", data_storage_version="2.2",
+                                          enable_stable_row_ids=True, max_rows_per_file=32)
+    assert wide_dataset.version == 1
+    wide_reopened = lance.dataset(root / "wide-dataset", version=1)
+    verify_media(wide_reopened, dict(enumerate(values)))
+    for column in ("caption", "thumbnail"):
+        assert wide_reopened.schema.field(column).equals(wide_schema.field(column), check_metadata=True)
+    ordinary = wide_reopened.to_table(columns=["key", "caption", "thumbnail"])
+    assert ordinary.column("key").to_pylist() == list(range(len(values)))
+    assert ordinary.column("caption").to_pylist() == captions
+    assert ordinary.column("thumbnail").to_pylist() == thumbnails
+    print("Production Native physical spool → exact logical LargeString/LargeBinary + Blob → "
+          "official Lance15 version1: 132 stable ordinary values, NULL/empty/Unicode, "
+          "metadata, media SHA-256 and ordinary seek ranges")
 
 
 if __name__ == "__main__":

@@ -27,13 +27,12 @@ bool blobField(const arrow::Field& field) {
   return extension.ok() && *extension == "lance.blob.v2";
 }
 
-// Only one representation change is required by the Lance logical whole
-// object field: Velox VARBINARY exports 32-bit Arrow offsets, whereas Lance
-// accepts LargeBinary. Retain the payload and validity buffers.
-bool canWiden(const arrow::DataType& physical, const arrow::DataType& logical,
-    bool blobData) {
-  return blobData && physical.id() == arrow::Type::BINARY &&
-      logical.id() == arrow::Type::LARGE_BINARY;
+// The admitted logical Utf8/LargeUtf8 and Binary/LargeBinary pairs use the
+// same Velox VARCHAR and VARBINARY types. Preserve the frozen Arrow width on
+// output, including the official LargeBinary Blob data child.
+bool canWidenVariableOffsets(const arrow::DataType& physical, const arrow::DataType& logical) {
+  return (physical.id() == arrow::Type::BINARY && logical.id() == arrow::Type::LARGE_BINARY) ||
+      (physical.id() == arrow::Type::STRING && logical.id() == arrow::Type::LARGE_STRING);
 }
 
 bool compatible(const arrow::Field& physical, const arrow::Field& logical,
@@ -45,7 +44,8 @@ bool compatible(const arrow::Field& physical, const arrow::Field& logical,
   }
   const auto& from = *physical.type();
   const auto& to = *logical.type();
-  if (canWiden(from, to, allowWiden)) return true;
+  if ((topLevel || (allowWiden && from.id() == arrow::Type::BINARY)) &&
+      canWidenVariableOffsets(from, to)) return true;
   if (!from.Equals(to) &&
       !(allowBlobStruct && from.id() == arrow::Type::STRUCT && to.id() == arrow::Type::STRUCT)) {
     return false;
@@ -76,13 +76,13 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
   if (from->type->Equals(to, true)) return from;
   auto result = from->Copy();
   result->type = to;
-  if (from->type->id() == arrow::Type::BINARY && to->id() == arrow::Type::LARGE_BINARY) {
+  if (canWidenVariableOffsets(*from->type, *to)) {
     // Widen only visible offsets, rebasing them against a zero-copy slice
     // of the original payload. IPC writers then receive a normal zero-offset
     // array, including for a slice far into a struct.
     const auto count = from->length + 1;
     if (count <= 0 || count > static_cast<int64_t>(blob_input::kMaxBatchBytes / sizeof(int64_t))) {
-      return arrow::Status::CapacityError("Original Blob offsets exceed the logical batch grant");
+      return arrow::Status::CapacityError("Original variable offsets exceed the logical batch grant");
     }
     ARROW_ASSIGN_OR_RAISE(auto offsets, arrow::AllocateBuffer(count * sizeof(int64_t), pool));
     const auto* old = from->GetValues<int32_t>(1, 0);
