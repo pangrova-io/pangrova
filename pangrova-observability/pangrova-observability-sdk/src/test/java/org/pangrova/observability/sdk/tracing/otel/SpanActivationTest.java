@@ -10,7 +10,7 @@ import io.opentelemetry.sdk.trace.data.SpanData;
 import io.opentelemetry.sdk.trace.export.SimpleSpanProcessor;
 import org.pangrova.observability.api.tracing.Scope;
 import org.pangrova.observability.api.tracing.Span;
-import org.pangrova.observability.api.enums.SpanKind;
+import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;

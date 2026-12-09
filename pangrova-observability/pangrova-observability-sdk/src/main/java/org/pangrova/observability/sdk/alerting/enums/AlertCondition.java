@@ -1,4 +1,4 @@
-package org.pangrova.observability.sdk.enums;
+package org.pangrova.observability.sdk.alerting.enums;
 
 /**
  * Comparison conditions for alert rule evaluation.

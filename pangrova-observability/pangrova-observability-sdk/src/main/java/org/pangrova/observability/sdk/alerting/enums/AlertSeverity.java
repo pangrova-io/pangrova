@@ -1,4 +1,4 @@
-package org.pangrova.observability.sdk.enums;
+package org.pangrova.observability.sdk.alerting.enums;
 
 /**
  * Severity levels for alert notifications.

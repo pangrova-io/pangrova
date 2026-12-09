@@ -1,7 +1,7 @@
 package org.pangrova.observability.sdk.alerting;
 
-import org.pangrova.observability.sdk.enums.AlertCondition;
-import org.pangrova.observability.sdk.enums.AlertSeverity;
+import org.pangrova.observability.sdk.alerting.enums.AlertCondition;
+import org.pangrova.observability.sdk.alerting.enums.AlertSeverity;
 
 import java.time.Duration;
 

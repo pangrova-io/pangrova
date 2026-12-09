@@ -2259,12 +2259,12 @@ artifacts:
     path: pangrova-observability/pangrova-observability-api
     mainPackages:
       - org.pangrova.observability.api.context
-      - org.pangrova.observability.api.enums
       - org.pangrova.observability.api.exception
       - org.pangrova.observability.api.logging
       - org.pangrova.observability.api.metrics
       - org.pangrova.observability.api.profiling
       - org.pangrova.observability.api.tracing
+      - org.pangrova.observability.api.tracing.enums
       - org.pangrova.observability.logging
     pomDependencies:
       pangrova-common: compile
@@ -2274,12 +2274,12 @@ artifacts:
       test:
         - pangrova-common
     exportedPackages:
-      - org.pangrova.observability.api.enums
       - org.pangrova.observability.api.exception
       - org.pangrova.observability.api.logging
       - org.pangrova.observability.api.metrics
       - org.pangrova.observability.api.profiling
       - org.pangrova.observability.api.tracing
+      - org.pangrova.observability.api.tracing.enums
       - org.pangrova.observability.logging
     providers:
       {}
@@ -2325,8 +2325,8 @@ artifacts:
     path: pangrova-observability/pangrova-observability-sdk
     mainPackages:
       - org.pangrova.observability.sdk.alerting
+      - org.pangrova.observability.sdk.alerting.enums
       - org.pangrova.observability.sdk.config
-      - org.pangrova.observability.sdk.enums
       - org.pangrova.observability.sdk.logging
       - org.pangrova.observability.sdk.logging.otel
       - org.pangrova.observability.sdk.metrics
@@ -2334,6 +2334,7 @@ artifacts:
       - org.pangrova.observability.sdk.metrics.otel
       - org.pangrova.observability.sdk.metrics.runtime
       - org.pangrova.observability.sdk.profiling
+      - org.pangrova.observability.sdk.tracing.enums
       - org.pangrova.observability.sdk.tracing.grpc
       - org.pangrova.observability.sdk.tracing.http
       - org.pangrova.observability.sdk.tracing.otel

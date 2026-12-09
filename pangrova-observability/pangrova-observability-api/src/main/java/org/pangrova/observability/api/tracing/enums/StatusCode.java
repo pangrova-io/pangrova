@@ -1,9 +1,9 @@
-package org.pangrova.observability.api.enums;
+package org.pangrova.observability.api.tracing.enums;
 
 import org.pangrova.common.api.annotation.Experimental;
 
 /**
- * Status codes for a {@link Span}, indicating whether the operation
+ * Status codes for a {@link org.pangrova.observability.api.tracing.Span}, indicating whether the operation
  * it represents succeeded, failed, or has not been set.
  *
  * <p>This is Pangrova's own lightweight abstraction, independent of any

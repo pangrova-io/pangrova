@@ -1,4 +1,4 @@
-package org.pangrova.observability.sdk.enums;
+package org.pangrova.observability.sdk.tracing.enums;
 
 /** Sampling strategy for trace collection. */
 public enum SamplingStrategy {

@@ -1,9 +1,9 @@
-package org.pangrova.observability.api.enums;
+package org.pangrova.observability.api.tracing.enums;
 
 import org.pangrova.common.api.annotation.Experimental;
 
 /**
- * Enumerates the kind of {@link Span}, indicating the role it plays in a trace.
+ * Enumerates the kind of {@link org.pangrova.observability.api.tracing.Span}, indicating the role it plays in a trace.
  *
  * <p>This is Pangrova's own lightweight abstraction, independent of any
  * specific tracing SDK such as OpenTelemetry.</p>

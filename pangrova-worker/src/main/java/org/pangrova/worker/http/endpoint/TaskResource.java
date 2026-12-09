@@ -455,7 +455,7 @@ public final class TaskResource implements Closeable {
             return null;
         }
         return tracingProvider.startSpan(
-                operationName, org.pangrova.observability.api.enums.SpanKind.SERVER);
+                operationName, org.pangrova.observability.api.tracing.enums.SpanKind.SERVER);
     }
 
     private static void endSpan(org.pangrova.observability.api.tracing.Span span) {

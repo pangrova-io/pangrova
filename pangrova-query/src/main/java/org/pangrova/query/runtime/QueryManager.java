@@ -58,7 +58,7 @@ import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.Span;
-import org.pangrova.observability.api.enums.SpanKind;
+import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.Scope;
 import org.pangrova.observability.api.tracing.TracingProvider;
 

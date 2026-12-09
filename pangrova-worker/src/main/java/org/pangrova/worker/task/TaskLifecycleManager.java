@@ -4,7 +4,7 @@ import org.pangrova.worker.enums.TaskState;
 import org.pangrova.worker.exception.NativeOperationRetiredException;
 
 import org.pangrova.observability.api.tracing.Span;
-import org.pangrova.observability.api.enums.SpanKind;
+import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.worker.result.ResultTransport;
 import org.pangrova.protocol.task.ValidatedTaskSubmission;
