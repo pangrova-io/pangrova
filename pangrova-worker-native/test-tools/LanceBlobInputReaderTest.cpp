@@ -96,12 +96,13 @@ class LocalOriginalStorage final : public pangrova::resource::ScopedArtifactStor
  protected:
   pangrova::resource::ArtifactObjectRevision putPreparedVersion(
       std::istream& source, const pangrova::resource::ArtifactObjectDraft& draft,
-      facebook::velox::memory::MemoryPool*) override {
+      facebook::velox::memory::MemoryPool*, const std::function<void()>& checkpoint) override {
     ++writes_;
     std::string payload;
     std::array<char, 127> window{};
     pangrova::resource::copyExactFileContent(source, draft.content(), window,
         [&](std::string_view bytes) { payload.append(bytes); });
+    if (checkpoint) checkpoint();
     auto original = pangrova::resource::ArtifactObjectRevision(provider(), draft.uri(),
         "local-" + std::to_string(writes_), draft.content().size, draft.content().sha256);
     versions_.emplace(original.version(), std::move(payload));

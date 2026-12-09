@@ -483,7 +483,7 @@ class DiskArtifactStorage final : public ScopedArtifactStorage {
   }
 
   ArtifactObjectRevision putPreparedVersion(std::istream&, const ArtifactObjectDraft&,
-      facebook::velox::memory::MemoryPool*) override {
+      facebook::velox::memory::MemoryPool*, const std::function<void()>&) override {
     throw std::logic_error("Local read-only component fixture does not publish remote objects");
   }
 
@@ -645,6 +645,29 @@ void sequentialPreparedParts(const std::filesystem::path& path) {
                "one task allocation " << partBytes << " bytes, exact final digest and EOF" << '\n';
 }
 
+// Forward to the real opened file, recording only actual read sizes and
+// checkpoint order. No payload buffer is introduced by this probe.
+class ReadWindowProbe final : public std::streambuf {
+ public:
+  explicit ReadWindowProbe(std::streambuf& source) : source_(source) {}
+  size_t reads() const noexcept { return reads_; }
+  std::streamsize maximum() const noexcept { return maximum_; }
+
+ protected:
+  std::streamsize xsgetn(char* data, std::streamsize count) override {
+    ++reads_;
+    maximum_ = std::max(maximum_, count);
+    return source_.sgetn(data, count);
+  }
+  int_type underflow() override { return source_.sgetc(); }
+  int_type uflow() override { return source_.sbumpc(); }
+
+ private:
+  std::streambuf& source_;
+  size_t reads_ = 0;
+  std::streamsize maximum_ = 0;
+};
+
 void preparedArtifactOwnership(const std::filesystem::path& path) {
   constexpr size_t window = 64 * 1024;
   constexpr uint64_t bytes = kMaximumPreparedArtifactBytes;
@@ -669,7 +692,13 @@ void preparedArtifactOwnership(const std::filesystem::path& path) {
     const auto draft = ArtifactObjectDraft::inspectReserved(source, uri, expected, scratch, [] {});
     auto evidence = std::make_shared<PayloadEvidence>();
     auto pool = std::make_shared<PayloadPool>(evidence, bytes);
-    auto payload = prepareArtifactPayload(source, draft, pool);
+    ReadWindowProbe probe(*source.rdbuf());
+    std::istream secondPass(&probe);
+    size_t checkpoints = 0;
+    auto payload = prepareArtifactPayload(secondPass, draft, pool, [&] { ++checkpoints; });
+    require(probe.reads() == bytes / window && probe.maximum() == static_cast<std::streamsize>(window) &&
+        checkpoints == probe.reads() + 2,
+        "Prepared Native bytes did not retain bounded local progress");
     require(payload->size() == bytes && payload->data() == evidence->pointer &&
         evidence->live == bytes && evidence->allocations == 1,
         "Prepared Native payload differs from its one actual task allocation");
@@ -700,6 +729,29 @@ void preparedArtifactOwnership(const std::filesystem::path& path) {
     std::ifstream observed(destination, std::ios::binary);
     require(inspectFileContent(observed, scratch) == expected, "Prepared local sink differs from original bytes");
   }
+
+  // A regular task stop during the local preparation pass releases its
+  // actual allocation without entering either provider publication.
+  std::ifstream stoppingSource(path, std::ios::binary);
+  const auto stoppingDraft = ArtifactObjectDraft::inspectReserved(stoppingSource,
+      "oss://fixture-bucket/table/member.bin", expected, scratch, [] {});
+  ReadWindowProbe stoppingProbe(*stoppingSource.rdbuf());
+  std::istream stoppingPass(&stoppingProbe);
+  auto stoppedMemory = std::make_shared<PayloadEvidence>();
+  auto stoppedPool = std::make_shared<PayloadPool>(stoppedMemory, bytes);
+  struct TaskStopped {};
+  bool stopped = false;
+  try {
+    (void)prepareArtifactPayload(stoppingPass, stoppingDraft, stoppedPool, [&] {
+      if (stoppingProbe.reads() == 3) throw TaskStopped{};
+    });
+  } catch (const TaskStopped&) {
+    stopped = true;
+  }
+  require(stopped && stoppingProbe.reads() == 3 && stoppedMemory->allocations == 1 &&
+      stoppedMemory->releases == 1 && stoppedMemory->live == 0,
+      "Ordinary stopped preparation retained its allocation or read beyond its current window");
+  stoppingSource.close();
 
   // An ordinary task with insufficient capacity does not create a new
   // payload or change the already opened source's position.
@@ -738,8 +790,8 @@ void preparedArtifactOwnership(const std::filesystem::path& path) {
   require(rejected && oversizedDraft.content().size == bytes + 1 && oversizedMemory->allocations == 0,
       "Shared preparation widened the qualified single-PUT limit");
   std::cout << "PASS 64 MiB actual original artifact, SHA-256=" << hex(expected.sha256)
-            << ", one task allocation for each joined borrow and ABI transfer, "
-               "exact release and unchanged limits\n";
+            << ", one task allocation for each joined borrow and ABI transfer, 1024 joined 64 KiB read windows, "
+               "1026 liveness checks, normal task stop after three windows releases allocation, unchanged limits\n";
 }
 
 }  // namespace

@@ -520,7 +520,9 @@ void ArtifactBuildOperator::buildAndPublish() {
           staging + "/chunk-" + std::to_string(chunk.ordinal) : staging;
       const auto stored = artifact::ImmutableArtifactWriter::putFile(
           chunk.path, object_scope, "TABULAR_DATA", config_.task.storage_binding,
-          operatorCtx_->pool());
+          operatorCtx_->pool(), [this] {
+            VELOX_USER_CHECK(!taskStopped(), "Tabular export cancelled before original artifact PUT");
+          });
       VELOX_USER_CHECK(stored.sizeBytes() == chunk.size_bytes &&
           (!versioned || stored.revision() != nullptr), "Tabular export object receipt differs");
       populateObject(report.add_outputs(), config_.output, stored, "TABULAR_DATA",

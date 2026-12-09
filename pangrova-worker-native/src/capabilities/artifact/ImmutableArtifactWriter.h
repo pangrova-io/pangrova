@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -56,7 +57,8 @@ class ImmutableArtifactWriter final {
       const std::string& staging_uri,
       const std::string& object_role,
       const std::string& storage_binding = {},
-      facebook::velox::memory::MemoryPool* task_pool = nullptr);
+      facebook::velox::memory::MemoryPool* task_pool = nullptr,
+      const std::function<void()>& checkpoint = {});
 };
 
 }  // namespace pangrova::artifact

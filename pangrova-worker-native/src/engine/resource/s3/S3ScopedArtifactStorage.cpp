@@ -41,24 +41,26 @@ class S3ScopedArtifactStorage final : public ScopedArtifactStorage {
   }
 
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
-      facebook::velox::memory::MemoryPool* pool) override;
+      facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint) override;
 
   StorageHandle storage_;
 };
 
 ArtifactObjectRevision S3ScopedArtifactStorage::putPreparedVersion(
     std::istream& source, const ArtifactObjectDraft& draft,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint) {
   const auto& uri = draft.uri();
   const auto& sha256 = draft.content().sha256;
   const auto size = draft.content().size;
   // S3 retains its independent Rust checksum validation and single
   // conditional PUT. Share the exact C++ payload owner with OSS first.
   using Pool = facebook::velox::memory::MemoryPool;
-  auto owner = prepareArtifactPayload(source, draft, pool ? pool->shared_from_this() : std::shared_ptr<Pool>{});
+  auto owner = prepareArtifactPayload(source, draft,
+      pool ? pool->shared_from_this() : std::shared_ptr<Pool>{}, checkpoint);
   ReturnedBytes receipt;
   const PangrovaFsNativePayload payload{reinterpret_cast<uint8_t*>(owner->data()),
       owner->size(), owner.get(), &releasePreparedArtifactPayload<Pool>};
+  if (checkpoint) checkpoint();
   owner.release(); // FFI owns the exact allocation from entry, including failure.
   if (pangrova_fs_artifact_put_versioned(storage_.get(), uri.c_str(),
           reinterpret_cast<const uint8_t*>(sha256.data()), payload, &receipt.value) != 0 ||

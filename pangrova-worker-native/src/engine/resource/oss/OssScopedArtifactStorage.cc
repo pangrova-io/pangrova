@@ -30,11 +30,13 @@ class OssScopedArtifactStorage final : public ScopedArtifactStorage {
   }
 
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
-      facebook::velox::memory::MemoryPool* pool) override {
+      facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint) override {
     // The same original task-owned payload is retained until the joined
     // OSS provider call returns. No second allocation or detached write.
     using Pool = facebook::velox::memory::MemoryPool;
-    auto owner = prepareArtifactPayload(source, draft, pool ? pool->shared_from_this() : std::shared_ptr<Pool>{});
+    auto owner = prepareArtifactPayload(source, draft,
+        pool ? pool->shared_from_this() : std::shared_ptr<Pool>{}, checkpoint);
+    if (checkpoint) checkpoint();
     auto version = session_->putVersioned(draft.uri(), {owner->data(), owner->size()});
     return ArtifactObjectRevision(provider(), draft.uri(), std::move(version), owner->size(), draft.content().sha256);
   }

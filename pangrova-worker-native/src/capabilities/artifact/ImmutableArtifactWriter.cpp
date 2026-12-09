@@ -60,20 +60,22 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     const std::string& staging_uri,
     const std::string& object_role,
     const std::string& storage_binding,
-    facebook::velox::memory::MemoryPool* task_pool) {
+    facebook::velox::memory::MemoryPool* task_pool,
+    const std::function<void()>& checkpoint) {
   std::ifstream input(local_path, std::ios::binary);
   if (!input) {
     throw std::runtime_error("Cannot open local artifact output: " + local_path);
   }
   const auto draft = [&] {
     std::string buffer(kIoChunkBytes, '\0');
-    return resource::ArtifactObjectDraft::inspect(input, staging_uri, object_role, {buffer.data(), buffer.size()});
+    return resource::ArtifactObjectDraft::inspect(input, staging_uri, object_role,
+        {buffer.data(), buffer.size()}, checkpoint);
   }();
   if (const auto provider = resource::artifactObjectProviderForUri(draft.uri());
       provider && !storage_binding.empty()) {
     auto storage = resource::openScopedArtifactStorage(*provider, storage_binding);
     resource::rewindFileContent(input);
-    const auto revision = storage->putVersionedFile(input, draft, task_pool);
+    const auto revision = storage->putVersionedFile(input, draft, task_pool, checkpoint);
     return ImmutableArtifactObject(revision);
   }
   const ImmutableArtifactObject object{draft.uri(), draft.content().sha256, draft.content().size};

@@ -430,7 +430,7 @@ void LanceBlobStageTransfer::transfer(OriginalBlobMember& original, resource::Sc
   auto draft = resource::ArtifactObjectDraft::inspectReserved(input, intent.originalUri, intent.content, scratch,
       [&] { original.requireCurrent(); });
   original.start();
-  const auto result = storage.putVersionedFile(input, draft, &pool);
+  const auto result = storage.putVersionedFile(input, draft, &pool, [&] { original.requireCurrent(); });
   // No cancellation checkpoint or further I/O may precede the original ACK.
   original.record(result);
   const auto recorded = original.acknowledged();
@@ -465,7 +465,8 @@ resource::ArtifactObjectRevision LanceBlobStageTransfer::upload(const BlobMember
       scratch, requireCurrent);
   // Allocate the durable-in-process receipt slot before PUT. Guaranteed copy
   // elision constructs the actual provider result directly in that slot.
-  upload.receipt.reset(new resource::ArtifactObjectRevision(storage.putVersionedFile(input, draft, &pool)));
+  upload.receipt.reset(new resource::ArtifactObjectRevision(
+      storage.putVersionedFile(input, draft, &pool, requireCurrent)));
   // No cancellation checkpoint, verification read or further provider call
   // before the original actual ACK can be sent to the durable Coordinator.
   return *upload.receipt;

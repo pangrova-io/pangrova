@@ -47,11 +47,12 @@ class LocalVersion final : public ScopedArtifactStorage {
 
  private:
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
-      facebook::velox::memory::MemoryPool*) override {
+      facebook::velox::memory::MemoryPool*, const std::function<void()>& checkpoint) override {
     ++writes;
     uri_ = draft.uri();
     std::array<char, 4096> scratch{};
     copyExactFileContent(source, draft.content(), scratch, [&](std::string_view s) { content.append(s); });
+    if (checkpoint) checkpoint();
     return {provider_, uri_, "local-version-1", draft.content().size, draft.content().sha256};
   }
   class Reader final : public ScopedObjectVersionReader {
@@ -113,7 +114,7 @@ void run(ArtifactObjectProvider p, std::string path, uint32_t role) {
       [&] { owner.requireCurrent(); });
   require(draft.uri() == base + "/" + path && input.tellg() == 0, "retain SDK name and rewind original stream");
   owner.start();
-  owner.record(storage.putVersionedFile(input, draft, nullptr));
+  owner.record(storage.putVersionedFile(input, draft, nullptr, [&] { owner.requireCurrent(); }));
   require(storage.content == bytes, "preserve all binary bytes");
   auto budget = std::make_shared<TaskObjectReadBudget>(2 * bytes.size());
   for (unsigned int i = 1; i <= 2; ++i) {

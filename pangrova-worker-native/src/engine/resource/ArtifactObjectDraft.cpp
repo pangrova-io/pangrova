@@ -26,10 +26,10 @@ ArtifactObjectDraft::ArtifactObjectDraft(std::string uri, FileContentIdentity co
     : uri_(std::move(uri)), content_(std::move(content)) {}
 
 ArtifactObjectDraft ArtifactObjectDraft::inspect(std::istream& source, std::string_view stagingUri,
-    std::string_view role, std::span<char> scratch) {
+    std::string_view role, std::span<char> scratch, const std::function<void()>& checkpoint) {
   if (role.empty()) throw std::invalid_argument("Artifact object role must not be empty");
   if (stagingUri.empty()) throw std::invalid_argument("Artifact staging URI must not be empty");
-  auto identity = inspectFileContent(source, scratch);
+  auto identity = inspectFileContent(source, scratch, checkpoint);
   if (identity.size == 0) throw FileContentError("Local artifact output is empty");
   std::string uri(stagingUri);
   if (uri.back() != '/') uri.push_back('/');

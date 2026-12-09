@@ -34,13 +34,16 @@ class ScopedArtifactStorage {
   // One prepared intent from the original spool crosses this SPI. The scoped
   // provider retains all deployment admission, joined I/O and acknowledgement
   // ownership; this common boundary verifies the resulting original identity.
+  // The caller's checkpoint is used only before joined provider publication.
+  // A returned original receipt must reach the caller before any later check.
   ArtifactObjectRevision putVersionedFile(std::istream& source, const ArtifactObjectDraft& draft,
-      facebook::velox::memory::MemoryPool* pool) {
+      facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint = {}) {
     const auto expectedProvider = provider();
     if (!draft.uri().starts_with(artifactObjectProviderScheme(expectedProvider))) {
       throw std::invalid_argument("Prepared artifact differs from its scoped provider");
     }
-    auto original = putPreparedVersion(source, draft, pool);
+    if (checkpoint) checkpoint();
+    auto original = putPreparedVersion(source, draft, pool, checkpoint);
     if (original.provider() != expectedProvider || !draft.matches(original)) {
       throw std::logic_error("Prepared artifact differs from its original provider acknowledgement");
     }
@@ -90,7 +93,7 @@ class ScopedArtifactStorage {
       const ArtifactObjectRevision& original) = 0;
 
   virtual ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
-      facebook::velox::memory::MemoryPool* pool) = 0;
+      facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint) = 0;
 
  private:
   std::unique_ptr<ScopedObjectVersionReader> requireOriginalReader(const ArtifactObjectRevision& original) {

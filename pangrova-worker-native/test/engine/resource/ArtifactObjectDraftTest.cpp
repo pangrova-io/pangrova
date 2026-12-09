@@ -81,13 +81,14 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
   }
 
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
-      facebook::velox::memory::MemoryPool*) override {
+      facebook::velox::memory::MemoryPool*, const std::function<void()>& checkpoint) override {
     ++calls_;
     originalUri_ = draft.uri();
     std::array<char, 3> window{};
     copyExactFileContent(source, draft.content(), window, [&](std::string_view bytes) {
       observed_.append(bytes);
     });
+    if (checkpoint) checkpoint();
     return ArtifactObjectRevision(provider_, draft.uri(), "recorded-original",
         draft.content().size, draft.content().sha256);
   }
@@ -114,13 +115,18 @@ TEST(ArtifactObjectDraftTest, TransfersOnePreparedIdentityThroughTheCommonScoped
     const auto root = provider == ArtifactObjectProvider::S3 ?
         "s3://warehouse/generation" : "oss://warehouse/generation";
     std::array<char, 4> window{};
-    const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window);
+    size_t inspectionChecks = 0;
+    const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window,
+        [&] { ++inspectionChecks; });
+    EXPECT_EQ(inspectionChecks, 2 * (bytes.size() / window.size() + 1) + 1);
     // Rotating the spool path between inspection and transfer keeps the original open file intact.
     std::filesystem::rename(replacement, spool);
     ASSERT_EQ(std::filesystem::file_size(spool), next.size());
     rewindFileContent(source);
     RecordingArtifactStorage storage(provider);
-    const auto original = storage.putVersionedFile(source, draft, nullptr);
+    size_t checks = 0;
+    const auto original = storage.putVersionedFile(source, draft, nullptr, [&] { ++checks; });
+    EXPECT_EQ(checks, 2U);  // Common entry and provider pre-publication, never after the original ACK.
     EXPECT_EQ(storage.calls(), 1);
     EXPECT_EQ(storage.observed(), bytes);
     EXPECT_EQ(original.provider(), provider);

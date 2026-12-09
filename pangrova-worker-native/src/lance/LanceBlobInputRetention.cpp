@@ -61,7 +61,7 @@ std::vector<RetainedBlobInputMember> retainOriginalBlobInput(
         {member.sha256, member.size_bytes}, scratch, requireCurrent);
     requireCurrent();
     start(static_cast<uint32_t>(ordinal));
-    auto revision = storage.putVersionedFile(source, draft, pool);
+    auto revision = storage.putVersionedFile(source, draft, pool, requireCurrent);
     // Persist the original ACK before another liveness check. Only the real
     // durable owner is entitled to resolve an ambiguous/failed write.
     RetainedBlobInputMember result{target.objectId, static_cast<uint32_t>(ordinal),
