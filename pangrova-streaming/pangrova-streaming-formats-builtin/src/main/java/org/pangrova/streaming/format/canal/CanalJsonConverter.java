@@ -82,7 +82,7 @@ public final class CanalJsonConverter implements CdcRecordConverter {
                 "database", textOrEmpty(root, "database"),
                 "table", textOrEmpty(root, "table"));
         return buildEnvelopeList(dataArray, oldArray, op, tableName, eventTime, sourceInfo,
-                new CanalNumericColumns(root));
+                new CanalDeclaredColumns(root));
     }
 
     private static CdcOperation requireOp(JsonNode root) {
@@ -115,15 +115,15 @@ public final class CanalJsonConverter implements CdcRecordConverter {
     private static List<CdcEnvelope> buildEnvelopeList(JsonNode dataArray, JsonNode oldArray,
                                                        CdcOperation op, String tableName,
                                                        Optional<Instant> eventTime, Map<String, String> sourceInfo,
-                                                       CanalNumericColumns numericColumns) {
+                                                       CanalDeclaredColumns declaredColumns) {
         List<CdcEnvelope> envelopes = new ArrayList<>(dataArray.size());
         for (int i = 0; i < dataArray.size(); i++) {
             CdcRow after = (op == CdcOperation.DELETE)
-                    ? null : CdcRowParser.requireRow(numericColumns.normalize(dataArray.get(i)), "after");
+                    ? null : CdcRowParser.requireRow(declaredColumns.normalize(dataArray.get(i)), "after");
             CdcRow before = switch (op) {
                 case INSERT -> null;
-                case DELETE -> CdcRowParser.requireRow(numericColumns.normalize(dataArray.get(i)), "before");
-                case UPDATE -> CdcRowParser.restoreBefore(after, numericColumns.normalize(oldArray.get(i)));
+                case DELETE -> CdcRowParser.requireRow(declaredColumns.normalize(dataArray.get(i)), "before");
+                case UPDATE -> CdcRowParser.restoreBefore(after, declaredColumns.normalize(oldArray.get(i)));
             };
             envelopes.add(new CdcEnvelope(op, tableName, before, after,
                     eventTime, 0, sourceInfo));

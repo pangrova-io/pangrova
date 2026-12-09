@@ -1,6 +1,7 @@
 package org.pangrova.streaming.format.canal;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.BinaryNode;
 import com.fasterxml.jackson.databind.node.DecimalNode;
 import com.fasterxml.jackson.databind.node.IntNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -11,24 +12,30 @@ import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.util.Locale;
 import java.util.Set;
 import java.util.function.Function;
 
 /**
- * Recovers numeric values in Canal FlatMessage's string-valued row images from
- * their source-declared JDBC types. Non-numeric source types remain text.
+ * Recovers declared scalar values in Canal FlatMessage's string-valued row images.
+ * Numeric JDBC types retain exact values; binary JDBC types recover the original Latin-1 bytes.
+ * Other source types remain text.
  */
-final class CanalNumericColumns {
+final class CanalDeclaredColumns {
 
     private static final Set<String> MYSQL_NUMERIC_TYPES = Set.of("tinyint", "smallint", "mediumint",
             "int", "integer", "bigint", "decimal", "numeric", "float", "double", "real");
+    private static final Set<String> MYSQL_BINARY_TYPES = Set.of(
+            "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob");
 
     private final JsonNode sqlTypes;
     private final JsonNode mysqlTypes;
 
-    CanalNumericColumns(JsonNode root) {
+    CanalDeclaredColumns(JsonNode root) {
         sqlTypes = root.path("sqlType");
         mysqlTypes = root.path("mysqlType");
     }
@@ -45,10 +52,16 @@ final class CanalNumericColumns {
 
     private JsonNode normalizeValue(String column, JsonNode value) {
         JsonNode sqlType = sqlTypes.path(column);
-        if (!value.isTextual() || !sqlType.isIntegralNumber() || !isNumericSource(column)) {
+        if (!value.isTextual() || !sqlType.isIntegralNumber()) {
             return value;
         }
         String text = value.textValue();
+        if (isBinaryJdbcType(sqlType.intValue()) && isSourceType(column, MYSQL_BINARY_TYPES)) {
+            return BinaryNode.valueOf(binary(text, column));
+        }
+        if (!isSourceType(column, MYSQL_NUMERIC_TYPES)) {
+            return value;
+        }
         return switch (sqlType.intValue()) {
             case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT ->
                 integral(text, sqlType.intValue() == Types.BIGINT, column);
@@ -56,6 +69,24 @@ final class CanalNumericColumns {
                 DecimalNode.valueOf(decimal(text, column));
             default -> value;
         };
+    }
+
+    private static boolean isBinaryJdbcType(int type) {
+        return type == Types.BINARY || type == Types.VARBINARY || type == Types.LONGVARBINARY || type == Types.BLOB;
+    }
+
+    // Canal's LogEventConvert uses ISO-8859-1 for non-text binary binlog columns.
+    // Reverse that exact producer encoding rather than treating the JSON string as UTF-8 bytes.
+    private static byte[] binary(String text, String column) {
+        try {
+            var encoded = StandardCharsets.ISO_8859_1.newEncoder().encode(CharBuffer.wrap(text));
+            byte[] bytes = new byte[encoded.remaining()];
+            encoded.get(bytes);
+            return bytes;
+        } catch (CharacterCodingException unrepresentable) {
+            throw new CdcRecordConversionException(
+                    "Canal declared column " + column + " as binary but its text is not Latin-1", unrepresentable);
+        }
     }
 
     // Canal promotes unsigned numbers by value. In a multi-row message one
@@ -87,7 +118,7 @@ final class CanalNumericColumns {
         }
     }
 
-    private boolean isNumericSource(String column) {
+    private boolean isSourceType(String column, Set<String> sourceTypes) {
         JsonNode mysqlType = mysqlTypes.path(column);
         // Canal's MySQL 8 binlog metadata mode may lack the MySQL declaration.
         // In that case the explicit JDBC code still identifies the scalar type.
@@ -99,6 +130,6 @@ final class CanalNumericColumns {
         while (end < type.length() && Character.isLetter(type.charAt(end))) {
             end++;
         }
-        return MYSQL_NUMERIC_TYPES.contains(type.substring(0, end));
+        return sourceTypes.contains(type.substring(0, end));
     }
 }

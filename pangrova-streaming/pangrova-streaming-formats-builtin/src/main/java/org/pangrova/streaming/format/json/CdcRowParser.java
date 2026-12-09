@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
+import com.fasterxml.jackson.databind.node.BinaryNode;
 
 import org.pangrova.common.json.JsonMapperFactory;
 
@@ -84,6 +85,7 @@ public final class CdcRowParser {
         if (valueNode.isLong()) return valueNode.longValue();
         if (valueNode.isFloatingPointNumber() || valueNode.isBigInteger()) return valueNode.decimalValue();
         if (valueNode.isBoolean()) return valueNode.booleanValue();
+        if (valueNode instanceof BinaryNode binary) return binary.binaryValue();
         if (valueNode.isTextual()) return valueNode.textValue();
         if (valueNode.isArray()) {
             List<Object> elements = new ArrayList<>(valueNode.size());
