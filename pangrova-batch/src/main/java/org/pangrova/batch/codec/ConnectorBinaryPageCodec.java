@@ -53,6 +53,12 @@ public final class ConnectorBinaryPageCodec {
         throw new AssertionError("Utility class");
     }
 
+    /** Reports the existing binary codec's supported non-null canonical Java scalar classes. */
+    public static boolean supportsRawClass(Class<?> valueClass) {
+        return valueClass == String.class || valueClass == Integer.class || valueClass == Long.class
+                || valueClass == Double.class || valueClass == Boolean.class;
+    }
+
     /**
      * Converts an {@link NativePage} back to a row-based {@link Page}.
      *

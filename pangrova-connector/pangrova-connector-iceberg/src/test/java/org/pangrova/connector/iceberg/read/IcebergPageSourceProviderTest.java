@@ -312,6 +312,73 @@ class IcebergPageSourceProviderTest {
         assertThat(count).isEqualTo(3);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = org.apache.iceberg.FileFormat.class,
+            names = {"PARQUET", "ORC"})
+    void selectedRichScalarValuesRemainExactInExistingTypedPage(org.apache.iceberg.FileFormat format)
+            throws IOException {
+        createNamespace("db");
+        String name = "rich_" + format.name().toLowerCase(java.util.Locale.ROOT);
+        var schema = new Schema(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "weight", Types.FloatType.get()),
+                Types.NestedField.optional(3, "amount", Types.DecimalType.of(10, 2)),
+                Types.NestedField.optional(4, "bytes", Types.BinaryType.get()),
+                Types.NestedField.optional(5, "event_time", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(6, "day", Types.DateType.get()));
+        var table = catalog.createTable(TableIdentifier.of("db", name), schema);
+        var output = table.io().newOutputFile(table.location() + "/data/item." + format.name().toLowerCase(
+                java.util.Locale.ROOT));
+        DataWriter<Record> writer = switch (format) {
+            case PARQUET -> Parquet.writeData(output).schema(schema)
+                    .createWriterFunc(GenericParquetWriter::create).withSpec(table.spec()).build();
+            case ORC -> org.apache.iceberg.orc.ORC.writeData(output).schema(schema)
+                    .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                    .withSpec(table.spec()).build();
+            default -> throw new AssertionError(format);
+        };
+        var time = java.time.LocalDateTime.of(2026, 12, 9, 10, 20, 30, 123_456_000);
+        var day = java.time.LocalDate.of(2026, 12, 9);
+        try (writer) {
+            var row = GenericRecord.create(schema);
+            row.setField("id", 7L);
+            row.setField("weight", 1.25f);
+            row.setField("amount", new java.math.BigDecimal("12.34"));
+            row.setField("bytes", java.nio.ByteBuffer.wrap(new byte[]{1, 2, 3}));
+            row.setField("event_time", time);
+            row.setField("day", day);
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        var split = firstSplit(table);
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", name)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, split, selected.handle(),
+                List.of(columns.get("weight"), columns.get("amount"), columns.get("bytes"),
+                        columns.get("event_time"), columns.get("day")), NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            assertThat(source.getNextNativePage()).isNull();
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.isFinished()).isFalse();
+            while (!source.isFinished()) {
+                var page = source.getNextPage();
+                if (page != null) rows.addAll(page.rows());
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getRaw("weight")).isEqualTo(1.25f);
+            assertThat(row.getRaw("amount")).isEqualTo(new java.math.BigDecimal("12.34"));
+            assertThat((byte[]) row.getRaw("bytes")).containsExactly((byte) 1, (byte) 2, (byte) 3);
+            assertThat(row.getTimestamp("event_time")).isEqualTo(time);
+            assertThat(row.getRaw("day")).isEqualTo(day);
+        });
+    }
+
     @Test
     void singleRowFile() throws IOException {
         Table table = createTableWithData("db", "single", 1);
