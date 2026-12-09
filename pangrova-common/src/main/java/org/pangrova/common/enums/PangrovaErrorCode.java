@@ -257,6 +257,28 @@ public enum PangrovaErrorCode {
     AI_INVOCATION_AUTHORIZATION_DENIED(
             "AI-3017", "AI invocation authorization denied"),
 
+    REST_BAD_REQUEST("REST-0001", "HTTP request is malformed or missing required fields"),
+    REST_AUTHENTICATION_REQUIRED("REST-0002", "Authentication is required to access this resource"),
+    REST_ACCESS_DENIED("REST-0003", "Access to the requested resource is denied"),
+    REST_NOT_FOUND("REST-0004", "Requested resource does not exist"),
+    REST_METHOD_NOT_ALLOWED("REST-0005", "HTTP method is not supported for this endpoint"),
+    REST_NOT_ACCEPTABLE("REST-0006", "Request media type is not acceptable"),
+    REST_PAYLOAD_TOO_LARGE("REST-0007", "Request payload exceeds the server limit"),
+    REST_UNSUPPORTED_MEDIA_TYPE("REST-0008", "Request media type is not supported"),
+    REST_RATE_LIMITED("REST-0009", "Request rate limit exceeded"),
+    REST_CONFLICT("REST-0010", "Request conflicts with the current server state"),
+    REST_INTERNAL_ERROR("REST-0011", "Internal server error"),
+    REST_API_VERSION_UNSUPPORTED("REST-0012", "API version is not supported"),
+    REST_SERVICE_UNAVAILABLE("REST-0013", "Service is temporarily unavailable"),
+
+    SESSION_REVISION_CONFLICT("SESSION-0001", "SQL session revision conflict"),
+    SESSION_MUTATION_CONFLICT("SESSION-0002", "SQL session mutation conflict"),
+    SESSION_REVISION_LIMIT("SESSION-0003", "SQL session revision limit exceeded"),
+    SESSION_OPEN_CONFLICT("SESSION-0004", "SQL session open conflict"),
+    SESSION_ACTIVE_QUOTA("SESSION-0005", "SQL session active quota exceeded"),
+    SESSION_RECEIPT_EXPIRED("SESSION-0006", "SQL session receipt has expired"),
+    SESSION_UNAVAILABLE("SESSION-0007", "SQL session does not exist or has expired"),
+
     TEST_REFERENCE_ENGINE_INIT_FAILED("TEST-0001", "Reference engine initialization failed"),
     TEST_RESULT_MISMATCH("TEST-0002", "Result mismatch detected"),
     TEST_PERFORMANCE_REGRESSION("TEST-0003", "Performance regression detected");
@@ -309,11 +331,27 @@ public enum PangrovaErrorCode {
     private static final String SQL_STATE_GENERAL = "HY000";
 
     /** Codes whose condition differs from the rest of their category, so the family is stated per code. */
-    private static final Map<String, String> SQL_STATE_OVERRIDES = Map.of(
-            "AUTHENTICATION_FAILED", "28000",
-            "TOKEN_EXPIRED", "28000",
-            "SUBSTRAIT_UNSUPPORTED_PLAN_NODE", "0A000",
-            "PARSER_UNSUPPORTED_FEATURE", "0A000");
+    private static final Map<String, String> SQL_STATE_OVERRIDES = Map.ofEntries(
+            Map.entry("AUTHENTICATION_FAILED", "28000"),
+            Map.entry("TOKEN_EXPIRED", "28000"),
+            Map.entry("SUBSTRAIT_UNSUPPORTED_PLAN_NODE", "0A000"),
+            Map.entry("PARSER_UNSUPPORTED_FEATURE", "0A000"),
+            Map.entry("REST_AUTHENTICATION_REQUIRED", "28000"),
+            Map.entry("REST_ACCESS_DENIED", "42501"),
+            Map.entry("REST_NOT_FOUND", "42P01"),
+            Map.entry("REST_METHOD_NOT_ALLOWED", "0A000"),
+            Map.entry("REST_NOT_ACCEPTABLE", "0A000"),
+            Map.entry("REST_PAYLOAD_TOO_LARGE", "54000"),
+            Map.entry("REST_UNSUPPORTED_MEDIA_TYPE", "0A000"),
+            Map.entry("REST_RATE_LIMITED", "53000"),
+            Map.entry("REST_CONFLICT", "40001"),
+            Map.entry("REST_INTERNAL_ERROR", "58030"),
+            Map.entry("REST_API_VERSION_UNSUPPORTED", "0A000"),
+            Map.entry("REST_SERVICE_UNAVAILABLE", "57P03"),
+            Map.entry("SESSION_UNAVAILABLE", "58030"),
+            Map.entry("SESSION_REVISION_LIMIT", "54000"),
+            Map.entry("SESSION_ACTIVE_QUOTA", "53000"),
+            Map.entry("SESSION_RECEIPT_EXPIRED", "25000"));
 
     private static final Map<String, String> SQL_STATE_FAMILIES = Map.ofEntries(
             Map.entry("PARSER", "42601"),
@@ -349,6 +387,8 @@ public enum PangrovaErrorCode {
             Map.entry("EXCHANGE", "58030"),
             Map.entry("TRANSPORT", "08006"),
             Map.entry("PROTOCOL", "08P01"),
+            Map.entry("REST", "22023"),
+            Map.entry("SESSION", "40001"),
             Map.entry("SPI", "58P01"),
             Map.entry("RUNTIME", SQL_STATE_GENERAL),
             Map.entry("OPS", SQL_STATE_GENERAL),

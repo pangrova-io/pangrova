@@ -241,17 +241,20 @@ A rejected or undecodable response keeps the code of the exchange that rejected 
 `INVALID_QUERY_STATUS_RESPONSE` for the owner projection or `INVALID_FILE_RESPONSE` for the FILE service,
 while the HTTP status stays on the exception's own status field. The status is never folded into the code,
 because a value built from runtime data resolves to no catalog entry and would erase the distinction
-between a broken contract, an expired authority and a cluster fault. `ClientFailureCodeCoveragePropertyTest`
+between a broken contract, an expired authority and a cluster fault. A response that arrived intact but was
+larger than the bound the client itself admitted is `CONTROL_RESPONSE_LIMIT_EXCEEDED`, not one of the
+exchange codes: the first is a caller budget to raise, the second is a peer fault to report, and conflating
+them would send both to the same handling. `ClientFailureCodeCoveragePropertyTest`
 fails the build if any client source emits a code that resolves against neither catalog.
 
 | `getSQLState()` | Family | Representative codes |
 |-----------------|--------|----------------------|
 | `08001` | No usable connection | `CONNECTION_REFUSED`, `CONNECTION_TIMEOUT`, `DNS_RESOLUTION_FAILED`, `TRANSPORT_UNAVAILABLE`, `TRANSPORT_TLS_REQUIRED`, `HEALTH_CHECK_FAILED` |
 | `08006` | Connection broke mid-exchange | `CONNECTION_INTERRUPTED`, `TRANSPORT_IDLE_TIMEOUT`, `TRANSPORT_ERROR` |
-| `08P01` | The peer contradicted the result contract | `DECODE_FAILED`, `TRANSPORT_RESULT_SCHEMA_MISMATCH`, `TRANSPORT_RESULT_SCHEMA_MISSING`, `INVALID_QUERY_RESULT_DISPOSITION`, `RESULT_ENDPOINT_MISSING`, `INVALID_QUERY_STATUS_RESPONSE`, `INVALID_CANCEL_RESPONSE`, `INVALID_FILE_RESPONSE`, `UNEXPECTED_HTTP_STATUS`, `UNEXPECTED_FILE_STATUS`, `DESERIALIZATION_FAILED` |
-| `HY008` | The operation was cancelled | `QUERY_CANCELLED` |
+| `08P01` | The peer contradicted the result contract | `DECODE_FAILED`, `TRANSPORT_RESULT_SCHEMA_MISMATCH`, `TRANSPORT_RESULT_SCHEMA_MISSING`, `TRANSPORT_RESULT_DETACH_MISSING`, `TRANSPORT_RESULT_CARDINALITY_MISMATCH`, `DATASET_READ_CARDINALITY_MISMATCH`, `INVALID_QUERY_RESULT_DISPOSITION`, `RESULT_ENDPOINT_MISSING`, `INVALID_QUERY_STATUS_RESPONSE`, `INVALID_QUERY_RECOVERY_RESPONSE`, `INVALID_CANCEL_RESPONSE`, `INVALID_FILE_RESPONSE`, `INVALID_DATASET_METADATA_RESPONSE`, `INVALID_DATASET_READ_RESPONSE`, `INVALID_QUERY_DIAGNOSTICS_RESPONSE`, `INVALID_SQL_SESSION_RESPONSE`, `INVALID_CATALOG_METADATA_RESPONSE`, `INVALID_LINEAGE_RESPONSE`, `INVALID_STAGE_IMPORT_RESPONSE`, `UNEXPECTED_HTTP_STATUS`, `UNEXPECTED_FILE_STATUS`, `SERIALIZATION_FAILED`, `DESERIALIZATION_FAILED` |
+| `HY008` | The operation was cancelled | `QUERY_CANCELLED`, `INTERRUPTED`, `TRANSPORT_CANCELLED`, `METADATA_CANCEL_UNCONFIRMED` |
 | `28000` | Authority for the call was refused | `TRANSPORT_UNAUTHORIZED`, `TRANSPORT_UNAUTHENTICATED` |
-| `HYT00` | A budget expired, raised as `java.sql.SQLTimeoutException` | `REQUEST_TIMEOUT`, `QUERY_STATUS_DEADLINE_EXCEEDED`, `TRANSPORT_TIMED_OUT`, `TRANSPORT_QUERY_DEADLINE_EXCEEDED` |
+| `HYT00` | A budget expired, raised as `java.sql.SQLTimeoutException` | `REQUEST_TIMEOUT`, `QUERY_STATUS_DEADLINE_EXCEEDED`, `TRANSPORT_TIMED_OUT`, `TRANSPORT_QUERY_DEADLINE_EXCEEDED`, `STAGE_IMPORT_WAIT_TIMEOUT` |
 | `HY000` | A driver condition with no standard class | `RESULT_UNAVAILABLE`, `RESULT_ROW_LIMIT_EXCEEDED`, `DATASET_RETENTION_EXPIRED`, `TRANSPORT_RESOURCE_EXHAUSTED`, `CONTROL_RESPONSE_LIMIT_EXCEEDED`, `SERVER_ERROR_UNPARSEABLE` |
 
 The `errorCode()` still carries the Coordinator's own value, and `getSQLState()` reports its family:

@@ -103,7 +103,7 @@ class CliDatasetMetadataTest {
     @Test
     void failedOrInvalidObservationHasNoReceiptAndIsNotRepeated() throws Exception {
         try (var fixture = new Fixture(plainServer(), snapshot("PUBLISHED"))) {
-            fixture.reply.set(new Reply(404, Map.of("error_code", "NOT_FOUND", "message", "Dataset version not found")));
+            fixture.reply.set(new Reply(404, Map.of("error_code", "REST_NOT_FOUND", "message", "Dataset version not found")));
             var missing = process(arguments(fixture, "127.0.0.1"));
             assertThat(missing.exit()).isNotZero();
             assertThat(missing.stdout()).isEmpty();

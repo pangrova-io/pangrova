@@ -9,7 +9,8 @@ public enum HttpExchangePurpose {
     FILE(ClientFailureCode.INVALID_FILE_RESPONSE, "FILE"),
     DATASET_METADATA(ClientFailureCode.INVALID_DATASET_METADATA_RESPONSE, "Dataset metadata"),
     DATASET_READ(ClientFailureCode.INVALID_DATASET_READ_RESPONSE, "Dataset read"),
-    QUERY_DIAGNOSTICS(ClientFailureCode.INVALID_QUERY_DIAGNOSTICS_RESPONSE, "Query diagnostics");
+    QUERY_DIAGNOSTICS(ClientFailureCode.INVALID_QUERY_DIAGNOSTICS_RESPONSE, "Query diagnostics"),
+    LINEAGE(ClientFailureCode.INVALID_LINEAGE_RESPONSE, "Lineage");
 
     private final ClientFailureCode invalidCode;
     private final String label;
@@ -41,5 +42,17 @@ public enum HttpExchangePurpose {
      */
     public PangrovaProtocolException invalid(String message, int status) {
         return new PangrovaProtocolException(invalidCode.code(), message, status);
+    }
+
+    /**
+     * Reports a response that was complete but larger than the bound the client admitted.
+     *
+     * <p>This is the caller's budget being reached rather than the peer contradicting its contract, so it
+     * carries its own code: a caller raises the limit for one and reports a defect for the other, and both
+     * conditions previously arrived as the same {@code INVALID_*_RESPONSE} value.</p>
+     */
+    public PangrovaProtocolException limitExceeded() {
+        return new PangrovaProtocolException(ClientFailureCode.CONTROL_RESPONSE_LIMIT_EXCEEDED.code(),
+                label + " response exceeds its byte limit", -1);
     }
 }

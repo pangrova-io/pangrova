@@ -143,7 +143,7 @@ class CoordinatorExceptionMapperTest {
                 assertThat(response.getHeaderString("Cache-Control")).isEqualTo("no-store");
                 assertThat(response.getHeaderString("Referrer-Policy")).isEqualTo("no-referrer");
                 assertThat(response.getEntity()).isEqualTo(new ErrorDetail(
-                        "SQL_SESSION_" + reason.name(), "USER_ERROR", failure.getMessage()));
+                        "SESSION_" + reason.name(), "USER_ERROR", failure.getMessage()));
             }
         }
     }

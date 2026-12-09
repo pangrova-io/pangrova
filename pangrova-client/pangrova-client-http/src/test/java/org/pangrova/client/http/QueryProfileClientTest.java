@@ -203,7 +203,7 @@ class QueryProfileClientTest {
         var status = new AtomicInteger(404);
         var contentType = new AtomicReference<>("application/json");
         var body = new AtomicReference<>(JsonMapperFactory.writer().writeValueAsBytes(
-                new ErrorDetail("NOT_FOUND", "NOT_FOUND", "Profile unavailable")));
+                new ErrorDetail("REST_NOT_FOUND", "REST_NOT_FOUND", "Profile unavailable")));
         var endpoint = server(exchange -> {
             calls.incrementAndGet();
             sendBytes(exchange, status.get(), contentType.get(), body.get());

@@ -87,7 +87,7 @@ class CliQueryDiagnosticsTest {
     @Test
     void missingAndMalformedDiagnosticsFailWithoutSuccessOutputOrReplay() throws Exception {
         try (var fixture = new Fixture(plainServer())) {
-            fixture.override.set(new Reply(404, Map.of("error_code", "NOT_FOUND", "message", "Profile unavailable")));
+            fixture.override.set(new Reply(404, Map.of("error_code", "REST_NOT_FOUND", "message", "Profile unavailable")));
             var missing = process(arguments(fixture, "127.0.0.1", "profile", SOURCE, "current"));
             assertThat(missing.exit()).isNotZero();
             assertThat(missing.stdout()).isEmpty();

@@ -44,6 +44,19 @@ See the [SQL reference](../sql-reference/index.md) for statement-specific bounda
 
 ![Pangrova topology: clients, Coordinator, durable control state, Workers, Native execution, connector layer, lakehouse storage, and platform services](../../website/static/img/architecture-overview.png)
 
+For a single-page map of all four views — process topology, Maven module layering,
+statement lifecycle, and the Java/Native plus external-state boundary — see the
+system panorama. Counts and layer membership are derived from
+`.pangrova/modules.yaml` when the figure is regenerated
+(`python3 website/scripts/generate-diagrams.py panorama`), so they track the
+manifest rather than this page.
+
+![Pangrova system panorama: runtime topology, Maven module layering, one-SELECT lifecycle, native targets, and external dependency ownership](../../website/static/img/diagrams/system-panorama.svg)
+
+The panorama marks dashed borders for optional providers and for configuration
+that is shipped but not read by the production bootstrap. Treat a dashed tile as
+design intent until the matching entry point and test are present.
+
 The diagram describes the main relational execution path. When a Coordinator hosts
 both streaming and query roles, the streaming scheduler disables its local pipeline and
 dispatches bounded CDC ingest tasks to Workers; the Coordinator retains journal

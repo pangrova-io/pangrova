@@ -102,8 +102,8 @@ class QueryCancelProtocolTest {
                 Arguments.of(200, reply(QUERY_ID, "CANCEL_ACCEPTED", true)),
                 Arguments.of(202, "{\"query_id\":\"issued-query\",\"outcome\":\"CANCEL_ACCEPTED\",\"cancelled\":\"true\"}"),
                 Arguments.of(404, "proxy route missing"), Arguments.of(404, "{\"outcome\":\"NOT_FOUND\"}"),
-                Arguments.of(404, reply("other-query", "NOT_FOUND", false)),
-                Arguments.of(404, reply(QUERY_ID, "NOT_FOUND", true)),
+                Arguments.of(404, reply("other-query", "REST_NOT_FOUND", false)),
+                Arguments.of(404, reply(QUERY_ID, "REST_NOT_FOUND", true)),
                 Arguments.of(404, reply(QUERY_ID, "ALREADY_TERMINAL", false)),
                 Arguments.of(204, ""));
     }

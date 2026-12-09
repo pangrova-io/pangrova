@@ -2,6 +2,7 @@ package org.pangrova.client.http;
 
 import org.pangrova.client.http.file.MultipartLimits;
 import org.pangrova.client.http.file.MultipartSourceManifest;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.crypto.Sha256Digests;
 
 import java.io.IOException;
@@ -89,7 +90,8 @@ final class FileUploadSource implements AutoCloseable {
         if (digest == null) throw new IllegalStateException("Multipart source commitment required");
         String actual = HexFormat.of().formatHex(digest.digest());
         if (!Sha256Digests.equalSha256(actual, expectedDigest)) {
-            throw BoundedHttpExchange.invalidResponse("Multipart bytes differ from the bound source SHA-256", -1);
+            throw BoundedHttpExchange.invalidResponse(HttpExchangePurpose.FILE,
+                    "Multipart bytes differ from the bound source SHA-256", -1);
         }
         return actual;
     }

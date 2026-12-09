@@ -3,6 +3,7 @@ package org.pangrova.client.http;
 import org.pangrova.client.http.file.FileSpace;
 import org.pangrova.client.http.file.FileLocation;
 import org.pangrova.client.http.constants.HttpStatusCodes;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.client.http.enums.ProviderUrlMode;
 import java.net.URI;
 import java.net.http.HttpRequest;
@@ -55,7 +56,8 @@ final class FileCoordinatorTransport {
                 .POST(HttpRequest.BodyPublishers.ofByteArray(
                         FileWire.json(payload)));
         headers.accept(builder);
-        var response = executor.executeBounded(routing.bind(selected, builder.build()), FileWire.GRANT_BYTES);
+        var response = executor.executeBounded(routing.bind(selected, builder.build()), FileWire.GRANT_BYTES,
+                HttpExchangePurpose.FILE);
         FileWire.requireStatus(response.statusCode(), HttpStatusCodes.OK);
         return response;
     }

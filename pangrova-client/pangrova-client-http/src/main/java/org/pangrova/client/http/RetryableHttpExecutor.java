@@ -102,11 +102,6 @@ final class RetryableHttpExecutor {
         return executeOnce(selectedRequest.request());
     }
 
-    /** One bounded control response, reusing the existing owner without replay or raw body diagnostics. */
-    HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes) {
-        return executeBounded(selectedRequest, maxBytes, HttpExchangePurpose.FILE);
-    }
-
     HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes,
             HttpExchangePurpose purpose) {
         routing.validate(selectedRequest);

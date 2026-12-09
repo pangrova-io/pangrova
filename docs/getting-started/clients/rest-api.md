@@ -452,7 +452,7 @@ All error responses use a consistent format:
 
 ```json
 {
-  "error_code": "NOT_FOUND",
+  "error_code": "REST_NOT_FOUND",
   "error_type": "USER_ERROR",
   "message": "Query not found: invalid-id"
 }
@@ -460,11 +460,31 @@ All error responses use a consistent format:
 
 | HTTP Status | Error Code | Meaning |
 |-------------|-----------|---------|
-| 400 | `BAD_REQUEST` | Malformed request (missing query field) |
-| 404 | `NOT_FOUND` | Query ID not found |
-| 409 | `CONFLICT` | Unregistered worker (registration conflict) |
-| 422 | `API_VERSION_UNSUPPORTED` | Invalid or unsupported API version on a version-checked endpoint |
-| 500 | `INTERNAL_ERROR` | Server-side failure |
+| 400 | `REST_BAD_REQUEST` | Malformed request (missing query field) |
+| 401 | `REST_AUTHENTICATION_REQUIRED` | Authentication is required |
+| 403 | `REST_ACCESS_DENIED` | Access denied |
+| 404 | `REST_NOT_FOUND` | Query ID not found |
+| 405 | `REST_METHOD_NOT_ALLOWED` | HTTP method not supported |
+| 406 | `REST_NOT_ACCEPTABLE` | Request media type not acceptable |
+| 409 | `REST_CONFLICT` | Unregistered worker (registration conflict) |
+| 413 | `REST_PAYLOAD_TOO_LARGE` | Request payload exceeds limit |
+| 415 | `REST_UNSUPPORTED_MEDIA_TYPE` | Request media type not supported |
+| 422 | `REST_API_VERSION_UNSUPPORTED` | Invalid or unsupported API version |
+| 429 | `REST_RATE_LIMITED` | Rate limit exceeded |
+| 500 | `REST_INTERNAL_ERROR` | Server-side failure |
+| 503 | `REST_SERVICE_UNAVAILABLE` | Service temporarily unavailable |
+
+SQL session lifecycle errors use the `SESSION_*` family:
+
+| HTTP Status | Error Code | Meaning |
+|-------------|-----------|---------|
+| 404 | `SESSION_UNAVAILABLE` | Session does not exist or has expired |
+| 409 | `SESSION_REVISION_CONFLICT` | Session revision conflict |
+| 409 | `SESSION_MUTATION_CONFLICT` | Session mutation conflict |
+| 409 | `SESSION_OPEN_CONFLICT` | Session open conflict |
+| 409 | `SESSION_REVISION_LIMIT` | Session revision limit exceeded |
+| 429 | `SESSION_ACTIVE_QUOTA` | Session active quota exceeded |
+| 410 | `SESSION_RECEIPT_EXPIRED` | Session receipt has expired |
 
 A query that fails after acceptance is a different channel: `HTTP 200` status carries the failure in
 its `error` object, whose `error_code` is the Coordinator domain code rather than one of the values

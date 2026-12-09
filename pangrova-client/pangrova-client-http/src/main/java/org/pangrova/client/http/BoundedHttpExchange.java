@@ -28,19 +28,14 @@ import java.util.function.Consumer;
 final class BoundedHttpExchange {
     private BoundedHttpExchange() {}
 
-
-    static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout) {
-        return bytes(client, request, limit, timeout, ignored -> {});
-    }
-
-    static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout,
-            Consumer<CompletableFuture<?>> started) {
-        return exchange(client, request, boundedBytes(limit), timeout, started, HttpExchangePurpose.FILE);
-    }
-
     static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout,
             HttpExchangePurpose purpose) {
         return exchange(client, request, boundedBytes(limit), timeout, ignored -> {}, purpose);
+    }
+
+    static HttpResponse<byte[]> bytes(HttpClient client, HttpRequest request, int limit, Duration timeout,
+            Consumer<CompletableFuture<?>> started, HttpExchangePurpose purpose) {
+        return exchange(client, request, boundedBytes(limit), timeout, started, purpose);
     }
 
     /** Keeps the JDK text decoder and charset selection; the shared limiter forwards the admitted buffers. */
@@ -57,9 +52,10 @@ final class BoundedHttpExchange {
         return info -> new BoundedSubscriber<>(handler.apply(info), limit);
     }
 
-    static HttpResponse<InputStream> stream(HttpClient client, HttpRequest request, Duration timeout) {
+    static HttpResponse<InputStream> stream(HttpClient client, HttpRequest request, Duration timeout,
+            HttpExchangePurpose purpose) {
         return exchange(client, request, HttpResponse.BodyHandlers.ofInputStream(), timeout, ignored -> {},
-                HttpExchangePurpose.FILE);
+                purpose);
     }
 
     private static <T> HttpResponse<T> exchange(HttpClient client, HttpRequest request,
@@ -86,7 +82,7 @@ final class BoundedHttpExchange {
         } catch (ExecutionException failed) {
             Throwable cause = failed.getCause() == null ? failed : failed.getCause();
             if (containsLimitFailure(cause)) {
-                throw purpose.invalid(purpose.label() + " control response exceeds its byte limit", -1);
+                throw purpose.limitExceeded();
             }
             // The JDK client enforces the same per-request deadline, so an expired deadline can
             // surface as a completed failure instead of the local wait timing out.
@@ -117,18 +113,17 @@ final class BoundedHttpExchange {
         return false;
     }
 
-    static PangrovaProtocolException invalidResponse(String message, int httpStatus) {
-        return HttpExchangePurpose.FILE.invalid(message, httpStatus);
+    static PangrovaProtocolException invalidResponse(HttpExchangePurpose purpose, String message, int httpStatus) {
+        return purpose.invalid(message, httpStatus);
     }
 
-    /** A FILE exchange ran out of its budget; that is a deadline, not a protocol defect. */
-    static PangrovaConnectionException timeout() {
-        return timeout(null);
+    /** An exchange ran out of its budget; that is a deadline, not a protocol defect. */
+    static PangrovaConnectionException timeout(HttpExchangePurpose purpose) {
+        return timeout(purpose, null);
     }
 
-    static PangrovaConnectionException timeout(Throwable cause) {
-        return HttpExchangePurpose.FILE.connection(ClientFailureCode.REQUEST_TIMEOUT,
-                "deadline expired", cause);
+    static PangrovaConnectionException timeout(HttpExchangePurpose purpose, Throwable cause) {
+        return purpose.connection(ClientFailureCode.REQUEST_TIMEOUT, "deadline expired", cause);
     }
 
     /** Counts actual bytes before forwarding a buffer list, without another body copy. */

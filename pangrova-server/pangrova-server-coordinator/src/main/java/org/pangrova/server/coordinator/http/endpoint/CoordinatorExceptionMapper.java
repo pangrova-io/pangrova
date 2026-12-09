@@ -13,6 +13,8 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.exception.UnregisteredWorkerException;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.common.client.error.ErrorDetail;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.query.api.enums.SqlSessionFailureReason;
 import org.pangrova.query.api.exception.IdempotencyConflictException;
 import org.pangrova.query.api.exception.SqlSessionException;
 import org.pangrova.security.api.exception.AccessDeniedException;
@@ -166,22 +168,34 @@ public final class CoordinatorExceptionMapper implements ExceptionMapper<Excepti
             return pangrovaEx.getErrorCode().getCode();
         }
         if (exception instanceof SqlSessionException failure) {
-            return "SQL_SESSION_" + failure.reason().name();
+            return sessionErrorCode(failure.reason()).name();
         }
         return switch (status) {
-            case HTTP_STATUS_BAD_REQUEST -> "BAD_REQUEST";
-            case HTTP_STATUS_UNAUTHORIZED -> "AUTHENTICATION_REQUIRED";
-            case HTTP_STATUS_FORBIDDEN -> "ACCESS_DENIED";
-            case HTTP_STATUS_METHOD_NOT_ALLOWED -> "METHOD_NOT_ALLOWED";
-            case HTTP_STATUS_NOT_ACCEPTABLE -> "NOT_ACCEPTABLE";
-            case HTTP_STATUS_PAYLOAD_TOO_LARGE -> "PAYLOAD_TOO_LARGE";
-            case HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE -> "UNSUPPORTED_MEDIA_TYPE";
-            case HTTP_STATUS_TOO_MANY_REQUESTS -> "RATE_LIMITED";
-            case HTTP_STATUS_SERVICE_UNAVAILABLE -> "SERVICE_UNAVAILABLE";
-            case HTTP_STATUS_NOT_FOUND -> "NOT_FOUND";
-            case HTTP_STATUS_CONFLICT -> "CONFLICT";
+            case HTTP_STATUS_BAD_REQUEST -> PangrovaErrorCode.REST_BAD_REQUEST.name();
+            case HTTP_STATUS_UNAUTHORIZED -> PangrovaErrorCode.REST_AUTHENTICATION_REQUIRED.name();
+            case HTTP_STATUS_FORBIDDEN -> PangrovaErrorCode.REST_ACCESS_DENIED.name();
+            case HTTP_STATUS_METHOD_NOT_ALLOWED -> PangrovaErrorCode.REST_METHOD_NOT_ALLOWED.name();
+            case HTTP_STATUS_NOT_ACCEPTABLE -> PangrovaErrorCode.REST_NOT_ACCEPTABLE.name();
+            case HTTP_STATUS_PAYLOAD_TOO_LARGE -> PangrovaErrorCode.REST_PAYLOAD_TOO_LARGE.name();
+            case HTTP_STATUS_UNSUPPORTED_MEDIA_TYPE -> PangrovaErrorCode.REST_UNSUPPORTED_MEDIA_TYPE.name();
+            case HTTP_STATUS_TOO_MANY_REQUESTS -> PangrovaErrorCode.REST_RATE_LIMITED.name();
+            case HTTP_STATUS_SERVICE_UNAVAILABLE -> PangrovaErrorCode.REST_SERVICE_UNAVAILABLE.name();
+            case HTTP_STATUS_NOT_FOUND -> PangrovaErrorCode.REST_NOT_FOUND.name();
+            case HTTP_STATUS_CONFLICT -> PangrovaErrorCode.REST_CONFLICT.name();
             default -> status >= HTTP_STATUS_BAD_REQUEST && status < HTTP_STATUS_INTERNAL_ERROR
-                    ? "BAD_REQUEST" : "INTERNAL_ERROR";
+                    ? PangrovaErrorCode.REST_BAD_REQUEST.name() : PangrovaErrorCode.REST_INTERNAL_ERROR.name();
+        };
+    }
+
+    private static PangrovaErrorCode sessionErrorCode(SqlSessionFailureReason reason) {
+        return switch (reason) {
+            case UNAVAILABLE -> PangrovaErrorCode.SESSION_UNAVAILABLE;
+            case REVISION_CONFLICT -> PangrovaErrorCode.SESSION_REVISION_CONFLICT;
+            case MUTATION_CONFLICT -> PangrovaErrorCode.SESSION_MUTATION_CONFLICT;
+            case REVISION_LIMIT -> PangrovaErrorCode.SESSION_REVISION_LIMIT;
+            case OPEN_CONFLICT -> PangrovaErrorCode.SESSION_OPEN_CONFLICT;
+            case ACTIVE_QUOTA -> PangrovaErrorCode.SESSION_ACTIVE_QUOTA;
+            case RECEIPT_EXPIRED -> PangrovaErrorCode.SESSION_RECEIPT_EXPIRED;
         };
     }
 

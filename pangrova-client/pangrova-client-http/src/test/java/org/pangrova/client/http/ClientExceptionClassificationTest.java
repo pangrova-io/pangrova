@@ -19,7 +19,9 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -183,6 +185,28 @@ class ClientExceptionClassificationTest {
                     assertThat(failure.getCause()).isInstanceOf(IOException.class);
                 }
             }
+        }
+
+        /**
+         * A caller raises its own byte budget for one condition and reports a peer defect for the other, so the
+         * two cannot arrive under one code. Each channel also names its own defect, otherwise one broken
+         * contract is indistinguishable from another channel's.
+         */
+        @Test
+        @DisplayName("A limit breach and a contract breach carry different catalog codes")
+        void limitBreachDiffersFromContractBreach() {
+            Set<String> contractCodes = new HashSet<>();
+            for (HttpExchangePurpose purpose : HttpExchangePurpose.values()) {
+                PangrovaProtocolException limit = purpose.limitExceeded();
+                PangrovaProtocolException contract = purpose.invalid("did not satisfy its contract", 200);
+                assertThat(ClientFailureCode.find(limit.errorCode()))
+                        .contains(ClientFailureCode.CONTROL_RESPONSE_LIMIT_EXCEEDED);
+                assertThat(limit.getMessage()).contains(purpose.label());
+                assertThat(contract.errorCode()).isNotEqualTo(limit.errorCode());
+                assertThat(ClientFailureCode.find(contract.errorCode())).isPresent();
+                contractCodes.add(contract.errorCode());
+            }
+            assertThat(contractCodes).hasSize(HttpExchangePurpose.values().length);
         }
 
         @Test

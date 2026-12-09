@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.client.query.QueryStatusResponse;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.query.SubmitQueryRequest;
@@ -600,7 +601,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 readRecovered(selected, Long.MAX_VALUE);
                 return CancelOutcome.ALREADY_TERMINAL;
             } catch (PangrovaClientException failure) {
-                if (!"NOT_FOUND".equals(failure.errorCode())) throw failure;
+                if (!PangrovaErrorCode.REST_NOT_FOUND.name().equals(failure.errorCode())) throw failure;
                 if (original != null) throw original;
                 return CancelOutcome.NOT_FOUND;
             }

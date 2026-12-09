@@ -87,7 +87,7 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
             assertThat(success(first.get(ROOT + "/" + opened.sessionId()))).isEqualTo(opened);
             assertError(first.post("""
                     {"properties":{"catalog":"warehouse","schema":"changed"},"lifetime_ms":300000}
-                    """, KEY), 409, "SQL_SESSION_OPEN_CONFLICT");
+                    """, KEY), 409, "SESSION_OPEN_CONFLICT");
 
             // Ordinary malformed requests are rejected before a session is allocated.
             for (var body : List.of(
@@ -113,10 +113,10 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
                     """
                     {"properties":{"schema":"%s"},"lifetime_ms":300000}
                     """.formatted("a".repeat(17_000)))) {
-                assertError(first.post(body, "malformed-" + UUID.randomUUID()), 400, "BAD_REQUEST");
+                assertError(first.post(body, "malformed-" + UUID.randomUUID()), 400, "REST_BAD_REQUEST");
             }
-            assertError(first.post(OPEN, null), 400, "BAD_REQUEST");
-            assertError(first.post(OPEN, "ambiguous,key"), 400, "BAD_REQUEST");
+            assertError(first.post(OPEN, null), 400, "REST_BAD_REQUEST");
+            assertError(first.post(OPEN, "ambiguous,key"), 400, "REST_BAD_REQUEST");
 
             // The existing durable SET authority represents an accepted query operation.
             // This fixture does not activate the public query selection or SET route.
@@ -139,11 +139,11 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
             assertThat(closed.statusCode()).isEqualTo(204);
             assertThat(closed.headers().firstValue("Cache-Control")).hasValue("no-store");
             assertThat(second.delete(head).statusCode()).isEqualTo(204);
-            assertError(second.get(head), 404, "SQL_SESSION_UNAVAILABLE");
+            assertError(second.get(head), 404, "SESSION_UNAVAILABLE");
             assertThat(success(second.get(receipt))).isEqualTo(recovered);
             // Exact retry returns original receipt even though the active head is terminal.
             assertThat(success(second.post(OPEN, KEY))).isEqualTo(opened);
-            assertError(second.get(head), 404, "SQL_SESSION_UNAVAILABLE");
+            assertError(second.get(head), 404, "SESSION_UNAVAILABLE");
         }
     }
 
@@ -164,17 +164,17 @@ class SqlSessionResourceIntegrationTest extends ContainerTestBase {
         try (var first = new HttpFixture(source, principal)) {
             original = success(first.post(OPEN, KEY));
             for (int i = 0; i < 7; i++) success(first.post(OPEN, "quota-extra-" + i));
-            assertError(first.post(OPEN, "quota-pending"), 429, "SQL_SESSION_ACTIVE_QUOTA");
+            assertError(first.post(OPEN, "quota-pending"), 429, "SESSION_ACTIVE_QUOTA");
             assertThat(success(first.post(OPEN, KEY))).isEqualTo(original);
         }
         try (var recovered = new HttpFixture(source, principal)) {
-            assertError(recovered.post(OPEN, "quota-pending"), 429, "SQL_SESSION_ACTIVE_QUOTA");
+            assertError(recovered.post(OPEN, "quota-pending"), 429, "SESSION_ACTIVE_QUOTA");
             assertThat(success(recovered.post(OPEN, KEY))).isEqualTo(original);
             assertThat(recovered.delete(ROOT + "/" + original.sessionId()).statusCode()).isEqualTo(204);
             var next = success(recovered.post(OPEN, "quota-pending"));
             assertThat(next.sessionId()).isNotEqualTo(original.sessionId());
             assertThat(success(recovered.post(OPEN, KEY))).isEqualTo(original);
-            assertError(recovered.post(OPEN, "quota-extra-final"), 429, "SQL_SESSION_ACTIVE_QUOTA");
+            assertError(recovered.post(OPEN, "quota-extra-final"), 429, "SESSION_ACTIVE_QUOTA");
         }
     }
 

@@ -6,6 +6,7 @@ import org.pangrova.client.http.file.MultipartPart;
 import org.pangrova.client.http.file.MultipartReceipt;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.client.http.constants.FileTime;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.client.http.enums.ProviderUrlMode;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -234,11 +235,13 @@ final class FileWire {
                     "FILE service rejected the operation with HTTP " + actual, actual);
         }
         if (actual != expected) {
-            throw BoundedHttpExchange.invalidResponse("FILE service did not complete the requested operation", actual);
+            throw BoundedHttpExchange.invalidResponse(HttpExchangePurpose.FILE,
+                    "FILE service did not complete the requested operation", actual);
         }
     }
 
     static RuntimeException invalid() {
-        return BoundedHttpExchange.invalidResponse("FILE reply differs from the requested contract", -1);
+        return BoundedHttpExchange.invalidResponse(HttpExchangePurpose.FILE,
+                "FILE reply differs from the requested contract", -1);
     }
 }

@@ -268,8 +268,10 @@ class DatasetMetadataClientTest {
         try (var rest = rest(server)) {
             assertThatThrownBy(() -> rest.trainingDatasets().versionStatus(ID))
                     .isInstanceOf(PangrovaProtocolException.class).hasMessageContaining("byte limit")
+                    // The body arrived intact and was simply larger than the admitted bound, so the client
+                    // reports its own budget rather than accusing the Coordinator of a contract defect.
                     .satisfies(error -> assertThat(((PangrovaProtocolException) error).errorCode())
-                            .isEqualTo("INVALID_DATASET_METADATA_RESPONSE"));
+                            .isEqualTo("CONTROL_RESPONSE_LIMIT_EXCEEDED"));
             assertThat(calls).hasValue(1);
         } finally {
             server.stop(0);
