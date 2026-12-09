@@ -223,6 +223,59 @@ void runPhysicalProjection() {
   require(rowId == 97, "consumed both independently retained cohorts with a sliced physical source");
 }
 
+// The ordinary original-input Native stream can include VECTOR beside a
+// managed media field. Velox sends its variable LIST representation; the
+// frozen SDK shape retains exact vector dimension, element precision, nulls.
+void runVectorProjection() {
+  auto pool = std::shared_ptr<arrow::MemoryPool>(arrow::default_memory_pool(), [](auto*) {});
+  auto values = std::make_shared<arrow::DoubleBuilder>(pool.get());
+  arrow::ListBuilder vectors(pool.get(), values);
+  const auto append = [&](double x, double y, bool nullElement = false) {
+    checked(vectors.Append());
+    checked(values->Append(x));
+    checked(nullElement ? values->AppendNull() : values->Append(y));
+  };
+  append(-1, -2);
+  append(1.25, 2.5);
+  checked(vectors.AppendNull());
+  append(3.125, 0, true);
+  append(8, 9);
+  auto input = physicalBatch(0, 5);
+  auto vector = checked(vectors.Finish());
+  auto physical = checked(input->AddColumn(2, arrow::field("embedding", vector->type()), vector))->Slice(1, 4);
+  auto logical = checked(logicalSchema()->AddField(2, arrow::field("embedding",
+      arrow::fixed_size_list(arrow::field("item", arrow::float64()), 2))));
+  pangrova::lance::LanceBlobInputProjection projection(physical->schema(), logical);
+  const auto requireValues = [](const std::shared_ptr<arrow::RecordBatch>& batch) {
+    const auto fixed = std::static_pointer_cast<arrow::FixedSizeListArray>(batch->column(2));
+    const auto elements = std::static_pointer_cast<arrow::DoubleArray>(fixed->values());
+    require(fixed->length() == 4 && fixed->IsNull(1) && elements->Value(0) == 1.25 &&
+        elements->Value(1) == 2.5 && elements->Value(4) == 3.125 && elements->IsNull(5) &&
+        elements->Value(6) == 8 && elements->Value(7) == 9, "retain exact visible vector values and nulls");
+  };
+  requireValues(checked(projection.bind(physical, pool.get())));
+  auto dense = checked(projection.bind(physical->Slice(2, 2), pool.get()));
+  const auto denseVector = std::static_pointer_cast<arrow::FixedSizeListArray>(dense->column(2));
+  const auto originalVector = std::static_pointer_cast<arrow::ListArray>(physical->column(2));
+  require(denseVector->values()->data()->buffers[1] == originalVector->values()->data()->buffers[1],
+      "fixed dense vector conversion retains the original element buffer");
+
+  pangrova::test::TestTempDirectory directory;
+  LanceBlobInputSpool spool(directory.path(), logical, pool.get(), 4, 16384, 16384, 1,
+      [] { return false; }, physical->schema());
+  spool.appendPhysical(physical);
+  auto restored = checked(LanceBlobInputReader::open(spool.finish(), logical, 4, 16384, pool,
+      [] { return false; }));
+  auto batch = checked(restored->Next());
+  require(batch && batch->schema()->Equals(*logical, true), "retain logical vector and Blob extension");
+  requireValues(batch);
+  const auto media = std::static_pointer_cast<arrow::StructArray>(batch->column(1));
+  const auto payload = std::static_pointer_cast<arrow::LargeBinaryArray>(media->field(0));
+  require(payload->GetString(0) == "physical-1" && payload->GetString(3) == "physical-4",
+      "coexisting managed media bytes remain exact");
+  require(!checked(restored->Next()), "replay consumes complete vector and media cohort");
+}
+
 // A normal small slice of a larger task batch must not allocate offsets for
 // unselected rows or copy the original media payload, even with two NULL masks.
 void runVisibleOffsetWindow() {
@@ -463,6 +516,7 @@ int main() {
   try {
     run();
     runPhysicalProjection();
+    runVectorProjection();
     runVisibleOffsetWindow();
     runStageLifetime();
     std::cout << "Managed Blob frozen IPC schema, physical input, retained original versions, ordered Arrow replay and local stage lifetime passed\n";

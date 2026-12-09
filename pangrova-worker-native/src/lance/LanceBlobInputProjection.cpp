@@ -4,6 +4,7 @@
 #include "lance/LanceBlobInputLimits.h"
 
 #include <arrow/array.h>
+#include <arrow/array/concatenate.h>
 #include <arrow/buffer.h>
 #include <arrow/type.h>
 #include <arrow/util/byte_size.h>
@@ -33,6 +34,21 @@ bool blobField(const arrow::Field& field) {
 bool canWidenVariableOffsets(const arrow::DataType& physical, const arrow::DataType& logical) {
   return (physical.id() == arrow::Type::BINARY && logical.id() == arrow::Type::LARGE_BINARY) ||
       (physical.id() == arrow::Type::STRING && logical.id() == arrow::Type::LARGE_STRING);
+}
+
+// Velox exposes both ordinary SQL ARRAY and VECTOR as List in its Arrow
+// transport. Only an explicitly frozen floating-point FixedSizeList target
+// permits the ordinary VECTOR representation conversion.
+bool fixedVectorLayout(const arrow::DataType& physical, const arrow::DataType& logical) {
+  if (physical.id() != arrow::Type::LIST || logical.id() != arrow::Type::FIXED_SIZE_LIST) return false;
+  const auto& from = static_cast<const arrow::ListType&>(physical);
+  const auto& to = static_cast<const arrow::FixedSizeListType&>(logical);
+  return to.list_size() > 0 &&
+      (to.value_type()->id() == arrow::Type::FLOAT || to.value_type()->id() == arrow::Type::DOUBLE) &&
+      from.value_type()->Equals(to.value_type()) &&
+      from.value_field()->name() == to.value_field()->name() &&
+      from.value_field()->nullable() == to.value_field()->nullable() &&
+      retainedMetadata(from.value_field()->metadata(), to.value_field()->metadata());
 }
 
 // A repeated field may change only the representation of its existing
@@ -67,6 +83,7 @@ bool compatible(const arrow::Field& physical, const arrow::Field& logical,
       !logical.metadata()->Contains("ARROW:extension:name"));
   if ((ordinary || (allowBlobDataWiden && from.id() == arrow::Type::BINARY)) &&
       canWidenVariableOffsets(from, to)) return true;
+  if (ordinary && fixedVectorLayout(from, to)) return true;
   const bool structLayout = from.id() == arrow::Type::STRUCT && to.id() == arrow::Type::STRUCT;
   const bool ordinaryContainer = ordinary && (structLayout || sameRepeatedLayout(from, to));
   if (!from.Equals(to) && !(structLayout && allowBlobStruct) && !ordinaryContainer) return false;
@@ -126,10 +143,58 @@ arrow::Status bindRepeatedWindow(const std::shared_ptr<arrow::ArrayData>& from,
   return arrow::Status::OK();
 }
 
+arrow::Result<std::shared_ptr<arrow::ArrayData>> bindFixedVector(
+    const std::shared_ptr<arrow::ArrayData>& from,
+    const std::shared_ptr<arrow::DataType>& to, arrow::MemoryPool* pool) {
+  const auto& target = static_cast<const arrow::FixedSizeListType&>(*to);
+  const auto dimension = static_cast<int64_t>(target.list_size());
+  const auto bytes = target.value_type()->id() == arrow::Type::FLOAT ? sizeof(float) : sizeof(double);
+  if (from->length > static_cast<int64_t>(blob_input::kMaxBatchBytes / bytes) / dimension) {
+    return arrow::Status::CapacityError("Original VECTOR elements exceed the logical batch grant");
+  }
+  const arrow::ListArray list(from);
+  bool contiguous = true;
+  for (int64_t row = 0; row < list.length(); ++row) {
+    if (list.value_length(row) != dimension) {
+      if (list.IsValid(row)) return arrow::Status::Invalid("Original VECTOR dimension differs from a non-null row");
+      contiguous = false;
+    }
+  }
+  std::shared_ptr<arrow::Array> values;
+  const auto valueCount = list.length() * dimension;
+  if (contiguous) {
+    values = list.values()->Slice(list.length() == 0 ? 0 : list.value_offset(0), valueCount);
+  } else {
+    // A null parent may have zero child slots in Velox. Restore its fixed
+    // number of slots without changing any visible element. Group runs to
+    // avoid a per-row Arrow array allocation.
+    arrow::ArrayVector runs;
+    for (int64_t start = 0; start < list.length();) {
+      const bool isNull = list.IsNull(start);
+      int64_t end = start + 1;
+      while (end < list.length() && list.IsNull(end) == isNull) ++end;
+      const auto length = (end - start) * dimension;
+      if (isNull) {
+        ARROW_ASSIGN_OR_RAISE(auto padding, arrow::MakeArrayOfNull(target.value_type(), length, pool));
+        runs.push_back(std::move(padding));
+      } else {
+        runs.push_back(list.values()->Slice(list.value_offset(start), length));
+      }
+      start = end;
+    }
+    ARROW_ASSIGN_OR_RAISE(values, arrow::Concatenate(runs, pool));
+  }
+  ARROW_ASSIGN_OR_RAISE(auto validity, visibleValidity(*from, pool));
+  ARROW_ASSIGN_OR_RAISE(auto result, arrow::FixedSizeListArray::FromArrays(
+      values, to, std::move(validity), list.null_count()));
+  return result->data();
+}
+
 arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
     const std::shared_ptr<arrow::ArrayData>& from,
     const std::shared_ptr<arrow::DataType>& to, arrow::MemoryPool* pool) {
   if (from->type->Equals(to, true)) return from;
+  if (fixedVectorLayout(*from->type, *to)) return bindFixedVector(from, to, pool);
   auto result = from->Copy();
   result->type = to;
   if (canWidenVariableOffsets(*from->type, *to)) {
