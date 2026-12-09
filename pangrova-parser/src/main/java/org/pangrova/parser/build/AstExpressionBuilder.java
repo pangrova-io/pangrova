@@ -2,7 +2,7 @@ package org.pangrova.parser.build;
 
 import org.pangrova.parser.api.enums.NullOrdering;
 import org.pangrova.parser.api.enums.SortDirection;
-import org.pangrova.parser.api.enums.TruthValue;
+import org.pangrova.parser.api.ast.expression.enums.TruthValue;
 import org.pangrova.parser.api.enums.WindowFrameBoundType;
 import org.pangrova.parser.api.enums.WindowFrameType;
 import org.pangrova.parser.api.exception.ParseException;

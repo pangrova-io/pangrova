@@ -1,6 +1,6 @@
 package org.pangrova.parser.api.ast.expression;
 
-import org.pangrova.parser.api.enums.TruthValue;
+import org.pangrova.parser.api.ast.expression.enums.TruthValue;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.enums.ExpressionType;
 

@@ -2401,6 +2401,7 @@ artifacts:
     mainPackages:
       - org.pangrova.parser.api.ast
       - org.pangrova.parser.api.ast.expression
+      - org.pangrova.parser.api.ast.expression.enums
       - org.pangrova.parser.api.ast.query.enums
       - org.pangrova.parser.api.ast.statement
       - org.pangrova.parser.api.ast.statement.dml

@@ -180,6 +180,25 @@ class PlanSplitSourceTypedDomainTest {
                 .containsExactly(new Domain.Range(lower, upper, true, true));
     }
 
+    @Test
+    void normalizedVarcharInUsesTheSameExactValuesAsOrdinaryEquality() {
+        var factory = new JavaTypeFactoryImpl(PlannerTypeSystem.INSTANCE);
+        var rex = new RexBuilder(factory);
+        var cluster = RelOptCluster.create(new VolcanoPlanner(), rex);
+        var rowType = factory.builder().add("region", SqlTypeName.VARCHAR, 32).nullable(true).build();
+        var table = RelOptTableImpl.create(null, rowType, List.of("catalog", "schema", "events"), null);
+        var scan = LogicalTableScan.create(cluster, table, List.of());
+        var column = rex.makeInputRef(rowType.getFieldList().get(0).getType(), 0);
+        var search = rex.makeIn(column, List.of(rex.makeLiteral("west"),
+                rex.makeLiteral("west "), rex.makeLiteral("East"), rex.makeLiteral("")));
+        var expected = new Domain.InList(Set.of("west", "west ", "East", ""));
+        assertThat(domains(scan, search)).containsExactly(expected);
+        assertThat(domains(scan, RexUtil.expandSearch(rex, null, search))).containsExactly(expected);
+        // The exact membership proof does not claim cross-SDK ordered string ranges.
+        var between = rex.makeBetween(column, rex.makeLiteral("east"), rex.makeLiteral("west"));
+        assertThat(domains(scan, between)).isEmpty();
+    }
+
     private static java.util.Collection<Domain> domains(LogicalTableScan scan, RexNode condition) {
         return PlanSplitSourceExtractor.extract(LogicalFilter.create(scan, condition))
                 .get(0).constraint().getDomains().values();

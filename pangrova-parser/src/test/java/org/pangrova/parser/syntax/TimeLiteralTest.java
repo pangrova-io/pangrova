@@ -11,7 +11,7 @@ import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.pangrova.parser.api.enums.BaseType;
-import org.pangrova.parser.api.enums.LiteralType;
+import org.pangrova.parser.api.ast.expression.enums.LiteralType;
 import org.pangrova.parser.format.AstPrinter;
 
 import java.time.LocalTime;

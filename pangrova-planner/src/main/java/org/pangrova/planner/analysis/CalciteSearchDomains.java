@@ -5,8 +5,10 @@ import com.google.common.collect.Range;
 import org.apache.calcite.rex.RexInputRef;
 import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexUnknownAs;
+import org.apache.calcite.sql.SqlCollation;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.DateString;
+import org.apache.calcite.util.NlsString;
 import org.apache.calcite.util.Sarg;
 import org.apache.calcite.util.TimeString;
 import org.apache.calcite.util.TimestampString;
@@ -50,6 +52,10 @@ final class CalciteSearchDomains {
         }
         SqlTypeName columnType = column.getType().getSqlTypeName();
         SqlTypeName literalType = literal.getType().getSqlTypeName();
+        if (columnType == SqlTypeName.VARCHAR && sarg.isPoints()
+                && (literalType == SqlTypeName.VARCHAR || literalType == SqlTypeName.CHAR)) {
+            return stringPoints(column, literal, sarg);
+        }
         if (!supportsExactBounds(columnType, literalType)) {
             return null;
         }
@@ -60,6 +66,37 @@ final class CalciteSearchDomains {
             // type remains an execution predicate, never an approximated metadata bound.
             return null;
         }
+    }
+
+    /**
+     * Existing VARCHAR equality is exact string comparison. Do not infer CHAR
+     * column padding, custom collators or ordered string-range semantics here.
+     */
+    private static Domain stringPoints(RexInputRef column, RexLiteral literal, Sarg<?> sarg) {
+        SqlCollation collation = column.getType().getCollation();
+        if (!samePlainCollation(collation, literal.getType().getCollation())) {
+            return null;
+        }
+        var values = new LinkedHashSet<String>();
+        for (Range<?> point : sarg.rangeSet.asRanges()) {
+            if (!(point.lowerEndpoint() instanceof NlsString text)
+                    || !samePlainCollation(collation, text.getCollation())) {
+                return null;
+            }
+            // The official SEARCH expansion preserves the original string bytes,
+            // including case and trailing spaces, in its ordinary equality literals.
+            values.add(text.getValue());
+        }
+        if (values.size() == 1) {
+            String value = values.iterator().next();
+            return new Domain.Range(value, value, true, true);
+        }
+        return new Domain.InList(Collections.unmodifiableSet(values));
+    }
+
+    private static boolean samePlainCollation(SqlCollation left, SqlCollation right) {
+        return left != null && right != null && left.equals(right)
+                && left.getCollator() == null && right.getCollator() == null;
     }
 
     private static boolean supportsExactBounds(SqlTypeName columnType, SqlTypeName literalType) {

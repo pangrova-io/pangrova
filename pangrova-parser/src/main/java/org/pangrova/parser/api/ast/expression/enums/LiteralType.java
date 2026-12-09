@@ -1,4 +1,4 @@
-package org.pangrova.parser.api.enums;
+package org.pangrova.parser.api.ast.expression.enums;
 
 public enum LiteralType {
     INTEGER,

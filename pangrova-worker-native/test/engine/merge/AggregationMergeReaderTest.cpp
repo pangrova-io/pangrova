@@ -13,6 +13,7 @@
 
 #include "TestMemoryHelper.h"
 #include "engine/merge/AggregationMergeReader.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
@@ -484,6 +485,55 @@ TEST_F(AggregationMergeReaderTest, ListaggSkipsEmptyInputsLikeTheSdkAccumulator)
   ASSERT_NE(result, nullptr);
   ASSERT_EQ(result->size(), 1);
   EXPECT_EQ(result->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(), "alice,bob,charlie");
+}
+
+TEST_F(AggregationMergeReaderTest, ListaggTextScratchIsOwnedAndReleasedByLeafPool) {
+  const auto baseline = pool_->usedBytes();
+  pangrova::velox::OperatorMemoryResource owner(pool_.get());
+  ListaggAccumulator text(owner);
+  for (int i = 0; i < 4096; ++i) text.add("ordinary-frame-telemetry");
+  ASSERT_TRUE(text.value());
+  EXPECT_EQ(text.value()->size(), 4096 * std::string_view("ordinary-frame-telemetry").size() + 4095);
+  EXPECT_GT(pool_->usedBytes(), baseline);
+  text.release();
+  EXPECT_FALSE(text.value());
+  EXPECT_EQ(pool_->usedBytes(), baseline);
+}
+
+TEST_F(AggregationMergeReaderTest, ListaggLongHistoryAndRawDeleteResetKeepOrderedText) {
+  auto type = ROW({"key", "seq", "text", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), VARCHAR(), TINYINT()});
+  constexpr int64_t versions = 4096;
+  std::vector<int64_t> keys, seqs;
+  std::vector<int8_t> kinds;
+  std::vector<std::string> texts;
+  std::string expected;
+  for (int64_t seq = 1; seq <= versions; ++seq) {
+    keys.push_back(1);
+    seqs.push_back(seq);
+    const bool reset = seq == 2048;
+    kinds.push_back(reset ? 3 : 0);
+    auto text = seq % 7 == 0 ? " " : "frame-" + std::to_string(seq);
+    texts.push_back(text);
+    if (reset) {
+      expected = text;
+    } else if (text != " ") {
+      if (!expected.empty()) expected += ",";
+      expected += text;
+    }
+  }
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, versions, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>(keys), makeFlatVector<int64_t>(seqs),
+      makeStringFlatVector(texts), makeFlatVector<int8_t>(kinds)});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::LISTAGG}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 1);
+  EXPECT_EQ(result->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(), expected);
+  EXPECT_EQ(merger.getStats().input_rows, versions);
 }
 
 TEST_F(AggregationMergeReaderTest, ListaggFirstBlankAndUnicodeWhitespaceMatchSdk) {

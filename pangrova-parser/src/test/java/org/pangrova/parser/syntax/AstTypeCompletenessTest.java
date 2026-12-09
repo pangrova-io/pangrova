@@ -76,7 +76,7 @@ class AstTypeCompletenessTest {
                 new IsNullExpression(DUMMY_LIT, false),
                 new LikeExpression(DUMMY_LIT, DUMMY_LIT),
                 new org.pangrova.parser.api.ast.expression.TruthTestExpression(DUMMY_LIT,
-                        org.pangrova.parser.api.enums.TruthValue.TRUE, false),
+                        org.pangrova.parser.api.ast.expression.enums.TruthValue.TRUE, false),
                 new NotExpression(DUMMY_LIT),
                 new NotInExpression(DUMMY_LIT, List.of()),
                 new NotInSubqueryExpression(DUMMY_LIT, DUMMY_QUERY),

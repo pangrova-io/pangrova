@@ -15,7 +15,7 @@
 #include "engine/columnar/JavaFloatingOrder.h"
 #include "engine/merge/SequenceNumberReader.h"
 #include "engine/merge/MergeVersionGroup.h"
-#include "engine/merge/PaimonListaggText.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/SimpleVector.h"
 
@@ -25,6 +25,22 @@ namespace {
 
 void validateComplexAggregateInput(const facebook::velox::VectorPtr& input,
     facebook::velox::vector_size_t row, AggFunction function);
+
+// Read a view only while the decoded input and its backing vector remain
+// alive. The owner-backed accumulator copies or appends during this call.
+void updateListagg(ListaggAccumulator& state, const facebook::velox::VectorPtr& source,
+    facebook::velox::vector_size_t row, bool aggregate) {
+  facebook::velox::DecodedVector decoded(*source);
+  std::optional<std::string_view> text;
+  if (decoded.isNullAt(row)) {
+    if (!aggregate) state.resetRaw(std::nullopt);
+    return;
+  }
+  const auto input = decoded.valueAt<facebook::velox::StringView>(row);
+  text.emplace(input.data(), input.size());
+  if (aggregate) state.add(text);
+  else state.resetRaw(text);
+}
 
 // Convert string to uppercase for case-insensitive comparison.
 std::string toUpper(const std::string& s) {
@@ -217,9 +233,16 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
   std::vector<facebook::velox::RowVectorPtr> output_rows;
   output_rows.reserve(std::min(batch_size, static_cast<uint64_t>(1024)));
 
-  std::vector<FirstValueAccumulator> firstValues(output_type_->size());
+  velox::OperatorMemoryResource owner(pool);
+  ColumnStates states(&owner);
+  states.resize(output_type_->size());
+  for (size_t col = 0; col < states.size(); ++col) {
+    if (!isKeyOrSequenceColumn(col) && getAggFunction(col) == AggFunction::LISTAGG) {
+      states[col].listagg.emplace(owner);
+    }
+  }
   while (!heap_->empty() && output_rows.size() < batch_size) {
-    std::fill(firstValues.begin(), firstValues.end(), FirstValueAccumulator{});
+    for (auto& state : states) state.first = FirstValueAccumulator{};
     auto versions = collectKeyVersions(*heap_, stats_,
         [&](const auto& first, const auto& second) { return keysEqual(first, second); },
         [&](const auto& entry) {
@@ -236,21 +259,33 @@ facebook::velox::RowVectorPtr AggregationMergeReader::next(
       }
       const auto kind = persistedValueKind(version);
       deleted = delete_policy_.remove_record_on_delete && kind == 3;
-      if (deleted) accumulated = copyRow(version, pool);
-      else if (!accumulated && (kind == 0 || kind == 2)) accumulated = copyRow(version, pool, &firstValues);
+      if (deleted) accumulated = copyRow(version, pool, states);
+      else if (!accumulated && (kind == 0 || kind == 2)) accumulated = copyRow(version, pool, states, true);
       else {
         if (!accumulated) {
-          accumulated = copyRow(version, pool);
+          accumulated = copyRow(version, pool, states);
           for (uint32_t col = 0; col < output_type_->size(); ++col) {
             if (!isKeyOrSequenceColumn(col)) accumulated->childAt(col)->setNull(0, true);
           }
         }
-        aggregateRow(accumulated, version, kind == 1 || kind == 3, firstValues);
+        aggregateRow(accumulated, version, kind == 1 || kind == 3, states);
       }
     }
     if (accumulated && !deleted) {
+      // A LISTAGG becomes a Velox value once, after its complete key history.
+      // The FlatVector owns the final copy, independently of scratch state.
+      for (size_t col = 0; col < states.size(); ++col) {
+        if (!states[col].listagg) continue;
+        auto* text = accumulated->childAt(col)->asFlatVector<facebook::velox::StringView>();
+        const auto value = states[col].listagg->value();
+        text->setNull(0, !value);
+        if (value) text->set(0, facebook::velox::StringView(*value));
+      }
       output_rows.push_back(std::move(accumulated));
       stats_.output_rows++;
+    }
+    for (auto& state : states) {
+      if (state.listagg) state.listagg->release();
     }
   }
 
@@ -378,7 +413,7 @@ int64_t AggregationMergeReader::extractSequenceNumber(
 
 facebook::velox::RowVectorPtr AggregationMergeReader::copyRow(
     const HeapEntry& entry,
-    facebook::velox::memory::MemoryPool* pool, std::vector<FirstValueAccumulator>* firstValues) const {
+    facebook::velox::memory::MemoryPool* pool, ColumnStates& states, bool initializeAggregates) const {
   auto num_children = entry.batch->childrenSize();
   std::vector<facebook::velox::VectorPtr> children(num_children);
 
@@ -389,13 +424,16 @@ facebook::velox::RowVectorPtr AggregationMergeReader::copyRow(
     children[i] = facebook::velox::BaseVector::create(
         source->type(), 1, pool);
     const auto function = getAggFunction(i);
-    if (firstValues && !isKeyOrSequenceColumn(i) &&
-        (function == AggFunction::LISTAGG || function == AggFunction::NESTED_UPDATE ||
+    if (states[i].listagg) {
+      children[i]->setNull(0, true);
+      updateListagg(*states[i].listagg, source, entry.row, initializeAggregates);
+    } else if (initializeAggregates && !isKeyOrSequenceColumn(i) &&
+        (function == AggFunction::NESTED_UPDATE ||
          function == AggFunction::FIRST_VALUE || function == AggFunction::FIRST_NON_NULL_VALUE)) {
       // Unlike DELETE reset's literal row initialization, a first ordinary
       // input passes through the SDK aggregator from a NULL accumulator.
       children[i]->setNull(0, true);
-      applyAggFunction(function, children[i], source, entry.row, (*firstValues)[i]);
+      applyAggFunction(function, children[i], source, entry.row, states[i]);
     } else {
       children[i]->copy(source.get(), 0, entry.row, 1);
     }
@@ -407,7 +445,7 @@ facebook::velox::RowVectorPtr AggregationMergeReader::copyRow(
 
 void AggregationMergeReader::aggregateRow(
     const facebook::velox::RowVectorPtr& target,
-    const HeapEntry& source, bool retract, std::vector<FirstValueAccumulator>& firstValues) const {
+    const HeapEntry& source, bool retract, ColumnStates& states) const {
   auto num_children = target->childrenSize();
 
   for (decltype(num_children) col = 0; col < num_children; ++col) {
@@ -419,7 +457,7 @@ void AggregationMergeReader::aggregateRow(
     source.batch->childAt(col)->loadedVector();
     auto func = getAggFunction(col);
     if (retract) applyRetractFunction(func, target->childAt(col), source.batch->childAt(col), source.row);
-    else applyAggFunction(func, target->childAt(col), source.batch->childAt(col), source.row, firstValues[col]);
+    else applyAggFunction(func, target->childAt(col), source.batch->childAt(col), source.row, states[col]);
   }
 }
 
@@ -553,36 +591,6 @@ struct RetractNumericOp {
 
 template <typename T> using RetractSumOp = RetractNumericOp<T, false>;
 template <typename T> using RetractProductOp = RetractNumericOp<T, true>;
-
-void applyListaggAgg(const facebook::velox::VectorPtr& target,
-                     const facebook::velox::VectorPtr& source,
-                     facebook::velox::vector_size_t source_row) {
-  using facebook::velox::StringView;
-  auto target_flat = target->asFlatVector<StringView>();
-  facebook::velox::DecodedVector decoded(*source);
-  if (decoded.isNullAt(source_row)) return;
-  const auto src = decoded.valueAt<StringView>(source_row);
-  const std::string_view input(src.data(), src.size());
-  const bool wasNull = target_flat->isNullAt(0);
-  const auto current = wasNull ? StringView{} : target_flat->valueAt(0);
-  std::optional<std::string_view> previous;
-  if (!wasNull) previous.emplace(current.data(), current.size());
-  switch (listaggAction(previous, input)) {
-    case ListaggAction::IGNORE:
-      return;
-    case ListaggAction::REPLACE:
-      target_flat->setNull(0, false);
-      target_flat->set(0, src);
-      return;
-    case ListaggAction::APPEND: {
-      std::string combined(*previous);
-      combined.push_back(',');
-      combined.append(input);
-      target_flat->set(0, StringView(combined));
-      return;
-    }
-  }
-}
 
 void applyBoolAgg(const facebook::velox::VectorPtr& target,
                   const facebook::velox::VectorPtr& source,
@@ -738,7 +746,7 @@ void AggregationMergeReader::applyAggFunction(
     AggFunction func,
     const facebook::velox::VectorPtr& target,
     const facebook::velox::VectorPtr& source,
-    facebook::velox::vector_size_t source_row, FirstValueAccumulator& firstValue) const {
+    facebook::velox::vector_size_t source_row, ColumnState& state) const {
   switch (func) {
     case AggFunction::SUM:
       dispatchNumericAgg<SumOp>(target, source, source_row);
@@ -758,7 +766,7 @@ void AggregationMergeReader::applyAggFunction(
       }
       break;
     case AggFunction::LISTAGG:
-      applyListaggAgg(target, source, source_row);
+      updateListagg(*state.listagg, source, source_row, true);
       break;
     case AggFunction::BOOL_AND:
       applyBoolAgg(target, source, source_row, true);
@@ -774,7 +782,7 @@ void AggregationMergeReader::applyAggFunction(
       break;
     case AggFunction::FIRST_VALUE:
     case AggFunction::FIRST_NON_NULL_VALUE:
-      if (firstValue.accept(func == AggFunction::FIRST_VALUE, source->isNullAt(source_row))) {
+      if (state.first.accept(func == AggFunction::FIRST_VALUE, source->isNullAt(source_row))) {
         target->copy(source.get(), 0, source_row, 1);
       }
       break;
