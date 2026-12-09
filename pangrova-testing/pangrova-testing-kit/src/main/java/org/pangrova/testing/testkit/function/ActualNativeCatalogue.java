@@ -1,6 +1,6 @@
 package org.pangrova.testing.testkit.function;
 
-import org.pangrova.protocol.capability.inventory.CapturedInventoryBinding;
+import org.pangrova.protocol.capability.inventory.CaptureProtocolIdentities;
 import org.pangrova.protocol.v2.CapabilityInventory;
 
 import java.io.ByteArrayOutputStream;
@@ -54,7 +54,7 @@ public final class ActualNativeCatalogue {
      */
     public static CapabilityInventory inventory() {
         try {
-            return CapturedInventoryBinding.bind(CapabilityInventory.parseFrom(bytes()));
+            return CaptureProtocolIdentities.refresh(CapabilityInventory.parseFrom(bytes()));
         } catch (IOException failure) {
             throw new UncheckedIOException("Actual Native catalogue artifact is malformed", failure);
         }

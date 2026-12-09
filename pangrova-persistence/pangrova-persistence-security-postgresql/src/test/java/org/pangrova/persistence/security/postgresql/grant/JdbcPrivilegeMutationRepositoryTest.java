@@ -43,6 +43,7 @@ import static org.pangrova.security.api.enums.PrivilegeOperation.REVOKE;
 import static org.pangrova.security.api.enums.PrivilegeOperation.REVOKE_GRANT_OPTION;
 import static org.pangrova.security.api.enums.RevokeBehavior.CASCADE;
 import static org.pangrova.security.api.enums.RevokeBehavior.RESTRICT;
+import static org.pangrova.security.api.enums.PrivilegeObjectType.MODEL;
 import static org.pangrova.security.api.enums.PrivilegeObjectType.SCHEMA;
 import static org.pangrova.security.api.enums.PrivilegeObjectType.STORAGE_PROFILE;
 import static org.pangrova.security.api.enums.PrivilegeObjectType.TABLE;

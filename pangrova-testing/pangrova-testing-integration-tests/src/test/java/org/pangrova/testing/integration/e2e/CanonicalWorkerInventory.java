@@ -1,7 +1,7 @@
 package org.pangrova.testing.integration.e2e;
 
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
-import org.pangrova.protocol.capability.inventory.CapturedInventoryBinding;
+import org.pangrova.protocol.capability.inventory.CaptureProtocolIdentities;
 import org.pangrova.protocol.v2.CapabilityInventory;
 
 import java.io.IOException;
@@ -17,7 +17,7 @@ public final class CanonicalWorkerInventory {
         try (var input = Objects.requireNonNull(CanonicalWorkerInventory.class
                 .getResourceAsStream("/function-contracts/actual-native-catalogue.bin"),
                 "Actual Native catalogue resource is required")) {
-            return CapturedInventoryBinding.bind(CapabilityInventory.parseFrom(input));
+            return CaptureProtocolIdentities.refresh(CapabilityInventory.parseFrom(input));
         } catch (IOException failure) {
             throw new IllegalStateException("Actual Native catalogue resource could not be read", failure);
         }
