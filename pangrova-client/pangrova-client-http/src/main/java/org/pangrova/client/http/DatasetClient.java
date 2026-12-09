@@ -91,8 +91,12 @@ public final class DatasetClient {
      * lease or result stream, and never plans a later page until requested.
      */
     public Iterator<DatasetPage> iteratePages(DatasetRangeRequest request, Duration timeout) {
+        return iteratePages(request, new QueryObservation(timeout));
+    }
+
+    Iterator<DatasetPage> iteratePages(DatasetRangeRequest request, QueryObservation observation) {
         Objects.requireNonNull(request, "Dataset range request");
-        var observation = new QueryObservation(timeout);
+        Objects.requireNonNull(observation, "Query observation");
         return new Iterator<>() {
             private long position = request.start();
 
@@ -171,13 +175,14 @@ public final class DatasetClient {
         Objects.requireNonNull(request, "Dataset range request");
         requireOutput(output);
         var observation = new QueryObservation(timeout);
+        var pages = iteratePages(request, observation);
         long position = request.start();
         try (var sequence = reads.sequences().open(output, request.columns())) {
-            while (position < request.stop()) {
-                observation.checkActive();
-                var remaining = new DatasetRangeRequest(request.versionStatus(), position, request.stop(),
-                        request.columns());
-                var page = nextPage(remaining, observation).request();
+            while (pages.hasNext()) {
+                var page = pages.next().request();
+                if (page.start() != position) {
+                    throw DatasetReadWire.invalid("Dataset export page differs from its completed ordinal");
+                }
                 var admission = admitRange(page, observation);
                 exportIpc(admission, () -> sequence.append(admission.endpoint(), admission.deadlineEpochMillis(),
                         page.stop() - page.start()));

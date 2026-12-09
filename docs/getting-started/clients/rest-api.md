@@ -971,6 +971,22 @@ prefix, with up to 256 referenced objects and 64 MiB of full referenced object
 bytes, not the bytes of a projected Arrow batch. The SDK checks the exact
 range echo, retention timestamp and counters in one bounded request; it does
 not retry the observation, follow object paths or acquire a read lease.
+To plan all pages of the logical range under a single deadline, use the
+single-consumer lazy metadata iterator (the same planner used internally by
+the logical-range row cursor and Arrow IPC exporter):
+
+```java
+var pages = client.trainingDatasets().iteratePages(
+        request, java.time.Duration.ofMinutes(5));
+while (pages.hasNext()) {
+    var planned = pages.next();
+    System.out.println(planned.request().start() + ":" + planned.request().stop());
+    System.out.println(planned.fullObjectBytes());
+}
+```
+
+Only `next()` makes a metadata request; no data stream or read lease is
+opened, and planning does not acknowledge application consumption.
 Actual data reads remain a separate operation. Use the returned exact page
 to open one bounded row cursor:
 
