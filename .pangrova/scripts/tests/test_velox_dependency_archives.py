@@ -6,6 +6,7 @@ import http.server
 import io
 import os
 from pathlib import Path
+import shutil
 import ssl
 import subprocess
 import tarfile
@@ -124,6 +125,8 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertIn(copy, docker)
         self.assertLess(docker.index(copy), docker.index('PANGROVA_NATIVE_BUILD_PHASE=velox'))
 
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
     def test_fresh_release_redirect_and_archive_validation(self):
         self.responses = [(403, b'expired'), (200, b'x' * 431), (200, source_archive())]
         execution = self.execute()
@@ -137,6 +140,8 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertEqual(self.execute().returncode, 0)
         self.assertEqual(len(self.requests), 3)
 
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
     def test_invalid_cache_is_repaired_and_failed_refresh_preserves_complete_tree(self):
         destination = self.deps / 'protobuf'
         destination.mkdir()
@@ -195,6 +200,8 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertEqual(cache.read_bytes(), archive)
         self.assertEqual(len(self.requests), 2)
 
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
     def test_linux_boost_rejects_forbidden_and_mismatched_releases_without_publication(self):
         archive = self.boost_archive()
         digest = hashlib.sha256(archive).hexdigest()
@@ -233,6 +240,8 @@ class VeloxDependencyArchivesTest(unittest.TestCase):
         self.assertIn('Unpinned Boost version', unknown.stderr)
         self.assertEqual(self.requests, [])
 
+    @unittest.skipIf(shutil.which('sha256sum') is None,
+                     'the verified-archive patch is applied only in the Linux bootstrap branch, which requires GNU sha256sum')
     def test_tag_archive_keeps_existing_codeload_route(self):
         self.responses = [(200, source_archive())]
         execution = self.execute('https://github.com/example/repo/archive/refs/tags/v1.tar.gz')

@@ -19,7 +19,9 @@ class RuntimeClasspathTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix='pangrova role classpath ')
         self.addCleanup(self.directory.cleanup)
-        self.home = Path(self.directory.name)
+        # The stager canonicalizes role directories before emitting -cp entries, and macOS
+        # exposes TMPDIR through a /var -> /private/var symlink. Compare one path form.
+        self.home = Path(self.directory.name).resolve()
 
     def resolve(self, role, home=None):
         return subprocess.run(
