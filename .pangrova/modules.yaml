@@ -382,7 +382,7 @@ artifacts:
   pangrova-filesystem-s3:
     path: pangrova-filesystem/pangrova-filesystem-s3
     moduleName: org.pangrova.filesystem.s3
-    packageRoots: [org.pangrova.filesystem.s3.blob, org.pangrova.filesystem.s3.object, org.pangrova.filesystem.s3.transfer]
+    packageRoots: [org.pangrova.filesystem.s3.blob, org.pangrova.filesystem.s3.client, org.pangrova.filesystem.s3.object, org.pangrova.filesystem.s3.transfer]
     exports: [org.pangrova.filesystem.s3.blob, org.pangrova.filesystem.s3.object]
     allowedImports: [pangrova-filesystem-api, pangrova-common]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-ai-worker, pangrova-ai-control]

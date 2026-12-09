@@ -3,18 +3,19 @@ package org.pangrova.filesystem.s3.object;
 import java.net.URI;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
-import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.filesystem.api.object.VersionedObjectNamespace;
-import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.VersionedObjectNamespace;
+import org.pangrova.filesystem.api.profile.StorageProfile;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
@@ -120,7 +121,7 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
         lock.lock();
         try {
             if (closed) throw new IllegalStateException("Object store accessor factory is closed");
-            var client = S3SdkClients.syncBuilder(profile.region(), profile.endpoint().isEmpty()
+            var client = S3ClientRoutes.syncBuilder(profile.region(), profile.endpoint().isEmpty()
                             ? null : URI.create(profile.endpoint()), profile.isPathStyleAccess(), credentials(profile))
                     .overrideConfiguration(config -> config.apiCallTimeout(limits.call())
                             .apiCallAttemptTimeout(limits.attempt())
@@ -172,7 +173,7 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
         S3Presigner.Builder builder = S3Presigner.builder()
                 .region(Region.of(profile.region().isEmpty() ? DEFAULT_REGION : profile.region()))
                 .credentialsProvider(credentials(profile))
-                .serviceConfiguration(S3SdkClients.configuration(profile.isPathStyleAccess()));
+                .serviceConfiguration(S3ClientRoutes.configuration(profile.isPathStyleAccess()));
         if (!profile.endpoint().isEmpty()) {
             builder.endpointOverride(URI.create(profile.endpoint()));
         }
@@ -180,11 +181,11 @@ public final class S3ObjectStoreAccessorProvider implements ObjectStoreAccessorP
     }
 
     private S3Client buildS3Client(StorageProfile profile, boolean singleAttempt) {
-        var builder = S3SdkClients.syncBuilder(profile.region().isEmpty() ? DEFAULT_REGION : profile.region(),
+        var builder = S3ClientRoutes.syncBuilder(profile.region().isEmpty() ? DEFAULT_REGION : profile.region(),
                 profile.endpoint().isEmpty() ? null : URI.create(profile.endpoint()),
                 profile.isPathStyleAccess(), credentials(profile));
         ObjectStoreS3ClientPolicy.configure(builder, singleAttempt);
-        return S3SdkClients.openSync(builder, profile);
+        return S3ClientRoutes.openSync(builder, profile);
     }
 
     private AwsCredentialsProvider credentials(StorageProfile profile) {

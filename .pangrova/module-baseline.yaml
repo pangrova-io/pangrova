@@ -1414,6 +1414,7 @@ artifacts:
       - org.pangrova.filesystem.oss.client
       - org.pangrova.filesystem.oss.client.exception
       - org.pangrova.filesystem.oss.object
+      - org.pangrova.filesystem.oss.object.exception
       - org.pangrova.filesystem.oss.transfer
     pomDependencies:
       pangrova-common: compile
@@ -1439,6 +1440,7 @@ artifacts:
     path: pangrova-filesystem/pangrova-filesystem-s3
     mainPackages:
       - org.pangrova.filesystem.s3.blob
+      - org.pangrova.filesystem.s3.client
       - org.pangrova.filesystem.s3.object
       - org.pangrova.filesystem.s3.transfer
     pomDependencies:

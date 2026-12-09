@@ -11,6 +11,8 @@ import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Type.TypeID;
@@ -26,6 +28,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -181,7 +184,9 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         if (handle.baseSnapshotId() == IcebergOutputTableHandle.NO_SNAPSHOT) return;
         var budget = new ScanBudget();
         IcebergManifestCompatibility.requireSelected(table, table.snapshot(handle.baseSnapshotId()));
-        try (var tasks = table.newScan().useSnapshot(handle.baseSnapshotId()).planFiles()) {
+        var scan = table.newScan().useSnapshot(handle.baseSnapshotId())
+                .filter(candidatePartitions(matches.keySet()));
+        try (var tasks = scan.planFiles()) {
             for (var task : tasks) {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new IllegalStateException("Iceberg CDC snapshot scan interrupted");
@@ -215,6 +220,51 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to scan the Iceberg CDC base snapshot", failure);
         }
+    }
+
+    /**
+     * A complete row image contains every source value of the supported identity partition.
+     * Select only these exact tuples through the SDK's snapshot manifest planner. A large
+     * tuple domain retains the original bounded scan instead of building an unbounded tree.
+     */
+    private Expression candidatePartitions(Set<List<Object>> keys) {
+        if (table.spec().isUnpartitioned() || keys.isEmpty()) {
+            return Expressions.alwaysTrue();
+        }
+        var partitionFields = table.spec().fields().stream()
+                .map(field -> schema.findField(field.sourceId())).toList();
+        if (partitionFields.stream().anyMatch(field -> field.name().contains("."))) {
+            // SDK expression references interpret dots as nested field paths.
+            return Expressions.alwaysTrue();
+        }
+        var positions = partitionFields.stream().map(schema.columns()::indexOf).toList();
+        var tuples = new LinkedHashSet<List<Object>>();
+        for (var key : keys) {
+            tuples.add(positions.stream().map(key::get).toList());
+            if (tuples.size() > MAX_SCAN_FILES) {
+                return Expressions.alwaysTrue();
+            }
+        }
+        var alternatives = new ArrayList<Expression>(tuples.size());
+        for (var tuple : tuples) {
+            Expression selected = Expressions.alwaysTrue();
+            for (int column = 0; column < partitionFields.size(); column++) {
+                String name = partitionFields.get(column).name();
+                Object value = tuple.get(column);
+                selected = Expressions.and(selected,
+                        value == null ? Expressions.isNull(name) : Expressions.equal(name, value));
+            }
+            alternatives.add(selected);
+        }
+        return union(alternatives, 0, alternatives.size());
+    }
+
+    private static Expression union(List<Expression> alternatives, int start, int end) {
+        if (end - start == 1) {
+            return alternatives.get(start);
+        }
+        int middle = start + (end - start) / 2;
+        return Expressions.or(union(alternatives, start, middle), union(alternatives, middle, end));
     }
 
     private Consumer<Record> partitionVerifier(DataFile source) {

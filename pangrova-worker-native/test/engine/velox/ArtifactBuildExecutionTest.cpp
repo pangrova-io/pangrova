@@ -877,15 +877,26 @@ TEST_F(ArtifactBuildExecutionTest, ImmutableLocalArtifactsCheckTaskLivenessAcros
     ASSERT_TRUE(output);
   }
   uint64_t checks = 0;
+  const auto baseline = pool_->usedBytes();
+  uint64_t peakScratch = 0;
+  const auto observe = [&] {
+    ++checks;
+    peakScratch = std::max<uint64_t>(peakScratch, pool_->usedBytes() - baseline);
+  };
   const auto stored = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, pool_.get(),
-      [&] { ++checks; });
+      observe);
+  EXPECT_EQ(peakScratch, kWindow);
+  EXPECT_EQ(pool_->usedBytes(), baseline);
   EXPECT_GE(checks, 20U);
   EXPECT_EQ(stored.sizeBytes(), kBytes);
   EXPECT_EQ(std::filesystem::file_size(stored.uri()), kBytes);
 
   checks = 0;
+  peakScratch = 0;
   const auto reopened = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, pool_.get(),
-      [&] { ++checks; });
+      observe);
+  EXPECT_EQ(peakScratch, kWindow);
+  EXPECT_EQ(pool_->usedBytes(), baseline);
   EXPECT_GE(checks, 20U);
   EXPECT_EQ(reopened.uri(), stored.uri());
   EXPECT_EQ(reopened.sha256(), stored.sha256());

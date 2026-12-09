@@ -13,6 +13,7 @@ import org.apache.paimon.types.DataTypes;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.paimon.PaimonConnectorFactory;
+import org.pangrova.testing.testkit.tableformat.CdcSdkTestTable;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -22,7 +23,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 /** Real pinned Paimon JDBC data and independent SDK snapshot oracle for component integration tests. */
-public final class PaimonCdcSdkTestTable {
+public final class PaimonCdcSdkTestTable implements CdcSdkTestTable {
     private static final Identifier TABLE = Identifier.create("raw", "events");
     private final Map<String, String> configuration;
     private final PaimonConnectorFactory factory = new PaimonConnectorFactory();
@@ -33,15 +34,19 @@ public final class PaimonCdcSdkTestTable {
                 "temp-dir", warehouse.resolve("spill").toString());
     }
 
+    @Override
     public Map<String, String> configuration() { return configuration; }
 
+    @Override
     public ConnectorStorageContract storageContract() { return factory.storageContract(); }
 
+    @Override
     public Connector openConnector(String name) {
         return factory.create(name, configuration, Optional::empty);
     }
 
     /** Creates an isolated real SDK table and returns its first published snapshot. */
+    @Override
     public long initialize() throws Exception {
         try (var catalog = openCatalog()) {
             catalog.createDatabase(TABLE.getDatabaseName(), false);
@@ -58,12 +63,14 @@ public final class PaimonCdcSdkTestTable {
         }
     }
 
+    @Override
     public long latestSnapshot() throws Exception {
         try (var catalog = openCatalog()) {
             return table(catalog).latestSnapshot().orElseThrow().id();
         }
     }
 
+    @Override
     public OptionalLong publishedSnapshot(String fingerprint) throws Exception {
         try (var catalog = openCatalog()) {
             var result = table(catalog).snapshotManager().latestSnapshotOfUser(fingerprint);
@@ -72,6 +79,7 @@ public final class PaimonCdcSdkTestTable {
     }
 
     /** Reads only the supplied immutable snapshot using a fresh official SDK catalog. */
+    @Override
     public List<String> rows(long snapshot) throws Exception {
         try (var catalog = openCatalog()) {
             var reader = table(catalog).copy(Map.of("scan.snapshot-id", Long.toString(snapshot)))

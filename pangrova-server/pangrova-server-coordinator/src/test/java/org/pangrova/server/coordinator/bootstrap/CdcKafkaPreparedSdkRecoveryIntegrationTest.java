@@ -52,7 +52,25 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                 directory, KAFKA.getBootstrapServers());
     }
 
+    @Test
+    void icebergShortPollBatchesPublishOneDurableOriginalCohort(@TempDir Path directory) throws Exception {
+        CdcMultiPartitionSdkPublicationFixture.verifyIcebergShortPolls((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, KAFKA.getBootstrapServers());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void recoverIcebergCommittedKafkaMergeAfterOriginalWorkerReleasesCatalog(boolean published, @TempDir Path directory)
+            throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                directory, published, produceMerge(KAFKA.getBootstrapServers()));
+    }
+
     static void verify(PGSimpleDataSource db, Path directory, boolean published, String bootstrap) throws Exception {
+        CdcPreparedSdkRecoveryIntegrationTest.verify(db, directory, published, produceMerge(bootstrap));
+    }
+
+    static Map<String, String> produceMerge(String bootstrap) throws Exception {
         String topic = "cdc-worker-recovery-" + UUID.randomUUID();
         try (var admin = AdminClient.create(Map.of("bootstrap.servers", bootstrap))) {
             admin.createTopics(List.of(new NewTopic(topic, 1, (short) 1))).all().get(30, TimeUnit.SECONDS);
@@ -73,8 +91,8 @@ class CdcKafkaPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
                     """);
             producer.commitTransaction();
         }
-        CdcPreparedSdkRecoveryIntegrationTest.verify(db, directory, published,
-                Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest"));
+        return Map.of("bootstrap.servers", bootstrap, "topic", topic, "auto.offset.reset", "earliest",
+                "max.poll.records", "1");
     }
 
     private static void send(KafkaProducer<byte[], byte[]> producer, String topic, byte key, String value)

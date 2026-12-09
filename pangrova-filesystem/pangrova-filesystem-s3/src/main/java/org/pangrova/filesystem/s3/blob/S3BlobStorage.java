@@ -1,19 +1,19 @@
 package org.pangrova.filesystem.s3.blob;
 
-import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 
 import org.pangrova.filesystem.api.blob.BlobInputStream;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import software.amazon.awssdk.auth.credentials.DefaultCredentialsProvider;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
-import org.pangrova.filesystem.s3.object.S3SdkClients;
 import software.amazon.awssdk.services.s3.model.GetObjectRequest;
 import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
@@ -417,18 +417,18 @@ public final class S3BlobStorage implements ManagedBlobStorage {
 
     private static S3Client buildClient(Settings settings) {
         Objects.requireNonNull(settings, "settings must not be null");
-        var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
+        var builder = S3ClientRoutes.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
                 DefaultCredentialsProvider.create());
-        return S3SdkClients.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
+        return S3ClientRoutes.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
                 settings.pathStyleAccess());
     }
 
     private static S3Client buildCopyClient(Settings settings) {
         Objects.requireNonNull(settings, "settings must not be null");
-        var builder = S3SdkClients.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
+        var builder = S3ClientRoutes.syncBuilder(settings.region(), settings.endpoint(), settings.pathStyleAccess(),
                 DefaultCredentialsProvider.create());
         CopyS3ClientPolicy.configure(builder);
-        return S3SdkClients.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
+        return S3ClientRoutes.openSync(builder, settings.bucket(), settings.region(), settings.endpoint(),
                 settings.pathStyleAccess());
     }
 
