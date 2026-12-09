@@ -5507,6 +5507,7 @@ artifacts:
       - org.pangrova.transport.client
       - org.pangrova.transport.client.exception
       - org.pangrova.transport.client.ipc
+      - org.pangrova.transport.client.result
       - org.pangrova.transport.client.schema
       - org.pangrova.transport.client.schema.enums
       - org.pangrova.transport.client.security
@@ -5524,6 +5525,7 @@ artifacts:
     exportedPackages:
       - org.pangrova.transport.client
       - org.pangrova.transport.client.exception
+      - org.pangrova.transport.client.result
       - org.pangrova.transport.client.schema
       - org.pangrova.transport.client.schema.enums
       - org.pangrova.transport.client.security

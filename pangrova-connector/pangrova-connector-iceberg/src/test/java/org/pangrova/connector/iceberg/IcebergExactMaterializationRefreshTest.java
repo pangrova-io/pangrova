@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.LocalTime;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Set;
@@ -42,6 +43,7 @@ import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.DateTimeUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -200,16 +202,100 @@ class IcebergExactMaterializationRefreshTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"6,2", "9,3"})
+    void localTimestampIdentityReplacementPreservesExactHistoricalRows(int precision, int formatVersion)
+            throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            var timestamp = precision == 6 ? Types.TimestampType.withoutZone() : Types.TimestampNanoType.withoutZone();
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "event_time", timestamp),
+                    Types.NestedField.required(3, "amount", Types.LongType.get()));
+            var spec = PartitionSpec.builderFor(schema).identity("event_time").build();
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), schema, spec,
+                    Map.of("format-version", Integer.toString(formatVersion)));
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.PARTITION_REPLACE)).isTrue();
+            long step = precision == 6 ? 1_000L : 1L;
+            var epoch = LocalDateTime.parse("1970-01-01T00:00:00");
+            var changed = epoch.minusNanos(step * 2);
+            var stable = epoch.minusNanos(step);
+            var later = LocalDateTime.parse(precision == 6 ? "2026-12-09T08:30:00.123456"
+                    : "2026-12-09T08:30:00.123456789");
+            var previous = writeTemporal(table, 1, changed, 4);
+            var unchanged = writeTemporal(table, 2, stable, 7);
+            var missing = writeTemporal(table, 3, null, 9);
+            var atEpoch = writeTemporal(table, 4, epoch, 11);
+            table.newAppend().appendFile(previous).appendFile(unchanged).appendFile(missing)
+                    .appendFile(atEpoch).commit();
+            long before = table.currentSnapshot().snapshotId();
+            var from = pin(provider, table, before, "before-local-timestamp");
+            table.newOverwrite().deleteFile(previous).deleteFile(missing).deleteFile(atEpoch)
+                    .addFile(writeTemporal(table, 1, changed, 6)).commit();
+            table.newAppend().appendFile(writeTemporal(table, 5, later, 13)).commit();
+            long target = table.currentSnapshot().snapshotId();
+            var to = pin(provider, table, target, "target-local-timestamp");
+
+            var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            assertThat(plan.changedPartitions()).containsExactlyInAnyOrder(timePartition(null),
+                    timePartition(precision == 6 ? "TIMESTAMP '1969-12-31 23:59:59.999998'"
+                            : "TIMESTAMP '1969-12-31 23:59:59.999999998'"),
+                    timePartition(precision == 6 ? "TIMESTAMP '1970-01-01 00:00:00.000000'"
+                            : "TIMESTAMP '1970-01-01 00:00:00.000000000'"),
+                    timePartition(precision == 6 ? "TIMESTAMP '2026-12-09 08:30:00.123456'"
+                            : "TIMESTAMP '2026-12-09 08:30:00.123456789'"));
+            var reopened = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(reopened.verify(from, to, plan).complete()).isTrue();
+            Set<LocalDateTime> changedTimes = plan.changedPartitions().stream()
+                    .flatMap(partition -> partition.values().stream()).map(PartitionValue::literal)
+                    .map(literal -> literal == null ? null
+                            : LocalDateTime.parse(literal.substring(11, literal.length() - 1).replace(' ', 'T')))
+                    .collect(java.util.stream.Collectors.toSet());
+            var incremental = new ArrayList<>(readTimestamp(table, before).stream()
+                    .filter(row -> !changedTimes.contains(row.time())).toList());
+            incremental.addAll(readTimestamp(table, target).stream()
+                    .filter(row -> changedTimes.contains(row.time())).toList());
+            assertThat(incremental).containsExactlyInAnyOrderElementsOf(readTimestamp(table, target));
+            assertThat(incremental).containsExactlyInAnyOrder(
+                    new TimestampRow(1, changed, 6), new TimestampRow(2, stable, 7), new TimestampRow(5, later, 13));
+            provider.unpin(from);
+            provider.unpin(to);
+        }
+    }
+
+    private static List<TimestampRow> readTimestamp(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<TimestampRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                Object value = row.getField("event_time");
+                // Iceberg's generic reader supplies TIMESTAMP_NANO identity constants
+                // in its physical long representation. Convert with the official SDK.
+                LocalDateTime time = value instanceof Long nanos ? DateTimeUtil.timestampFromNanos(nanos)
+                        : (LocalDateTime) value;
+                result.add(new TimestampRow(((Number) row.getField("id")).longValue(),
+                        time, ((Number) row.getField("amount")).longValue()));
+            }
+        }
+        return result;
+    }
+
+    private record TimestampRow(long id, LocalDateTime time, long amount) {}
+
     private static PartitionChange timePartition(String literal) {
         return new PartitionChange(List.of(new PartitionValue("event_time", literal)));
     }
 
     private static DataFile writeTime(Table table, TimeRow row) throws IOException {
+        return writeTemporal(table, row.id(), row.time(), row.amount());
+    }
+
+    private static DataFile writeTemporal(Table table, long id, Object time, long amount) throws IOException {
         var schema = table.schema();
         var record = GenericRecord.create(schema);
-        record.setField("id", row.id());
-        record.setField("event_time", row.time());
-        record.setField("amount", row.amount());
+        record.setField("id", id);
+        record.setField("event_time", time);
+        record.setField("amount", amount);
         var partition = new PartitionKey(table.spec(), schema);
         partition.partition(new InternalRecordWrapper(schema.asStruct()).wrap(record));
         var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");

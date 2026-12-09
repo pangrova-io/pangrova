@@ -41,7 +41,12 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
                     + "shuffle_read_bytes, shuffle_write_bytes, completed_at, success) "
                     + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                     + "ON CONFLICT (query_id) DO UPDATE SET "
-                    + "user_id = EXCLUDED.user_id, sql_text = EXCLUDED.sql_text, "
+                    + "user_id = EXCLUDED.user_id, "
+                    // A replay still replaces all reported metrics and timestamps. Reuse an exact
+                    // unchanged SQL TEXT value rather than emitting a second out-of-line copy.
+                    + "sql_text = CASE WHEN query_audit_records.sql_text COLLATE \"C\" "
+                    + "IS NOT DISTINCT FROM EXCLUDED.sql_text COLLATE \"C\" "
+                    + "THEN query_audit_records.sql_text ELSE EXCLUDED.sql_text END, "
                     + "tenant_id = EXCLUDED.tenant_id, stage_count = EXCLUDED.stage_count, "
                     + "task_count = EXCLUDED.task_count, cpu_time_ms = EXCLUDED.cpu_time_ms, "
                     + "wall_time_ms = EXCLUDED.wall_time_ms, "

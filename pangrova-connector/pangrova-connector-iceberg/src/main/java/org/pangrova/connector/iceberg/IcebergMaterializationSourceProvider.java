@@ -2,21 +2,15 @@ package org.pangrova.connector.iceberg;
 
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.text.SqlNumericLiterals;
 
-import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.security.MessageDigest;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.time.LocalTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -69,7 +63,6 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
 
     private static final String CONNECTOR_ID = "iceberg";
     private static final String STRATEGY_VERSION = "iceberg-append-v2";
-    private static final DateTimeFormatter SQL_TIME = DateTimeFormatter.ofPattern("HH:mm:ss.SSSSSS", Locale.ROOT);
 
     private final Catalog catalog;
     private final String catalogName;
@@ -578,55 +571,11 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
             }
             Types.NestedField partitionField = partitionType.fields().get(index);
             Object value = partition.get(index, partitionField.type().typeId().javaClass());
-            values.add(new PartitionValue(column, literal(partitionField, value, source)));
+            values.add(new PartitionValue(column,
+                    IcebergMaterializationPartitionLiterals.render(partitionField, value, source)));
         }
         PartitionChange change = new PartitionChange(values);
         changes.computeIfAbsent(change, item -> partitionFingerprint(List.of(item)));
-    }
-
-    private static String literal(
-            Types.NestedField field, Object value, SourceRef source) {
-        if (value == null) {
-            return null;
-        }
-        return switch (field.type().typeId()) {
-            case INTEGER -> ((Number) value).longValue() + "";
-            case LONG -> ((Number) value).longValue() + "";
-            case DATE -> "DATE '" + LocalDate.ofEpochDay(((Number) value).longValue()) + "'";
-            case TIME -> timePartitionLiteral(((Number) value).longValue());
-            case STRING -> "'" + value.toString().replace("'", "''") + "'";
-            case BOOLEAN -> ((Boolean) value) ? "TRUE" : "FALSE";
-            case DECIMAL -> decimalPartitionLiteral((BigDecimal) value, source);
-            default -> throw new MaterializationSourceException(
-                    MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
-                    "Iceberg partition type " + field.type() + " of " + source.canonicalName()
-                            + " cannot be expressed as a SQL literal");
-        };
-    }
-
-    /** Iceberg identity TIME values use microseconds from midnight, not milliseconds or instants. */
-    private static String timePartitionLiteral(long micros) {
-        return "TIME '" + LocalTime.ofNanoOfDay(Math.multiplyExact(micros, 1_000L)).format(SQL_TIME) + "'";
-    }
-
-    private static String decimalPartitionLiteral(BigDecimal value, SourceRef source) {
-        try {
-            String exact = SqlNumericLiterals.decimal(value);
-            if (value.scale() == 0) {
-                try {
-                    // Preserve the existing plan text for integral values already representable as BIGINT.
-                    value.longValueExact();
-                    return value.toPlainString();
-                } catch (ArithmeticException outsideBigint) {
-                    return exact;
-                }
-            }
-            return exact;
-        } catch (IllegalArgumentException invalid) {
-            throw new MaterializationSourceException(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED,
-                    "Iceberg decimal partition of " + source.canonicalName()
-                            + " cannot be expressed as a supported exact SQL literal", invalid);
-        }
     }
 
     private static int comparePartitions(PartitionChange left, PartitionChange right) {

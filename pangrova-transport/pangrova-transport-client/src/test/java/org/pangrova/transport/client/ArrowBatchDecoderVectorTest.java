@@ -1,5 +1,6 @@
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.result.ResultBatch;
 import org.pangrova.transport.client.schema.VectorDeclaration;
 import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.schema.enums.VectorElementType;

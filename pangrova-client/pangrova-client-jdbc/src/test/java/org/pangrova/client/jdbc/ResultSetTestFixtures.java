@@ -14,7 +14,7 @@
 package org.pangrova.client.jdbc;
 
 import org.pangrova.transport.client.schema.ColumnDescriptor;
-import org.pangrova.transport.client.ResultBatch;
+import org.pangrova.transport.client.result.ResultBatch;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.exception.TransportException;
 

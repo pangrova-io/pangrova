@@ -11,7 +11,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.pangrova.transport.client;
+package org.pangrova.transport.client.result;
 
 import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.apache.arrow.vector.PeriodDuration;
@@ -30,7 +30,7 @@ import java.util.Set;
 
 /**
  * Type-erased result batch carrying column metadata and decoded row data.
- * Produced by {@link ArrowBatchDecoder}; its public signature contains no Arrow types.
+ * Produced by the Arrow IPC decoder; its public signature contains no Arrow types.
  *
  * <p>Row values are decoded Java values: INTEGER→Integer, BIGINT→Long,
  * FLOAT/DOUBLE→Double, VARCHAR→String, BOOLEAN→Boolean, UUID→java.util.UUID,

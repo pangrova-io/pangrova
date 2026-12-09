@@ -1,4 +1,4 @@
-package org.pangrova.transport.client;
+package org.pangrova.transport.client.result;
 
 import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.apache.arrow.vector.util.Text;
