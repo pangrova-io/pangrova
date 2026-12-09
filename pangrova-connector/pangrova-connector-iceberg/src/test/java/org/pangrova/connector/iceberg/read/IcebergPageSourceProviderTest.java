@@ -133,6 +133,38 @@ class IcebergPageSourceProviderTest {
     }
 
     @Test
+    void selectedHistoricalProjectionReadsOriginalDroppedColumn() throws IOException {
+        Table table = createTableWithData("db", "historical_projection", 3);
+        long originalSnapshot = table.currentSnapshot().snapshotId();
+        IcebergSplit split = firstSplit(table);
+        table.updateSchema().deleteColumn("name").commit();
+        table.refresh();
+        assertThat(table.schema().findField(2)).isNull();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var current = metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "historical_projection"));
+        var selected = metadata.bindRead(SESSION, current.withTimeTravelSnapshot(Long.toString(originalSnapshot)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var projection = List.of(columns.get("name"), columns.get("id"));
+        var source = provider.createPageSource(TX, SESSION, split, selected.handle(),
+                projection, NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!source.isFinished()) {
+                Page page = source.getNextPage();
+                if (page != null) {
+                    assertThat(page.columns()).containsExactly("name", "id");
+                    rows.addAll(page.rows());
+                }
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).extracting(row -> row.getString("name")).containsExactly("row_0", "row_1", "row_2");
+        assertThat(rows).extracting(row -> row.getLong("id")).containsExactly(0L, 1L, 2L);
+    }
+
+    @Test
     void singleRowFile() throws IOException {
         Table table = createTableWithData("db", "single", 1);
         IcebergSplit split = firstSplit(table);

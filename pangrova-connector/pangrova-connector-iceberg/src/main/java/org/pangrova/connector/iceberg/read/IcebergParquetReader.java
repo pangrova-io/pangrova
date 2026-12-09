@@ -2,7 +2,6 @@ package org.pangrova.connector.iceberg.read;
 
 import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.io.CloseableIterable;
@@ -24,19 +23,23 @@ public final class IcebergParquetReader {
      * with only the projected columns.
      */
     public static CloseableIterable<Record> open(
-            Table table,
-            String filePath,
+            InputFile inputFile,
+            Schema selectedSchema,
             List<IcebergColumnHandle> projectedColumns) {
-        Schema projectedSchema = buildProjectedSchema(table.schema(), projectedColumns);
-        InputFile inputFile = table.io().newInputFile(filePath);
-        return openParquetFile(inputFile, projectedSchema);
+        return openParquetFile(inputFile, buildProjectedSchema(selectedSchema, projectedColumns));
     }
 
     static Schema buildProjectedSchema(
-            Schema fullSchema,
+            Schema selectedSchema,
             List<IcebergColumnHandle> projectedColumns) {
         List<Types.NestedField> fields = projectedColumns.stream()
-                .map(col -> fullSchema.findField(col.fieldId()))
+                .map(col -> {
+                    var field = selectedSchema.findField(col.fieldId());
+                    if (field == null) {
+                        throw new IllegalArgumentException("Selected Iceberg schema has no field ID " + col.fieldId());
+                    }
+                    return field;
+                })
                 .toList();
         return new Schema(fields);
     }

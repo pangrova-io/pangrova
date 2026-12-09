@@ -5,6 +5,7 @@ import org.pangrova.connector.iceberg.handle.IcebergColumnHandle;
 import org.pangrova.connector.iceberg.handle.IcebergDeleteFile;
 import org.pangrova.connector.iceberg.handle.IcebergSplit;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.read.IcebergPageSource;
 import org.pangrova.connector.iceberg.read.IcebergParquetReader;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -76,8 +77,11 @@ public class IcebergPageSourceProvider implements ConnectorPageSourceProvider {
                 ? java.util.Set.of()
                 : collectDeletedPositions(icebergSplit, sdkTable);
 
+        // A selected snapshot can retain columns removed from the live schema. Project field
+        // IDs and physical types from the immutable handle, while borrowing only catalog FileIO.
+        var selectedSchema = IcebergTableHandleFactory.parseSchema(icebergHandle);
         CloseableIterable<Record> records = IcebergParquetReader.open(
-                sdkTable, icebergSplit.filePath(), projected);
+                sdkTable.io().newInputFile(icebergSplit.filePath()), selectedSchema, projected);
 
         if (!deletedPositions.isEmpty()) {
             records = CloseableIterable.filter(
