@@ -44,3 +44,19 @@ also reads the 96 MiB original in 13 ordered joined windows with one
 verifies exact total bytes, final digest and clean EOF. These are input-side
 streaming guarantees only; no Native multipart provider operation or larger
 public single-PUT limit is qualified.
+
+The same actual 96 MiB sequential transfer checks task liveness before and
+after each joined 64 KiB window and at final digest confirmation (3,074
+checks). An ordinary stop before the fourth window consumes exactly the
+first three windows; neither source nor sink advances further. The Native
+artifact writer forwards that checkpoint from index build/reduction tasks and
+does not treat a stopped task as a provider-create retry. The separate hosted
+Velox writer test exercises ordinary local publication and existing-object
+verification with the same checkpoint.
+
+This does not make the generic unversioned filesystem output atomic: a failed
+or stopped final-path write can leave an unconfirmed partial target. That
+target is neither a successful receipt nor automatically safe to remove or
+overwrite. Provider-specific exclusive atomic publication, physical recovery
+and the original version-aware multipart receipt remain separate
+qualifications.

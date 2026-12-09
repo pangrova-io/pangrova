@@ -6,6 +6,7 @@ import org.apache.paimon.append.AppendCompactCoordinator;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
@@ -17,6 +18,7 @@ import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.EndOfScanException;
+import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,6 +31,7 @@ import org.pangrova.types.value.TypedRow;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -95,29 +98,23 @@ final class PaimonCompaction {
             return compactUnbucketed(compactTable, before, commitUser, tempDir, run.isPresent());
         }
 
-        // The existing ordinary SDK fixed-bucket compaction semantics are preserved.
-        // The distributed retained path will supply its separately bounded plan.
-        var splits = compactTable.newReadBuilder().newScan().plan().splits();
-        if (splits.isEmpty()) {
+        // Maintenance targets the captured current snapshot, not a query's historical,
+        // incremental, or latest-delta startup selection. Preserve the other SDK layouts
+        // until they have their own exact qualified planning path.
+        Set<PartitionBucket> planned = table.bucketMode() == BucketMode.HASH_FIXED
+                ? fixedSnapshotBuckets(compactTable, before) : queryBuckets(compactTable);
+        if (planned.isEmpty()) {
             return noWork(0, Optional.empty());
         }
         var ignoreEmpty = Options.fromMap(compactTable.options())
                 .getOptional(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT).orElse(true);
-        Set<PartitionBucket> planned = new HashSet<>();
         boolean noDataChange;
         try (var io = new IOManagerImpl(tempDir);
              var writer = compactTable.newWrite(commitUser).withIgnorePreviousFiles(false);
              var commit = openCompactionCommit(compactTable, commitUser, ignoreEmpty)) {
             writer.withIOManager(io);
-            for (Split split : splits) {
-                if (!(split instanceof DataSplit data)) {
-                    throw new IllegalArgumentException(
-                            "Cannot compact unknown Paimon split " + split.getClass().getName());
-                }
-                var key = new PartitionBucket(data.partition().copy(), data.bucket());
-                if (planned.add(key)) {
-                    writer.compact(key.partition(), key.bucket(), true);
-                }
+            for (var key : planned) {
+                writer.compact(key.partition(), key.bucket(), true);
             }
             var messages = writer.prepareCommit();
             noDataChange = messages.stream().allMatch(
@@ -130,6 +127,31 @@ final class PaimonCompaction {
         // a failed procedure. Read only the uniquely owned snapshot, never a
         // concurrent writer's latest snapshot.
         return observeAcknowledged(compactTable, before, commitUser, planned.size(), noDataChange, run.isPresent());
+    }
+
+    /** Enumerate unique physical groups from the exact immutable SDK manifest selection. */
+    private static Set<PartitionBucket> fixedSnapshotBuckets(FileStoreTable table, Snapshot source) {
+        var entries = table.store().newScan().withSnapshot(source).withKind(ScanMode.ALL).readFileIterator();
+        Set<PartitionBucket> groups = new LinkedHashSet<>();
+        while (entries.hasNext()) {
+            var entry = entries.next();
+            if (entry.kind() != FileKind.ADD) {
+                throw new IllegalStateException("Paimon current snapshot scan returned an unresolved file effect");
+            }
+            groups.add(new PartitionBucket(entry.partition().copy(), entry.bucket()));
+        }
+        return groups;
+    }
+
+    private static Set<PartitionBucket> queryBuckets(FileStoreTable table) {
+        Set<PartitionBucket> groups = new LinkedHashSet<>();
+        for (Split split : table.newReadBuilder().newScan().plan().splits()) {
+            if (!(split instanceof DataSplit data)) {
+                throw new IllegalArgumentException("Cannot compact unknown Paimon split " + split.getClass().getName());
+            }
+            groups.add(new PartitionBucket(data.partition().copy(), data.bucket()));
+        }
+        return groups;
     }
 
     /**

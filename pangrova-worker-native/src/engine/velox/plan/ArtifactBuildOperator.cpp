@@ -356,6 +356,16 @@ bool ArtifactBuildOperator::taskStopped() const {
       (config_.task.deadline_epoch_ms > 0 && now >= config_.task.deadline_epoch_ms);
 }
 
+artifact::ImmutableArtifactObject ArtifactBuildOperator::writeBuildArtifact(
+    const std::string& path, const std::string& role) {
+  // Version-aware admission for these index output cohorts is independent of
+  // liveness. Keep their existing storage route while supplying the task owner.
+  return artifact::ImmutableArtifactWriter::putFile(path, config_.output.staging_uri(), role,
+      {}, operatorCtx_->pool(), [this] {
+        VELOX_USER_CHECK(!taskStopped(), "Artifact build cancelled before immutable output publication");
+      });
+}
+
 void ArtifactBuildOperator::openExportWriter() {
   if (export_writer_ || export_cohort_writer_) {
     return;
@@ -592,12 +602,9 @@ void ArtifactBuildOperator::buildAndPublish() {
     VELOX_USER_CHECK_LE(
         local_output_bytes, config_.task.max_object_store_write_bytes,
         "ArtifactBuild output exceeds object-store write grant");
-    const auto postings = artifact::ImmutableArtifactWriter::putFile(
-        postings_path, config_.output.staging_uri(), "BM25_POSTINGS");
-    const auto row_locators = artifact::ImmutableArtifactWriter::putFile(
-        locators_path, config_.output.staging_uri(), "ROW_LOCATORS");
-    const auto statistics = artifact::ImmutableArtifactWriter::putFile(
-        statistics_path, config_.output.staging_uri(), "BM25_STATS_SHARD");
+    const auto postings = writeBuildArtifact(postings_path, "BM25_POSTINGS");
+    const auto row_locators = writeBuildArtifact(locators_path, "ROW_LOCATORS");
+    const auto statistics = writeBuildArtifact(statistics_path, "BM25_STATS_SHARD");
     protocol::v2::ArtifactWorkReport report;
     report.set_job_id(config_.task.job_id);
     report.set_page_id(config_.task.page_id);
@@ -631,6 +638,7 @@ void ArtifactBuildOperator::buildAndPublish() {
     report.mutable_report_checksum()->set_algorithm(
         protocol::v2::Checksum::ALGORITHM_SHA256);
     report.mutable_report_checksum()->set_digest(sha256(checksum_input));
+    VELOX_USER_CHECK(!taskStopped(), "Artifact build cancelled before terminal receipt");
     config_.task.report_state->publish(report);
     published_ = true;
     row_positions_.clear();
@@ -656,10 +664,8 @@ void ArtifactBuildOperator::buildAndPublish() {
     VELOX_USER_CHECK_LE(
         local_output_bytes, config_.task.max_object_store_write_bytes,
         "Generated-value output exceeds object-store write grant");
-    const auto generated_values = artifact::ImmutableArtifactWriter::putFile(
-        values_path, config_.output.staging_uri(), "GENERATED_VALUES");
-    const auto row_locators = artifact::ImmutableArtifactWriter::putFile(
-        locators_path, config_.output.staging_uri(), "ROW_LOCATORS");
+    const auto generated_values = writeBuildArtifact(values_path, "GENERATED_VALUES");
+    const auto row_locators = writeBuildArtifact(locators_path, "ROW_LOCATORS");
 
     protocol::v2::ArtifactWorkReport report;
     report.set_job_id(config_.task.job_id);
@@ -687,6 +693,7 @@ void ArtifactBuildOperator::buildAndPublish() {
     report.mutable_report_checksum()->set_algorithm(
         protocol::v2::Checksum::ALGORITHM_SHA256);
     report.mutable_report_checksum()->set_digest(sha256(checksum_input));
+    VELOX_USER_CHECK(!taskStopped(), "Artifact build cancelled before terminal receipt");
     config_.task.report_state->publish(report);
     published_ = true;
     row_positions_.clear();
@@ -767,12 +774,9 @@ void ArtifactBuildOperator::buildAndPublish() {
             ? "IVF-PQ build cancelled before immutable output write"
             : "HNSW build cancelled before immutable output write");
   }
-  const auto graph = artifact::ImmutableArtifactWriter::putFile(
-      graph_path, config_.output.staging_uri(), index_role);
-  const auto raw_vectors = artifact::ImmutableArtifactWriter::putFile(
-      vectors_path, config_.output.staging_uri(), "RAW_VECTORS");
-  const auto row_locators = artifact::ImmutableArtifactWriter::putFile(
-      locators_path, config_.output.staging_uri(), "ROW_LOCATORS");
+  const auto graph = writeBuildArtifact(graph_path, index_role);
+  const auto raw_vectors = writeBuildArtifact(vectors_path, "RAW_VECTORS");
+  const auto row_locators = writeBuildArtifact(locators_path, "ROW_LOCATORS");
 
   protocol::v2::ArtifactWorkReport report;
   report.set_job_id(config_.task.job_id);
@@ -801,13 +805,11 @@ void ArtifactBuildOperator::buildAndPublish() {
   report.mutable_usage()->set_peak_native_memory_bytes(input_memory_.peakBytes());
   report.mutable_usage()->set_spill_bytes(local_output_bytes);
   report.mutable_usage()->set_object_store_write_bytes(local_output_bytes);
-  if (config_.kind == ArtifactBuildKind::IVF_PQ && taskStopped()) {
-    throw std::runtime_error("IVF-PQ build cancelled before terminal receipt");
-  }
   auto checksum_input = report.SerializeAsString();
   report.mutable_report_checksum()->set_algorithm(
       protocol::v2::Checksum::ALGORITHM_SHA256);
   report.mutable_report_checksum()->set_digest(sha256(checksum_input));
+  VELOX_USER_CHECK(!taskStopped(), "Artifact build cancelled before terminal receipt");
   config_.task.report_state->publish(report);
   published_ = true;
   vectors_.clear();
@@ -840,7 +842,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
         std::min(config_.task.max_object_store_read_bytes, downloaded_bytes);
     auto materialized =
         artifact::ImmutableArtifactCache::instance().materialize(input,
-                                                                 remaining, config_.task.read_budget);
+            remaining, config_.task.read_budget, {}, {}, [this] { return taskStopped(); });
     downloaded_bytes += materialized.downloaded_bytes;
     input_paths.push_back(materialized.local_path);
     leases.push_back(std::move(materialized));
@@ -856,8 +858,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
       "Artifact statistics output exceeds object-store write grant");
   const bool final = config_.kind == ArtifactBuildKind::BM25_FINALIZE;
   const std::string role = final ? "BM25_CORPUS_STATS" : "BM25_STATS_SHARD";
-  const auto stored = artifact::ImmutableArtifactWriter::putFile(
-      output_path, config_.output.staging_uri(), role);
+  const auto stored = writeBuildArtifact(output_path, role);
   const uint64_t documents =
       text::bm25::Bm25CorpusStats::documentCountFromDisk(output_path);
 
@@ -885,6 +886,7 @@ void ArtifactBuildOperator::mergeBm25Statistics() {
   report.mutable_report_checksum()->set_algorithm(
       protocol::v2::Checksum::ALGORITHM_SHA256);
   report.mutable_report_checksum()->set_digest(sha256(checksum_input));
+  VELOX_USER_CHECK(!taskStopped(), "Artifact build cancelled before terminal receipt");
   config_.task.report_state->publish(report);
   published_ = true;
 }

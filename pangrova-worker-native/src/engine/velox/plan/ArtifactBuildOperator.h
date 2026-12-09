@@ -24,6 +24,7 @@
 #include "velox/exec/Operator.h"
 
 namespace pangrova::artifact {
+class ImmutableArtifactObject;
 class TabularExportWriter;
 class OrderedTabularChunkWriter;
 }
@@ -129,6 +130,7 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   void openExportWriter();
   bool orderedCohort() const;
   bool taskStopped() const;
+  artifact::ImmutableArtifactObject writeBuildArtifact(const std::string& path, const std::string& role);
   void appendVectors(const facebook::velox::RowVectorPtr& input);
   void buildAndPublish();
   void mergeBm25Statistics();

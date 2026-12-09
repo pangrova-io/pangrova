@@ -14,6 +14,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.exception.SnapshotExpiredException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -123,6 +125,52 @@ class PaimonProcedureEffectsTest {
         assertThat(summary.getLong("files_produced")).isEqualTo((long) added.size());
         assertThat(summary.getLong("bytes_rewritten")).isEqualTo(inputBytes);
         assertThat(summary.getLong("bytes_saved")).isEqualTo(inputBytes - outputBytes);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void compactionSelectsCurrentPhysicalBucketsIndependentlyOfHistoricalReadOptions(boolean primaryKey)
+            throws Exception {
+        var id = Identifier.create("db", "historical_scan");
+        var schema = Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("value", DataTypes.STRING()).column("region", DataTypes.STRING())
+                .partitionKeys("region").option("bucket", "1").option("bucket-key", "id")
+                .option("compaction.min.file-num", "2").option("scan.snapshot-id", "1");
+        if (primaryKey) {
+            schema.primaryKey("region", "id");
+        }
+        catalog.createTable(id, schema.build(), false);
+        appendHistorical(reload(id), 1L, "east-before", "east");
+        var initial = reload(id).latestSnapshot().orElseThrow();
+        appendHistorical(reload(id), primaryKey ? 1L : 2L, "east-current", "east");
+        appendHistorical(reload(id), primaryKey ? 2L : 3L, "west-before", "west");
+        appendHistorical(reload(id), primaryKey ? 2L : 4L, "west-current", "west");
+        var current = reload(id);
+        var parent = current.latestSnapshot().orElseThrow();
+        assertThat(parent.id()).isGreaterThan(initial.id());
+        var currentRows = primaryKey ? Map.of(1L, "east-current", 2L, "west-current")
+                : Map.of(1L, "east-before", 2L, "east-current", 3L, "west-before", 4L, "west-current");
+        assertThat(rows(current)).isEqualTo(Map.of(1L, "east-before"));
+        assertThat(rows(current.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
+                .isEqualTo(currentRows);
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "coordinator", 1,
+                PaimonReadBinder.version(current, parent).token());
+
+        var summary = metadata.executeCompaction(null, Map.of("arg0", "db.historical_scan"), run).get(0);
+
+        var after = reload(id);
+        var compacted = after.latestSnapshot().orElseThrow();
+        assertThat(summary.getString("compaction_observation")).isEqualTo("COMMITTED");
+        assertThat(summary.getLong("planned_buckets")).isEqualTo(2L);
+        assertThat(summary.getLong("committed_snapshot_id")).isEqualTo(compacted.id());
+        assertThat(summary.getLong("files_compacted")).isGreaterThanOrEqualTo(4L);
+        assertThat(summary.getLong("files_produced")).isEqualTo(2L);
+        assertThat(rows(after)).isEqualTo(Map.of(1L, "east-before"));
+        assertThat(rows(after.copy(Map.of("scan.snapshot-id", Long.toString(parent.id())))))
+                .isEqualTo(currentRows);
+        assertThat(rows(after.copy(Map.of("scan.snapshot-id", Long.toString(compacted.id())))))
+                .isEqualTo(currentRows);
+        assertThat(after.snapshotManager().snapshot(initial.id()).uuid()).isEqualTo(initial.uuid());
     }
 
     @Test
@@ -461,6 +509,14 @@ class PaimonProcedureEffectsTest {
     private FileStoreTable reload(Identifier id) throws Exception {
         catalog.invalidateTable(id);
         return (FileStoreTable) catalog.getTable(id);
+    }
+
+    private void appendHistorical(FileStoreTable table, long id, String value, String region) throws Exception {
+        var builder = table.copy(Map.of("write-only", "true")).newBatchWriteBuilder();
+        try (var write = builder.newWrite(); var commit = builder.newCommit()) {
+            write.write(GenericRow.of(id, BinaryString.fromString(value), BinaryString.fromString(region)));
+            commit.commit(write.prepareCommit());
+        }
     }
 
     private void appendUnbucketed(FileStoreTable table, long id, String region) throws Exception {

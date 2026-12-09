@@ -546,12 +546,36 @@ void boundedLargeFile(const std::filesystem::path& path) {
   rewindFileContent(source);
   FileContentDigest consumed;
   uint64_t calls = 0;
+  uint64_t checks = 0;
   copyExactFileContent(source, identity, scratch, [&](std::string_view chunk) {
     require(chunk.size() <= scratch.size(), "Copy exceeded borrowed scratch");
+    require(checks == 2 * (calls + 1), "Consumer did not receive a live joined window");
     consumed.append(chunk);
     ++calls;
-  });
-  require(calls == chunks && consumed.finish() == identity, "Bounded large-file copy differs");
+  }, [&] { ++checks; });
+  require(calls == chunks && checks == 2 * chunks + 2 && consumed.finish() == identity,
+      "Bounded large-file copy differs");
+
+  // Stop an ordinary long transfer before the fourth window. Neither the
+  // physical source nor caller-owned sink is allowed to advance further.
+  struct StoppedTransfer {};
+  rewindFileContent(source);
+  calls = 0;
+  checks = 0;
+  bool stopped = false;
+  try {
+    copyExactFileContent(source, identity, scratch, [&](std::string_view chunk) {
+      require(chunk.size() == scratch.size(), "Unexpected normal transfer window");
+      ++calls;
+    }, [&] {
+      if (++checks == 7) throw StoppedTransfer{};
+    });
+  } catch (const StoppedTransfer&) {
+    stopped = true;
+  }
+  require(stopped && calls == 3 && source.tellg() == static_cast<std::streamoff>(3 * chunkBytes),
+      "Stopped ordinary transfer read or consumed beyond its last joined window");
+  std::cout << "PASS sequential artifact copy 3074 live checks, ordinary stop after three joined windows" << '\n';
   boundedRangeMaterialization(path, identity, scratch);
   scopedArtifactMaterialization(path, identity, scratch);
   struct rusage usage{};

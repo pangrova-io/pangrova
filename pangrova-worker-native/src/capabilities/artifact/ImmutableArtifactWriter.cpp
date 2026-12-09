@@ -4,6 +4,7 @@
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 
 #include <algorithm>
+#include <exception>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -21,9 +22,28 @@ namespace {
 
 constexpr size_t kIoChunkBytes = 8U * 1024U * 1024U;
 
+// Only a provider operation failure can enter the existing content-addressed
+// recovery path. A stopped task or an incomplete original source must never
+// be converted into a successful provider-created object by that fallback.
+struct ProviderWriteFailure {
+  std::exception_ptr cause;
+};
+
+template <typename Operation>
+decltype(auto) writeToProvider(Operation&& operation) {
+  try {
+    return std::forward<Operation>(operation)();
+  } catch (const resource::FileContentError&) {
+    throw;
+  } catch (...) {
+    throw ProviderWriteFailure{std::current_exception()};
+  }
+}
+
 ImmutableArtifactObject inspectRemote(
     const std::shared_ptr<facebook::velox::filesystems::FileSystem>& fs,
-    const std::string& uri) {
+    const std::string& uri, const std::function<void()>& checkpoint) {
+  if (checkpoint) checkpoint();
   auto input = fs->openFileForRead(uri);
   const uint64_t size = input->size();
   if (size == 0) {
@@ -32,19 +52,22 @@ ImmutableArtifactObject inspectRemote(
   resource::FileContentDigest digest;
   std::string buffer(std::min<uint64_t>(kIoChunkBytes, size), '\0');
   for (uint64_t offset = 0; offset < size;) {
+    if (checkpoint) checkpoint();
     const uint64_t count = std::min<uint64_t>(buffer.size(), size - offset);
     const auto bytes = input->pread(offset, count, buffer.data());
+    if (checkpoint) checkpoint();
     digest.appendExact(bytes, count);
     offset += count;
   }
   auto identity = digest.finish();
+  if (checkpoint) checkpoint();
   return {uri, std::move(identity.sha256), identity.size};
 }
 
 void verifyExisting(
     const std::shared_ptr<facebook::velox::filesystems::FileSystem>& fs,
-    const ImmutableArtifactObject& expected) {
-  const auto actual = inspectRemote(fs, expected.uri());
+    const ImmutableArtifactObject& expected, const std::function<void()>& checkpoint) {
+  const auto actual = inspectRemote(fs, expected.uri(), checkpoint);
   if (actual.sizeBytes() != expected.sizeBytes() ||
       actual.sha256() != expected.sha256()) {
     throw std::runtime_error(
@@ -79,13 +102,14 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     return ImmutableArtifactObject(revision);
   }
   const ImmutableArtifactObject object{draft.uri(), draft.content().sha256, draft.content().size};
+  if (checkpoint) checkpoint();
   auto fs = facebook::velox::filesystems::getFileSystem(object.uri(), nullptr);
   if (!fs) {
     throw std::runtime_error(
         "No registered filesystem for artifact URI: " + object.uri());
   }
   if (fs->exists(object.uri())) {
-    verifyExisting(fs, object);
+    verifyExisting(fs, object, checkpoint);
     return object;
   }
 
@@ -94,27 +118,28 @@ ImmutableArtifactObject ImmutableArtifactWriter::putFile(
     options.shouldCreateParentDirectories = true;
     options.shouldThrowOnFileAlreadyExists = true;
     resource::rewindFileContent(input);
-    auto output = fs->openFileForWrite(object.uri(), options);
+    if (checkpoint) checkpoint();
+    auto output = writeToProvider([&] { return fs->openFileForWrite(object.uri(), options); });
     std::string buffer(kIoChunkBytes, '\0');
     resource::copyExactFileContent(input, draft.content(), {buffer.data(), buffer.size()},
-        [&](std::string_view bytes) { output->append(bytes); });
-    output->flush();
-    output->close();
-    if (output->size() != object.sizeBytes()) {
-      throw std::runtime_error("Artifact object size changed during write");
-    }
-  } catch (const resource::FileContentError&) {
-    // Source drift or a local read/digest failure is not a provider-create
-    // race. Preserve the failed identity; do not synthesize a receipt.
-    throw;
-  } catch (...) {
+        [&](std::string_view bytes) { writeToProvider([&] { output->append(bytes); }); }, checkpoint);
+    // The final joined close belongs to the writer. Once it completes, the
+    // original acknowledgement reaches its caller without a later callback.
+    writeToProvider([&] {
+      output->flush();
+      output->close();
+      if (output->size() != object.sizeBytes()) {
+        throw std::runtime_error("Artifact object size changed during write");
+      }
+    });
+  } catch (const ProviderWriteFailure& failure) {
     // A concurrent retry may have won the create-if-absent race. Reuse only
     // when the complete object is byte-identical; otherwise preserve failure.
     if (fs->exists(object.uri())) {
-      verifyExisting(fs, object);
+      verifyExisting(fs, object, checkpoint);
       return object;
     }
-    throw;
+    std::rethrow_exception(failure.cause);
   }
   return object;
 }

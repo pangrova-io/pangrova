@@ -4,11 +4,14 @@
 #include <arrow/ipc/reader.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -733,6 +736,55 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {
   EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
                 report->outputs(1).opaque_uri(), 3),
             (std::vector<uint64_t>{2, 5, 9}));
+}
+
+TEST_F(ArtifactBuildExecutionTest, ImmutableLocalArtifactsCheckTaskLivenessAcrossWriteAndReopen) {
+  pangrova::test::TestTempDirectory directory;
+  const auto path = (directory.path() / "prepared.bin").string();
+  const auto staging = (directory.path() / "objects").string();
+  constexpr uint64_t kWindow = 8U * 1024U * 1024U;
+  constexpr uint64_t kBytes = 3 * kWindow + 17;
+  const std::string block(64 * 1024, 'q');
+  {
+    std::ofstream output(path, std::ios::binary);
+    for (uint64_t written = 0; written < kBytes;) {
+      const auto count = std::min<uint64_t>(block.size(), kBytes - written);
+      output.write(block.data(), static_cast<std::streamsize>(count));
+      written += count;
+    }
+    output.close();
+    ASSERT_TRUE(output);
+  }
+  uint64_t checks = 0;
+  const auto stored = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, pool_.get(),
+      [&] { ++checks; });
+  EXPECT_GE(checks, 20U);
+  EXPECT_EQ(stored.sizeBytes(), kBytes);
+  EXPECT_EQ(std::filesystem::file_size(stored.uri()), kBytes);
+
+  checks = 0;
+  const auto reopened = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, pool_.get(),
+      [&] { ++checks; });
+  EXPECT_GE(checks, 20U);
+  EXPECT_EQ(reopened.uri(), stored.uri());
+  EXPECT_EQ(reopened.sha256(), stored.sha256());
+
+  // A normal stopped reader must not claim a successful existing-object
+  // observation, and a stopped new write must not use provider-race recovery.
+  struct OrdinaryTaskStop : std::runtime_error {
+    OrdinaryTaskStop() : std::runtime_error("ordinary task stopped") {}
+  };
+  for (const auto& target : {staging, (directory.path() / "stopped-objects").string()}) {
+    checks = 0;
+    EXPECT_THROW((void)artifact::ImmutableArtifactWriter::putFile(path, target, "RAW_VECTORS", {}, pool_.get(),
+        [&] {
+          if (++checks == 13) throw OrdinaryTaskStop{};
+        }), OrdinaryTaskStop);
+    EXPECT_EQ(checks, 13U);
+  }
+  EXPECT_EQ(std::filesystem::file_size(stored.uri()), kBytes);
+  EXPECT_EQ(artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS").sha256(),
+            stored.sha256());
 }
 
 TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {

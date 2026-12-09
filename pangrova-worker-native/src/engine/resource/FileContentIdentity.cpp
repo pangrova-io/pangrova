@@ -175,14 +175,22 @@ void readExactFileBytes(std::istream& source, std::span<char> destination,
 }
 
 void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,
-    std::span<char> scratch, const std::function<void(std::string_view)>& consume) {
+    std::span<char> scratch, const std::function<void(std::string_view)>& consume,
+    const std::function<void()>& checkpoint) {
   checkedWindow(scratch);
   if (!consume || expected.sha256.size() != 32) {
     throw std::invalid_argument("File content copy requires an exact identity and consumer");
   }
   ExactFilePayloadReader reader(source, expected);
-  while (reader.remaining() != 0) consume(reader.readNext(scratch));
+  while (reader.remaining() != 0) {
+    if (checkpoint) checkpoint();
+    const auto bytes = reader.readNext(scratch);
+    if (checkpoint) checkpoint();
+    consume(bytes);
+  }
+  if (checkpoint) checkpoint();
   reader.finish();
+  if (checkpoint) checkpoint();
 }
 
 void copyExactFileRanges(const FileContentIdentity& expected, std::span<char> scratch,

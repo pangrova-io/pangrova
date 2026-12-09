@@ -84,9 +84,12 @@ void readExactFileBytes(std::istream& source, std::span<char> destination,
     const FileContentIdentity& expected);
 
 // Stream no more than the previously inspected length, and only succeed if
-// every byte, length and clean EOF still match the original identity.
+// every byte, length and clean EOF still match the original identity. A
+// caller checkpoint can stop the current operation before another joined
+// window or final payload confirmation; it does not acknowledge publication.
 void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,
-    std::span<char> scratch, const std::function<void(std::string_view)>& consume);
+    std::span<char> scratch, const std::function<void(std::string_view)>& consume,
+    const std::function<void()>& checkpoint = {});
 
 // Stream an already selected immutable range source using only caller-owned
 // scratch. Each read joins before returning its bytes. The reader owns backend
