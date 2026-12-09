@@ -12,6 +12,7 @@ namespace AlibabaCloud::OSS { class GeneratePresignedUrlRequest; }
 
 namespace pangrova::resource {
 class OssSdkSigner;
+class OssSdkMultipartClient;
 class OssScopedVersionReader;
 
 // One immutable, explicitly configured OSS provider session. Existing task
@@ -35,6 +36,8 @@ class OssProviderSession final : public std::enable_shared_from_this<OssProvider
   const std::string& workerCaBundle() const noexcept { return workerCaBundle_; }
  private:
   friend class OssScopedVersionReader;
+  friend std::unique_ptr<OssSdkMultipartClient> openScopedOssMultipartClient(
+      const protocol::v2::ObjectStoreExecutionBinding&, std::string_view, const std::string&);
   std::string sign(const AlibabaCloud::OSS::GeneratePresignedUrlRequest& request) const;
   std::string requireObjectKey(std::string_view uri) const;
   const ExactObjectRoute route_;
@@ -49,6 +52,12 @@ class OssProviderSession final : public std::enable_shared_from_this<OssProvider
 // it does not create a separate credential or format-specific transport.
 std::shared_ptr<const OssProviderSession> openScopedOssProviderSession(
     const protocol::v2::ObjectStoreExecutionBinding& storage,
+    const std::string& workerCaBundle = {});
+
+// Internal provider component: the durable Native multipart owner must
+// qualify its original issuance and recovery before exposing this route.
+std::unique_ptr<OssSdkMultipartClient> openScopedOssMultipartClient(
+    const protocol::v2::ObjectStoreExecutionBinding& storage, std::string_view uri,
     const std::string& workerCaBundle = {});
 
 }  // namespace pangrova::resource

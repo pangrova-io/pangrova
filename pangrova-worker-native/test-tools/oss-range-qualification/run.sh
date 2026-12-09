@@ -61,6 +61,7 @@ common_sources=(
     "$worker/src/engine/resource/oss/OssScopedVersionReader.cc"
     "$worker/src/engine/resource/oss/OssSdkLease.cc"
     "$worker/src/engine/resource/oss/OssSdkSigner.cc"
+    "$worker/src/engine/resource/oss/OssSdkMultipartClient.cc"
     "$worker/src/engine/resource/ExactObjectRoute.cpp"
     "$worker/src/engine/resource/FileContentIdentity.cpp"
     "$worker/src/engine/split/ExactSourceIdentity.cpp"
@@ -77,7 +78,12 @@ done
 "${CXX:-c++}" "${cxx_flags[@]}" "$here/stable_range.cc" "${common_objects[@]}" "${objs[@]}" \
     "$sdk_archive" "${pb_libs[@]}" \
     -Wl,-rpath,"$(pkg-config --variable=libdir protobuf)" -lcurl -lssl -lcrypto -lpthread -o "$cache/oss-range-probe"
+"${CXX:-c++}" "${cxx_flags[@]}" "$here/sdk_multipart.cc" "${common_objects[@]}" "${objs[@]}" \
+    "$sdk_archive" "${pb_libs[@]}" \
+    -Wl,-rpath,"$(pkg-config --variable=libdir protobuf)" -lcurl -lssl -lcrypto -lpthread \
+    -o "$cache/oss-sdk-multipart-probe"
 export PYTHONDONTWRITEBYTECODE=1
+python3 "$here/sdk_multipart_fixture.py" "$cache/oss-sdk-multipart-probe"
 "$cache/oss-range-probe" 1 /dev/null deadline-context
 python3 "$here/lifecycle_fixture.py" "$cache/oss-range-probe" deadline-narrow
 python3 "$here/stable_fixture.py" "$cache/oss-range-probe"
