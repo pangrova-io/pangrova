@@ -3,7 +3,6 @@ package org.pangrova.streaming.format.debezium;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
 import org.pangrova.streaming.api.source.SourceRecord;
@@ -43,7 +42,7 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
 
     static final String FORMAT_ID = "debezium-json";
 
-    private final ObjectMapper objectMapper = JsonMapperFactory.create();
+    private final ObjectMapper objectMapper = CdcRowParser.newMapper();
 
     @Override
     public String formatId() {

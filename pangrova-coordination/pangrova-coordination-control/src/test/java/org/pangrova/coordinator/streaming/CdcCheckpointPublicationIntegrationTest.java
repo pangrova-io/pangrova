@@ -100,7 +100,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Real Iceberg JDBC catalog, Parquet CDC writes and PostgreSQL checkpoint recovery; source records are local fixtures. */
 public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
-    private static final String CATALOG = "lake";
+    static final String CATALOG = "lake";
     private static final String TENANT = "cdc-tenant";
     private static final String OWNER = "cdc-coordinator";
     private static final QualifiedTableName TARGET = new QualifiedTableName(CATALOG, "raw", "events");
@@ -564,7 +564,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         return rows;
     }
 
-    private static org.apache.paimon.table.FileStoreTable currentPaimonTable(
+    static org.apache.paimon.table.FileStoreTable currentPaimonTable(
             org.apache.paimon.catalog.Catalog catalog, org.apache.paimon.catalog.Identifier id) {
         try {
             return (org.apache.paimon.table.FileStoreTable) catalog.getTable(id);
@@ -578,9 +578,9 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
                 : List.of("1:x:4", "2:x:8", "3:x:6");
     }
 
-    private record RangeFixture(List<String> payloads, List<String> expectedRows,
+    record RangeFixture(List<String> payloads, List<String> expectedRows,
             long envelopeCount, Optional<Instant> earliest, Optional<Instant> latest, int recordsPerPoll) {
-        private RangeFixture(List<String> payloads, List<String> expectedRows, long envelopeCount,
+        RangeFixture(List<String> payloads, List<String> expectedRows, long envelopeCount,
                 Optional<Instant> earliest, Optional<Instant> latest) {
             this(payloads, expectedRows, envelopeCount, earliest, latest, Integer.MAX_VALUE);
         }
@@ -622,10 +622,10 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private record RangeModePublication(String fingerprint, long snapshot) {}
+    record RangeModePublication(String fingerprint, long snapshot) {}
 
     /** Local exact traversal fixture; the real Kafka broker proof is a separate hosted test. */
-    private static Optional<RangeModePublication> verifyRangeMode(PGSimpleDataSource db,
+    static Optional<RangeModePublication> verifyRangeMode(PGSimpleDataSource db,
             ConnectorMetadata metadata, ConnectorMetadata reopened, ConnectorPageSinkProvider sinks,
             ConnectorOutputHandleCodec codec, String mode, RangeFixture batch, java.util.function.LongSupplier snapshot,
             OptionalInt unsupportedSdkVersion) throws IOException {
@@ -995,7 +995,7 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         }
     }
 
-    private static JdbcCatalog openCatalog(PGSimpleDataSource db, Path warehouse, String name) {
+    static JdbcCatalog openCatalog(PGSimpleDataSource db, Path warehouse, String name) {
         var config = new Configuration();
         config.set("fs.file.impl", "org.apache.hadoop.fs.RawLocalFileSystem");
         config.setBoolean("fs.file.impl.disable.cache", true);
