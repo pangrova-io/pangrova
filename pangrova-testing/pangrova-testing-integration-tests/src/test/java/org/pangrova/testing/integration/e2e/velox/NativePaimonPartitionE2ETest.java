@@ -7,6 +7,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -15,9 +16,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * E2E test: Paimon partitioned table with partition pruning.
  *
  * <p>Full pipeline: SQL → Parser → Planner → Substrait → Native →
- * transport → Client.
+ * transport → Client.</p>
  *
- * <p>Validates: Requirements R12, R16.6g, R16.7
+ * <p>Validates: Requirements R12, R16.6g, R16.7</p>
  */
 @DisplayName("Native Paimon Partition E2E")
 class NativePaimonPartitionE2ETest extends SqlE2ETestBase {
@@ -42,8 +43,12 @@ class NativePaimonPartitionE2ETest extends SqlE2ETestBase {
         String fqn = CATALOG + "." + SCHEMA;
 
         // Drop tables if they exist from a prior test run
-        try { sqlRunner.execute("DROP TABLE IF EXISTS " + fqn + ".partitioned_paimon"); } catch (Exception ignored) { }
-        try { sqlRunner.execute("DROP TABLE IF EXISTS " + fqn + ".bucketed_paimon"); } catch (Exception ignored) { }
+        try {
+            sqlRunner.execute("DROP TABLE IF EXISTS " + fqn + ".partitioned_paimon");
+        } catch (Exception ignored) { }
+        try {
+            sqlRunner.execute("DROP TABLE IF EXISTS " + fqn + ".bucketed_paimon");
+        } catch (Exception ignored) { }
 
         // Partitioned table by date column (parquet format for Velox compatibility)
         sqlRunner.executeDdl("CREATE TABLE " + fqn + ".partitioned_paimon "
@@ -75,26 +80,52 @@ class NativePaimonPartitionE2ETest extends SqlE2ETestBase {
     @DisplayName("Partition pruning on date column")
     void partitionPruningOnDate() {
         List<TypedRow> rows = sqlRunner.execute(
-                "SELECT id, value FROM " + CATALOG + "." + SCHEMA +
-                ".partitioned_paimon WHERE dt = '2025-01-01'");
-        assertThat(rows).isNotNull();
+                "SELECT id, value FROM " + CATALOG + "." + SCHEMA
+                + ".partitioned_paimon WHERE dt = '2025-01-01'");
+        assertThat(rows).extracting(row -> row.getLong("id")).containsExactlyInAnyOrder(1L, 3L);
+        assertThat(rows).extracting(row -> row.getString("value")).containsExactlyInAnyOrder("a", "c");
     }
 
     @Test
     @DisplayName("Bucket-aware parallel scan")
     void bucketAwareParallelScan() {
         List<TypedRow> rows = sqlRunner.execute(
-                "SELECT count(*) FROM " + CATALOG + "." + SCHEMA +
-                ".bucketed_paimon");
-        assertThat(rows).isNotNull();
+                "SELECT count(*) AS row_count FROM " + CATALOG + "." + SCHEMA
+                + ".bucketed_paimon");
+        assertThat(rows).extracting(row -> row.getLong("row_count")).containsExactly(3L);
     }
 
     @Test
     @DisplayName("Partition + bucket combined pruning")
     void partitionAndBucketCombined() {
         List<TypedRow> rows = sqlRunner.execute(
-                "SELECT id, value FROM " + CATALOG + "." + SCHEMA +
-                ".partitioned_bucketed_paimon WHERE dt = '2025-01-01'");
-        assertThat(rows).isNotNull();
+                "SELECT id, value FROM " + CATALOG + "." + SCHEMA
+                + ".partitioned_bucketed_paimon WHERE dt = '2025-01-01'");
+        assertThat(rows).extracting(row -> row.getLong("id")).containsExactly(1L);
+        assertThat(rows).extracting(row -> row.getString("value")).containsExactly("p");
+    }
+
+    @Test
+    @DisplayName("Native timestamp partition columns retain signed microseconds")
+    void timestampPartitionColumns() {
+        String table = CATALOG + "." + SCHEMA + ".timestamp_partitions_" + System.nanoTime();
+        sqlRunner.executeDdl("CREATE TABLE " + table
+                + " (id BIGINT, event_time TIMESTAMP) PARTITIONED BY (event_time) "
+                + "TBLPROPERTIES ('file.format' = 'parquet', 'bucket' = '1', 'bucket-key' = 'id')");
+        sqlRunner.execute("INSERT INTO " + table + " VALUES "
+                + "(1, TIMESTAMP '1969-12-31 23:59:59.987654'), "
+                + "(2, TIMESTAMP '1970-01-01 00:00:00.123456'), "
+                + "(3, TIMESTAMP '1970-01-01 00:00:00.123456')");
+        var rows = sqlRunner.execute("SELECT id, event_time FROM " + table + " ORDER BY id");
+        assertThat(rows).extracting(row -> row.getLong("id")).containsExactly(1L, 2L, 3L);
+        assertThat(rows).extracting(row -> row.getTimestamp("event_time")).containsExactly(
+                LocalDateTime.parse("1969-12-31T23:59:59.987654"),
+                LocalDateTime.parse("1970-01-01T00:00:00.123456"),
+                LocalDateTime.parse("1970-01-01T00:00:00.123456"));
+        var selected = sqlRunner.execute("SELECT id, event_time FROM " + table
+                + " WHERE event_time = TIMESTAMP '1970-01-01 00:00:00.123456' ORDER BY id");
+        assertThat(selected).extracting(row -> row.getLong("id")).containsExactly(2L, 3L);
+        assertThat(selected).extracting(row -> row.getTimestamp("event_time")).containsOnly(
+                LocalDateTime.parse("1970-01-01T00:00:00.123456"));
     }
 }

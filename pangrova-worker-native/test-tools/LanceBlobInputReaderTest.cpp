@@ -388,7 +388,8 @@ void run() {
         "exact local spool facts");
     bytes += file.size_bytes;
   }
-  auto input = checked(LanceBlobInputReader::open(originals, schema, 132, bytes, pool,
+  auto streamPool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  auto input = checked(LanceBlobInputReader::open(originals, schema, 132, bytes, streamPool,
       [] { return false; }));
   require(input->schema()->Equals(*schema, true), "preserve table and logical extension metadata");
 
@@ -415,6 +416,8 @@ void run() {
   }
   require(id == 132 && batches >= 3, "consume every original row exactly once");
   checked(reconstructed->Close());
+  reconstructed.reset();
+  require(streamPool->bytes_allocated() == 0, "ordinary C stream releases all task-owned batch allocations");
 
   auto stopped = false;
   auto live = checked(LanceBlobInputReader::open(originals, schema, 132, bytes, pool,

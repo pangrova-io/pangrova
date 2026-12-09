@@ -31,7 +31,8 @@ class LanceBlobInputReader final : public arrow::RecordBatchReader {
   LanceBlobInputReader(std::shared_ptr<arrow::MemoryPool> pool,
       std::unique_ptr<resource::VerifiedTabularRangeReader> reader);
 
-  // Reader allocations borrow the Arrow memory pool.
+  // Reader allocations borrow the Arrow memory pool. Each exported batch
+  // independently retains this same allocator until its consumer releases it.
   const std::shared_ptr<arrow::MemoryPool> pool_;
   const std::unique_ptr<resource::VerifiedTabularRangeReader> reader_;
 };

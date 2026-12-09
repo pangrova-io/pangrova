@@ -18,6 +18,7 @@
 #include "lance/LanceStorageContext.h"
 #include "engine/columnar/ArrowCData.h"
 #include "engine/columnar/ColumnarImportLayout.h"
+#include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/observability/ColumnarReadMetrics.h"
 #include "velox/common/base/RuntimeMetrics.h"
 

@@ -10,6 +10,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.RowType;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -79,8 +80,20 @@ public final class PaimonPartitionExtractor {
             case DOUBLE -> String.valueOf(row.getDouble(index));
             case BOOLEAN -> String.valueOf(row.getBoolean(index));
             case DATE -> String.valueOf(row.getInt(index));
+            case TIMESTAMP_WITHOUT_TIME_ZONE -> timestampMicros(row, index, (TimestampType) field.type());
             default -> row.getString(index).toString();
         };
+    }
+
+    /** The shared Native partition injector consumes signed epoch microseconds. */
+    private static String timestampMicros(BinaryRow row, int index, TimestampType type) {
+        if (type.getPrecision() > 6) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Paimon Native partition values do not represent nanosecond timestamps");
+        }
+        var timestamp = row.getTimestamp(index, type.getPrecision());
+        return Long.toString(Math.addExact(Math.multiplyExact(timestamp.getMillisecond(), 1_000L),
+                timestamp.getNanoOfMillisecond() / 1_000L));
     }
 
     private static DataField findField(RowType rowType, String fieldName) {
@@ -143,6 +156,15 @@ public final class PaimonPartitionExtractor {
 
     private static void addTypePromotion(DataField physical, DataField target, List<TypePromotion> promotions) {
         if (physical == null || physical.type().copy(true).equals(target.type().copy(true))) {
+            return;
+        }
+        // Paimon precision is declared by the schema, while the existing Native
+        // timestamp representation is already microsecond-capable. Widening
+        // within that same non-zoned type introduces no runtime cast.
+        if (physical.type() instanceof TimestampType sourceTimestamp
+                && target.type() instanceof TimestampType targetTimestamp
+                && sourceTimestamp.getPrecision() <= targetTimestamp.getPrecision()
+                && targetTimestamp.getPrecision() <= 6) {
             return;
         }
         String sourceType = promotionType(physical.type());
