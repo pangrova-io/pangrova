@@ -12,6 +12,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Checks framework representations for detached columnar values, including nested nulls. */
 class IcebergValueCoercionTest {
@@ -45,6 +46,30 @@ class IcebergValueCoercionTest {
                 .isEqualTo(ByteBuffer.wrap(bytes));
         assertThat(IcebergValueCoercion.coerceValue(bytes, Types.FixedType.ofLength(3), "digest")).isSameAs(bytes);
         assertThat(IcebergValueCoercion.coerceValue(null, Types.BinaryType.get(), "raw")).isNull();
+    }
+
+    @Test
+    void timeAndMicroTimestampUseExactSdkPrecisionWithoutChangingNanoType() {
+        var clock = java.time.LocalTime.of(23, 59, 59, 123_456_000);
+        assertThat(IcebergValueCoercion.coerceValue(clock, Types.TimeType.get(), "clock")).isEqualTo(clock);
+        assertThat(IcebergValueCoercion.coerceValue("23:59:59.123456", Types.TimeType.get(), "clock"))
+                .isEqualTo(clock);
+        var subMicro = clock.plusNanos(1);
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(subMicro, Types.TimeType.get(), "clock"))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit precision conversion");
+        var local = java.time.LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999_999_000);
+        assertThat(IcebergValueCoercion.coerceValue(local, Types.TimestampType.withoutZone(), "at"))
+                .isEqualTo(local);
+        var nano = local.plusNanos(1);
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(nano, Types.TimestampType.withoutZone(), "at"))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit precision conversion");
+        assertThat(IcebergValueCoercion.coerceValue(nano, Types.TimestampNanoType.withoutZone(), "at"))
+                .isEqualTo(nano);
+        var offset = nano.atOffset(java.time.ZoneOffset.ofHours(8));
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(offset, Types.TimestampType.withZone(), "at"))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit precision conversion");
+        assertThat(IcebergValueCoercion.coerceValue(offset, Types.TimestampNanoType.withZone(), "at"))
+                .isEqualTo(offset.withOffsetSameInstant(java.time.ZoneOffset.UTC));
     }
 
     @Test

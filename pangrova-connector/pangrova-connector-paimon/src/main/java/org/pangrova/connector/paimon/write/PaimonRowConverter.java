@@ -17,9 +17,11 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 
+import java.math.RoundingMode;
 import java.nio.ByteBuffer;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,6 +36,7 @@ public final class PaimonRowConverter {
 
     /** Nanoseconds in one millisecond, for nano-of-day to millis-of-day conversion. */
     private static final long NANOS_PER_MILLI = 1_000_000L;
+    private static final int MILLIS_PER_DAY = 24 * 60 * 60 * 1_000;
 
     private final List<DataField> fields;
 
@@ -87,9 +90,9 @@ public final class PaimonRowConverter {
             case SMALLINT -> ExactValueCoercion.toShort(value, column);
             case DOUBLE -> ExactValueCoercion.toDouble(value, column);
             case FLOAT -> ExactValueCoercion.toFloat(value, column);
-            case DATE -> toEpochDay(value);
-            case TIME_WITHOUT_TIME_ZONE -> toTimeMillis(value);
-            case DECIMAL -> toDecimal(value, (DecimalType) type);
+            case DATE -> toEpochDay(value, column);
+            case TIME_WITHOUT_TIME_ZONE -> toTimeMillis(value, column);
+            case DECIMAL -> toDecimal(value, (DecimalType) type, column);
             case VARBINARY, BINARY -> toBytes(value);
             case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
                 toPaimonTimestamp(value);
@@ -125,7 +128,8 @@ public final class PaimonRowConverter {
         if (value instanceof Map<?, ?> entries) {
             for (int i = 0; i < nestedFields.size(); i++) {
                 DataField field = nestedFields.get(i);
-                converted.setField(i, convertValue(entries.get(field.name()), field.type(), column + "." + field.name()));
+                converted.setField(i, convertValue(entries.get(field.name()), field.type(),
+                        column + "." + field.name()));
             }
         } else {
             List<?> values = (List<?>) value;
@@ -142,21 +146,27 @@ public final class PaimonRowConverter {
     }
 
 
-
-
-
-
-
-    private static int toTimeMillis(Object value) {
-        if (value instanceof Number n) {
-            return n.intValue();
+    private static int toTimeMillis(Object value, String column) {
+        int millis;
+        if (value instanceof Number) {
+            millis = ExactValueCoercion.toInt(value, column);
+        } else {
+            LocalTime time = value instanceof LocalTime local ? local : LocalTime.parse(value.toString());
+            long nanos = time.toNanoOfDay();
+            // The SDK stores TIME as integer millis. Keep the precise value or
+            // require the caller to apply its explicit precision conversion.
+            if (nanos % NANOS_PER_MILLI != 0) {
+                throw new ArithmeticException("Paimon TIME cannot represent sub-millisecond value in " + column);
+            }
+            millis = Math.toIntExact(nanos / NANOS_PER_MILLI);
         }
-        // Parse time string (e.g. "13:45:30") to millis of day
-        java.time.LocalTime time = java.time.LocalTime.parse(value.toString());
-        return (int) (time.toNanoOfDay() / NANOS_PER_MILLI);
+        if (millis < 0 || millis >= MILLIS_PER_DAY) {
+            throw new ArithmeticException("Paimon TIME is outside the day in " + column);
+        }
+        return millis;
     }
 
-    private static org.apache.paimon.data.Decimal toDecimal(Object value, DecimalType type) {
+    private static org.apache.paimon.data.Decimal toDecimal(Object value, DecimalType type, String column) {
         java.math.BigDecimal bd;
         if (value instanceof java.math.BigDecimal bigDec) {
             bd = bigDec;
@@ -165,8 +175,17 @@ public final class PaimonRowConverter {
         } else {
             bd = new java.math.BigDecimal(value.toString());
         }
+        // Paimon's SDK constructor rounds HALF_UP. A connector write must not
+        // silently round an original typed value before its publication.
+        try {
+            bd = bd.setScale(type.getScale(), RoundingMode.UNNECESSARY);
+        } catch (ArithmeticException lossy) {
+            var failure = new ArithmeticException("Paimon DECIMAL requires an explicit scale conversion in " + column);
+            failure.initCause(lossy);
+            throw failure;
+        }
         org.apache.paimon.data.Decimal decimal = org.apache.paimon.data.Decimal.fromBigDecimal(
-            bd, type.getPrecision(), type.getScale());
+                bd, type.getPrecision(), type.getScale());
         if (decimal == null) {
             throw new ArithmeticException("Decimal exceeds target precision: " + type);
         }
@@ -186,14 +205,12 @@ public final class PaimonRowConverter {
         return value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
     }
 
-    private static int toEpochDay(Object value) {
-        if (value instanceof LocalDate ld) {
-            return (int) ld.toEpochDay();
+    private static int toEpochDay(Object value, String column) {
+        if (value instanceof Number) {
+            return ExactValueCoercion.toInt(value, column);
         }
-        if (value instanceof Number n) {
-            return n.intValue();
-        }
-        return (int) LocalDate.parse(value.toString()).toEpochDay();
+        LocalDate date = value instanceof LocalDate local ? local : LocalDate.parse(value.toString());
+        return Math.toIntExact(date.toEpochDay());
     }
 
     private static Timestamp toPaimonTimestamp(Object value) {

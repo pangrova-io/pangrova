@@ -6,10 +6,12 @@ import org.apache.iceberg.ContentFileParser;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
@@ -23,6 +25,8 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
@@ -85,28 +89,82 @@ class IcebergCdcPartitionScanIntegrationTest {
             }
             table.refresh();
             assertThat(table.currentSnapshot().snapshotId()).isEqualTo(before);
-            // Independent SDK publishes the staged data/delete files only in this
-            // component oracle. The Coordinator's durable CDC commit is tested separately.
-            var staged = new ObjectMapper().readTree(fragment);
-            assertThat(staged.get("operation").asText()).isEqualTo("CDC_MERGE");
-            var delta = table.newRowDelta();
-            for (var file : staged.get("dataFiles")) {
-                delta.addRows((DataFile) ContentFileParser.fromJson(file, table.specs()));
-            }
-            for (var file : staged.get("deleteFiles")) {
-                delta.addDeletes((DeleteFile) ContentFileParser.fromJson(file, table.specs()));
-            }
-            delta.commit();
+            publishStaged(table, fragment);
             try (var independent = new HadoopCatalog(hadoop, directory.toUri().toString())) {
                 var current = independent.loadTable(TABLE);
                 long selected = current.currentSnapshot().snapshotId();
                 assertThat(selected).isNotEqualTo(before);
                 assertThat(affected(current, before)).containsExactlyInAnyOrder("1:x:1:1", "2:x:1:2", "3:null:null:3");
                 assertThat(affected(current, selected)).containsExactly("1:q:2:9");
-                assertUnrelated(current, before);
-                assertUnrelated(current, selected);
+                assertUnrelated(current, before, UNRELATED_ROWS);
+                assertUnrelated(current, selected, UNRELATED_ROWS);
             }
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "none"})
+    void completeRowsUseWholeFileMetricsWithoutChangingOriginalRowPositions(String metricsMode,
+            @TempDir Path directory) throws Exception {
+        var hadoop = new Configuration();
+        hadoop.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
+        hadoop.setBoolean("fs.file.impl.disable.cache", true);
+        try (var catalog = new HadoopCatalog(hadoop, directory.toUri().toString())) {
+            catalog.createNamespace(Namespace.of("raw"));
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "region", Types.StringType.get()),
+                    Types.NestedField.optional(3, "group_id", Types.IntegerType.get()),
+                    Types.NestedField.required(4, "value", Types.IntegerType.get()));
+            var table = catalog.createTable(TABLE, schema, PartitionSpec.unpartitioned(),
+                    Map.of("format-version", "2", TableProperties.DEFAULT_WRITE_METRICS_MODE, metricsMode));
+            append(table, "x", 1, 1, 3);
+            // Full metrics can exclude the large unrelated file. Without metrics the
+            // SDK retains it conservatively within the original scan budget.
+            int unrelatedRows = "full".equals(metricsMode) ? UNRELATED_ROWS : 100;
+            append(table, "x", 1, 1000, unrelatedRows);
+            table.refresh();
+            long before = table.currentSnapshot().snapshotId();
+            var metadata = new IcebergMetadata(catalog, "lake");
+            var output = metadata.beginCdcMerge(SESSION,
+                    metadata.getTableHandle(SESSION, new SchemaTableName("raw", "events")));
+            byte[] fragment;
+            try (var sink = new IcebergPageSinkProvider(catalog).createCdcPageSink(
+                    ConnectorTransactionHandle.empty(), SESSION, output)) {
+                // Keep original position zero. Moving to residual row ordinals would
+                // incorrectly remove row one instead of the two actual positions.
+                sink.appendRow(row(2, "x", 1, 2), CdcRowKind.UPDATE_BEFORE);
+                sink.appendRow(row(2, "x", 1, 9), CdcRowKind.UPDATE_AFTER);
+                sink.appendRow(row(3, "x", 1, 3), CdcRowKind.DELETE);
+                fragment = sink.finishWithMetadata();
+            }
+            table.refresh();
+            assertThat(table.currentSnapshot().snapshotId()).isEqualTo(before);
+            publishStaged(table, fragment);
+            try (var independent = new HadoopCatalog(hadoop, directory.toUri().toString())) {
+                var current = independent.loadTable(TABLE);
+                long selected = current.currentSnapshot().snapshotId();
+                assertThat(selected).isNotEqualTo(before);
+                assertThat(affected(current, before)).containsExactlyInAnyOrder("1:x:1:1", "2:x:1:2", "3:x:1:3");
+                assertThat(affected(current, selected)).containsExactlyInAnyOrder("1:x:1:1", "2:x:1:9");
+                assertUnrelated(current, before, unrelatedRows);
+                assertUnrelated(current, selected, unrelatedRows);
+            }
+        }
+    }
+
+    private static void publishStaged(Table table, byte[] fragment) throws Exception {
+        // Independent SDK publishes staged data/delete files only in this component
+        // oracle. The Coordinator's durable CDC commit is tested separately.
+        var staged = new ObjectMapper().readTree(fragment);
+        assertThat(staged.get("operation").asText()).isEqualTo("CDC_MERGE");
+        var delta = table.newRowDelta();
+        for (var file : staged.get("dataFiles")) {
+            delta.addRows((DataFile) ContentFileParser.fromJson(file, table.specs()));
+        }
+        for (var file : staged.get("deleteFiles")) {
+            delta.addDeletes((DeleteFile) ContentFileParser.fromJson(file, table.specs()));
+        }
+        delta.commit();
     }
 
     private static TypedRow row(long id, String region, Integer group, int value) {
@@ -115,13 +173,19 @@ class IcebergCdcPartitionScanIntegrationTest {
     }
 
     private static void append(Table table, String region, Integer group, long start, int count) throws Exception {
-        var partition = new PartitionData(table.spec().partitionType());
-        partition.set(0, region);
-        partition.set(1, group);
         var outputs = OutputFileFactory.builderFor(table, 0, 0L).format(FileFormat.PARQUET).build();
-        var writer = Parquet.writeData(outputs.newOutputFile(partition)).schema(table.schema())
-                .withSpec(table.spec()).withPartition(partition).createWriterFunc(GenericParquetWriter::create)
-                .<Record>build();
+        var partition = new PartitionData(table.spec().partitionType());
+        if (table.spec().isPartitioned()) {
+            partition.set(0, region);
+            partition.set(1, group);
+        }
+        var output = table.spec().isPartitioned() ? outputs.newOutputFile(partition) : outputs.newOutputFile();
+        var builder = Parquet.writeData(output).schema(table.schema()).withSpec(table.spec())
+                .metricsConfig(MetricsConfig.forTable(table)).createWriterFunc(GenericParquetWriter::create);
+        if (table.spec().isPartitioned()) {
+            builder.withPartition(partition);
+        }
+        var writer = builder.<Record>build();
         try (writer) {
             for (int index = 0; index < count; index++) {
                 long id = start + index;
@@ -148,16 +212,16 @@ class IcebergCdcPartitionScanIntegrationTest {
         return List.copyOf(values);
     }
 
-    private static void assertUnrelated(Table table, long snapshot) throws Exception {
+    private static void assertUnrelated(Table table, long snapshot, int expectedRows) throws Exception {
         int count = 0;
         try (var reader = IcebergGenerics.read(table).useSnapshot(snapshot)
-                .where(Expressions.and(Expressions.equal("region", "x"), Expressions.equal("group_id", 2))).build()) {
+                .where(Expressions.greaterThanOrEqual("id", 1000L)).build()) {
             for (var row : reader) {
                 long expected = 1000L + count++;
                 assertThat(row.getField("id")).isEqualTo(expected);
                 assertThat(row.getField("value")).isEqualTo(Math.toIntExact(expected));
             }
         }
-        assertThat(count).isEqualTo(UNRELATED_ROWS);
+        assertThat(count).isEqualTo(expectedRows);
     }
 }

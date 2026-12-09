@@ -1,6 +1,8 @@
 package org.pangrova.connector.iceberg.write;
 
 import org.pangrova.batch.arrow.ColumnarBatch;
+import org.pangrova.batch.api.page.Page;
+import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.hadoop.conf.Configuration;
@@ -10,6 +12,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.CloseableIterable;
@@ -26,6 +29,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -99,6 +104,47 @@ class IcebergColumnarPageSinkTest {
             assertThat(row.getField("event_time")).isEqualTo(utc.atOffset(java.time.ZoneOffset.UTC));
             assertThat(row.getField("wall_time")).isEqualTo(wall);
         });
+    }
+
+    @Test
+    void writesExactArrowAndTextTimeAtOfficialSdkMicrosecondPrecision() throws Exception {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "clock_milli", Types.TimeType.get()),
+                Types.NestedField.optional(3, "clock_micro", Types.TimeType.get()),
+                Types.NestedField.optional(4, "wall_time", Types.TimestampType.withoutZone()));
+        var tables = new HadoopTables(new Configuration());
+        String location = warehouse.resolve("exact_temporal").toString();
+        Table table = tables.create(schema, PartitionSpec.unpartitioned(), location);
+        byte[] metadata;
+        try (var staged = sink(table, false); var allocator = new RootAllocator()) {
+            try (var batch = IcebergColumnarTestBatch.openExactTemporal(allocator)) {
+                staged.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            var row = TypedRow.builder().putRaw("id", 2L).putRaw("clock_milli", "23:59:59.999")
+                    .putRaw("clock_micro", "23:59:59.123456")
+                    .putRaw("wall_time", LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999_999_000)).build();
+            staged.appendPage(new Page(List.of("id", "clock_milli", "clock_micro", "wall_time"), List.of(row)));
+            metadata = staged.finishWithMetadata();
+        }
+        assertThat(table.currentSnapshot()).isNull();
+        var append = table.newAppend();
+        for (JsonNode file : new ObjectMapper().readTree(metadata)) {
+            append.appendFile((DataFile) ContentFileParser.fromJson(file, table.specs()));
+        }
+        append.commit();
+        var reopened = new HadoopTables(new Configuration()).load(location);
+        List<Long> ids = new ArrayList<>();
+        try (var reader = IcebergGenerics.read(reopened).useSnapshot(reopened.currentSnapshot().snapshotId()).build()) {
+            for (var row : reader) {
+                ids.add((Long) row.getField("id"));
+                assertThat(row.getField("clock_milli")).isEqualTo(LocalTime.of(23, 59, 59, 999_000_000));
+                assertThat(row.getField("clock_micro")).isEqualTo(LocalTime.of(23, 59, 59, 123_456_000));
+                assertThat(row.getField("wall_time")).isEqualTo(
+                        LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999_999_000));
+            }
+        }
+        assertThat(ids).containsExactlyInAnyOrder(1L, 2L);
     }
 
     @Test

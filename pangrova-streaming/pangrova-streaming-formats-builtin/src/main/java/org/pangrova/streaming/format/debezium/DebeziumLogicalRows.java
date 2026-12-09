@@ -44,8 +44,7 @@ final class DebeziumLogicalRows {
         return switch (schema.path("type").asText("")) {
             case "struct" -> value.isObject() ? struct(value, schema) : CdcRowParser.decodeValue(value);
             case "array" -> value.isArray() ? array(value, schema.path("items")) : CdcRowParser.decodeValue(value);
-            case "map" -> value.isObject() && "string".equals(schema.path("keys").path("type").asText())
-                ? stringMap(value, schema.path("values")) : CdcRowParser.decodeValue(value);
+            case "map" -> map(value, schema);
             default -> CdcRowParser.decodeValue(value);
         };
     }
@@ -77,6 +76,34 @@ final class DebeziumLogicalRows {
             elements.add(value(element, itemSchema));
         }
         return Collections.unmodifiableList(elements);
+    }
+
+    private Object map(JsonNode value, JsonNode schema) throws IOException {
+        JsonNode keySchema = schema.path("keys");
+        JsonNode valueSchema = schema.path("values");
+        if (value.isObject() && "string".equals(keySchema.path("type").asText())) {
+            return stringMap(value, valueSchema);
+        }
+        // Kafka Connect JsonConverter uses [key,value] entries for non-string keys.
+        if (value.isArray() && keySchema.isObject() && valueSchema.isObject()
+                && !"string".equals(keySchema.path("type").asText())) {
+            var entries = new LinkedHashMap<Object, Object>();
+            for (JsonNode entry : value) {
+                if (!entry.isArray() || entry.size() != 2) {
+                    throw new CdcRecordConversionException("CDC typed map entry must contain its key and value", null);
+                }
+                Object key = value(entry.get(0), keySchema);
+                if (key == null || key instanceof byte[] || key instanceof List<?> || key instanceof Map<?, ?>) {
+                    throw new CdcRecordConversionException("CDC typed map requires non-null scalar keys", null);
+                }
+                if (entries.containsKey(key)) {
+                    throw new CdcRecordConversionException("CDC typed map has a repeated logical key", null);
+                }
+                entries.put(key, value(entry.get(1), valueSchema));
+            }
+            return Collections.unmodifiableMap(entries);
+        }
+        return CdcRowParser.decodeValue(value);
     }
 
     private Map<String, Object> stringMap(JsonNode object, JsonNode itemSchema) throws IOException {

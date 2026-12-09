@@ -43,8 +43,11 @@ final class IcebergValueCoercion {
             case LONG -> ExactValueCoercion.toLong(value, column);
             case FLOAT -> ExactValueCoercion.toFloat(value, column);
             case DOUBLE -> ExactValueCoercion.toDouble(value, column);
-            case TIMESTAMP -> coerceTimestamp(value, ((Types.TimestampType) icebergType).shouldAdjustToUTC());
-            case TIMESTAMP_NANO -> coerceTimestamp(value, ((Types.TimestampNanoType) icebergType).shouldAdjustToUTC());
+            case TIME -> coerceTime(value, column);
+            case TIMESTAMP -> coerceTimestamp(value,
+                    ((Types.TimestampType) icebergType).shouldAdjustToUTC(), true, column);
+            case TIMESTAMP_NANO -> coerceTimestamp(value,
+                    ((Types.TimestampNanoType) icebergType).shouldAdjustToUTC(), false, column);
             case DATE -> coerceDate(value);
             case DECIMAL -> coerceDecimal(value, (Types.DecimalType) icebergType);
             case LIST -> coerceList(value, (Types.ListType) icebergType.asNestedType(), column);
@@ -105,19 +108,43 @@ final class IcebergValueCoercion {
         return value;
     }
 
-    private static Object coerceTimestamp(Object value, boolean zoned) {
+    private static Object coerceTime(Object value, String column) {
+        if (value instanceof String text) {
+            value = java.time.LocalTime.parse(text);
+        }
+        if (value instanceof java.time.LocalTime time) {
+            requireMicroPrecision(time.getNano(), column);
+        }
+        return value;
+    }
+
+    private static Object coerceTimestamp(Object value, boolean zoned, boolean micros, String column) {
         // The neutral timestamp contract carries UTC LocalDateTime for declared zoned columns.
         // Iceberg's zoned SDK writer requires OffsetDateTime; naive columns retain wall-time semantics.
         if (value instanceof java.time.OffsetDateTime offset) {
-            return zoned ? offset.withOffsetSameInstant(java.time.ZoneOffset.UTC) : offset.toLocalDateTime();
-        }
-        if (value instanceof String text) {
+            value = zoned ? offset.withOffsetSameInstant(java.time.ZoneOffset.UTC) : offset.toLocalDateTime();
+        } else if (value instanceof String text) {
             value = java.time.LocalDateTime.parse(text);
         }
         if (value instanceof java.time.LocalDateTime time && zoned) {
-            return time.atOffset(java.time.ZoneOffset.UTC);
+            value = time.atOffset(java.time.ZoneOffset.UTC);
+        }
+        if (micros && value instanceof java.time.LocalDateTime time) {
+            requireMicroPrecision(time.getNano(), column);
+        }
+        if (micros && value instanceof java.time.OffsetDateTime time) {
+            requireMicroPrecision(time.getNano(), column);
         }
         return value;
+    }
+
+    private static void requireMicroPrecision(int nano, String column) {
+        // The ordinary SDK Parquet TIME/TIMESTAMP writers store microseconds.
+        // An original typed value must not be silently truncated by the writer.
+        if (nano % 1_000 != 0) {
+            throw new ArithmeticException(
+                    "Iceberg microsecond temporal value requires explicit precision conversion in " + column);
+        }
     }
 
     private static Object coerceDate(Object value) {

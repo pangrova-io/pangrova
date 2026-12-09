@@ -10,6 +10,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 
 import java.nio.file.Path;
+import java.util.Optional;
 
 @Testcontainers
 class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
@@ -31,5 +32,27 @@ class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
     void officialKafkaTransactionAcrossPartitionsPublishesIcebergAndRecoversDurableCheckpoint() throws Exception {
         CdcTypedJsonPublicationIntegrationTest.verifyIcebergKafkaPublication(
                 (PGSimpleDataSource) MigratedPostgres.create(), warehouse, KAFKA.getBootstrapServers());
+    }
+    @Test
+    void officialNumericMapKafkaTransactionPublishesPaimonAndRecoversCheckpoint() throws Exception {
+        CdcNumericMapPublicationIntegrationTest.verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
+
+    @Test
+    void officialNumericMapKafkaTransactionPublishesIcebergAndRecoversCheckpoint() throws Exception {
+        CdcNumericMapPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
+    @Test
+    void officialTimeOfDayKafkaPublishesPaimonAndRecoversCheckpoint() throws Exception {
+        CdcTemporalPublicationIntegrationTest.verifyPaimon((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
+    }
+
+    @Test
+    void officialTimeOfDayKafkaPublishesIcebergAndRecoversCheckpoint() throws Exception {
+        CdcTemporalPublicationIntegrationTest.verifyIceberg((PGSimpleDataSource) MigratedPostgres.create(),
+                warehouse, Optional.of(KAFKA.getBootstrapServers()));
     }
 }

@@ -49,6 +49,17 @@ class ExactValueCoercionTest {
         assertThat(ExactValueCoercion.toByte(Byte.MIN_VALUE, "n")).isEqualTo(Byte.MIN_VALUE);
     }
 
+    @Test
+    void bigIntKeepsTheWholeRepresentableSixtyFourBitValue() {
+        assertThat(ExactValueCoercion.toLong(1529507596945104L, "timestamp_micros"))
+                .isEqualTo(1529507596945104L);
+        assertThat(ExactValueCoercion.toLong(new BigDecimal("4294967296.00"), "counter"))
+                .isEqualTo(4294967296L);
+        assertThat(ExactValueCoercion.toLong(BigInteger.valueOf(Long.MAX_VALUE), "n"))
+                .isEqualTo(Long.MAX_VALUE);
+        assertThat(ExactValueCoercion.toLong(Long.MIN_VALUE, "n")).isEqualTo(Long.MIN_VALUE);
+    }
+
     /** A declared single-precision column loses precision by definition; only overflow is a refusal. */
     @Test
     void aFloatingDomainRefusesOnlyAnUnrepresentableMagnitude() {

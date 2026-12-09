@@ -1,0 +1,53 @@
+package org.pangrova.connector.paimon.write;
+
+import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DateType;
+import org.apache.paimon.types.DecimalType;
+import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.TimeType;
+import org.junit.jupiter.api.Test;
+import org.pangrova.types.value.TypedRow;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalTime;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class PaimonExactValueCoercionTest {
+    @Test
+    void decimalRepresentableAtDeclaredScaleKeepsExactValue() {
+        var converter = new PaimonRowConverter(new RowType(List.of(
+                new DataField(0, "amount", new DecimalType(10, 2)))));
+        for (String source : List.of("12.3", "12.3000")) {
+            var row = TypedRow.builder().putRaw("amount", new BigDecimal(source)).build();
+            assertThat(converter.convert(row).getDecimal(0, 10, 2).toBigDecimal())
+                    .isEqualTo(new BigDecimal("12.30"));
+        }
+        var needsExplicitRounding = TypedRow.builder().putRaw("amount", new BigDecimal("12.345")).build();
+        assertThatThrownBy(() -> converter.convert(needsExplicitRounding))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit scale conversion");
+    }
+
+    @Test
+    void timeAndDateUseExactPhysicalIntegerUnits() {
+        var converter = new PaimonRowConverter(new RowType(List.of(
+                new DataField(0, "tm", new TimeType(3)),
+                new DataField(1, "day", new DateType()))));
+        var logical = TypedRow.builder().putRaw("tm", LocalTime.of(23, 59, 59, 999_000_000))
+                .putRaw("day", LocalDate.of(1969, 12, 31)).build();
+        var physical = TypedRow.builder().putRaw("tm", new BigDecimal("86399999.0"))
+                .putRaw("day", new BigDecimal("-1.0")).build();
+        for (var row : List.of(logical, physical)) {
+            var converted = converter.convert(row);
+            assertThat(converted.getInt(0)).isEqualTo(86_399_999);
+            assertThat(converted.getInt(1)).isEqualTo(-1);
+        }
+        var subMillis = TypedRow.builder().putRaw("tm", LocalTime.of(0, 0, 0, 1))
+                .putRaw("day", LocalDate.of(1970, 1, 1)).build();
+        assertThatThrownBy(() -> converter.convert(subMillis))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("sub-millisecond");
+    }
+}

@@ -29,8 +29,9 @@ final class DebeziumLogicalTemporal {
             case Timestamp.LOGICAL_NAME -> Timestamp.toLogical(Timestamp.SCHEMA, integer(value))
                 .toInstant().atOffset(ZoneOffset.UTC).toLocalDateTime();
             case "io.debezium.time.Date" -> LocalDate.ofEpochDay(integer(value));
-            case "io.debezium.time.Time" -> LocalTime.ofNanoOfDay(
-                Math.multiplyExact(integer(value), NANOS_PER_SECOND / MILLIS_PER_SECOND));
+            case "io.debezium.time.Time" -> timeOfDay(integer(value), MILLIS_PER_SECOND);
+            case "io.debezium.time.MicroTime" -> timeOfDay(integer(value), MICROS_PER_SECOND);
+            case "io.debezium.time.NanoTime" -> timeOfDay(integer(value), NANOS_PER_SECOND);
             case "io.debezium.time.Timestamp" -> timestamp(integer(value), MILLIS_PER_SECOND);
             case "io.debezium.time.MicroTimestamp" -> timestamp(integer(value), MICROS_PER_SECOND);
             case "io.debezium.time.NanoTimestamp" -> timestamp(integer(value), NANOS_PER_SECOND);
@@ -43,6 +44,10 @@ final class DebeziumLogicalTemporal {
             throw new CdcRecordConversionException("Temporal logical value has no integral epoch or time unit", null);
         }
         return value.longValue();
+    }
+
+    private static LocalTime timeOfDay(long value, long unitsPerSecond) {
+        return LocalTime.ofNanoOfDay(Math.multiplyExact(value, NANOS_PER_SECOND / unitsPerSecond));
     }
 
     private static LocalDateTime timestamp(long value, long unitsPerSecond) {

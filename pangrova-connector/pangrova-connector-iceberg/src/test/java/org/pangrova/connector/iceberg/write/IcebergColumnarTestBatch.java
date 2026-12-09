@@ -3,6 +3,9 @@ package org.pangrova.connector.iceberg.write;
 import org.pangrova.batch.arrow.ColumnarBatch;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.TimeMilliVector;
+import org.apache.arrow.vector.TimeMicroVector;
+import org.apache.arrow.vector.TimeStampMicroVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -11,6 +14,7 @@ import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.MapVector;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -46,6 +50,30 @@ final class IcebergColumnarTestBatch {
             bytes = output.toByteArray();
         }
         return ColumnarBatch.open(ByteBuffer.wrap(bytes), allocator, rows, 5);
+    }
+
+    static ColumnarBatch openExactTemporal(BufferAllocator allocator) throws IOException {
+        Schema schema = new Schema(List.of(field("id", new ArrowType.Int(64, true)),
+                field("clock_milli", new ArrowType.Time(TimeUnit.MILLISECOND, 32)),
+                field("clock_micro", new ArrowType.Time(TimeUnit.MICROSECOND, 64)),
+                field("wall_time", new ArrowType.Timestamp(TimeUnit.MICROSECOND, null))));
+        byte[] bytes;
+        try (var root = VectorSchemaRoot.create(schema, allocator);
+                var output = new ByteArrayOutputStream()) {
+            root.allocateNew();
+            ((BigIntVector) root.getVector("id")).setSafe(0, 1L);
+            ((TimeMilliVector) root.getVector("clock_milli")).setSafe(0, 86_399_999);
+            ((TimeMicroVector) root.getVector("clock_micro")).setSafe(0, 86_399_123_456L);
+            ((TimeStampMicroVector) root.getVector("wall_time")).setSafe(0, -1L);
+            root.setRowCount(1);
+            try (var writer = new ArrowStreamWriter(root, null, output)) {
+                writer.start();
+                writer.writeBatch();
+                writer.end();
+            }
+            bytes = output.toByteArray();
+        }
+        return ColumnarBatch.open(ByteBuffer.wrap(bytes), allocator, 1, 4);
     }
 
     private static Schema schema() {

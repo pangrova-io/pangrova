@@ -16,6 +16,7 @@ import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.types.Type.TypeID;
+import org.apache.iceberg.types.Types.NestedField;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.data.ConnectorCdcPageSink;
 import org.pangrova.connector.api.enums.CdcRowKind;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
+import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
 
 /** Stages ordered before/after images as a single Iceberg v2 position-delete and append fragment. */
@@ -185,7 +187,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
         var budget = new ScanBudget();
         IcebergManifestCompatibility.requireSelected(table, table.snapshot(handle.baseSnapshotId()));
         var scan = table.newScan().useSnapshot(handle.baseSnapshotId())
-                .filter(candidatePartitions(matches.keySet()));
+                .filter(candidateFiles(matches.keySet()));
         try (var tasks = scan.planFiles()) {
             for (var task : tasks) {
                 if (Thread.currentThread().isInterrupted()) {
@@ -223,48 +225,62 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
     }
 
     /**
-     * A complete row image contains every source value of the supported identity partition.
-     * Select only these exact tuples through the SDK's snapshot manifest planner. A large
-     * tuple domain retains the original bounded scan instead of building an unbounded tree.
+     * Let the official SDK use its inclusive file-metrics and identity-partition
+     * evaluation for complete, typed row-image tuples. It only selects whole
+     * candidate files: physical row positions are still counted by the scanner.
+     * An overly wide row domain falls back to its exact partition projection.
      */
-    private Expression candidatePartitions(Set<List<Object>> keys) {
+    private Expression candidateFiles(Set<List<Object>> keys) {
+        // Historical column defaults/evolution remain on the existing partition-only path.
+        if (table.schemas().size() == 1 && boundedTupleFilter(schema.columns(), keys.size())) {
+            return exactTupleFilter(schema.columns(), keys);
+        }
         if (table.spec().isUnpartitioned() || keys.isEmpty()) {
             return Expressions.alwaysTrue();
         }
-        var partitionFields = table.spec().fields().stream()
-                .map(field -> schema.findField(field.sourceId())).toList();
-        if (partitionFields.stream().anyMatch(field -> field.name().contains("."))) {
+        var fields = table.spec().fields().stream().map(field -> schema.findField(field.sourceId())).toList();
+        if (fields.stream().anyMatch(field -> field.name().contains("."))) {
             // SDK expression references interpret dots as nested field paths.
             return Expressions.alwaysTrue();
         }
-        var positions = partitionFields.stream().map(schema.columns()::indexOf).toList();
+        var positions = fields.stream().map(schema.columns()::indexOf).toList();
         var tuples = new LinkedHashSet<List<Object>>();
         for (var key : keys) {
             tuples.add(positions.stream().map(key::get).toList());
-            if (tuples.size() > MAX_SCAN_FILES) {
+            if (!boundedTupleFilter(fields, tuples.size())) {
                 return Expressions.alwaysTrue();
             }
         }
-        var alternatives = new ArrayList<Expression>(tuples.size());
-        for (var tuple : tuples) {
-            Expression selected = Expressions.alwaysTrue();
-            for (int column = 0; column < partitionFields.size(); column++) {
-                String name = partitionFields.get(column).name();
-                Object value = tuple.get(column);
-                selected = Expressions.and(selected,
-                        value == null ? Expressions.isNull(name) : Expressions.equal(name, value));
-            }
-            alternatives.add(selected);
-        }
-        return union(alternatives, 0, alternatives.size());
+        return exactTupleFilter(fields, tuples);
     }
 
-    private static Expression union(List<Expression> alternatives, int start, int end) {
+    private static boolean boundedTupleFilter(List<NestedField> fields, int tuples) {
+        return tuples > 0 && tuples <= MAX_SCAN_FILES && !fields.isEmpty()
+                && (long) fields.size() * tuples <= MAX_IMAGES
+                && fields.stream().noneMatch(field -> field.name().contains("."));
+    }
+
+    private static Expression exactTupleFilter(List<NestedField> fields,
+            Set<List<Object>> tuples) {
+        var alternatives = new ArrayList<Expression>(tuples.size());
+        for (var tuple : tuples) {
+            var components = new ArrayList<Expression>(fields.size());
+            for (int column = 0; column < fields.size(); column++) {
+                String name = fields.get(column).name();
+                Object value = tuple.get(column);
+                components.add(value == null ? Expressions.isNull(name) : Expressions.equal(name, value));
+            }
+            alternatives.add(combine(components, 0, components.size(), Expressions::and));
+        }
+        return combine(alternatives, 0, alternatives.size(), Expressions::or);
+    }
+
+    private static Expression combine(List<Expression> terms, int start, int end, BinaryOperator<Expression> operator) {
         if (end - start == 1) {
-            return alternatives.get(start);
+            return terms.get(start);
         }
         int middle = start + (end - start) / 2;
-        return Expressions.or(union(alternatives, start, middle), union(alternatives, middle, end));
+        return operator.apply(combine(terms, start, middle, operator), combine(terms, middle, end, operator));
     }
 
     private Consumer<Record> partitionVerifier(DataFile source) {

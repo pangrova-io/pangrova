@@ -2,6 +2,8 @@ package org.pangrova.connector.paimon.write;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.batch.arrow.ColumnarBatch;
+import org.pangrova.batch.api.page.Page;
+import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
@@ -29,6 +31,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -82,6 +87,46 @@ class PaimonColumnarPageSinkTest {
         assertThat(second.getArray(2).size()).isZero();
         assertThat(second.isNullAt(3)).isTrue();
         assertThat(second.isNullAt(4)).isTrue();
+    }
+
+    @Test
+    void writesExactDecimalAndTemporalValuesFromArrowAndTypedRows() throws Exception {
+        var schema = Schema.newBuilder().column("id", DataTypes.BIGINT().notNull())
+                .column("amount", DataTypes.DECIMAL(24, 2)).column("day", DataTypes.DATE())
+                .column("tm", DataTypes.TIME(3)).primaryKey("id")
+                .option("bucket", "1").option("file.format", "parquet").build();
+        var identity = Identifier.create("db", "table");
+        catalog.createTable(identity, schema, false);
+        var table = catalog.getTable(identity);
+        var output = output(table, "APPEND");
+        try (var staged = sink(table, output); var allocator = new RootAllocator()) {
+            try (var batch = PaimonColumnarTestBatch.openExactTemporal(allocator)) {
+                staged.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            var row = TypedRow.builder().putRaw("id", 2L).putRaw("amount", new BigDecimal("12.3"))
+                    .putRaw("day", LocalDate.of(1969, 12, 31))
+                    .putRaw("tm", LocalTime.of(23, 59, 59, 999_000_000)).build();
+            staged.appendPage(new Page(List.of("id", "amount", "day", "tm"), List.of(row)));
+            var fragment = PaimonSdkWriteFragment.decode(staged.finishWithMetadata(), output);
+            assertThat(fragment.eventType().name()).isEqualTo("APPEND");
+            try (var commit = table.newBatchWriteBuilder().newCommit()) {
+                commit.commit(fragment.messages());
+            }
+        }
+        var options = new Options();
+        options.setString("warehouse", warehouse.resolve("catalog").toString());
+        try (var independent = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            var rows = readRows(independent.getTable(identity));
+            assertThat(rows).hasSize(2);
+            assertThat(rows.get(0).getLong(0)).isEqualTo(1L);
+            assertThat(rows.get(1).getLong(0)).isEqualTo(2L);
+            assertThat(rows).allSatisfy(row -> {
+                assertThat(row.getDecimal(1, 24, 2).toBigDecimal()).isEqualTo(new BigDecimal("12.30"));
+                assertThat(row.getInt(2)).isEqualTo(-1);
+                assertThat(row.getInt(3)).isEqualTo(86_399_999);
+            });
+        }
     }
 
     @Test

@@ -23,7 +23,7 @@ public final class ExactValueCoercion {
 
     /** The value as an {@code INTEGER}, refusing a fraction or a magnitude the domain cannot hold. */
     public static int toInt(Object value, String column) {
-        return fit(integral(value, column, "INTEGER"), column, "INTEGER", Integer.SIZE - 1);
+        return (int) fit(integral(value, column, "INTEGER"), column, "INTEGER", Integer.SIZE - 1);
     }
 
     /** The value as a {@code BIGINT}, refusing a fraction or a magnitude the domain cannot hold. */
@@ -114,11 +114,11 @@ public final class ExactValueCoercion {
         return BigDecimal.valueOf(asDouble).toBigInteger();
     }
 
-    private static int fit(BigInteger value, String column, String domain, int magnitudeBits) {
+    private static long fit(BigInteger value, String column, String domain, int magnitudeBits) {
         if (value.bitLength() > magnitudeBits) {
             throw refused(column, domain, value);
         }
-        return value.intValue();
+        return value.longValue();
     }
 
     private static ConnectorException refused(String column, String domain, Object value) {
