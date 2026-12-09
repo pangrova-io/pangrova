@@ -102,12 +102,16 @@ public final class GenerationGarbageCollector {
         if (!generation.state().canTransitionTo(GenerationState.COLLECTED)) {
             return GenerationGcOutcome.SKIPPED;
         }
-        GcLedgerEntry entry = GcLedgerEntry.pending(generation.id(),
+        GcLedgerEntry proposed = GcLedgerEntry.pending(generation.id(),
                 "state=" + stateName(generation.state())
                         + " attempt=" + generation.producingAttempt().value()
                         + " table=" + generation.physicalTable().qualifiedName(),
                 now);
-        repository.recordGcDecision(entry);
+        var pending = repository.beginGcDecision(generation, proposed);
+        if (pending.isEmpty()) {
+            return GenerationGcOutcome.SKIPPED;
+        }
+        GcLedgerEntry entry = pending.orElseThrow();
         try {
             boolean collectedNow = repository.collectGeneration(generation, entry,
                     event(generation, now),

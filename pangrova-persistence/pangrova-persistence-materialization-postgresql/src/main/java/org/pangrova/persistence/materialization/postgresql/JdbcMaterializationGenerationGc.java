@@ -1,14 +1,22 @@
 package org.pangrova.persistence.materialization.postgresql;
 
+import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.pangrova.materialization.api.domain.GcLedgerEntry;
 import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.enums.GcDecision;
+import org.pangrova.materialization.api.enums.GcState;
+import org.pangrova.materialization.api.enums.GenerationState;
 import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.persistence.materialization.api.lifecycle.GenerationGcPage;
+
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
 /** Durable metadata sweep for the existing generation garbage collector. */
 final class JdbcMaterializationGenerationGc {
@@ -18,6 +26,87 @@ final class JdbcMaterializationGenerationGc {
 
     JdbcMaterializationGenerationGc(JdbcMaterializationSql jdbc) {
         this.jdbc = jdbc;
+    }
+
+    Optional<GcLedgerEntry> begin(Generation generation, GcLedgerEntry proposed) {
+        if (!generation.id().equals(proposed.generation())
+                || proposed.decision() != GcDecision.COLLECT || proposed.state() != GcState.PENDING
+                || !generation.state().canTransitionTo(GenerationState.COLLECTED)) {
+            throw new IllegalArgumentException("GC requires a pending collection for the observed generation");
+        }
+        return jdbc.inTransaction("beginGenerationGcDecision", connection -> {
+            // Serialize admission on the existing generation row. Physical drop
+            // still needs the repository's independent under-lock eligibility check.
+            try (var lock = connection.prepareStatement("""
+                    SELECT state FROM materialization.generations WHERE generation_id=? FOR UPDATE
+                    """)) {
+                lock.setObject(1, generation.id().value());
+                try (var rows = lock.executeQuery()) {
+                    if (!rows.next() || !generation.state().name().equals(rows.getString(1))) {
+                        return Optional.empty();
+                    }
+                }
+            }
+            var original = findPending(connection, proposed);
+            return original.isPresent() ? original : Optional.of(insertPending(connection, proposed));
+        });
+    }
+
+    private static Optional<GcLedgerEntry> findPending(Connection connection, GcLedgerEntry proposed)
+            throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT entry_id, created_at, updated_at FROM materialization.gc_ledger
+                WHERE generation_id=? AND decision='COLLECT' AND state='PENDING' AND evidence=?
+                ORDER BY created_at, entry_id LIMIT 1
+                """)) {
+            statement.setObject(1, proposed.generation().value());
+            statement.setString(2, proposed.evidence());
+            try (var rows = statement.executeQuery()) {
+                return rows.next() ? Optional.of(pending(proposed, rows)) : Optional.empty();
+            }
+        }
+    }
+
+    private static GcLedgerEntry insertPending(Connection connection, GcLedgerEntry proposed)
+            throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO materialization.gc_ledger
+                    (entry_id, generation_id, decision, evidence, state, created_at, updated_at)
+                VALUES (?,?,'COLLECT',?,'PENDING',?,?)
+                RETURNING entry_id, created_at, updated_at
+                """)) {
+            statement.setObject(1, proposed.entryId());
+            statement.setObject(2, proposed.generation().value());
+            statement.setString(3, proposed.evidence());
+            setInstant(statement, 4, proposed.createdAt());
+            setInstant(statement, 5, proposed.updatedAt());
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("GC collection decision was not persisted");
+                return pending(proposed, rows);
+            }
+        }
+    }
+
+    private static GcLedgerEntry pending(GcLedgerEntry proposed, ResultSet rows) throws SQLException {
+        return new GcLedgerEntry(rows.getObject("entry_id", UUID.class), proposed.generation(),
+                proposed.decision(), proposed.evidence(), GcState.PENDING,
+                getInstant(rows, "created_at"), getInstant(rows, "updated_at"));
+    }
+
+    static boolean lockPending(Connection connection, GcLedgerEntry entry) throws SQLException {
+        if (entry.state() != GcState.PENDING || entry.decision() != GcDecision.COLLECT) return false;
+        try (var statement = connection.prepareStatement("""
+                SELECT entry_id FROM materialization.gc_ledger
+                WHERE entry_id=? AND generation_id=? AND decision='COLLECT' AND state='PENDING' AND evidence=?
+                FOR UPDATE
+                """)) {
+            statement.setObject(1, entry.entryId());
+            statement.setObject(2, entry.generation().value());
+            statement.setString(3, entry.evidence());
+            try (var rows = statement.executeQuery()) {
+                return rows.next();
+            }
+        }
     }
 
     GenerationGcPage scan(Instant now, Instant eligibleBefore, int limit) {

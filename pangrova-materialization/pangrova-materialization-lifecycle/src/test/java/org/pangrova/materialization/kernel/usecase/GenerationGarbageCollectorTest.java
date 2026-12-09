@@ -130,6 +130,31 @@ class GenerationGarbageCollectorTest {
     }
 
     @Test
+    void resumesTheOriginalPendingDecisionAfterCollectorRestart() {
+        var retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),
+                NOW.minus(Duration.ofHours(2))).retire();
+        repository.putGeneration(retired);
+        String evidence = "state=RETIRED attempt=" + retired.producingAttempt().value()
+                + " table=" + retired.physicalTable().qualifiedName();
+        var failed = GcLedgerEntry.pending(retired.id(), evidence, NOW.minusSeconds(20));
+        repository.recordGcDecision(failed);
+        repository.updateGcDecision(failed.entryId(), GcState.FAILED, NOW.minusSeconds(10));
+        var original = GcLedgerEntry.pending(retired.id(), evidence, NOW.minusSeconds(5));
+        repository.recordGcDecision(original);
+
+        var reopened = new GenerationGarbageCollector(repository, store, new FixedClock(NOW));
+        assertThat(reopened.runOnce(new GcPolicy(RETENTION, 10)).collected()).isOne();
+        assertThat(store.dropped).containsExactly(retired.physicalTable());
+        assertThat(repository.gcLedger()).hasSize(2);
+        assertThat(repository.gcLedger().get(0).state()).isEqualTo(GcState.FAILED);
+        assertThat(repository.gcLedger().get(1)).satisfies(entry -> {
+            assertThat(entry.entryId()).isEqualTo(original.entryId());
+            assertThat(entry.createdAt()).isEqualTo(original.createdAt());
+            assertThat(entry.state()).isEqualTo(GcState.APPLIED);
+        });
+    }
+
+    @Test
     void releasingAQueryCannotCollectARetiredGenerationHeldByASameIdAttempt() {
         Generation head = published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW);
         Generation retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),

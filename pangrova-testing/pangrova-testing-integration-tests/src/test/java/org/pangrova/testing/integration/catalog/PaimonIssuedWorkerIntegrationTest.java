@@ -966,12 +966,17 @@ public class PaimonIssuedWorkerIntegrationTest {
             var catalog = discover(db).open(publication.root().deployment());
             var owner = new SnapshotPinOwner(UUID.randomUUID().toString(), 0, "sql-sdk-comparison");
             catalog.pin(publication, owner);
-            var rows = new ArrayList<Long>();
             try {
-                catalog.read(publication.reference(), owner, row -> rows.add(row.getLong("id")));
+                return sdkRows(db, owner);
             } finally {
                 catalog.revoke(publication, owner);
             }
+        }
+
+        List<Long> sdkRows(DataSource db, SnapshotPinOwner owner) throws Exception {
+            var catalog = discover(db).open(publication.root().deployment());
+            var rows = new ArrayList<Long>();
+            catalog.read(publication.reference(), owner, row -> rows.add(row.getLong("id")));
             return rows.stream().sorted().toList();
         }
     }
@@ -987,10 +992,15 @@ public class PaimonIssuedWorkerIntegrationTest {
         var created = PaimonInitialRegistrationFixture.create(db, catalog, tenant,
                 "CREATE TABLE lake.db.docs (id BIGINT) WITH ('file.format'='parquet','manifest.merge-min-count'='1000')");
         var properties = declaration.properties();
-        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, StorageType.S3,
-                created.root().scope().tableRoot(), properties.get("native.storage.s3.endpoint"),
-                properties.get("native.storage.s3.region"), Map.of("access-key-id", properties.get("native.storage.s3.access-key"),
-                        "secret-access-key", properties.get("native.storage.s3.secret-key")), Map.of("path-style-access", "true"));
+        var root = created.root().scope().tableRoot();
+        String provider = java.net.URI.create(root).getScheme();
+        var storageType = StorageType.valueOf(provider.toUpperCase(java.util.Locale.ROOT));
+        String prefix = "native.storage." + provider + ".";
+        var location = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE, storageType,
+                root, properties.get(prefix + "endpoint"), properties.get(prefix + "region"),
+                Map.of("access-key-id", properties.get(prefix + "access-key"),
+                        "secret-access-key", properties.get(prefix + "secret-key")),
+                Map.of("path-style-access", properties.getOrDefault(prefix + "path-style-access", "true")));
         var retained = new JdbcPaimonRetainedPublications(db);
         var issuedFiles = new ArrayList<Published>();
         try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 100, 16, 24, 1024))) {
