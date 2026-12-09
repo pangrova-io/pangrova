@@ -491,3 +491,36 @@ The tracked files are currently, after the identity rewrite of `7a699e352`:
 The next genuine capture replaces these bytes **unmodified**; its identity fields
 are expected to differ from the current descriptor set and that is no longer a
 reason to edit the file.
+
+### Producer confirmation (2026-12-09)
+
+The rebound bytes were checked against the actual exporter rather than against
+reasoning. Rebuilding every Native product from this checkout:
+
+```bash
+./pangrova-worker-native/bin/build-lance-ffi.sh
+cmake --build pangrova-worker-native/build --target pangrova_native
+cmake --build pangrova-worker-native/build --target pangrova_function_export
+./pangrova-worker-native/build/pangrova_function_export --catalogue > /tmp/raw.bin
+```
+
+* `cmp /tmp/raw.bin function-contracts/actual-native-catalogue.bin` reports no
+  difference, so the identity fields `CapturedInventoryBinding` derives are
+  exactly the fields this Native build emits.
+* `NativeCapabilityHandshakeE2ETest` passes against the packaged library, with
+  `protocol.descriptor_set_sha256 = 01c40df8c3a554f6…` on both sides.
+* `FunctionContractHashes.digest(manifest without manifest_sha256)` reproduces
+  the exporter's own `manifest_sha256` (`879d8d65288a41ec…`), which is the same
+  rule `FunctionCatalogContracts.validate` applies. The rebinding therefore
+  refreshes the commitment the way Native computes it instead of inventing a
+  Java-side value.
+
+The earlier local handshake failure was a stale build, not a contract defect:
+`cmake/PangrovaProtobuf.cmake` declares the `.proto` sources in `DEPENDS` and
+globs them with `CONFIGURE_DEPENDS`, and `cmake/FindLanceCFFI.cmake` refuses to
+configure once the Lance archive no longer matches its sources. Both sides have
+to be rebuilt after a protocol change; `build-lance-ffi.sh` before configure is
+required by `AGENTS.md` for that reason.
+
+Other modules now receive this capture through the `native-capture` test jar of
+`pangrova-protocol` instead of reading it from this source tree by path.

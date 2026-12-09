@@ -2,25 +2,40 @@ package org.pangrova.testing.testkit.function;
 
 import org.pangrova.protocol.capability.inventory.CapturedInventoryBinding;
 import org.pangrova.protocol.v2.CapabilityInventory;
-import org.pangrova.testing.testkit.TestProjectPaths;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.UncheckedIOException;
-import java.nio.file.Files;
 
-/** Reads the sole actual exporter artifact for checkout-local contract tests. */
+/** Reads the sole actual exporter artifact published by the module that owns the inventory contract. */
 public final class ActualNativeCatalogue {
+    /**
+     * Classpath location of the recorded capture. It is shipped by the {@code native-capture} test jar of
+     * {@code pangrova-protocol}, so consumers never reach into another module's source tree.
+     */
+    public static final String RESOURCE = "/function-contracts/actual-native-catalogue.bin";
+    private static final int MAX_ARTIFACT_BYTES = 4 * 1024 * 1024;
+
     private ActualNativeCatalogue() {}
 
     /** Returns all original bytes; unavailable artifacts fail rather than inventing an empty catalogue. */
     public static byte[] bytes() {
-        var artifact = TestProjectPaths.findProjectRoot().resolve(
-                "pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin");
-        if (!Files.isRegularFile(artifact)) {
-            throw new IllegalStateException("Actual Native catalogue exporter artifact is required: " + artifact);
-        }
-        try {
-            byte[] bytes = Files.readAllBytes(artifact);
+        try (InputStream artifact = ActualNativeCatalogue.class.getResourceAsStream(RESOURCE)) {
+            if (artifact == null) {
+                throw new IllegalStateException("Actual Native catalogue exporter artifact is absent from the "
+                        + "classpath; it is published by the pangrova-protocol native-capture test jar: " + RESOURCE);
+            }
+            var buffer = new ByteArrayOutputStream();
+            byte[] chunk = new byte[64 * 1024];
+            int read;
+            while ((read = artifact.read(chunk)) >= 0) {
+                buffer.write(chunk, 0, read);
+                if (buffer.size() > MAX_ARTIFACT_BYTES) {
+                    throw new IllegalStateException("Actual Native catalogue exporter artifact exceeds its size bound");
+                }
+            }
+            byte[] bytes = buffer.toByteArray();
             if (bytes.length == 0) {
                 throw new IllegalStateException("Actual Native catalogue exporter artifact is empty");
             }
