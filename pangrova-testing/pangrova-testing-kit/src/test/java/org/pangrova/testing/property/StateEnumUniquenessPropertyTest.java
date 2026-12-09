@@ -41,6 +41,9 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-streaming-api:CdcWatermarkState",
             "pangrova-common:DatasetVersionState", // Public immutable SDK observation.
             "pangrova-common:StageImportState", // Public immutable SDK observation.
+            // SDK read copy of the engine lifecycle; pangrova-common imports nothing, so the wire text is
+            // pinned by QueryLifecycleWireContractTest instead of a shared enum.
+            "pangrova-common:QueryLifecycleState",
             "pangrova-streaming-pipeline:CdcBatchPublicationState",
             "pangrova-coordination-control:ScheduledTaskState",
             "pangrova-scheduler-api:HealthState",
