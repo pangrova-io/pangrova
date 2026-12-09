@@ -78,15 +78,9 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
                     "Debezium JSON missing required 'op' field", null);
         }
         CdcOperation op = mapOp(opNode.asText());
-        DebeziumLogicalDecimals decimals = new DebeziumLogicalDecimals();
-        JsonNode beforeImage = decimals.row(body.get("before"), schema, "before");
-        JsonNode afterImage = decimals.row(body.get("after"), schema, "after");
-        CdcRow before = op == CdcOperation.INSERT
-                ? CdcRowParser.toCdcRow(beforeImage)
-                : CdcRowParser.requireRow(beforeImage, "before");
-        CdcRow after = op == CdcOperation.DELETE
-                ? CdcRowParser.toCdcRow(afterImage)
-                : CdcRowParser.requireRow(afterImage, "after");
+        DebeziumLogicalRows rows = new DebeziumLogicalRows();
+        CdcRow before = rows.decode(body.get("before"), schema, "before", op != CdcOperation.INSERT);
+        CdcRow after = rows.decode(body.get("after"), schema, "after", op != CdcOperation.DELETE);
 
         // The envelope's own timestamp is connector processing time, not database event time.
         Optional<Instant> eventTime = "r".equals(opNode.asText()) ? Optional.empty()

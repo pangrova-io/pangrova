@@ -46,7 +46,7 @@ public final class CdcRowParser {
         }
         Map<String, Object> columns = new LinkedHashMap<>();
         node.fields().forEachRemaining(
-                entry -> columns.put(entry.getKey(), extractValue(entry.getValue())));
+                entry -> columns.put(entry.getKey(), decodeValue(entry.getValue())));
         return CdcRow.of(columns);
     }
 
@@ -76,7 +76,7 @@ public final class CdcRowParser {
      * @param valueNode JSON value node
      * @return exact scalar, immutable nested list/map, or explicit null
      */
-    private static Object extractValue(JsonNode valueNode) {
+    public static Object decodeValue(JsonNode valueNode) {
         if (valueNode == null || valueNode.isNull()) {
             return null;
         }
@@ -87,13 +87,13 @@ public final class CdcRowParser {
         if (valueNode.isTextual()) return valueNode.textValue();
         if (valueNode.isArray()) {
             List<Object> elements = new ArrayList<>(valueNode.size());
-            valueNode.forEach(element -> elements.add(extractValue(element)));
+            valueNode.forEach(element -> elements.add(decodeValue(element)));
             return Collections.unmodifiableList(elements);
         }
         if (valueNode.isObject()) {
             Map<String, Object> members = new LinkedHashMap<>();
             valueNode.fields().forEachRemaining(entry ->
-                    members.put(entry.getKey(), extractValue(entry.getValue())));
+                    members.put(entry.getKey(), decodeValue(entry.getValue())));
             return Collections.unmodifiableMap(members);
         }
         throw new CdcRecordConversionException("Unsupported CDC JSON value type " + valueNode.getNodeType(), null);
