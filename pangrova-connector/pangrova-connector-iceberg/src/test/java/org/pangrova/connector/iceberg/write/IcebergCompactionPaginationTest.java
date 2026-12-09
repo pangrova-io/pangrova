@@ -242,7 +242,119 @@ class IcebergCompactionPaginationTest {
         }
     }
 
+    @Test
+    void actualPlannerAndStageUseTheAdmittedWorkerBudgets() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "admitted_worker_budget");
+        var table = catalog.createTable(id, TEST_SCHEMA,
+                PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(), Map.of("format-version", "2"));
+        for (long value = 1; value <= 6; value++) {
+            writePartitionFile(table, "blue", value);
+        }
+        long mb = 1024L * 1024;
+        var configured = new IcebergCompactionDataStage.Limits(8, 16 * mb, 8, 16 * mb, 4 * mb);
+        var work = new CompactionPlan.Budget(2, 1_000_000, 3, 4 * mb, 4 * mb, 1, 2 * mb);
+        var window = new IcebergCompactionGroupPlanner.Window(4, 16, 1_000_000);
+        var maintenance = new IcebergCompactionMaintenance(() -> table, configured, window, () -> {});
+        var plan = originalPlan(table, maintenance, work);
+        var settled = stageOriginalPages(maintenance, plan);
+        assertThat(settled).hasSize(2);
+        assertThat(settled.stream().flatMap(page -> page.page().groups().stream()))
+                .hasSize(3).allSatisfy(group -> {
+                    assertThat(group.inputFiles()).isEqualTo(2);
+                    assertThat(group.inputBytes()).isLessThanOrEqualTo(work.maxInputBytesPerGroup());
+                    assertThat(group.workingSetBytes()).isEqualTo(work.maxWorkingSetBytesPerGroup());
+                });
+        assertThat(settled.stream().flatMap(page -> page.receipts().stream()))
+                .hasSize(3).allSatisfy(receipt -> {
+                    assertThat(receipt.outputFiles()).isEqualTo(1);
+                    assertThat(receipt.outputBytes()).isLessThanOrEqualTo(work.maxOutputBytesPerGroup());
+                });
+        assertThat(maintenance.publish(plan, settled::forEach, () -> {}))
+                .isEqualTo(new CompactionMaintenance.Publication(6, 3, false));
+        table.refresh();
+        try (var rows = IcebergGenerics.read(table).build()) {
+            assertThat(rows).extracting(row -> row.getField("id"))
+                    .containsExactlyInAnyOrder(1L, 2L, 3L, 4L, 5L, 6L);
+        }
+    }
+
+    @Test
+    void realSdkInventoryIsGroupedToFitTheNeutralSingleReferenceLimit() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "group_reference_limit");
+        var table = catalog.createTable(id, TEST_SCHEMA,
+                PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(), Map.of("format-version", "2"));
+        writePartitionFile(table, "blue", 1);
+        int framedBytes;
+        try (var tasks = table.newScan().planFiles()) {
+            framedBytes = IcebergCompactionGroupCodec.framedTaskBytes(tasks.iterator().next());
+        }
+        // The valid ordinary SDK task descriptors would form one group larger
+        // than the connector's existing 64 KiB Base64 reference contract.
+        int referenceLimit = 64 * 1024;
+        int rawLimit = referenceLimit / 4 * 3;
+        int fileCount = (rawLimit - IcebergCompactionGroupCodec.HEADER_BYTES) / framedBytes + 8;
+        var append = table.newAppend();
+        for (int index = 1; index < fileCount; index++) {
+            append.appendFile(newPartitionFile(table, "blue", 1));
+        }
+        append.commit();
+        long mb = 1024L * 1024;
+        var limits = new IcebergCompactionDataStage.Limits(fileCount + 1, 64 * mb, 8, 64 * mb, 32 * mb);
+        var window = new IcebergCompactionGroupPlanner.Window(4, fileCount + 1, 1_000_000);
+        var maintenance = new IcebergCompactionMaintenance(() -> table, limits, window, () -> {});
+        var work = new CompactionPlan.Budget(1, 1_000_000, fileCount + 1, 64 * mb,
+                Long.MAX_VALUE, 8, 64 * mb);
+        var plan = originalPlan(table, maintenance, work);
+        var settled = stageOriginalPages(maintenance, plan);
+        assertThat(settled).hasSize(2);
+        int plannedFiles = 0;
+        for (var page : settled) {
+            var group = page.page().groups().get(0);
+            assertThat(group.inputReference()).hasSizeLessThanOrEqualTo(referenceLimit);
+            plannedFiles += group.inputFiles();
+        }
+        assertThat(plannedFiles).isEqualTo(fileCount);
+        assertThat(maintenance.publish(plan, settled::forEach, () -> {}).inputFilesReplaced()).isEqualTo(fileCount);
+        table.refresh();
+        try (var rows = IcebergGenerics.read(table).build()) {
+            assertThat(rows).hasSize(fileCount).allSatisfy(row -> assertThat(row.getField("id")).isEqualTo(1L));
+        }
+    }
+
+    private static CompactionPlan originalPlan(Table table, IcebergCompactionMaintenance maintenance,
+            CompactionPlan.Budget budget) {
+        var metadata = ((HasTableOperations) table).operations().current();
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                IcebergTableIdentity.currentVersion(metadata).token());
+        return maintenance.plan(run, IcebergTableIdentity.of(metadata), budget, () -> {});
+    }
+
+    private static List<CompactionMaintenance.Settlement> stageOriginalPages(
+            IcebergCompactionMaintenance maintenance, CompactionPlan plan) {
+        var settled = new ArrayList<CompactionMaintenance.Settlement>();
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        while (true) {
+            var page = maintenance.nextPage(cursor, () -> {});
+            var attempts = new ArrayList<CompactionStage.Attempt>();
+            var receipts = new ArrayList<CompactionStage.Receipt>();
+            for (var group : page.groups()) {
+                var attempt = new CompactionStage.Attempt(plan, group, UUID.randomUUID());
+                attempts.add(attempt);
+                receipts.add(maintenance.stage(attempt, () -> {}));
+            }
+            settled.add(new CompactionMaintenance.Settlement(page, page.verifyStaged(attempts, receipts)));
+            if (page.next().isEmpty()) {
+                return List.copyOf(settled);
+            }
+            cursor = page.next().orElseThrow();
+        }
+    }
+
     private static void writePartitionFile(Table table, String name, long id) throws IOException {
+        table.newAppend().appendFile(newPartitionFile(table, name, id)).commit();
+    }
+
+    private static DataFile newPartitionFile(Table table, String name, long id) throws IOException {
         var partition = new org.apache.iceberg.PartitionKey(table.spec(), table.schema());
         var row = GenericRecord.create(table.schema());
         row.setField("id", id);
@@ -254,7 +366,7 @@ class IcebergCompactionPaginationTest {
         try (writer) {
             writer.write(row);
         }
-        table.newAppend().appendFile(writer.toDataFile()).commit();
+        return writer.toDataFile();
     }
 
 }

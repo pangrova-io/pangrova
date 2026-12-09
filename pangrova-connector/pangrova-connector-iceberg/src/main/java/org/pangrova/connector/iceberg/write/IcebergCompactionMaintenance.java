@@ -78,6 +78,9 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         if (metadata.currentSnapshot() == null) {
             throw new IllegalStateException("Iceberg table has no current snapshot");
         }
+        // Establish that the configured SDK policy can honor the exact
+        // Worker resource admission before issuing any physical group.
+        limits.forAdmission(budget);
         var snapshot = metadata.currentSnapshot().snapshotId();
         var fingerprint = planFingerprint(identity, snapshot);
         return new CompactionPlan(run, admittedTable, source, fingerprint, budget);
@@ -111,6 +114,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     @Override
     public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
         var plan = attempt.plan();
+        var admitted = limits.forAdmission(plan.budget());
         var group = attempt.group();
         byte[] wire = decodeReference(group.inputReference());
         if (!Sha256Digests.equalSha256(group.inputInventorySha256(), Sha256Digests.sha256Hex(wire))) {
@@ -122,13 +126,13 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         List<FileScanTask> tasks;
         try {
             tasks = IcebergCompactionGroupCodec.decode(table, snapshot, wire,
-                    group.inputInventorySha256(), limits);
+                    group.inputInventorySha256(), admitted);
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction group metadata decode failed", failure);
         }
-        IcebergCompactionDataStage.verifyInput(table, snapshot, tasks, limits);
+        IcebergCompactionDataStage.verifyInput(table, snapshot, tasks, admitted);
         try (var stage = new IcebergCompactionDataStage(table, snapshot, tasks, attempt.attemptId(),
-                limits, discardUnsubmitted)) {
+                admitted, discardUnsubmitted)) {
             var result = stage.execute(requireActive);
             return receiptFor(attempt, result, table.spec());
         } catch (IOException failure) {
@@ -227,9 +231,15 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
 
     private boolean planGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
             List<CompactionPlan.Group> collected) {
-        var page = new PageGroups(table, snapshot, cursor, collected);
+        var budget = cursor.plan().budget();
+        var admitted = limits.forAdmission(budget);
+        // The neutral reference is Base64: floor(bound / 4) * 3 is the
+        // maximum raw group metadata that can be represented within it.
+        int maxGroupWire = Math.min(IcebergCompactionGroupCodec.MAX_WIRE_BYTES,
+                budget.maxReferenceBytesPerGroup() / 4 * 3);
+        var page = new PageGroups(table, snapshot, cursor, collected, admitted.targetFileBytes());
         try {
-            IcebergCompactionGroupPlanner.plan(table, snapshot, limits, window, page::accept);
+            IcebergCompactionGroupPlanner.plan(table, snapshot, admitted, window, maxGroupWire, page::accept);
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction planning failed", failure);
         }
@@ -243,18 +253,20 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
         private final CompactionPlanPage.Cursor cursor;
         private final List<CompactionPlan.Group> collected;
         private final String layout;
+        private final long targetFileBytes;
         private long ordinal;
         private long usedBytes;
         private CompactionPlan.Group pending;
         private boolean hasMore;
 
         private PageGroups(Table table, long snapshot, CompactionPlanPage.Cursor cursor,
-                List<CompactionPlan.Group> collected) {
+                List<CompactionPlan.Group> collected, long targetFileBytes) {
             this.table = table;
             this.snapshot = snapshot;
             this.cursor = cursor;
             this.collected = collected;
             this.layout = layoutFingerprint(table);
+            this.targetFileBytes = targetFileBytes;
             this.usedBytes = cursor.token().map(String::length).orElse(0);
         }
 
@@ -269,7 +281,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
                     return;
                 }
             }
-            pending = toSpiGroup(current, table, snapshot, plannerGroup, layout);
+            pending = toSpiGroup(current, table, snapshot, plannerGroup, layout, targetFileBytes);
         }
 
         private boolean finish() {
@@ -321,13 +333,13 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
     }
 
     private CompactionPlan.Group toSpiGroup(long ordinal, Table table, long snapshot,
-            IcebergCompactionGroupPlanner.Group plannerGroup, String layoutFingerprint) {
+            IcebergCompactionGroupPlanner.Group plannerGroup, String layoutFingerprint, long targetFileBytes) {
         byte[] bytes = plannerGroup.metadata().bytes();
         String reference = Base64.getEncoder().encodeToString(bytes);
         String partitionFingerprint = partitionFingerprintFromEncoded(bytes, table, snapshot);
         var scope = new CompactionPlan.Scope(layoutFingerprint, partitionFingerprint, OptionalInt.empty());
         long workingSet = Math.max(plannerGroup.inputBytes(),
-                (long) plannerGroup.inputFiles() * limits.targetFileBytes());
+                Math.multiplyExact((long) plannerGroup.inputFiles(), targetFileBytes));
         return new CompactionPlan.Group(ordinal, scope, plannerGroup.metadata().sha256(),
                 reference, plannerGroup.inputFiles(), plannerGroup.inputBytes(), workingSet);
     }

@@ -8,6 +8,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.util.StructLikeWrapper;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 
 import java.io.IOException;
 import java.util.HashSet;
@@ -42,6 +43,23 @@ public final class IcebergCompactionDataStage implements AutoCloseable {
                     || maxOutputBytes <= 0 || targetFileBytes <= 0 || targetFileBytes > maxOutputBytes) {
                 throw new IllegalArgumentException("Invalid Iceberg compaction data stage limits");
             }
+        }
+
+        /** Intersects the configured SDK stage policy and the original Worker admission. */
+        Limits forAdmission(CompactionPlan.Budget budget) {
+            long outputBytes = Math.min(maxOutputBytes, budget.maxOutputBytesPerGroup());
+            // The target remains a soft rolling threshold, never larger than
+            // the actual admitted hard output byte budget.
+            long target = Math.min(targetFileBytes, outputBytes);
+            long estimatedFiles = budget.maxWorkingSetBytesPerGroup() / target;
+            int inputFiles = (int) Math.min(Math.min(maxInputFiles, budget.maxInputFilesPerGroup()), estimatedFiles);
+            if (inputFiles == 0) {
+                throw new IllegalArgumentException("Iceberg compaction working budget cannot hold its target file");
+            }
+            long inputBytes = Math.min(Math.min(maxInputBytes, budget.maxInputBytesPerGroup()),
+                    budget.maxWorkingSetBytesPerGroup());
+            return new Limits(inputFiles, inputBytes, Math.min(maxOutputFiles, budget.maxOutputFilesPerGroup()),
+                    outputBytes, target);
         }
     }
 
