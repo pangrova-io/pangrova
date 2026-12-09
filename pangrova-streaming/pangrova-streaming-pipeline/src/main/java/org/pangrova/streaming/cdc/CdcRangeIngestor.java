@@ -92,12 +92,12 @@ public final class CdcRangeIngestor {
     }
 
     private CdcRangeIngestResult ingest(Staging staging) {
-        Map<TopicPartitionOffset, List<Cursor>> cursors = new HashMap<>();
+        Map<TopicPartitionOffset, PartitionCursors> cursors = new HashMap<>();
         Map<TopicPartitionOffset, Long> starts = new HashMap<>();
         List<Cursor> orderedCursors = new ArrayList<>();
         for (CdcTaskRange range : spec.ranges()) {
             Cursor cursor = new Cursor(range);
-            cursors.computeIfAbsent(range.partitionKey(), ignored -> new ArrayList<>()).add(cursor);
+            cursors.computeIfAbsent(range.partitionKey(), ignored -> new PartitionCursors()).add(cursor);
             starts.putIfAbsent(range.partitionKey(), range.startOffset());
             orderedCursors.add(cursor);
         }
@@ -134,7 +134,7 @@ public final class CdcRangeIngestor {
             // provider's shared poll budget while another admitted partition is unfinished.
             if (completed.size() < orderedCursors.size()) {
                 var exhausted = activePartitions.stream()
-                        .filter(key -> cursors.get(key).stream().allMatch(completed::contains))
+                        .filter(key -> cursors.get(key).complete(completed))
                         .toList();
                 if (!exhausted.isEmpty()) {
                     reader.pauseCompletedPartitions(exhausted);
@@ -186,7 +186,7 @@ public final class CdcRangeIngestor {
         return actual.physicalSource();
     }
 
-    private boolean consumeBatch(List<SourceRecord> batch, Map<TopicPartitionOffset, List<Cursor>> cursors,
+    private boolean consumeBatch(List<SourceRecord> batch, Map<TopicPartitionOffset, PartitionCursors> cursors,
             Set<Cursor> completed, Staging staging, Map<TopicPartitionOffset, Long> provenPositions) {
         boolean progressed = false;
         for (SourceRecord record : batch) {
@@ -209,7 +209,7 @@ public final class CdcRangeIngestor {
     }
 
     private TraversalOutcome applyTraversal(List<TopicPartitionOffset> requested,
-            Map<TopicPartitionOffset, List<Cursor>> cursors, Set<Cursor> completed,
+            Map<TopicPartitionOffset, PartitionCursors> cursors, Set<Cursor> completed,
             Map<TopicPartitionOffset, Long> provenPositions) {
         var observed = reader.traversedPositions(requested);
         if (observed == null || !Set.copyOf(requested).containsAll(observed.keySet())) {
@@ -223,7 +223,7 @@ public final class CdcRangeIngestor {
             if (prior != null && proof.fromOffset() < prior) {
                 throw traversalFailure("CDC source traversal regressed for " + key);
             }
-            for (Cursor cursor : cursors.get(key)) {
+            for (Cursor cursor : cursors.get(key).remaining(completed)) {
                 if (completed.contains(cursor)) {
                     continue;
                 }
@@ -255,14 +255,14 @@ public final class CdcRangeIngestor {
                 reason + " in stream " + spec.streamId());
     }
 
-    private boolean consumeRecord(SourceRecord record, Map<TopicPartitionOffset, List<Cursor>> cursors,
+    private boolean consumeRecord(SourceRecord record, Map<TopicPartitionOffset, PartitionCursors> cursors,
             Set<Cursor> completed, Staging staging) {
         var partitionCursors = cursors.get(new TopicPartitionOffset(record.topic(), record.partition()));
         if (partitionCursors == null) {
             return false;
         }
         boolean progressed = false;
-        for (Cursor cursor : partitionCursors) {
+        for (Cursor cursor : partitionCursors.remaining(completed)) {
             if (completed.contains(cursor)) {
                 continue;
             }
@@ -405,15 +405,15 @@ public final class CdcRangeIngestor {
     }
 
     private static List<TopicPartitionOffset> remainingPartitions(
-            Map<TopicPartitionOffset, List<Cursor>> cursors, Set<Cursor> completed) {
+            Map<TopicPartitionOffset, PartitionCursors> cursors, Set<Cursor> completed) {
         return cursors.entrySet().stream()
-                .filter(entry -> entry.getValue().stream().anyMatch(cursor -> !completed.contains(cursor)))
+                .filter(entry -> !entry.getValue().complete(completed))
                 .map(Map.Entry::getKey)
                 .toList();
     }
 
     private void requireAdmittedEnds(
-            Map<TopicPartitionOffset, List<Cursor>> cursors,
+            Map<TopicPartitionOffset, PartitionCursors> cursors,
             Set<Cursor> completed, Set<TopicPartitionOffset> checkedPartitions) {
         var remaining = remainingPartitions(cursors, completed).stream()
                 .filter(partition -> !checkedPartitions.contains(partition)).toList();
@@ -432,7 +432,7 @@ public final class CdcRangeIngestor {
                 throw new IllegalStateException(
                         "CDC source omitted its exact end offset for " + key);
             }
-            for (Cursor cursor : cursors.get(key)) {
+            for (Cursor cursor : cursors.get(key).remaining(completed)) {
                 if (!completed.contains(cursor) && sourceEnd < cursor.endOffset) {
                     throw new SourceUnavailableException(PangrovaErrorCode.STREAM_SOURCE_UNAVAILABLE,
                             "CDC source end " + sourceEnd + " is below admitted end " + cursor.endOffset
@@ -445,6 +445,31 @@ public final class CdcRangeIngestor {
     private void requireNotCancelled() {
         if (cancelled.getAsBoolean()) {
             throw new CdcIngestCancelledException(spec.streamId());
+        }
+    }
+
+    /**
+     * A partition owns canonical non-overlapping ranges in offset order. Completed
+     * predecessors remain in the original evidence list, but no record re-visits
+     * the already completed prefix. Only the existing completion set moves this cursor.
+     */
+    private static final class PartitionCursors {
+        private final List<Cursor> ordered = new ArrayList<>();
+        private int firstIncomplete;
+
+        private void add(Cursor cursor) {
+            ordered.add(cursor);
+        }
+
+        private List<Cursor> remaining(Set<Cursor> completed) {
+            while (firstIncomplete < ordered.size() && completed.contains(ordered.get(firstIncomplete))) {
+                firstIncomplete++;
+            }
+            return ordered.subList(firstIncomplete, ordered.size());
+        }
+
+        private boolean complete(Set<Cursor> completed) {
+            return remaining(completed).isEmpty();
         }
     }
 

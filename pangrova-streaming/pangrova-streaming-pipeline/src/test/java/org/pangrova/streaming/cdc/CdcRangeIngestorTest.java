@@ -508,6 +508,50 @@ class CdcRangeIngestorTest {
     }
 
     @Test
+    void manyOrderedDisjointRangesKeepEveryOriginalReceiptAndRow() {
+        List<CdcTaskRange> ranges = new ArrayList<>();
+        List<SourceRecord> records = new ArrayList<>();
+        List<String> expected = new ArrayList<>();
+        for (int group = 0; group < 128; group++) {
+            long start = 10L + group * 4L;
+            ranges.add(new CdcTaskRange("orders", 0, start, start + 3));
+            for (long offset = start; offset <= start + 3; offset++) {
+                records.add(record("orders", 0, offset));
+                if (offset < start + 3) expected.add(Long.toString(offset));
+            }
+        }
+        List<List<SourceRecord>> batches = new ArrayList<>();
+        for (int start = 0; start < records.size(); start += 32) {
+            batches.add(List.copyOf(records.subList(start, Math.min(start + 32, records.size()))));
+        }
+        var reader = new BatchReader(batches, List.of(), 522);
+        List<String> written = new ArrayList<>();
+        var result = new CdcRangeIngestor(new CdcRangeIngestSpec("stream", "epoch", SOURCE, ranges,
+                32, Duration.ofMillis(1), Duration.ofSeconds(1)), reader, CONVERTER, envelopes -> {
+            envelopes.forEach(envelope -> written.add(envelope.after().getString("payload")));
+            return List.of(new byte[]{1});
+        }, () -> false).ingest();
+
+        assertThat(written).containsExactlyElementsOf(expected);
+        assertThat(result.consumedRecordCount()).isEqualTo(384);
+        assertThat(result.decodedEnvelopeCount()).isEqualTo(384);
+        assertThat(result.commitFragments()).hasSize(batches.size());
+        var evidence = result.eventTimeEvidence().ranges();
+        assertThat(evidence).hasSize(ranges.size());
+        for (int index = 0; index < ranges.size(); index++) {
+            var actual = evidence.get(index);
+            var expectedRange = ranges.get(index);
+            assertThat(actual.range().startOffset()).isEqualTo(expectedRange.startOffset());
+            assertThat(actual.range().endOffset()).isEqualTo(expectedRange.endOffset());
+            assertThat(actual.consumedRecords()).isEqualTo(3);
+            assertThat(actual.decodedEnvelopes()).isEqualTo(3);
+        }
+        assertThat(reader.seeks).containsExactly(
+                Map.entry(new TopicPartitionOffset("orders", 0), 10L));
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
     void rejectsOverlappingIntervalsOnOnePartition() {
         assertThatThrownBy(() -> new CdcRangeIngestSpec("stream", "epoch", SOURCE,
                 List.of(new CdcTaskRange("orders", 0, 10, 25),
@@ -573,6 +617,7 @@ class CdcRangeIngestorTest {
     private static final class BatchReader implements CdcSourceReader {
         private final List<List<SourceRecord>> batches;
         private final List<Map<TopicPartitionOffset, CdcTraversedPosition>> traversals;
+        private final long inventoryEnd;
         private int nextBatch;
         private final List<Duration> pollTimeouts = new ArrayList<>();
         private final List<TopicPartitionOffset> paused = new ArrayList<>();
@@ -586,7 +631,7 @@ class CdcRangeIngestorTest {
         public Optional<CdcSourceInventory> exactInventory() {
             String incarnation = observations++ == 0 ? SOURCE.incarnation() : postIncarnation;
             return Optional.of(new CdcSourceInventory(SOURCE.provider(), incarnation, List.of(
-                    new CdcSourceInventory.PartitionExtent("orders", 0, 0, 30),
+                    new CdcSourceInventory.PartitionExtent("orders", 0, 0, inventoryEnd),
                     new CdcSourceInventory.PartitionExtent("orders", 1, 0, 30))));
         }
 
@@ -596,8 +641,14 @@ class CdcRangeIngestorTest {
 
         private BatchReader(List<List<SourceRecord>> batches,
                 List<Map<TopicPartitionOffset, CdcTraversedPosition>> traversals) {
+            this(batches, traversals, 30);
+        }
+
+        private BatchReader(List<List<SourceRecord>> batches,
+                List<Map<TopicPartitionOffset, CdcTraversedPosition>> traversals, long inventoryEnd) {
             this.batches = List.copyOf(batches);
             this.traversals = List.copyOf(traversals);
+            this.inventoryEnd = inventoryEnd;
         }
 
         @Override
