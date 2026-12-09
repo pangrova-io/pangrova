@@ -3,7 +3,7 @@ package org.pangrova.testing.integration.catalog;
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;

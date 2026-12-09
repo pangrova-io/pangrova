@@ -52,7 +52,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.local.object.LocalObjectStoreAccessorProvider;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;

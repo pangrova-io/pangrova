@@ -13,7 +13,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.object.ObjectStoreProviders;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;

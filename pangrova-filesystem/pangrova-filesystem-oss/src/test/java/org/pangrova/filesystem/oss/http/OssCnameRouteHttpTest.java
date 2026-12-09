@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.http;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.junit.jupiter.api.Test;
@@ -6,6 +6,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.blob.OssV1SdkClients;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 
 import java.io.ByteArrayInputStream;
 import java.nio.file.Files;
@@ -47,6 +49,13 @@ class OssCnameRouteHttpTest {
     /** The child uses the actual provider modules; never changes system DNS or disables TLS verification. */
     public static void main(String[] args) throws Exception {
         try (var http = new OssHttpFixture(Path.of(args[0]), HOST)) {
+            // Only this forked JVM trusts the fixture CA; use the production v1 client's public entry point.
+            Path roots = Path.of(args[0], "test-oss-trust.jks");
+            try (var out = Files.newOutputStream(roots)) {
+                http.trustedRoots().store(out, new char[0]);
+            }
+            System.setProperty("javax.net.ssl.trustStore", roots.toString());
+            System.setProperty("javax.net.ssl.trustStoreType", "JKS");
             http.versionedMode = true;
             http.filePlaneMode = true;
             http.versioning = "Enabled";
@@ -68,8 +77,7 @@ class OssCnameRouteHttpTest {
                 try (var input = accessor.openRevisionRange(location, original, 0, 1)) {
                     assertThat(input.readAllBytes()).containsExactly(1);
                 }
-                var compatibility = OssV1SdkClients.explicit(profile).open(
-                        new javax.net.ssl.X509TrustManager[]{http.trustManager()});
+                var compatibility = OssV1SdkClients.explicit(profile).open();
                 try {
                     var metadata = compatibility.getObjectMetadata(
                             new com.aliyun.oss.model.GenericRequest("test-bucket", "files/object", "cname-original"));

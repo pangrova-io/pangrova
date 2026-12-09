@@ -1411,7 +1411,9 @@ artifacts:
     path: pangrova-filesystem/pangrova-filesystem-oss
     mainPackages:
       - org.pangrova.filesystem.oss.blob
-      - org.pangrova.filesystem.oss.blob.exception
+      - org.pangrova.filesystem.oss.client
+      - org.pangrova.filesystem.oss.client.exception
+      - org.pangrova.filesystem.oss.object
       - org.pangrova.filesystem.oss.transfer
     pomDependencies:
       pangrova-common: compile
@@ -1427,11 +1429,12 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.filesystem.oss.blob
+      - org.pangrova.filesystem.oss.object
     providers:
       "org.pangrova.filesystem.api.blob.BlobStorageFactory":
         - org.pangrova.filesystem.oss.blob.OssBlobStorageFactory
       "org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider":
-        - org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider
+        - org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider
   pangrova-filesystem-s3:
     path: pangrova-filesystem/pangrova-filesystem-s3
     mainPackages:
@@ -4361,6 +4364,7 @@ artifacts:
       - org.pangrova.server.coordinator.http
       - org.pangrova.server.coordinator.http.endpoint
       - org.pangrova.server.coordinator.http.endpoint.catalog
+      - org.pangrova.server.coordinator.http.endpoint.catalog.response
       - org.pangrova.server.coordinator.http.endpoint.copy
       - org.pangrova.server.coordinator.http.endpoint.file
       - org.pangrova.server.coordinator.http.enums

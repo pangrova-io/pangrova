@@ -12,6 +12,7 @@ import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.exception.CdcIngestCancelledException;
+import org.pangrova.streaming.api.source.CdcBufferBudget;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.api.source.CdcTraversedPosition;
 import org.pangrova.streaming.api.source.SourceRecord;
@@ -80,6 +81,59 @@ class CdcRangeIngestorTest {
         assertThat(written.get(1).stream()
                 .map(envelope -> envelope.after().getString("payload")).toList())
                 .containsExactly("20", "21");
+    }
+
+    @Test
+    void explicitAppendCoalescesShortPollsOnlyWithinTheOriginalRecordBudget() {
+        var reader = new BatchReader(List.of(List.of(record("orders", 0, 10)),
+                List.of(record("orders", 0, 11)), List.of(record("orders", 0, 12)),
+                List.of(record("orders", 0, 13)), List.of(record("orders", 0, 14))));
+        var spec = new CdcRangeIngestSpec("stream", "epoch", SOURCE,
+                List.of(new CdcTaskRange("orders", 0, 10, 15)),
+                3, Duration.ofMillis(1), Duration.ofSeconds(1));
+        var writer = new RecordingAppendWriter();
+        reader.pollObserver = ignored -> {
+            if (reader.nextBatch == 3) {
+                assertThat(writer.pages).containsExactly(List.of("10", "11", "12"));
+            }
+        };
+        var result = new CdcRangeIngestor(spec, reader, CONVERTER, writer, () -> false).ingest();
+        assertThat(writer.pages).containsExactly(List.of("10", "11", "12"), List.of("13", "14"));
+        assertThat(result.consumedRecordCount()).isEqualTo(5);
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1}, new byte[]{2});
+        assertThat(reader.commits).isZero();
+    }
+
+    @Test
+    void explicitAppendFlushesShortPollsBeforeExceedingTheOriginalPayloadBudget() {
+        var reader = new BatchReader(List.of(
+                List.of(record("orders", 0, 10)), List.of(record("orders", 0, 11)),
+                List.of(record("orders", 0, 12))));
+        var spec = new CdcRangeIngestSpec("stream", "epoch", SOURCE,
+                List.of(new CdcTaskRange("orders", 0, 10, 13)),
+                10, Duration.ofMillis(1), Duration.ofSeconds(1), new CdcBufferBudget(4, 1024));
+        var writer = new RecordingAppendWriter();
+        var result = new CdcRangeIngestor(spec, reader, CONVERTER, writer, () -> false).ingest();
+
+        assertThat(writer.pages).containsExactly(List.of("10", "11"), List.of("12"));
+        assertThat(result.consumedRecordCount()).isEqualTo(3);
+        assertThat(result.commitFragments()).containsExactly(new byte[]{1}, new byte[]{2});
+        assertThat(reader.commits).isZero();
+    }
+
+    private static final class RecordingAppendWriter implements CdcRangeBatchWriter {
+        private final List<List<String>> pages = new ArrayList<>();
+
+        @Override
+        public boolean coalescesShortPolls() {
+            return true;
+        }
+
+        @Override
+        public List<byte[]> writeBatch(List<CdcEnvelope> rows) {
+            pages.add(rows.stream().map(envelope -> envelope.after().getString("payload")).toList());
+            return List.of(new byte[]{(byte) pages.size()});
+        }
     }
 
     @Test

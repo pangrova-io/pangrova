@@ -181,6 +181,11 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
         }
 
         @Override
+        public boolean coalescesShortPolls() {
+            return delegate.coalescesShortPolls();
+        }
+
+        @Override
         public boolean requiresSingleRange() {
             return delegate.requiresSingleRange();
         }

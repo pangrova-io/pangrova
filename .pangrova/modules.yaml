@@ -393,13 +393,14 @@ artifacts:
   pangrova-filesystem-oss:
     path: pangrova-filesystem/pangrova-filesystem-oss
     moduleName: org.pangrova.filesystem.oss
-    packageRoots: [org.pangrova.filesystem.oss.blob, org.pangrova.filesystem.oss.transfer]
-    exports: [org.pangrova.filesystem.oss.blob]
+    packageRoots: [org.pangrova.filesystem.oss.blob, org.pangrova.filesystem.oss.client, org.pangrova.filesystem.oss.object, org.pangrova.filesystem.oss.transfer]
+    testPackageRoots: [org.pangrova.filesystem.oss.http]
+    exports: [org.pangrova.filesystem.oss.blob, org.pangrova.filesystem.oss.object]
     allowedImports: [pangrova-filesystem-api, pangrova-common]
     forbiddenImports: [pangrova-coordination-control, pangrova-worker, pangrova-ai-worker, pangrova-ai-control]
     providers:
       org.pangrova.filesystem.api.blob.BlobStorageFactory: [org.pangrova.filesystem.oss.blob.OssBlobStorageFactory]
-      org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider: [org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider]
+      org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider: [org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider]
 
   pangrova-ai-control:
     path: pangrova-ai/pangrova-ai-control

@@ -8,7 +8,7 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.security.authentication.AuthenticationManager;
-import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse;
+import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse;
 import org.pangrova.server.coordinator.http.request.RequestLimitConfig;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;

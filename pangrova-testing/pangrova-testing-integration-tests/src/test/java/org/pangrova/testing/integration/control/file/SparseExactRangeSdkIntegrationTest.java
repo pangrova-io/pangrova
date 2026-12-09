@@ -7,7 +7,7 @@ import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.filesystem.s3.object.ObjectStoreS3ClientPolicy;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.filesystem.s3.object.S3SdkClients;

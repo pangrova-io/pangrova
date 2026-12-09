@@ -197,6 +197,35 @@ class CdcWorkerTaskBackendTest {
     }
 
     @Test
+    void workerPropagatesTheExplicitAppendBatchPolicyAcrossShortPolls() throws Exception {
+        List<List<String>> batches = new ArrayList<>();
+        CdcRangeBatchWriter staged = new CdcRangeBatchWriter() {
+            @Override
+            public boolean coalescesShortPolls() {
+                return true;
+            }
+
+            @Override
+            public List<byte[]> writeBatch(List<CdcEnvelope> envelopes) {
+                batches.add(envelopes.stream().map(e -> e.after().getString("payload")).toList());
+                return List.of(new byte[]{(byte) batches.size()});
+            }
+        };
+        // The source fixture's poll contract is independently bounded. Its two
+        // ordinary short polls share one admitted batch rather than two SDK writes.
+        var shortPolls = reader(1);
+        try (var backend = new CdcWorkerTaskBackend(request -> new Resources(shortPolls, staged), options())) {
+            long handle = backend.create(request());
+            backend.start(handle);
+            awaitFinished(backend, handle);
+            assertThat(backend.getCommitFragments(handle)).containsExactly(new byte[]{1});
+            var report = TaskReport.parseFrom(backend.release(handle).orElseThrow());
+            assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FINISHED);
+            assertThat(batches).containsExactly(List.of("10", "11"));
+        }
+    }
+
+    @Test
     void rejectsSourceOperationOutsideAdmittedWriteScopeBeforeStaging() throws Exception {
         try (var backend = new CdcWorkerTaskBackend(request -> new Resources(reader(), envelopes -> {
             throw new AssertionError("Unauthorized source operation reached the connector sink");
@@ -320,6 +349,10 @@ class CdcWorkerTaskBackendTest {
     }
 
     private static CdcSourceReader reader() {
+        return reader(Integer.MAX_VALUE);
+    }
+
+    private static CdcSourceReader reader(int perPoll) {
         return new CdcSourceReader() {
             @Override
             public Optional<CdcSourceInventory> exactInventory() {
@@ -332,7 +365,7 @@ class CdcWorkerTaskBackendTest {
             @Override
             public List<SourceRecord> pollBatch(int maxRecords, Duration timeout) {
                 List<SourceRecord> records = new ArrayList<>();
-                while (records.size() < maxRecords && nextOffset < 12L) {
+                while (records.size() < Math.min(maxRecords, perPoll) && nextOffset < 12L) {
                     records.add(new SourceRecord("orders", 0, nextOffset, null,
                             Long.toString(nextOffset).getBytes(StandardCharsets.UTF_8), 0));
                     nextOffset++;

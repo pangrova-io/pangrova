@@ -137,6 +137,11 @@ public final class BoundCdcPageSinkWriter implements CdcRangeBatchWriter {
     }
 
     @Override
+    public boolean coalescesShortPolls() {
+        return "INSERT".equals(outputHandle.writeMode()) && !requiresSingleRange();
+    }
+
+    @Override
     public boolean requiresSingleRange() {
         return outputHandle.requiresSingleCdcRange();
     }

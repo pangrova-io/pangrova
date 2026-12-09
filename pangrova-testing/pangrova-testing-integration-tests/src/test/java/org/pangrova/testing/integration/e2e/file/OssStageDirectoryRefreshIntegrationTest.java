@@ -39,7 +39,7 @@ import org.pangrova.file.directory.StageDirectoryRefreshService;
 import org.pangrova.file.worker.WorkerFileClient;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.persistence.file.postgresql.directory.JdbcFileDirectoryIndex;
 import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 import org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceAuthority;

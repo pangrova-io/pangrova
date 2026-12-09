@@ -1,5 +1,7 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestErrors;
+
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;

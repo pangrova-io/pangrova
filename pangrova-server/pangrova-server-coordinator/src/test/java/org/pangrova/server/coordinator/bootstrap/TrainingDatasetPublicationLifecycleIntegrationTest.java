@@ -124,7 +124,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
                      org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(
                              ca.root(), ca.issue("dataset-reclaim", "localhost", false)),
                      TrainingDatasetPublicationLifecycleIntegrationTest::ossCrc64);
-             var provider = new org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider(
+             var provider = new org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider(
                      new com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider("fixture", "fixture"),
                      org.pangrova.testing.testkit.security.TestHttpsEndpoint.trustContext(ca.root()))) {
             for (boolean published : new boolean[]{true, false}) {

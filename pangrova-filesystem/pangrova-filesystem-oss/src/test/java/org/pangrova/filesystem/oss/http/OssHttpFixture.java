@@ -1,16 +1,13 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.http;
 
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.pangrova.common.concurrency.ManagedExecutorFactory;
+import org.pangrova.filesystem.oss.client.OssStorageSettings;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
-import javax.net.ssl.KeyManagerFactory;
-import javax.net.ssl.SSLContext;
-import javax.net.ssl.TrustManagerFactory;
-import javax.net.ssl.X509TrustManager;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
@@ -35,6 +32,10 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 /** Actual SDK/TLS/HTTP protocol fixture. Its object map is not an Alibaba Cloud OSS qualification. */
 final class OssHttpFixture implements AutoCloseable {
@@ -206,8 +207,8 @@ final class OssHttpFixture implements AutoCloseable {
         controlBlock = null;
     }
 
-    OssBlobStorage.Settings settings(OssBlobStorage.Encryption encryption) {
-        return new OssBlobStorage.Settings("test-bucket", "cn-hangzhou", endpoint, "files", encryption,
+    OssStorageSettings settings(OssStorageSettings.Encryption encryption) {
+        return new OssStorageSettings("test-bucket", "cn-hangzhou", endpoint, "files", encryption,
                 true, Duration.ofSeconds(1), Duration.ofSeconds(5));
     }
 
@@ -365,12 +366,7 @@ final class OssHttpFixture implements AutoCloseable {
             error(exchange, 409, "FileAlreadyExists");
             return;
         }
-        String expectedMd5;
-        try {
-            expectedMd5 = Base64.getEncoder().encodeToString(MessageDigest.getInstance("MD5").digest(content));
-        } catch (java.security.NoSuchAlgorithmException failure) {
-            throw new IOException(failure);
-        }
+        String expectedMd5 = contentMd5(content);
         if ((!filePlaneMode || lastPut.md5() != null) && !expectedMd5.equals(lastPut.md5())
                 || (!versionedMode && !"true".equals(lastPut.forbidOverwrite()))) {
             error(exchange, 400, "InvalidArgument");
@@ -514,12 +510,19 @@ final class OssHttpFixture implements AutoCloseable {
                 + multipartObjectKey(key) + "</Key><UploadId>" + id + "</UploadId></InitiateMultipartUploadResult>");
     }
 
+    private static String contentMd5(byte[] bytes) throws IOException {
+        try {
+            return Base64.getEncoder().encodeToString(MessageDigest.getInstance("MD5").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException failure) {
+            throw new IOException(failure);
+        }
+    }
+
     private void uploadMultipartPart(HttpExchange exchange, Map<Integer, byte[]> parts, int number) throws IOException {
         multipartParts.incrementAndGet();
         byte[] bytes = exchange.getRequestBody().readAllBytes();
         if (blobMultipartMode) {
-            String expectedMd5 = Base64.getEncoder().encodeToString(
-                    OssPublicationDraft.digest("MD5").digest(bytes));
+            String expectedMd5 = contentMd5(bytes);
             if (!expectedMd5.equals(exchange.getRequestHeaders().getFirst("Content-MD5"))) {
                 error(exchange, 400, "InvalidDigest");
                 return;
@@ -660,12 +663,16 @@ final class OssHttpFixture implements AutoCloseable {
         }
     }
 
-    X509TrustManager trustManager() throws Exception {
-        var store = KeyStore.getInstance("JKS");
-        store.load(null, null);
-        store.setCertificateEntry("test-ca", certificate(authority.root()));
+    KeyStore trustedRoots() throws Exception {
+        var roots = KeyStore.getInstance("JKS");
+        roots.load(null, null);
+        roots.setCertificateEntry("test-ca", certificate(authority.root()));
+        return roots;
+    }
+
+    private X509TrustManager trustManager() throws Exception {
         var trust = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
-        trust.init(store);
+        trust.init(trustedRoots());
         return (X509TrustManager) trust.getTrustManagers()[0];
     }
 

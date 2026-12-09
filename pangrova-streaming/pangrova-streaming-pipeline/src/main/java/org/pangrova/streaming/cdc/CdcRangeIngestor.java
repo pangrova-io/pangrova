@@ -291,21 +291,27 @@ public final class CdcRangeIngestor {
     /** Bounded complete-record staging shared by the independent and ordered connector paths. */
     private final class Staging implements AutoCloseable {
         private final boolean ordered;
+        private final boolean coalesce;
         private final Optional<CdcRangeBatchWriter.OrderedRange> orderedWriter;
         private final List<CdcEnvelope> pending = new ArrayList<>();
         private final List<byte[]> fragments = new ArrayList<>();
         private long pendingPayloadBytes;
+        private int pendingRecords;
         private long orderedPayloadBytes;
         private int orderedRows;
         private long fragmentBytes;
 
         private Staging(boolean ordered) {
             this.ordered = ordered;
+            this.coalesce = !ordered && writer.coalescesShortPolls();
             this.orderedWriter = ordered ? writer.openOrderedRange() : Optional.empty();
         }
 
         private void accept(SourceRecord record, Cursor cursor) {
             long payload = record.payloadBytes();
+            if (coalesce && pendingRecords >= spec.maxRecordsPerPoll()) {
+                flush();
+            }
             if (payload > spec.bufferBudget().payloadBytes()) {
                 throw new IllegalArgumentException("CDC record exceeds its admitted staging payload");
             }
@@ -330,6 +336,9 @@ public final class CdcRangeIngestor {
             }
             pending.addAll(changes);
             pendingPayloadBytes += payload;
+            if (coalesce) {
+                pendingRecords++;
+            }
             if (ordered) {
                 orderedPayloadBytes += payload;
                 orderedRows += changes.size();
@@ -338,7 +347,10 @@ public final class CdcRangeIngestor {
         }
 
         private void finishPoll() {
-            if (!ordered || orderedWriter.isPresent()) {
+            if (orderedWriter.isPresent() || !ordered && (!coalesce
+                    || pendingRecords >= spec.maxRecordsPerPoll()
+                    || pendingPayloadBytes >= spec.bufferBudget().payloadBytes()
+                    || pending.size() >= MAX_DECODED_ROWS_PER_BATCH)) {
                 flush();
             }
         }
@@ -354,6 +366,7 @@ public final class CdcRangeIngestor {
                 pending.clear();
             }
             pendingPayloadBytes = 0;
+            pendingRecords = 0;
         }
 
         private void finish(boolean empty) {

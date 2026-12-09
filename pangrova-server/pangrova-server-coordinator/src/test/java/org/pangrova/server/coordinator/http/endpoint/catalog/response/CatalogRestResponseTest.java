@@ -1,6 +1,5 @@
-package org.pangrova.server.coordinator.http.endpoint.catalog;
+package org.pangrova.server.coordinator.http.endpoint.catalog.response;
 
-import org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;

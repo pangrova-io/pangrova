@@ -8,7 +8,7 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.testing.testkit.ContainerTestBase;

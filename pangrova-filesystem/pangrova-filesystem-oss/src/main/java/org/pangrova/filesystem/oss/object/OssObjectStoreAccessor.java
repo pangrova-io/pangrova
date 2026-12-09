@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.object;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -32,17 +32,17 @@ import com.aliyun.sdk.service.oss2.models.PutObjectRequest;
 import com.aliyun.sdk.service.oss2.models.UploadPartRequest;
 import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
-import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
-import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
-import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
@@ -53,7 +53,8 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.oss.blob.exception.InitialRevisionAbsence;
+import org.pangrova.filesystem.oss.client.OssStorageSettings;
+import org.pangrova.filesystem.oss.client.exception.OversizedControlResponse;
 import org.pangrova.filesystem.oss.transfer.OssMultipartAbort;
 import org.pangrova.filesystem.oss.transfer.OssMultipartAcknowledgement;
 import org.pangrova.filesystem.oss.transfer.OssMutationOutcome;
@@ -72,9 +73,9 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     private static final int PRECONDITION_FAILED = 412;
     private final OSSClient client;
     private final StorageProfile profile;
-    private final OssBlobStorage.Encryption encryption;
+    private final OssStorageSettings.Encryption encryption;
 
-    OssObjectStoreAccessor(OSSClient client, StorageProfile profile, OssBlobStorage.Encryption encryption) {
+    OssObjectStoreAccessor(OSSClient client, StorageProfile profile, OssStorageSettings.Encryption encryption) {
         this.client = Objects.requireNonNull(client, "client");
         this.profile = Objects.requireNonNull(profile, "profile");
         this.encryption = Objects.requireNonNull(encryption, "encryption");
@@ -420,7 +421,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             } catch (PangrovaException failure) {
                 throw failure;
             } catch (RuntimeException failure) {
-                if (limit == 1 || !OssHttpTransport.oversizedControlResponse(failure)) {
+                if (limit == 1 || !OversizedControlResponse.isCause(failure)) {
                     throw translate("OSS list failed", failure);
                 }
                 limit = Math.max(1, limit / 2);

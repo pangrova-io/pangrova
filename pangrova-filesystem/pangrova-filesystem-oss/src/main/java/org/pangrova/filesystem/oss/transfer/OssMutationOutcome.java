@@ -15,6 +15,7 @@ public final class OssMutationOutcome {
 
     private OssMutationOutcome() {}
 
+    /** Returns whether a mutation failure requires observation instead of another write. */
     public static boolean isAmbiguous(RuntimeException failure) {
         if (Thread.currentThread().isInterrupted()) return false;
         var service = ServiceException.asCause(failure);

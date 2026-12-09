@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.client;
 
 import java.io.FilterInputStream;
 import java.io.IOException;
@@ -29,15 +29,14 @@ import org.apache.hc.core5.http.ClassicHttpResponse;
 import org.apache.hc.core5.http.io.entity.InputStreamEntity;
 import org.apache.hc.core5.io.CloseMode;
 import org.apache.hc.core5.util.Timeout;
-import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.concurrency.NotThreadSafe;
-import org.pangrova.filesystem.oss.blob.exception.OversizedControlResponse;
+import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.filesystem.oss.client.exception.OversizedControlResponse;
 
 /** Synchronous SDK transport: verified TLS, no redirects/retries and cancellation before remote-body close. */
 @ThreadSafe
 final class OssHttpTransport implements HttpClient, AutoCloseable {
     private static final int MAX_CONTROL_RESPONSE_BYTES = 64 * 1024;
-    private static final int MAX_CAUSE_DEPTH = 16;
     private static final int POOL_WAIT_MILLIS = 5000;
     private static final Set<String> SINGLETON_HEADERS = Set.of("content-length", "content-range",
             "content-encoding", "transfer-encoding", "etag", "last-modified", "x-oss-version-id",
@@ -46,7 +45,7 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
     private final CloseableHttpClient client;
     private final RequestConfig requestConfig;
 
-    OssHttpTransport(OssBlobStorage.Settings settings, SSLContext tlsContext) {
+    OssHttpTransport(OssStorageSettings settings, SSLContext tlsContext) {
         var connections = PoolingHttpClientConnectionManagerBuilder.create()
                 .setTlsSocketStrategy(tlsContext == null ? DefaultClientTlsStrategy.createSystemDefault()
                         : new DefaultClientTlsStrategy(tlsContext))
@@ -124,17 +123,6 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
         return status / 100 == 2 ? new OversizedControlResponse()
                 : new IOException("OSS control response exceeds its byte limit");
     }
-
-    /** Only a successful control response exceeded the existing buffer budget. */
-    static boolean oversizedControlResponse(Throwable failure) {
-        if (Thread.currentThread().isInterrupted()) return false;
-        for (int depth = 0; failure != null && depth < MAX_CAUSE_DEPTH; depth++, failure = failure.getCause()) {
-            if (failure instanceof InterruptedException) return false;
-            if (failure instanceof OversizedControlResponse) return true;
-        }
-        return false;
-    }
-
 
     private static void abort(HttpUriRequestBase request, ClassicHttpResponse response) {
         request.cancel(); // Closing the live socket first prevents graceful entity close from draining it.
