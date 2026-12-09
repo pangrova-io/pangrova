@@ -118,6 +118,36 @@ class MetadataColumnInitializerTest {
                 .isEqualTo(86_399_123_456L);
     }
 
+    @Test
+    void explicitDefaultExpandsPerRowAlongsideExplicitValuesAndNull() throws Exception {
+        String sql = "INSERT INTO events(id, priority, status) "
+                + "VALUES (1, DEFAULT, NULL), (2, NULL, DEFAULT), (3, 7, 'custom')";
+        var compiler = compiler();
+        var plan = writeInput(compiler, sql);
+        assertThat(plan.getProjects().subList(0, 3)).allMatch(RexInputRef.class::isInstance);
+        var rows = wireInput(compiler, sql).getInput().getRead().getVirtualTable().getExpressionsList();
+        assertThat(rows).hasSize(3);
+        assertThat(rows.get(0).getFields(1).getLiteral().getI64()).isEqualTo(42L);
+        assertThat(rows.get(0).getFields(2).getLiteral().hasNull()).isTrue();
+        assertThat(rows.get(1).getFields(1).getLiteral().hasNull()).isTrue();
+        assertThat(rows.get(1).getFields(2).getLiteral().hasString()).isTrue();
+        assertThat(rows.get(1).getFields(2).getLiteral().getString()).isEmpty();
+        assertThat(rows.get(2).getFields(1).getLiteral().getI64()).isEqualTo(7L);
+        assertThat(rows.get(2).getFields(2).getLiteral().getString()).isEqualTo("custom");
+    }
+
+    @Test
+    void explicitDefaultOnNullableColumnWithoutLiteralProducesTypedNull() throws Exception {
+        String sql = "INSERT INTO events(id, priority, status, note) VALUES (4, DEFAULT, DEFAULT, DEFAULT)";
+        var compiler = compiler();
+        var input = wireInput(compiler, sql).getInput().getRead();
+        var row = input.getVirtualTable().getExpressions(0);
+        assertThat(row.getFields(1).getLiteral().getI64()).isEqualTo(42L);
+        assertThat(row.getFields(2).getLiteral().hasString()).isTrue();
+        assertThat(row.getFields(3).getLiteral().hasNull()).isTrue();
+        assertThat(row.getFields(3).getLiteral().getNull().hasString()).isTrue();
+    }
+
     private static ConnectorTableMetadata.Column column(String name, PangrovaType type, Type parameterized, Object raw) {
         return new ConnectorTableMetadata.Column(name, type, OptionalInt.empty(),
                 parameterized, Optional.of(ColumnValue.of(raw)));

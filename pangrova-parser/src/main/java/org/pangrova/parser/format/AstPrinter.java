@@ -8,6 +8,7 @@ import org.pangrova.parser.api.ast.AllColumns;
 import org.pangrova.parser.api.ast.CteQuery;
 import org.pangrova.parser.api.ast.CubeGroupBy;
 import org.pangrova.parser.api.ast.Expression;
+import org.pangrova.parser.api.ast.expression.DefaultValueExpression;
 import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.GroupByExpression;
 import org.pangrova.parser.api.ast.GroupByItem;
@@ -218,6 +219,7 @@ public final class AstPrinter {
     private Map<Class<? extends Expression>, Function<Expression, String>> buildExprDispatch() {
         return Map.ofEntries(
                 Map.entry(Literal.class, e -> printLiteral((Literal) e)),
+                Map.entry(DefaultValueExpression.class, e -> "DEFAULT"),
                 Map.entry(Identifier.class, e -> printId((Identifier) e)),
                 Map.entry(BinaryExpression.class, e -> printBinary((BinaryExpression) e)),
                 Map.entry(FunctionCall.class, e -> printFn((FunctionCall) e)),

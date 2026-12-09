@@ -28,8 +28,12 @@ final class MetadataColumnInitializer extends NullInitializerExpressionFactory {
 
     @Override
     public ColumnStrategy generationStrategy(RelOptTable table, int column) {
-        return writeDefault(table, column).isPresent()
-                ? ColumnStrategy.DEFAULT : super.generationStrategy(table, column);
+        ColumnStrategy implicit = super.generationStrategy(table, column);
+        // SQL nullable columns without a declared literal have an implicit NULL
+        // default. Mark it here so Calcite also expands explicit DEFAULT rather
+        // than leaving its placeholder operator in the physical plan.
+        return writeDefault(table, column).isPresent() || implicit == ColumnStrategy.NULLABLE
+                ? ColumnStrategy.DEFAULT : implicit;
     }
 
     @Override

@@ -39,6 +39,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.channels.Channels;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -157,7 +158,7 @@ class PangrovaResultSetVectorTest {
         double[] coordinates = {1.0000000000000002, -123456789.12345679};
         ResultBatch batch = new ResultBatch(
                 List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2,DOUBLE)", 2, 0, true,
-                        java.util.Optional.of(VectorLogicalType.create(2, VectorLogicalType.FLOAT64, true, false)))),
+                        Optional.of(VectorLogicalType.create(2, VectorLogicalType.FLOAT64, true, false)), Optional.empty())),
                 java.util.Collections.singletonList(new Object[] {coordinates}));
         try (PangrovaResultSet result = ResultSetTestFixtures.fromBatch(batch)) {
             assertThat(result.next()).isTrue();
@@ -182,7 +183,7 @@ class PangrovaResultSetVectorTest {
         float[] vector = {0.25f, -0.5f};
         ResultBatch batch = new ResultBatch(
                 List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0, true,
-                        java.util.Optional.of(VectorLogicalType.create(2)))),
+                        Optional.of(VectorLogicalType.create(2)), Optional.empty())),
                 List.<Object[]>of(new Object[] {vector}));
 
         try (PangrovaResultSet result = ResultSetTestFixtures.fromBatch(batch)) {
@@ -209,7 +210,7 @@ class PangrovaResultSetVectorTest {
         float[] vector = {0.25f, -0.5f};
         ResultBatch batch = new ResultBatch(
                 List.of(new ColumnDescriptor("embedding", Types.ARRAY, "VECTOR(2)", 2, 0, true,
-                        java.util.Optional.of(VectorLogicalType.create(2)))),
+                        Optional.of(VectorLogicalType.create(2)), Optional.empty())),
                 List.<Object[]>of(new Object[] {vector}));
         vector[0] = 100;
 

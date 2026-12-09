@@ -482,7 +482,8 @@ class SqlShellTimeoutTest {
 
             @Override
             public List<ColumnDescriptor> columns() {
-                return List.of(new ColumnDescriptor("value", Types.INTEGER, "INTEGER", 10, 0, true, Optional.empty()));
+                return List.of(new ColumnDescriptor("value", Types.INTEGER, "INTEGER", 10, 0, true,
+                        Optional.empty(), Optional.empty()));
             }
 
             @Override

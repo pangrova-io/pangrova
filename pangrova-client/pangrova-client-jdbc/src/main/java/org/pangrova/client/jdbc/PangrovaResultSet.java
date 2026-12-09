@@ -473,7 +473,14 @@ public final class PangrovaResultSet implements ResultSet {
     @Override public Blob getBlob(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Clob getClob(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Array getArray(int columnIndex) throws SQLException {
-        return VectorSqlArray.fromValue(getObjectInternal(columnIndex));
+        Object value = getObjectInternal(columnIndex);
+        if (value == null) return null;
+        ColumnDescriptor column = columns.get(columnIndex - 1);
+        if (column.logicalType().isPresent()) return VectorSqlArray.fromValue(value);
+        if (column.arrayElement().isPresent() && value instanceof List<?> values) {
+            return new ListSqlArray(column.arrayElement().orElseThrow(), values);
+        }
+        throw new SQLFeatureNotSupportedException("JDBC getArray requires an ARRAY or VECTOR column");
     }
     @Override public Object getObject(String columnLabel, Map<String, Class<?>> map) throws SQLException { throw unsupported(); }
     @Override public Ref getRef(String columnLabel) throws SQLException { throw unsupported(); }

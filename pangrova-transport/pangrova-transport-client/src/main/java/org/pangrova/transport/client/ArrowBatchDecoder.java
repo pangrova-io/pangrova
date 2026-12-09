@@ -384,21 +384,31 @@ public final class ArrowBatchDecoder {
         ArrowType type = field.getType();
         if (uuidDeclaration(field)) {
             return new ColumnDescriptor(field.getName(), Types.OTHER, "UUID", 0, 0,
-                    field.isNullable(), Optional.empty());
+                    field.isNullable(), Optional.empty(), Optional.empty());
         }
         int vectorDimension = vectorDimension(field);
         if (vectorDimension > 0) {
             LogicalType declaration = vectorDeclaration(field, vectorDimension);
             return new ColumnDescriptor(
                     field.getName(), Types.ARRAY,
-                    declaration.getCanonicalSql(), vectorDimension, 0, field.isNullable(), Optional.of(declaration));
+                    declaration.getCanonicalSql(), vectorDimension, 0, field.isNullable(),
+                    Optional.of(declaration), Optional.empty());
+        }
+        if (isArrayType(type)) {
+            if (field.getChildren().size() != 1) {
+                throw new TransportException("DECODE_FAILED", "Arrow ARRAY has no unique element field", null);
+            }
+            ColumnDescriptor element = toDescriptor(field.getChildren().get(0));
+            return new ColumnDescriptor(field.getName(), Types.ARRAY,
+                    "ARRAY(" + element.jdbcTypeName() + ")", resolvePrecision(type), 0,
+                    field.isNullable(), Optional.empty(), Optional.of(element));
         }
         return new ColumnDescriptor(
                 field.getName(),
                 mapSqlType(type),
                 type.toString(),
                 resolvePrecision(type),
-                resolveScale(type), field.isNullable(), Optional.empty());
+                resolveScale(type), field.isNullable(), Optional.empty(), Optional.empty());
     }
 
     /** A Flight reader may materialize physical storage before extension registration. */
@@ -463,8 +473,13 @@ public final class ArrowBatchDecoder {
         if (type instanceof ArrowType.Decimal) return Types.DECIMAL;
         if (type instanceof ArrowType.Int intType) return mapIntSqlType(intType);
         if (type instanceof ArrowType.FloatingPoint fp) return mapFloatSqlType(fp);
-        if (type instanceof ArrowType.FixedSizeList) return Types.ARRAY;
+        if (isArrayType(type)) return Types.ARRAY;
         return mapStringBinaryTemporalSqlType(type);
+    }
+
+    private static boolean isArrayType(ArrowType type) {
+        return type instanceof ArrowType.List || type instanceof ArrowType.LargeList
+                || type instanceof ArrowType.FixedSizeList;
     }
 
     private static int mapIntSqlType(ArrowType.Int intType) {

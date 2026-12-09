@@ -122,11 +122,13 @@ class DefaultColumnValueTest extends SqlE2ETestBase {
             sqlRunner.execute("INSERT INTO " + fqn() + " (id, name) SELECT 2, 'beta'");
             sqlRunner.execute("INSERT INTO " + fqn()
                     + " (id, name, priority, status) VALUES (3, 'gamma', NULL, NULL), (4, 'delta', 20, 'custom')");
+            sqlRunner.execute("INSERT INTO " + fqn()
+                    + " (id, name, priority, status) VALUES (5, 'epsilon', DEFAULT, DEFAULT)");
 
             List<TypedRow> rows = sqlRunner.execute(
                     "SELECT id, name, priority, status FROM " + fqn() + " ORDER BY id");
 
-            assertThat(rows).hasSize(4);
+            assertThat(rows).hasSize(5);
             assertThat(rows.get(0).getRaw("priority")).isEqualTo(10L);
             assertThat(rows.get(0).getRaw("status")).isEqualTo("");
             assertThat(rows.get(1).getRaw("priority")).isEqualTo(10L);
@@ -135,6 +137,8 @@ class DefaultColumnValueTest extends SqlE2ETestBase {
             assertThat(rows.get(2).getRaw("status")).isNull();
             assertThat(rows.get(3).getRaw("priority")).isEqualTo(20L);
             assertThat(rows.get(3).getRaw("status")).isEqualTo("custom");
+            assertThat(rows.get(4).getRaw("priority")).isEqualTo(10L);
+            assertThat(rows.get(4).getRaw("status")).isEqualTo("");
         }
     }
 
