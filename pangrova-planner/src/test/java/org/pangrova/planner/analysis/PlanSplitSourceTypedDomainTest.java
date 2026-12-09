@@ -2,12 +2,15 @@ package org.pangrova.planner.analysis;
 
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;
 import org.apache.calcite.plan.RelOptCluster;
+import org.apache.calcite.plan.RelOptPredicateList;
 import org.apache.calcite.plan.volcano.VolcanoPlanner;
 import org.apache.calcite.prepare.RelOptTableImpl;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalTableScan;
 import org.apache.calcite.rex.RexBuilder;
 import org.apache.calcite.rex.RexNode;
+import org.apache.calcite.rex.RexSimplify;
+import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.apache.calcite.util.DateString;
@@ -120,6 +123,61 @@ class PlanSplitSourceTypedDomainTest {
                 .containsExactly(equal(LocalTime.MIDNIGHT));
         assertThat(domains(scan, rex.makeCall(SqlStdOperatorTable.AND, notNull, atMidnight)))
                 .containsExactly(equal(LocalTime.MIDNIGHT));
+    }
+
+    @Test
+    void calciteSearchPreservesOrdinaryInBetweenAndDisjointTimeBounds() {
+        var factory = new JavaTypeFactoryImpl(PlannerTypeSystem.INSTANCE);
+        var rex = new RexBuilder(factory);
+        var cluster = RelOptCluster.create(new VolcanoPlanner(), rex);
+        var rowType = factory.builder().add("clock", SqlTypeName.TIME, 6).nullable(true).build();
+        var table = RelOptTableImpl.create(null, rowType, List.of("catalog", "schema", "events"), null);
+        var scan = LogicalTableScan.create(cluster, table, List.of());
+        var input = rex.makeInputRef(rowType.getFieldList().get(0).getType(), 0);
+        var midnight = rex.makeTimeLiteral(new TimeString("00:00:00"), 6);
+        var first = rex.makeTimeLiteral(new TimeString("12:34:56.123456"), 6);
+        var next = rex.makeTimeLiteral(new TimeString("12:34:56.123457"), 6);
+        var lower = LocalTime.parse("12:34:56.123456");
+        var upper = LocalTime.parse("12:34:56.123457");
+
+        assertThat(domains(scan, rex.makeIn(input, List.of(midnight, next))))
+                .containsExactly(new Domain.InList(Set.of(LocalTime.MIDNIGHT, upper)));
+        assertThat(domains(scan, rex.makeBetween(input, first, next)))
+                .containsExactly(new Domain.Range(lower, upper, true, true));
+        var simplify = new RexSimplify(rex, RelOptPredicateList.EMPTY, RexUtil.EXECUTOR);
+        var outside = simplify.simplifyUnknownAsFalse(rex.makeCall(SqlStdOperatorTable.OR,
+                rex.makeCall(SqlStdOperatorTable.LESS_THAN, input, first),
+                rex.makeCall(SqlStdOperatorTable.GREATER_THAN_OR_EQUAL, input, next)));
+        assertThat(outside.getKind()).isEqualTo(org.apache.calcite.sql.SqlKind.SEARCH);
+        assertThat(domains(scan, outside)).containsExactly(new Domain.RangeUnion(List.of(
+                new Domain.Range(null, lower, false, false), new Domain.Range(upper, null, true, false))));
+        var includesNull = simplify.simplifyUnknownAsFalse(rex.makeCall(SqlStdOperatorTable.OR,
+                rex.makeCall(SqlStdOperatorTable.IS_NULL, input),
+                rex.makeCall(SqlStdOperatorTable.EQUALS, input, first)));
+        assertThat(domains(scan, includesNull)).isEmpty();
+    }
+
+    @Test
+    void calciteSearchPreservesSignedIntegralAndExactDecimalValues() {
+        var factory = new JavaTypeFactoryImpl(PlannerTypeSystem.INSTANCE);
+        var rex = new RexBuilder(factory);
+        var cluster = RelOptCluster.create(new VolcanoPlanner(), rex);
+        var rowType = factory.builder().add("id", SqlTypeName.BIGINT).nullable(true)
+                .add("amount", SqlTypeName.DECIMAL, 18, 4).nullable(true).build();
+        var table = RelOptTableImpl.create(null, rowType, List.of("catalog", "schema", "events"), null);
+        var scan = LogicalTableScan.create(cluster, table, List.of());
+        var id = rex.makeInputRef(rowType.getFieldList().get(0).getType(), 0);
+        var amount = rex.makeInputRef(rowType.getFieldList().get(1).getType(), 1);
+        long first = 9_007_199_254_740_993L;
+        long next = first + 1;
+        assertThat(domains(scan, rex.makeIn(id, List.of(rex.makeBigintLiteral(BigDecimal.valueOf(first)),
+                rex.makeBigintLiteral(BigDecimal.valueOf(next))))))
+                .containsExactly(new Domain.InList(Set.of(first, next)));
+        var lower = new BigDecimal("-12.1234");
+        var upper = new BigDecimal("2.1234");
+        assertThat(domains(scan, rex.makeBetween(amount,
+                rex.makeExactLiteral(lower, amount.getType()), rex.makeExactLiteral(upper, amount.getType()))))
+                .containsExactly(new Domain.Range(lower, upper, true, true));
     }
 
     private static java.util.Collection<Domain> domains(LogicalTableScan scan, RexNode condition) {

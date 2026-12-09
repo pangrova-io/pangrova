@@ -28,6 +28,7 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -82,6 +83,16 @@ class IcebergTypedPredicatePruningIntegrationTest {
             assertThat(fileCount(table, historical, Map.of(EVENT_DAY, equal(DAY)))).isEqualTo(2);
             assertThat(fileCount(table, historical, Map.of(EVENT_AMOUNT,
                     new Domain.InList(Set.of(AMOUNT, AMOUNT.add(BigDecimal.valueOf(2))))))).isEqualTo(2);
+            Map<ColumnHandle, Domain> disjoint = Map.of(EVENT_AMOUNT, new Domain.RangeUnion(List.of(
+                    new Domain.Range(null, AMOUNT.add(BigDecimal.ONE), false, false),
+                    new Domain.Range(AMOUNT.add(BigDecimal.valueOf(3)), null, true, false))));
+            assertThat(fileCount(table, historical, disjoint)).isEqualTo(2);
+            var disjointIds = new ArrayList<Long>();
+            var disjointPredicate = IcebergConstraintExpressions.fromConstraint(() -> disjoint, table.schema());
+            try (var rows = IcebergGenerics.read(table).useSnapshot(historical).where(disjointPredicate).build()) {
+                for (var row : rows) disjointIds.add((long) row.getField("id"));
+            }
+            assertThat(disjointIds).containsExactlyInAnyOrder(0L, 3L);
             assertThat(fileCount(table, historical, Map.of(CAPTURED_AT,
                     new Domain.Range(CAPTURED.plusNanos(1), CAPTURED.plusNanos(2), true, false)))).isEqualTo(1);
             assertThat(fileCount(table, historical, Map.of(RECEIVED_AT,

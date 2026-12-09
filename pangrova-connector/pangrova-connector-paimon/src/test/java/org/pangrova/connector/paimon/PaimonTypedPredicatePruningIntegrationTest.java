@@ -24,6 +24,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -85,6 +86,17 @@ class PaimonTypedPredicatePruningIntegrationTest {
             assertThat(fileCount(selected, snapshot, Map.of(EVENT_DAY, equal(DAY)))).isEqualTo(2);
             assertThat(fileCount(selected, snapshot, Map.of(EVENT_AMOUNT,
                     new Domain.InList(Set.of(AMOUNT, AMOUNT.add(BigDecimal.valueOf(2))))))).isEqualTo(2);
+            Map<ColumnHandle, Domain> disjoint = Map.of(EVENT_AMOUNT, new Domain.RangeUnion(List.of(
+                    new Domain.Range(null, AMOUNT.add(BigDecimal.ONE), false, false),
+                    new Domain.Range(AMOUNT.add(BigDecimal.valueOf(3)), null, true, false))));
+            assertThat(fileCount(selected, snapshot, disjoint)).isEqualTo(2);
+            var disjointPredicate = PaimonFilterBuilder.build(selected.rowType(), () -> disjoint);
+            var disjointIds = new ArrayList<Long>();
+            try (var rows = selected.newRead().createReader(budget().plan(selected, disjointPredicate, snapshot))
+                    .toCloseableIterator()) {
+                while (rows.hasNext()) disjointIds.add(rows.next().getLong(0));
+            }
+            assertThat(disjointIds).containsExactlyInAnyOrder(0L, 3L);
             assertThat(fileCount(selected, snapshot, Map.of(CAPTURED_MILLIONTH,
                     new Domain.Range(CAPTURED_MICROS.plusNanos(1_000), CAPTURED_MICROS.plusNanos(2_000),
                             true, false)))).isEqualTo(1);

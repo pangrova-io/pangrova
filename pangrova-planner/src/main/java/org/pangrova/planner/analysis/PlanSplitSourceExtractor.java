@@ -240,7 +240,23 @@ public final class PlanSplitSourceExtractor {
             tryExtractOrAsInList(call, scan, domains);
             return;
         }
+        if (call.getKind() == SqlKind.SEARCH) {
+            extractSearchDomain(call, scan, domains);
+            return;
+        }
         extractComparisonDomain(call, scan, domains);
+    }
+
+    private static void extractSearchDomain(RexCall call, TableScan scan, Map<ColumnHandle, Domain> domains) {
+        if (call.getOperands().size() != 2 || !(call.getOperands().get(0) instanceof RexInputRef ref)
+                || !(call.getOperands().get(1) instanceof RexLiteral literal)) {
+            return;
+        }
+        Domain domain = CalciteSearchDomains.from(ref, literal);
+        if (domain != null) {
+            String columnName = scan.getRowType().getFieldList().get(ref.getIndex()).getName();
+            domains.merge(new NamedColumnHandle(columnName), domain, PlanSplitSourceExtractor::intersectDomains);
+        }
     }
 
     private static void tryExtractOrAsInList(
