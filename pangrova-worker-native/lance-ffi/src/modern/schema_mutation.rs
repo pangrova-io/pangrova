@@ -4,7 +4,7 @@
 use super::*;
 use lance::{dataset::builder::DatasetBuilder, session::Session};
 use lance_file::reader::FileReaderOptions;
-use crate::modern_snapshot_change::{prepare_field_project, PreparedSnapshotChange};
+use crate::modern_snapshot_change::{prepare_field_project, prepare_nullable_field, PreparedSnapshotChange};
 
 fn simple_user_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 1024
@@ -13,6 +13,19 @@ fn simple_user_name(name: &str) -> bool {
 }
 
 impl SnapshotReadSession {
+    pub(crate) async fn prepare_nullable_schema_field(
+        &self, field: &arrow_schema::Field, allocated_field_id: i32,
+        intent_id: &str, transaction_id: uuid::Uuid, timestamp_nanos: u128,
+    ) -> Result<PreparedSnapshotChange> {
+        self.require_complete_mutation_scope()?;
+        self.manifest_object.verify().await?;
+        if !simple_user_name(field.name()) {
+            return Err(invalid("Ordinary schema addition requires one simple top-level user field"));
+        }
+        prepare_nullable_field(&self.manifest, self.manifest_sha256, field, allocated_field_id,
+            intent_id, transaction_id, timestamp_nanos, self.metadata_budget)
+    }
+
     pub(crate) async fn prepare_schema_field_change(
         &self, field_id: i32, source_name: &str, target: Option<&str>,
         intent_id: &str, transaction_id: uuid::Uuid, timestamp_nanos: u128,

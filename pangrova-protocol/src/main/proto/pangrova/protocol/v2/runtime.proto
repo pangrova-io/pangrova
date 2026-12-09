@@ -773,6 +773,7 @@ message ObserveSchemaMutationResult {
   oneof change {
     LanceRenameField rename_field = 5;
     LanceDropField drop_field = 6;
+    LanceAddNullableField add_nullable_field = 8;
   }
   bool sdk_joined = 7;
 }

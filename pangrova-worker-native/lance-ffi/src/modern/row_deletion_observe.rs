@@ -33,7 +33,7 @@ impl SnapshotReadSession {
         }
         let (actual, transaction, candidate_hash) = self.reopen_mutation_candidate(intent,
             &candidate_object, &candidate_receipt, &transaction_object, &transaction_receipt,
-            candidate_version).await?;
+            candidate_version, self.manifest.max_allocated_field_id).await?;
         self.require_deletion_flags(&actual)?;
         if actual.schema.fields != self.manifest.schema.fields {
             return Err(invalid("Observed row deletion changed the schema"));

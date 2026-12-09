@@ -4853,6 +4853,7 @@ file {
     field { name: "transaction" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "transaction" }
     field { name: "rename_field" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceRenameField" oneof_index: 0 json_name: "renameField" }
     field { name: "drop_field" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDropField" oneof_index: 0 json_name: "dropField" }
+    field { name: "add_nullable_field" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceAddNullableField" oneof_index: 0 json_name: "addNullableField" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
     oneof_decl { name: "change" }
   }

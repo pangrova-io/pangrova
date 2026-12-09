@@ -62,8 +62,9 @@ int main(int argc, char** argv) {
     require(lance_ffi_runtime_init() == 0, "Cannot initialize official Native runtime");
     verify(std::filesystem::path(argv[1]), 2);
     verify(std::filesystem::path(argv[1]), 3);
+    verify(std::filesystem::path(argv[1]), 4);
     lance_ffi_runtime_shutdown();
-    std::cout << "Official archived schema ABI reopened actual retained rename and drop candidates\n";
+    std::cout << "Official archived schema ABI reopened actual retained rename, drop and nullable addition candidates\n";
     return 0;
   } catch (const std::exception& failure) {
     std::cerr << failure.what() << '\n';

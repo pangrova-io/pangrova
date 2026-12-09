@@ -2,13 +2,53 @@
 use prost::Message;
 use crate::{
     canonical::pangrova::protocol::v2::{
-        prepare_schema_evolution_request::Change, PrepareSchemaEvolutionRequest,
+        prepare_schema_evolution_request::Change, LanceAddNullableField, PrepareSchemaEvolutionRequest,
         PrepareSchemaEvolutionResult, SchemaEvolutionOperation,
     },
     modern_mutation_source::{candidate_evidence, complete_mutation, digest32, open_mutation_source},
     modern_read_ffi::ffi,
     modern_storage_ffi::{into_c_buffer, LanceCBuffer, LanceCStorage},
 };
+
+/// Decode the exact one-field Arrow IPC message reserved by the catalog.
+/// The allocated identifier is a correlation token; the retained official
+/// SDK manifest separately proves that the nominated field ID is next.
+pub(crate) fn decode_nullable_change(
+    request: &PrepareSchemaEvolutionRequest,
+    change: &LanceAddNullableField,
+) -> Result<arrow_schema::FieldRef, String> {
+    let bytes = &change.arrow_field_schema;
+    if request.operation != SchemaEvolutionOperation::AddNullColumn as i32
+        || !request.new_field_schema.is_empty() || change.allocated_field_id < 0
+        || change.field_allocation_id.len() != 64
+        || !change.field_allocation_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        || bytes.len() < 8 || bytes.len() > 64 * 1024 || !bytes.starts_with(&[0xff; 4])
+    {
+        return Err("Schema addition requires its bounded typed field allocation".into());
+    }
+    let length = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+    if length != bytes.len() - 8 {
+        return Err("Schema addition requires one exact Arrow IPC schema message".into());
+    }
+    let message = arrow_ipc::root_as_message(&bytes[8..]).map_err(|error| error.to_string())?;
+    if message.bodyLength() != 0 || message.header_as_schema().is_none() {
+        return Err("Schema addition requires an Arrow schema without data bodies".into());
+    }
+    let schema = arrow_ipc::convert::try_schema_from_ipc_buffer(bytes).map_err(|error| error.to_string())?;
+    if !schema.metadata().is_empty() || schema.fields().len() != 1 {
+        return Err("Schema addition requires one ordinary field without table metadata".into());
+    }
+    let field = schema.fields()[0].clone();
+    if request.column_names.iter().map(String::as_str).ne([field.name().as_str()]) || !field.is_nullable() {
+        return Err("Schema addition differs from its typed nullable field name".into());
+    }
+    Ok(field)
+}
+
+enum QualifiedChange<'a> {
+    Project(i32, &'a str, Option<&'a str>),
+    Add(i32, arrow_schema::FieldRef),
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn lance_ffi_prepare_schema_evolution(
@@ -30,15 +70,17 @@ pub unsafe extern "C" fn lance_ffi_prepare_schema_evolution(
         if request.encode_to_vec() != bytes || !request.new_field_schema.is_empty() {
             return Err("Schema mutation requires one canonical qualified field operation".into());
         }
-        let (field_id, name, target) = match request.change.as_ref() {
+        let qualified = match request.change.as_ref() {
             Some(Change::RenameField(change))
                 if request.operation == SchemaEvolutionOperation::RenameColumn as i32
                     && request.column_names.iter().map(String::as_str).eq([change.source_name.as_str(), change.target_name.as_str()]) =>
-                (change.field_id, change.source_name.as_str(), Some(change.target_name.as_str())),
+                QualifiedChange::Project(change.field_id, change.source_name.as_str(), Some(change.target_name.as_str())),
             Some(Change::DropField(change))
                 if request.operation == SchemaEvolutionOperation::DropColumn as i32
                     && request.column_names.iter().map(String::as_str).eq([change.source_name.as_str()]) =>
-                (change.field_id, change.source_name.as_str(), None),
+                QualifiedChange::Project(change.field_id, change.source_name.as_str(), None),
+            Some(Change::AddNullableField(change)) =>
+                QualifiedChange::Add(change.allocated_field_id, decode_nullable_change(&request, change)?),
             _ => return Err("Schema mutation field operation is not qualified".into()),
         };
         let context = unsafe { storage.as_ref() }.ok_or("Schema mutation requires storage authority")?.context();
@@ -50,9 +92,13 @@ pub unsafe extern "C" fn lance_ffi_prepare_schema_evolution(
                 request.catalog.as_ref().ok_or("Schema mutation requires catalog")?,
                 request.security.as_ref().ok_or("Schema mutation requires security")?,
                 &request.dataset_uri, request.version, digest32(manifest_sha256.as_ref())?).await?;
-            let change = source.session.prepare_schema_field_change(field_id, name, target,
-                &source.intent.publication_intent_id, source.transaction_id,
-                u128::from(source.intent.timestamp_epoch_nanos)).await.map_err(|error| error.to_string())?;
+            let timestamp = u128::from(source.intent.timestamp_epoch_nanos);
+            let change = match qualified {
+                QualifiedChange::Project(field_id, name, target) => source.session.prepare_schema_field_change(
+                    field_id, name, target, &source.intent.publication_intent_id, source.transaction_id, timestamp).await,
+                QualifiedChange::Add(field_id, field) => source.session.prepare_nullable_schema_field(
+                    field.as_ref(), field_id, &source.intent.publication_intent_id, source.transaction_id, timestamp).await,
+            }.map_err(|error| error.to_string())?;
             let frozen = change.freeze_in_memory(source.candidate_budget).await.map_err(|error| error.to_string())?;
             if frozen.version != version { return Err("SDK candidate version differs from accepted source".into()); }
             candidate_evidence(frozen, &source.intent)

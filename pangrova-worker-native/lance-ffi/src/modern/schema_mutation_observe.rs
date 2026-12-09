@@ -149,6 +149,7 @@ impl SnapshotReadSession {
         transaction_object: &ExactObject,
         transaction_receipt: &LanceReadObjectReceipt,
         candidate_version: u64,
+        expected_field_mark: Option<i32>,
     ) -> Result<(Manifest, Transaction, [u8; 32])> {
         use crate::modern_mutation_source::digest32;
         let digest = |value: Option<&Checksum>| digest32(value).map_err(invalid);
@@ -202,7 +203,7 @@ impl SnapshotReadSession {
             || actual.tag.as_deref() != Some(intent.publication_intent_id.as_str())
             || actual.transaction_file.as_deref() != expected_relative.strip_prefix("_transactions/")
             || actual.schema.metadata != self.manifest.schema.metadata
-            || actual.max_allocated_field_id != self.manifest.max_allocated_field_id
+            || actual.max_allocated_field_id != expected_field_mark
             || actual.next_row_id != self.manifest.next_row_id
             || actual.max_fragment_id != self.manifest.max_fragment_id
             || actual.base_paths != self.manifest.base_paths
@@ -234,9 +235,21 @@ impl SnapshotReadSession {
     ) -> Result<(LanceObservedMutationManifest, LanceObservedMutationManifest, ObservedChange)> {
         let intent = request.source.as_ref().and_then(|source| source.intent.as_ref())
             .ok_or_else(|| invalid("Schema observation requires the original typed operation intent"))?;
+        let addition = match request.change.as_ref() {
+            Some(RequestedChange::AddNullableField(change)) => {
+                let field = crate::modern_schema_evolution_ffi::decode_nullable_change(request, change)
+                    .map_err(invalid)?;
+                let schema = crate::modern_snapshot_change::plan_nullable_field(
+                    &self.manifest, field.as_ref(), change.allocated_field_id)?;
+                Some((change, schema))
+            }
+            _ => None,
+        };
+        let field_mark = addition.as_ref().map(|(change, _)| change.allocated_field_id)
+            .or(self.manifest.max_allocated_field_id);
         let (actual, transaction, candidate_hash) = self.reopen_mutation_candidate(
             intent, &candidate_object, &candidate_receipt, &transaction_object, &transaction_receipt,
-            candidate_version,
+            candidate_version, field_mark,
         ).await?;
         if actual.fragments != self.manifest.fragments
             || actual.reader_feature_flags != self.manifest.reader_feature_flags
@@ -244,14 +257,17 @@ impl SnapshotReadSession {
         {
             return Err(invalid("Observed schema candidate changed unrelated retained fragment state"));
         }
-        match &transaction.operation {
-            Operation::Project { schema, preserves_nullability }
+        match (&transaction.operation, &addition) {
+            (Operation::Project { schema, preserves_nullability }, None)
                 if *preserves_nullability && schema.fields == actual.schema.fields
                     && schema.metadata == actual.schema.metadata => (),
-            _ => return Err(invalid("Observed SDK transaction is not its exact metadata Project")),
+            (Operation::Merge { fragments, schema, preserves_nullability }, Some((_, expected)))
+                if *preserves_nullability && fragments.as_slice() == actual.fragments.as_slice()
+                    && schema.fields == expected.fields && schema.metadata == expected.metadata => (),
+            _ => return Err(invalid("Observed SDK transaction differs from its exact typed metadata operation")),
         }
-        // Compute the requested actual rename/drop from the two reopened
-        // field trees. No new SDK transaction or candidate is generated.
+        // Compare the actual reopened field tree against the requested typed
+        // transition. No new SDK transaction or candidate is generated.
         let mut expected = self.manifest.schema.clone();
         let observed_change = match request.change.as_ref() {
             Some(RequestedChange::RenameField(change)) => {
@@ -268,6 +284,11 @@ impl SnapshotReadSession {
                     return Err(invalid("Observed drop original field differs"));
                 }
                 ObservedChange::DropField(change.clone())
+            }
+            Some(RequestedChange::AddNullableField(_)) => {
+                let (change, schema) = addition.ok_or_else(|| invalid("Observed addition is absent"))?;
+                expected = schema;
+                ObservedChange::AddNullableField(change.clone())
             }
             _ => return Err(invalid("Observed mutation operation is outside the qualified cohort")),
         };

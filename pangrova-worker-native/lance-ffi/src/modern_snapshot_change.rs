@@ -254,23 +254,16 @@ pub(crate) fn prepare_field_project(
     Ok(candidate)
 }
 
-/// Prepare one newly allocated nullable scalar on an already accepted V2.2
-/// stable snapshot. Lance 15's metadata-only AllNulls path is a schema merge
-/// over the unchanged fragments, not a Project or a data-file rewrite.
-/// The caller must still separately own the durable field allocation and CAS
-/// publication. This private core does not expose another Native ABI.
+/// Derive the official nullable-field schema with its exact next persistent
+/// identity. Preparation and observation share only this deterministic
+/// schema planning rule, never candidate construction or publication.
 #[cfg(feature = "schema-project")]
-#[cfg_attr(not(feature = "qualification"), allow(dead_code))]
-pub(crate) fn prepare_nullable_field(
+#[cfg_attr(not(any(feature = "qualification", feature = "official-candidate")), allow(dead_code))]
+pub(crate) fn plan_nullable_field(
     original: &Manifest,
-    source_manifest_sha256: [u8; 32],
     field: &arrow_schema::Field,
     allocated_field_id: i32,
-    intent_id: &str,
-    transaction_id: Uuid,
-    timestamp_nanos: u128,
-    metadata_budget: u64,
-) -> Result<PreparedSnapshotChange> {
+) -> Result<lance_core::datatypes::Schema> {
     use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
 
@@ -316,6 +309,27 @@ pub(crate) fn prepare_nullable_field(
         return Err(invalid("SDK nullable-field merge differs from its admitted allocation"));
     }
 
+    Ok(schema)
+}
+
+/// Prepare one newly allocated nullable scalar on an already accepted V2.2
+/// stable snapshot. Lance 15's metadata-only AllNulls path is a schema merge
+/// over the unchanged fragments, not a Project or a data-file rewrite.
+/// The caller must still separately own the durable field allocation and CAS
+/// publication. This private core does not expose another Native ABI.
+#[cfg(feature = "schema-project")]
+#[cfg_attr(not(any(feature = "qualification", feature = "official-candidate")), allow(dead_code))]
+pub(crate) fn prepare_nullable_field(
+    original: &Manifest,
+    source_manifest_sha256: [u8; 32],
+    field: &arrow_schema::Field,
+    allocated_field_id: i32,
+    intent_id: &str,
+    transaction_id: Uuid,
+    timestamp_nanos: u128,
+    metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    let schema = plan_nullable_field(original, field, allocated_field_id)?;
     let candidate = build_ordinary_change_with_mark(original, source_manifest_sha256,
         Operation::Merge {
             fragments: original.fragments.as_ref().clone(),

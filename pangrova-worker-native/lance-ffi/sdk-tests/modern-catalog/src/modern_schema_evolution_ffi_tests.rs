@@ -7,7 +7,7 @@ use crate::{
         checksum::Algorithm, exact_object_revision_ref::Provider,
         observe_schema_mutation_result::Change as ObservedChange,
         AcceptedSourceSnapshotRef, CatalogExecutionBinding, Checksum, ExactObjectRevisionRef,
-        ExecutionOwnerIdentity, LanceDropField, LanceMutationIntent, LanceMutationSource,
+        ExecutionOwnerIdentity, LanceAddNullableField, LanceDropField, LanceMutationIntent, LanceMutationSource,
         LancePartitionReadReceipts, LanceReadObjectReceipt, LanceRenameField,
         ObjectStoreExecutionBinding, ObserveSchemaMutationRequest, ObserveSchemaMutationResult,
         S3ExecutionSettings, SecurityContext,
@@ -149,7 +149,9 @@ async fn initial(store: &Arc<dyn ObjectStore>, root: &Path, scope: &[u8; 32], ta
     ).unwrap();
     assert_eq!(prepared.manifest.next_row_id, ROWS);
     assert!(prepared.manifest.uses_stable_row_ids());
+    assert!(prepared.manifest.uses_non_reusable_field_ids());
     let field = prepared.manifest.schema.fields.iter().find(|field| field.name == "value").unwrap().id;
+    assert_eq!(prepared.manifest.max_allocated_field_id, Some(field));
     let schema_hash = digest(legacy_digest(&ArrowSchema::from(&prepared.manifest.schema)).unwrap());
     let transaction_relative = format!("_transactions/{}", prepared.manifest.transaction_file.as_ref().unwrap());
     upload(store, root, scope, &transaction_relative, prepared.transaction_bytes).await;
@@ -229,6 +231,16 @@ impl Retained {
     }
 }
 
+fn field_ipc(field: Field) -> Vec<u8> {
+    use arrow_ipc::writer::{DictionaryTracker, IpcDataGenerator, IpcWriteOptions, write_message};
+    let options = IpcWriteOptions::default();
+    let data = IpcDataGenerator::default().schema_to_bytes_with_dictionary_tracker(
+        &ArrowSchema::new(vec![field]), &mut DictionaryTracker::new(false), &options);
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, data, &options).unwrap();
+    bytes
+}
+
 fn intent(timestamp: u64) -> LanceMutationIntent {
     LanceMutationIntent {
         publication_intent_id: format!("{:x}", Sha256::digest(Uuid::new_v4().as_bytes())),
@@ -254,7 +266,8 @@ impl Fixture {
             Change::RenameField(change) => (SchemaEvolutionOperation::RenameColumn,
                 vec![change.source_name.clone(), change.target_name.clone()]),
             Change::DropField(change) => (SchemaEvolutionOperation::DropColumn, vec![change.source_name.clone()]),
-            _ => unreachable!("Fixture covers currently qualified ordinary rename and drop"),
+            Change::AddNullableField(_) => (SchemaEvolutionOperation::AddNullColumn,
+                vec![target.fields().last().unwrap().name().clone()]),
         };
         let request = PrepareSchemaEvolutionRequest {
             catalog: retained.reference.catalog.clone(), security: Some(self.security.clone()),
@@ -313,7 +326,15 @@ impl Fixture {
                 fields.retain(|field| field.field_id != change.field_id);
                 assert_eq!(observed.change, Some(ObservedChange::DropField(change)));
             }
-            _ => unreachable!("Fixture covers currently qualified ordinary rename and drop"),
+            Change::AddNullableField(change) => {
+                assert_eq!(observed.change, Some(ObservedChange::AddNullableField(change.clone())));
+                let added = after.fields.last().unwrap();
+                assert_eq!(added.field_id, change.allocated_field_id);
+                assert_eq!(added.parent_field_id, -1);
+                assert_eq!(added.name, target.fields().last().unwrap().name().as_str());
+                assert!(added.semantic_sha256.is_some());
+                fields.push(added.clone());
+            }
         }
         assert_eq!(after.fields, fields);
         let target_hash = digest(legacy_digest(target.as_ref()).unwrap());
@@ -400,12 +421,22 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
     let dropped = fixture.mutate(&renamed, Change::DropField(LanceDropField {
         field_id, source_name: "category".into(),
     }), INITIAL_TIME + 2, schema(None));
+    let allocated = field_id.checked_add(1).unwrap();
+    let added = fixture.mutate(&dropped, Change::AddNullableField(LanceAddNullableField {
+        arrow_field_schema: field_ipc(Field::new("category", DataType::Int32, true)),
+        allocated_field_id: allocated,
+        field_allocation_id: format!("{:x}", Sha256::digest(b"nullable-field-fixture-original-allocation")),
+    }), INITIAL_TIME + 3, schema(Some("category")));
     let expected = vec![vec![Some(10), Some(100)], vec![Some(20), None], vec![Some(30), Some(300)]];
     assert_eq!(fixture.runtime.block_on(original.read(&fixture.storage, &fixture.security, &["id", "value"])), expected);
     assert_eq!(fixture.runtime.block_on(renamed.read(&fixture.storage, &fixture.security, &["id", "category"])), expected);
     assert_eq!(fixture.runtime.block_on(dropped.read(&fixture.storage, &fixture.security, &["id"])),
         vec![vec![Some(10)], vec![Some(20)], vec![Some(30)]]);
+    assert_eq!(fixture.runtime.block_on(added.read(&fixture.storage, &fixture.security, &["id", "category"])),
+        vec![vec![Some(10), None], vec![Some(20), None], vec![Some(30), None]]);
     assert_eq!(original.receipts.objects, renamed.receipts.objects);
     assert_eq!(renamed.receipts.objects, dropped.receipts.objects);
-    assert_eq!((original.reference.version, renamed.reference.version, dropped.reference.version), (1, 2, 3));
+    assert_eq!(dropped.receipts.objects, added.receipts.objects);
+    assert_eq!((original.reference.version, renamed.reference.version, dropped.reference.version, added.reference.version),
+        (1, 2, 3, 4));
 }
