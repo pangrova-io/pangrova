@@ -464,26 +464,33 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return new DataTypeSpec.DecimalType(precision, scale);
     }
 
+    private static final Map<Integer, BaseType> PRIMITIVE_BASE_TYPES = Map.ofEntries(
+            Map.entry(PangrovaSqlParser.VARCHAR, BaseType.VARCHAR),
+            Map.entry(PangrovaSqlParser.VARBINARY, BaseType.VARBINARY),
+            Map.entry(PangrovaSqlParser.BIGINT, BaseType.BIGINT),
+            Map.entry(PangrovaSqlParser.INT, BaseType.INTEGER),
+            Map.entry(PangrovaSqlParser.INTEGER, BaseType.INTEGER),
+            Map.entry(PangrovaSqlParser.DOUBLE, BaseType.DOUBLE),
+            Map.entry(PangrovaSqlParser.FLOAT, BaseType.FLOAT),
+            Map.entry(PangrovaSqlParser.BOOLEAN, BaseType.BOOLEAN),
+            Map.entry(PangrovaSqlParser.DATE, BaseType.DATE),
+            Map.entry(PangrovaSqlParser.TIME, BaseType.TIME),
+            Map.entry(PangrovaSqlParser.UUID, BaseType.UUID),
+            Map.entry(PangrovaSqlParser.TIMESTAMP, BaseType.TIMESTAMP),
+            Map.entry(PangrovaSqlParser.TIMESTAMP_NS, BaseType.TIMESTAMP_NS),
+            Map.entry(PangrovaSqlParser.STRING_TYPE, BaseType.STRING),
+            Map.entry(PangrovaSqlParser.TINYINT, BaseType.TINYINT),
+            Map.entry(PangrovaSqlParser.SMALLINT, BaseType.SMALLINT),
+            Map.entry(PangrovaSqlParser.VARIANT, BaseType.VARIANT),
+            Map.entry(PangrovaSqlParser.GEOMETRY, BaseType.GEOMETRY),
+            Map.entry(PangrovaSqlParser.GEOGRAPHY, BaseType.GEOGRAPHY),
+            Map.entry(PangrovaSqlParser.BLOB, BaseType.BLOB)
+    );
+
     private BaseType resolvePrimitiveBaseType(PangrovaSqlParser.ColumnTypeContext ctx) {
-        if (ctx.VARCHAR() != null) return BaseType.VARCHAR;
-        if (ctx.VARBINARY() != null) return BaseType.VARBINARY;
-        if (ctx.BIGINT() != null) return BaseType.BIGINT;
-        if (ctx.INT() != null || ctx.INTEGER() != null) return BaseType.INTEGER;
-        if (ctx.DOUBLE() != null) return BaseType.DOUBLE;
-        if (ctx.FLOAT() != null) return BaseType.FLOAT;
-        if (ctx.BOOLEAN() != null) return BaseType.BOOLEAN;
-        if (ctx.DATE() != null) return BaseType.DATE;
-        if (ctx.UUID() != null) return BaseType.UUID;
-        if (ctx.TIMESTAMP() != null) return BaseType.TIMESTAMP;
-        if (ctx.TIMESTAMP_NS() != null) return BaseType.TIMESTAMP_NS;
-        if (ctx.STRING_TYPE() != null) return BaseType.STRING;
-        if (ctx.TINYINT() != null) return BaseType.TINYINT;
-        if (ctx.SMALLINT() != null) return BaseType.SMALLINT;
-        if (ctx.VARIANT() != null) return BaseType.VARIANT;
-        if (ctx.GEOMETRY() != null) return BaseType.GEOMETRY;
-        if (ctx.GEOGRAPHY() != null) return BaseType.GEOGRAPHY;
-        if (ctx.BLOB() != null) return BaseType.BLOB;
-        throw new IllegalArgumentException("Unrecognized column type: " + ctx.getText());
+        BaseType base = PRIMITIVE_BASE_TYPES.get(ctx.getStart().getType());
+        if (base == null) throw new IllegalArgumentException("Unrecognized column type: " + ctx.getText());
+        return base;
     }
 
     private Optional<AutoEmbeddingColumnSpec> buildAutoEmbeddingSpec(

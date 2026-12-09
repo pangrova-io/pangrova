@@ -1155,6 +1155,9 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override public Literal visitDateLiteral(PangrovaSqlParser.DateLiteralContext ctx) {
         return expr.visitDateLiteral(ctx);
     }
+    @Override public Literal visitTimeLiteral(PangrovaSqlParser.TimeLiteralContext ctx) {
+        return expr.visitTimeLiteral(ctx);
+    }
     @Override public Literal visitUuidLiteral(PangrovaSqlParser.UuidLiteralContext ctx) {
         return expr.visitUuidLiteral(ctx);
     }

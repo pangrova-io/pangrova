@@ -118,23 +118,26 @@ final class ExpressionToSqlNodeConverter {
 
     // ── Literals ──
 
-    private final Map<Class<? extends LiteralValue>, Function<LiteralValue, SqlNode>> literalDispatch = Map.of(
-            LiteralValue.NullValue.class, v -> SqlLiteral.createNull(POS),
-            LiteralValue.IntegerValue.class, v ->
-                    SqlLiteral.createExactNumeric(String.valueOf(((LiteralValue.IntegerValue) v).value()), POS),
-            LiteralValue.DecimalValue.class, v ->
-                    DecimalLiteralSqlNodes.exact(((LiteralValue.DecimalValue) v).value()),
-            LiteralValue.StringValue.class,
-                    v -> SqlLiteral.createCharString(((LiteralValue.StringValue) v).value(), POS),
-            LiteralValue.DateValue.class, v -> TemporalLiteralSqlNodes.date((LiteralValue.DateValue) v),
-            LiteralValue.UuidValue.class, v -> SqlLiteral.createUuid(((LiteralValue.UuidValue) v).value(), POS),
-            LiteralValue.TimestampValue.class, v ->
-                    TemporalLiteralSqlNodes.timestamp((LiteralValue.TimestampValue) v),
-            LiteralValue.BooleanValue.class,
-                    v -> SqlLiteral.createBoolean(((LiteralValue.BooleanValue) v).value(), POS),
-            LiteralValue.IntervalValue.class, v -> convertIntervalLiteral((LiteralValue.IntervalValue) v),
-            LiteralValue.BinaryHexValue.class, v -> SqlLiteral.createBinaryString(
-                    ((LiteralValue.BinaryHexValue) v).hexDigits(), POS)
+    private final Map<Class<? extends LiteralValue>, Function<LiteralValue, SqlNode>> literalDispatch =
+            Map.ofEntries(
+            Map.entry(LiteralValue.NullValue.class, v -> SqlLiteral.createNull(POS)),
+            Map.entry(LiteralValue.IntegerValue.class, v ->
+                    SqlLiteral.createExactNumeric(String.valueOf(((LiteralValue.IntegerValue) v).value()), POS)),
+            Map.entry(LiteralValue.DecimalValue.class, v ->
+                    DecimalLiteralSqlNodes.exact(((LiteralValue.DecimalValue) v).value())),
+            Map.entry(LiteralValue.StringValue.class,
+                    v -> SqlLiteral.createCharString(((LiteralValue.StringValue) v).value(), POS)),
+            Map.entry(LiteralValue.DateValue.class, v -> TemporalLiteralSqlNodes.date((LiteralValue.DateValue) v)),
+            Map.entry(LiteralValue.TimeValue.class, v -> TemporalLiteralSqlNodes.time((LiteralValue.TimeValue) v)),
+            Map.entry(LiteralValue.UuidValue.class, v ->
+                    SqlLiteral.createUuid(((LiteralValue.UuidValue) v).value(), POS)),
+            Map.entry(LiteralValue.TimestampValue.class, v ->
+                    TemporalLiteralSqlNodes.timestamp((LiteralValue.TimestampValue) v)),
+            Map.entry(LiteralValue.BooleanValue.class,
+                    v -> SqlLiteral.createBoolean(((LiteralValue.BooleanValue) v).value(), POS)),
+            Map.entry(LiteralValue.IntervalValue.class, v -> convertIntervalLiteral((LiteralValue.IntervalValue) v)),
+            Map.entry(LiteralValue.BinaryHexValue.class, v -> SqlLiteral.createBinaryString(
+                    ((LiteralValue.BinaryHexValue) v).hexDigits(), POS))
     );
 
     private SqlNode convertLiteral(Literal lit) {
