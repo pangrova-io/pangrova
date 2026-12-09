@@ -241,6 +241,34 @@ class AstPrinterTest {
         assertRoundTrip("SELECT * FROM t ORDER BY id DESC NULLS LAST");
     }
 
+    @Test
+    void joinUsingRetainsItsColumns() {
+        assertRoundTrip("SELECT * FROM orders JOIN customers USING (customer_id)");
+        assertRoundTrip("SELECT * FROM a LEFT JOIN b USING (x, y)");
+    }
+
+    @Test
+    void namedWindowAndBothFunctionFormsRoundTrip() {
+        assertRoundTrip("SELECT SUM(v) OVER w, COUNT(*) OVER w FROM t "
+                + "WINDOW w AS (PARTITION BY k ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)");
+    }
+
+    @Test
+    void multipleNamedWindowDefinitionsKeepOrder() {
+        assertRoundTrip("SELECT SUM(v) OVER w1, AVG(v) OVER w2 FROM t "
+                + "WINDOW w1 AS (PARTITION BY k), w2 AS (ORDER BY ts DESC NULLS LAST)");
+    }
+
+    @Test
+    void aggregateFilterForOrdinaryArgumentsRoundTrips() {
+        assertRoundTrip("SELECT SUM(v) FILTER (WHERE category = 'A') FROM t");
+    }
+
+    @Test
+    void aggregateFilterForStarArgumentRoundTrips() {
+        assertRoundTrip("SELECT COUNT(*) FILTER (WHERE active = TRUE) FROM t");
+    }
+
     // ── Helper: parse → print → parse round-trip ──
 
     private void assertRoundTrip(String sql) {

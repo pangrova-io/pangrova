@@ -18,6 +18,7 @@ import org.pangrova.parser.api.ast.SystemTableReference;
 import org.pangrova.parser.api.ast.JoinClause;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.parser.api.ast.NamedWindow;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.RerankClause;
 import org.pangrova.parser.api.ast.RollupGroupBy;
@@ -114,11 +115,15 @@ public final class AstPrinter {
             sb.append(' ').append(joinTypeText(join.joinType())).append(" JOIN ");
             sb.append(printRef(join.right()));
             join.condition().ifPresent(c -> sb.append(" ON ").append(printExpr(c)));
+            if (!join.usingColumns().isEmpty()) {
+                sb.append(" USING (").append(joinIdentifiers(join.usingColumns())).append(')');
+            }
         }
         q.where().ifPresent(w -> sb.append(" WHERE ").append(printExpr(w)));
         appendListClause(sb, " GROUP BY ", q.groupBy(), this::joinGroupByItems);
         q.having().ifPresent(h -> sb.append(" HAVING ").append(printExpr(h)));
         q.qualify().ifPresent(qf -> sb.append(" QUALIFY ").append(printExpr(qf)));
+        appendListClause(sb, " WINDOW ", q.windowDefinitions(), this::joinWindowDefinitions);
         appendListClause(sb, " ORDER BY ", q.orderBy(), this::joinSortItems);
         q.rerankBy().ifPresent(r -> sb.append(" RERANK BY ").append(printRerankClause(r)));
         appendPagination(sb, q.limit(), q.offset());
@@ -350,7 +355,10 @@ public final class AstPrinter {
 
     private String printFn(FunctionCall fn) {
         String distinctPrefix = fn.distinct() ? "DISTINCT " : "";
-        return printId(fn.name()) + "(" + distinctPrefix + joinExprs(fn.arguments()) + ")";
+        var sb = new StringBuilder(printId(fn.name())).append('(')
+                .append(distinctPrefix).append(joinExprs(fn.arguments())).append(')');
+        appendAggregateFilter(sb, fn.filter());
+        return sb.toString();
     }
 
     private String printCast(CastExpression cast) {
@@ -400,14 +408,30 @@ public final class AstPrinter {
 
     private String printWindowedFn(WindowedFunctionCall wfn) {
         String distinctPrefix = wfn.distinct() ? "DISTINCT " : "";
-        return printId(wfn.name()) + "(" + distinctPrefix + joinExprs(wfn.arguments()) + ") OVER ("
-                + printWindowSpec(wfn.window()) + ")";
+        return printId(wfn.name()) + "(" + distinctPrefix + joinExprs(wfn.arguments()) + ")"
+                + printOver(wfn.window());
     }
 
     private String printStarFn(StarFunctionCall sfn) {
         var sb = new StringBuilder(printId(sfn.name())).append("(*)");
-        sfn.window().ifPresent(w -> sb.append(" OVER (").append(printWindowSpec(w)).append(")"));
+        appendAggregateFilter(sb, sfn.filter());
+        sfn.window().ifPresent(window -> sb.append(printOver(window)));
         return sb.toString();
+    }
+
+    private void appendAggregateFilter(StringBuilder sb, Optional<Expression> filter) {
+        filter.ifPresent(predicate -> sb.append(" FILTER (WHERE ").append(printExpr(predicate)).append(')'));
+    }
+
+    private String printOver(WindowSpec spec) {
+        return spec.windowName().map(name -> " OVER " + quote(name))
+                .orElseGet(() -> " OVER (" + printWindowSpec(spec) + ")");
+    }
+
+    private String joinWindowDefinitions(List<NamedWindow> definitions) {
+        return definitions.stream().map(window -> quote(window.name()) + " AS ("
+                + printWindowSpec(new WindowSpec(window.partitionBy(), window.orderBy(), window.frame())) + ")")
+                .collect(Collectors.joining(", "));
     }
 
     private String printWindowSpec(WindowSpec spec) {
