@@ -4940,6 +4940,7 @@ artifacts:
     path: pangrova-streaming/pangrova-streaming-api
     mainPackages:
       - org.pangrova.streaming.api.aggregation
+      - org.pangrova.streaming.api.aggregation.enums
       - org.pangrova.streaming.api.cdc
       - org.pangrova.streaming.api.checkpoint
       - org.pangrova.streaming.api.commit

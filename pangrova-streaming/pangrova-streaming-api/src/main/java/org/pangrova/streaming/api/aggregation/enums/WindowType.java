@@ -1,4 +1,4 @@
-package org.pangrova.streaming.api.enums;
+package org.pangrova.streaming.api.aggregation.enums;
 
 /**
  * Supported window types for streaming aggregation.
