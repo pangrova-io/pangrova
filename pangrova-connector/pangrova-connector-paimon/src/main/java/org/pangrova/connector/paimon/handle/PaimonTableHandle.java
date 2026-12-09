@@ -25,6 +25,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *   <li>{@code rowTypeJson} - JSON serialization of the Paimon RowType schema</li>
  *   <li>{@code primaryKeys} - List of primary key column names (empty for append-only tables)</li>
  *   <li>{@code partitionKeys} - List of partition key column names</li>
+ *   <li>{@code retainedTag} - Exact internal materialization tag when explicitly retained</li>
  * </ul>
  */
 public record PaimonTableHandle(
@@ -39,7 +40,8 @@ public record PaimonTableHandle(
         List<String> partitionKeys,
         Map<String, String> properties,
         long pushedLimit,
-        Optional<SnapshotRange> incrementalRange) implements ConnectorTableHandle {
+        Optional<SnapshotRange> incrementalRange,
+        Optional<PaimonRetainedTag> retainedTag) implements ConnectorTableHandle {
 
     /** No limit pushed down. */
     public static final long NO_LIMIT = 0L;
@@ -74,6 +76,12 @@ public record PaimonTableHandle(
         primaryKeys = primaryKeys == null ? List.of() : List.copyOf(primaryKeys);
         partitionKeys = partitionKeys == null ? List.of() : List.copyOf(partitionKeys);
         incrementalRange = incrementalRange == null ? Optional.empty() : incrementalRange;
+        retainedTag = retainedTag == null ? Optional.empty() : retainedTag;
+        if (retainedTag.isPresent() && (snapshotId.isEmpty()
+                || snapshotId.orElseThrow() != retainedTag.orElseThrow().snapshotId()
+                || incrementalRange.isPresent())) {
+            throw new IllegalArgumentException("Retained tag must identify the selected Paimon snapshot");
+        }
         if (properties == null) {
             properties = Map.of();
         } else {
@@ -83,6 +91,13 @@ public record PaimonTableHandle(
             var presentProperties = new java.util.HashMap<>(properties);
             presentProperties.values().removeIf(value -> value == null);
             properties = Map.copyOf(presentProperties);
+        }
+        if (retainedTag.isPresent()) {
+            String selected = properties.get(SOURCE_IDENTITY_PROPERTY);
+            if ("true".equals(properties.get(CURRENT_SCHEMA_PROPERTY))
+                    || (selected != null && !selected.equals(retainedTag.orElseThrow().sourceIdentity()))) {
+                throw new IllegalArgumentException("Retained tag differs from the selected Paimon source identity");
+            }
         }
     }
 
@@ -110,7 +125,17 @@ public record PaimonTableHandle(
         return new PaimonTableHandle(
                 schemaName, tableName, tableLocation, tableUuid, schemaFingerprint,
                 Optional.of(targetSnapshotId), rowTypeJson,
-                primaryKeys, partitionKeys, selectedProperties, pushedLimit, Optional.empty());
+                primaryKeys, partitionKeys, selectedProperties, pushedLimit, Optional.empty(), Optional.empty());
+    }
+
+    /** Selects an already verified exact materialization-owned SDK tag. */
+    public PaimonTableHandle withRetainedTag(PaimonRetainedTag tag) {
+        var selectedProperties = new java.util.LinkedHashMap<>(properties);
+        selectedProperties.remove(CURRENT_SCHEMA_PROPERTY);
+        selectedProperties.remove(SOURCE_IDENTITY_PROPERTY);
+        return new PaimonTableHandle(schemaName, tableName, tableLocation, tableUuid, schemaFingerprint,
+                Optional.of(tag.snapshotId()), rowTypeJson, primaryKeys, partitionKeys, selectedProperties,
+                pushedLimit, Optional.empty(), Optional.of(tag));
     }
 
     @Override
@@ -142,7 +167,7 @@ public record PaimonTableHandle(
         return new PaimonTableHandle(
                 schemaName, tableName, tableLocation, tableUuid, schemaFingerprint,
                 Optional.empty(), rowTypeJson,
-                primaryKeys, partitionKeys, selectedProperties, pushedLimit, Optional.empty());
+                primaryKeys, partitionKeys, selectedProperties, pushedLimit, Optional.empty(), Optional.empty());
     }
 
     /**
@@ -155,7 +180,7 @@ public record PaimonTableHandle(
         return new PaimonTableHandle(
                 schemaName, tableName, tableLocation, tableUuid, schemaFingerprint,
                 snapshotId, rowTypeJson,
-                primaryKeys, partitionKeys, properties, limit, incrementalRange);
+                primaryKeys, partitionKeys, properties, limit, incrementalRange, retainedTag);
     }
 
     /**
@@ -174,7 +199,7 @@ public record PaimonTableHandle(
         return new PaimonTableHandle(
                 schemaName, tableName, tableLocation, tableUuid, schemaFingerprint,
                 Optional.of(range.toInclusive()), rowTypeJson,
-                primaryKeys, partitionKeys, selectedProperties, pushedLimit, Optional.of(range));
+                primaryKeys, partitionKeys, selectedProperties, pushedLimit, Optional.of(range), Optional.empty());
     }
 
     /**

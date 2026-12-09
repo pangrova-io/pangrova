@@ -6,6 +6,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Supplier;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
@@ -35,6 +36,16 @@ import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
+import org.pangrova.connector.api.metadata.DynamicFilter;
+import org.pangrova.connector.paimon.handle.PaimonSplit;
+import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 
 class PaimonMaterializationSourceProviderTest {
 
@@ -210,12 +221,14 @@ class PaimonMaterializationSourceProviderTest {
         PinnedSource peer;
         String originalTag;
         String peerTag;
+        String originalIdentity;
         try (Catalog catalog = catalogs.get()) {
             createTable(catalog, false);
             commit(catalog, 1);
             var provider = new PaimonMaterializationSourceProvider("lake", catalog);
             var selected = exactSelection(catalog);
             long oldSnapshot = selected.snapshotId().orElseThrow();
+            originalIdentity = selected.sourceIdentity();
             var observed = provider.describeExactSelected(SOURCE, "t1", selected, POLICY);
             original = provider.pin(SOURCE, "t1", observed, "expired-release");
             assertThat(holds(catalog)).hasSize(1);
@@ -236,12 +249,20 @@ class PaimonMaterializationSourceProviderTest {
         }
         try (Catalog reopened = catalogs.get()) {
             var provider = new PaimonMaterializationSourceProvider("lake", reopened);
+            var retained = provider.resolveExactSnapshot(original);
+            assertThat(retained.snapshotId()).hasValue(1L);
+            assertThat(retained.sourceIdentity()).isEqualTo(originalIdentity);
+            assertThat(((PaimonTableHandle) retained.handle()).retainedTag()).isPresent();
+            assertThat(readThroughConnector(reopened, retained)).containsExactly(new Row(1, "val-1"));
             provider.unpin(original);
             provider.unpin(original);
             assertThat(holds(reopened)).containsExactly(peerTag);
             var table = (FileStoreTable) reopened.getTable(Identifier.create("db", "items"));
             assertThat(rows(table.copy(Map.of(CoreOptions.SCAN_TAG_NAME.key(), peerTag))))
                     .containsExactly(new Row(1, "val-1"));
+            var peerRead = provider.resolveExactSnapshot(peer);
+            assertThat(peerRead.sourceIdentity()).isEqualTo(retained.sourceIdentity());
+            assertThat(readThroughConnector(reopened, peerRead)).containsExactly(new Row(1, "val-1"));
             provider.unpin(peer);
             provider.unpin(peer);
             assertThat(holds(reopened)).isEmpty();
@@ -385,6 +406,77 @@ class PaimonMaterializationSourceProviderTest {
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
                     .isEqualTo(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED);
         }
+    }
+
+    private static List<Row> readThroughConnector(Catalog catalog, ConnectorReadSelection selected) throws Exception {
+        var session = new ReadSession();
+        var transaction = ConnectorTransactionHandle.empty();
+        try (var registry = new PaimonSplitRegistry()) {
+            registry.beginQuery(session);
+            var metadata = new PaimonMetadata(catalog, "lake", registry);
+            var splits = new PaimonSplitManager(catalog, registry);
+            var bound = metadata.bindRead(session, selected.handle());
+            assertThat(bound.sourceIdentity()).isEqualTo(selected.sourceIdentity());
+            assertThat(metadata.bindRead(session, bound.handle())).isEqualTo(bound);
+            metadata.validateReadBinding(session, bound);
+            var source = splits.getBoundSplits(transaction, session, metadata, bound,
+                    DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());
+            try {
+                var physical = source.getNextBatch(8).stream().map(PaimonSplit.class::cast).toList();
+                assertThat(physical.stream().mapToLong(PaimonSplit::rowCount).sum()).isOne();
+                assertThat(source.isFinished()).isTrue();
+            } finally {
+                source.close();
+            }
+
+            var columns = metadata.getColumnHandles(session, bound.handle());
+            var readers = new PaimonPageSourceProvider(registry);
+            var sdkSplits = splits.getSplits(transaction, session, bound.handle(),
+                    DynamicFilter.ALL, Constraint.EMPTY);
+            var result = new java.util.ArrayList<Row>();
+            try {
+                while (!sdkSplits.isFinished()) {
+                    for (var split : sdkSplits.getNextBatch(8)) {
+                        var reader = readers.createPageSource(transaction, session, split, bound.handle(),
+                                List.of(columns.get("id"), columns.get("value")), DynamicFilter.ALL);
+                        try {
+                            while (!reader.isFinished()) {
+                                var page = reader.getNextPage();
+                                if (page == null) break;
+                                for (var row : page.rows()) result.add(new Row(row.getLong("id"),
+                                        row.getString("value")));
+                            }
+                        } finally {
+                            reader.close();
+                        }
+                    }
+                }
+            } finally {
+                sdkSplits.close();
+            }
+            session.closed = true;
+            registry.releaseQuery(session);
+            return result;
+        }
+    }
+
+    /** The local test owns its SDK query lifetime, not a Native execution admission. */
+    private static final class ReadSession implements ConnectorSession, ConnectorQueryAuthority {
+        private int operations;
+        private boolean closed;
+        @Override public String queryId() { return "retained-tag-sdk"; }
+        @Override public boolean isClosed() { return closed; }
+        @Override public void requireDrained() { assertThat(operations).isZero(); }
+        @Override public ConnectorQueryOperation enterOperation() {
+            assertThat(closed).isFalse();
+            operations++;
+            return () -> operations--;
+        }
+        @Override public String getUser() { return "test"; }
+        @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
+        @Override public Optional<String> getSchema() { return Optional.of("db"); }
+        @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "t1"); }
+        @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.of(this); }
     }
 
     private static SourceSnapshotRef describe(

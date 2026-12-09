@@ -85,7 +85,7 @@ public final class PaimonTableHandleFactory {
                 partitionKeys,
                 properties,
                 PaimonTableHandle.NO_LIMIT,
-                Optional.empty());
+                Optional.empty(), Optional.empty());
     }
 
     /**

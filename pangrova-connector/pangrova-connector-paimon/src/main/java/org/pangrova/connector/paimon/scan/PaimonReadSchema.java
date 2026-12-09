@@ -9,7 +9,9 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.SnapshotManager;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.paimon.handle.PaimonRetainedTag;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.api.exception.ConnectorException;
 
@@ -68,7 +70,9 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
         Snapshot snapshot = selected;
         if (snapshot == null) {
             try {
-                snapshot = readSnapshot(table, version);
+                snapshot = handle.retainedTag().isPresent()
+                        ? readRetainedTag(table, handle.retainedTag().orElseThrow())
+                        : readSnapshot(table, version);
             } catch (FileNotFoundException missing) {
                 throw missingSnapshot(table, version, "does not exist", missing);
             }
@@ -98,6 +102,19 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
                     "Pinned Paimon metadata belongs to a different table or invalid snapshot");
         }
         return table;
+    }
+
+    /** Reopens the exact indefinite SDK tag and validates its original physical metadata. */
+    public static Snapshot readRetainedTag(FileStoreTable table, PaimonRetainedTag retained) {
+        var tag = table.tagManager().get(retained.name()).orElseThrow(() ->
+                new ConnectorException(PangrovaErrorCode.CONNECTOR_SNAPSHOT_NOT_FOUND,
+                        "Selected Paimon materialization tag is unavailable"));
+        Snapshot snapshot = tag.trimToSnapshot();
+        if (snapshot.id() != retained.snapshotId() || tag.getTagTimeRetained() != null
+                || !retained.sourceIdentity().equals(PaimonTableIdentity.snapshotIdentity(table, snapshot))) {
+            throw new IllegalStateException("Selected Paimon materialization tag identity changed");
+        }
+        return snapshot;
     }
 
     /** Reads the current object for an exact snapshot ID in one storage operation. */

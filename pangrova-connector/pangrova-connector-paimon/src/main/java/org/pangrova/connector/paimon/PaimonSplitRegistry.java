@@ -132,7 +132,9 @@ public final class PaimonSplitRegistry implements AutoCloseable {
                 requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY))
                 && requested.snapshotId().equals(((PaimonTableHandle) binding.handle()).snapshotId());
         PaimonTableHandle expected = sameBoundSource ? (PaimonTableHandle) binding.handle() : first;
-        if ((!sameSnapshot && !sameBoundSource) || !expected.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT)
+        if (!expected.retainedTag().equals(requested.retainedTag())
+                || (!sameSnapshot && !sameBoundSource)
+                || !expected.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT)
                 .equals(requested.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT))) {
             throw new IllegalStateException("Paimon table read selector differs from its first-access binding");
         }

@@ -51,7 +51,7 @@ final class PaimonReadBinder {
                 snapshot == null ? Optional.empty() : Optional.of(snapshot.id()),
                 org.apache.paimon.utils.JsonSerdeUtil.toFlatJson(schema.rowType()),
                 table.primaryKeys(), table.partitionKeys(), properties, selector.pushedLimit(),
-                selector.incrementalRange());
+                selector.incrementalRange(), selector.retainedTag());
         var statistics = snapshot != null && selector.incrementalRange().isPresent()
                 ? TableStatistics.UNKNOWN : PaimonTableStatisticsReader.build(table, snapshot, schema.rowType());
         validateSelected(table, bound);
@@ -168,6 +168,11 @@ final class PaimonReadBinder {
         }
         if (handle.snapshotId().isEmpty()) return table.snapshotManager().latestSnapshot();
         long version = handle.snapshotId().orElseThrow();
+        if (handle.retainedTag().isPresent()) {
+            // The existing bounded planner consumes this verified Snapshot; do not
+            // substitute another tag lookup for the admitted physical metadata.
+            return PaimonReadSchema.readRetainedTag(table, handle.retainedTag().orElseThrow());
+        }
         try {
             return PaimonReadSchema.readSnapshot(table, version);
         } catch (FileNotFoundException missing) {
@@ -191,9 +196,6 @@ final class PaimonReadBinder {
     }
 
     static String identity(FileStoreTable table, Snapshot snapshot) {
-        // The SDK may synthesize uuid() from name and earliest schema time. It is
-        // additional evidence, not a replacement for the actual manifest identity.
-        return Sha256Digests.sha256Hex(table.uuid() + "\0" + table.location() + "\0"
-                + (snapshot == null ? "EMPTY" : snapshot.toJson()));
+        return PaimonTableIdentity.snapshotIdentity(table, snapshot);
     }
 }

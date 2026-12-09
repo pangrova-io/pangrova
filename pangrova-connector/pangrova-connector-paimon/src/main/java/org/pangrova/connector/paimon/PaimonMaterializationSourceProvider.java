@@ -27,7 +27,9 @@ import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.paimon.handle.PaimonRetainedTag;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.pangrova.connector.paimon.scan.PaimonReadSchema;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -201,7 +203,7 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     public void unpin(PinnedSource pinned) {
         requireSource(pinned.source());
         FileStoreTable table = load(pinned.source());
-        long snapshotId = parseReleaseToken(pinned.snapshot().snapshotToken(), pinned.source(), table);
+        long snapshotId = parseHeldToken(pinned.snapshot().snapshotToken(), pinned.source(), table);
         String tag = tagName(pinned.pinOwner(), snapshotId);
         var existing = table.tagManager().get(tag);
         if (existing.isEmpty()) {
@@ -303,16 +305,16 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
         return id;
     }
 
-    private static long parseReleaseToken(String token, SourceRef source, FileStoreTable table) {
+    private static long parseHeldToken(String token, SourceRef source, FileStoreTable table) {
         long id = tokenSnapshotId(token, source);
         if (exactToken(token)) {
             try {
                 requirePhysicalToken(table,
-                        org.pangrova.connector.paimon.scan.PaimonReadSchema.readSnapshot(table, id), token);
+                        PaimonReadSchema.readSnapshot(table, id), token);
             } catch (java.io.FileNotFoundException expired) {
                 // Official SDK snapshot expiration can remove the ordinary snapshot while
-                // the tag retains its original metadata and data. Release still requires
-                // the exact embedded tag identity before deleting any existing hold.
+                // the tag retains its original metadata and data. A retained read or
+                // release still requires the exact embedded tag identity.
             }
         }
         return id;
@@ -383,25 +385,36 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
             throw unavailable("Paimon retained read requires an exact physical materialization token");
         }
         FileStoreTable table = load(source);
-        long id = snapshotId(pinned, table);
-        var handle = PaimonTableHandleFactory.fromTable(source.schema(), source.table(), table).withSnapshotId(id);
+        var tag = retainedTag(pinned, table);
+        var handle = PaimonTableHandleFactory.fromTable(source.schema(), source.table(), table).withRetainedTag(tag);
         var selected = PaimonReadBinder.bind(catalog, handle);
-        var described = describeExactSelected(source, pinned.tenant(), selected, pinned.snapshot().policyFingerprint());
-        if (!described.snapshotToken().equals(pinned.snapshot().snapshotToken())
-                || !described.hasSameShape(pinned.snapshot())) {
+        Snapshot snapshot = PaimonReadSchema.readRetainedTag(table, tag);
+        var bound = (PaimonTableHandle) selected.handle();
+        String schema = schemaFingerprint(table.schema());
+        if (!exactToken(table, snapshot).equals(pinned.snapshot().snapshotToken())
+                || !schema.equals(pinned.snapshot().schemaFingerprint())
+                || !matchesSelectedSnapshot(table, snapshot, bound, selected, schema)) {
             throw unavailable("Paimon retained materialization snapshot or schema changed");
         }
         FileStoreTable current = load(source);
-        snapshotId(pinned, current);
-        if (!schemaFingerprint(current.schema()).equals(pinned.snapshot().schemaFingerprint())) {
+        if (!retainedTag(pinned, current).equals(tag)
+                || !schemaFingerprint(current.schema()).equals(pinned.snapshot().schemaFingerprint())) {
             throw unavailable("Paimon retained materialization schema changed while resolving the read");
         }
         return selected;
     }
 
+    private static PaimonRetainedTag retainedTag(PinnedSource pinned, FileStoreTable table) {
+        long id = parseHeldToken(pinned.snapshot().snapshotToken(), pinned.source(), table);
+        String name = tagName(pinned.pinOwner(), id);
+        Tag observed = table.tagManager().get(name).orElseThrow(() -> missingHold(name));
+        requireHeldTag(table, pinned, id, name, observed);
+        return new PaimonRetainedTag(name, id, PaimonReadBinder.identity(table, observed.trimToSnapshot()));
+    }
+
     private static Snapshot exactSnapshot(FileStoreTable table, long id) {
         try {
-            return org.pangrova.connector.paimon.scan.PaimonReadSchema.readSnapshot(table, id);
+            return PaimonReadSchema.readSnapshot(table, id);
         } catch (java.io.FileNotFoundException missing) {
             throw new MaterializationSourceException(MaterializationSourceFailureReason.SNAPSHOT_UNAVAILABLE,
                     "Paimon exact materialization snapshot is unavailable", missing);

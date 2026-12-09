@@ -21,7 +21,7 @@ class PaimonTableHandleTest {
                 "default", "orders", "file:/warehouse/default.db/orders",
                 "table-uuid", "schema-fingerprint",
                 Optional.empty(), "[]", List.of(), List.of(), options,
-                PaimonTableHandle.NO_LIMIT, Optional.empty());
+                PaimonTableHandle.NO_LIMIT, Optional.empty(), Optional.empty());
         options.put("bucket", "2");
 
         assertThat(handle.properties()).containsEntry("bucket", "1").doesNotContainKey("owner");
