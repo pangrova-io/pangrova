@@ -42,12 +42,9 @@ class PartialUpdateMergeReader final : public MergeReader {
   void pushCurrentRow(int reader_index);
   bool keysEqual(const HeapEntry& a, const HeapEntry& b) const;
   int64_t extractSequenceNumber(const HeapEntry& entry) const;
-  facebook::velox::RowVectorPtr copyRow(
-      const HeapEntry& entry,
+  facebook::velox::RowVectorPtr copySelectedRow(
+      const std::vector<const HeapEntry*>& origins,
       facebook::velox::memory::MemoryPool* pool) const;
-  void mergeNonNullFields(
-      const facebook::velox::RowVectorPtr& target,
-      const HeapEntry& source) const;
   facebook::velox::RowVectorPtr assembleOutput(
       std::vector<facebook::velox::RowVectorPtr>& rows,
       facebook::velox::memory::MemoryPool* pool) const;

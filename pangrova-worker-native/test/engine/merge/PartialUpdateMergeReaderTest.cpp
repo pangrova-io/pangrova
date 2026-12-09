@@ -500,6 +500,38 @@ TEST_F(PartialUpdateMergeReaderTest, OutputIsSortedByPrimaryKey) {
   EXPECT_EQ(keys->valueAt(3), 4);
 }
 
+TEST_F(PartialUpdateMergeReaderTest, FirstRetractSeedsSparseReinsertLikePaimonSdk) {
+  auto type = ROW({"key", "_SEQUENCE_NUMBER", "a", "b", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), BIGINT(), BIGINT(), TINYINT()});
+  for (bool ignoreDelete : {false, true}) {
+    for (int8_t kind : {int8_t{1}, int8_t{3}}) {
+      auto first = std::make_shared<RowVector>(pool_.get(), type, nullptr, 1,
+          std::vector<VectorPtr>{makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({1}),
+              makeFlatVector<int64_t>({100}), makeFlatVector<int64_t>({200}),
+              makeFlatVector<int8_t>({kind})});
+      auto insert = std::make_shared<RowVector>(pool_.get(), type, nullptr, 1,
+          std::vector<VectorPtr>{makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({2}),
+              makeFlatVectorNullable<int64_t>({0}, {true}), makeFlatVector<int64_t>({300}),
+              makeFlatVector<int8_t>({0})});
+      PartialUpdateMergeReader reader({0}, 1, type, MergeDeletePolicy{ignoreDelete, !ignoreDelete});
+      std::vector<std::unique_ptr<RowReaderWrapper>> sources;
+      sources.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{first}));
+      sources.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{insert}));
+      reader.initialize(std::move(sources));
+      auto result = reader.next(10, pool_.get());
+      ASSERT_NE(result, nullptr);
+      ASSERT_EQ(result->size(), 1);
+      EXPECT_EQ(result->childAt(1)->asFlatVector<int64_t>()->valueAt(0), 2);
+      EXPECT_FALSE(result->childAt(2)->isNullAt(0));
+      EXPECT_EQ(result->childAt(2)->asFlatVector<int64_t>()->valueAt(0), 100);
+      EXPECT_EQ(result->childAt(3)->asFlatVector<int64_t>()->valueAt(0), 300);
+      EXPECT_EQ(result->childAt(4)->asFlatVector<int8_t>()->valueAt(0), 0);
+      EXPECT_EQ(reader.getStats().input_rows, 2);
+      EXPECT_EQ(reader.getStats().merged_rows, 1);
+    }
+  }
+}
+
 TEST_F(PartialUpdateMergeReaderTest, DeleteResetPreventsOlderFieldsFromCrossingAReinsert) {
   auto type = ROW({"key", "_SEQUENCE_NUMBER", "a", "b", "_VALUE_KIND"},
       {BIGINT(), BIGINT(), BIGINT(), BIGINT(), TINYINT()});

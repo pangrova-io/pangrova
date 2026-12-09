@@ -10,6 +10,7 @@
 #include "velox/vector/FlatVector.h"
 #include "engine/merge/SequenceNumberReader.h"
 #include "engine/merge/MergeVersionGroup.h"
+#include "engine/merge/PartialUpdateColumnOrigins.h"
 
 namespace pangrova::merge {
 
@@ -90,28 +91,14 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::next(
           readers_[entry.reader_index].current_row = entry.row + 1;
           advanceReader(entry.reader_index, pool);
         });
-    facebook::velox::RowVectorPtr merged;
-    bool live = false;
-    for (const auto& version : versions) {
-      const auto kind = persistedValueKind(version);
-      if (kind == 1 || kind == 3) {
-        if (delete_policy_.ignore_delete) continue;
-        if (!delete_policy_.remove_record_on_delete) {
-          throw std::invalid_argument("Partial update rejects retracts without an explicit table delete policy");
-        }
-        if (kind == 3) {
-          merged = copyRow(version, pool);
-          live = false;
-        }
-        continue;
-      }
-      auto latest = copyRow(version, pool);
-      if (merged) mergeNonNullFields(latest, HeapEntry{0, 0, 0, merged});
-      merged = std::move(latest);
-      live = true;
-    }
-    if (merged && live) {
-      output_rows.push_back(std::move(merged));
+    auto origins = partialUpdateColumnOrigins(versions, output_type_->size(),
+        delete_policy_.ignore_delete, delete_policy_.remove_record_on_delete, persistedValueKind,
+        [](const auto& version, size_t column) {
+          return version.batch->childAt(column)->isNullAt(version.row);
+        },
+        [this](size_t column) { return isKeyOrSequenceColumn(column); });
+    if (origins) {
+      output_rows.push_back(copySelectedRow(*origins, pool));
       stats_.output_rows++;
     }
   }
@@ -228,13 +215,13 @@ int64_t PartialUpdateMergeReader::extractSequenceNumber(
   return decodedSequenceNumber(entry.batch, sequence_index_, entry.row);
 }
 
-facebook::velox::RowVectorPtr PartialUpdateMergeReader::copyRow(
-    const HeapEntry& entry,
+facebook::velox::RowVectorPtr PartialUpdateMergeReader::copySelectedRow(
+    const std::vector<const HeapEntry*>& origins,
     facebook::velox::memory::MemoryPool* pool) const {
-  auto num_children = entry.batch->childrenSize();
-  std::vector<facebook::velox::VectorPtr> children(num_children);
+  std::vector<facebook::velox::VectorPtr> children(origins.size());
 
-  for (decltype(num_children) i = 0; i < num_children; ++i) {
+  for (size_t i = 0; i < origins.size(); ++i) {
+    const auto& entry = *origins[i];
     auto source = entry.batch->childAt(i);
     children[i] = facebook::velox::BaseVector::create(
         source->type(), 1, pool);
@@ -243,28 +230,6 @@ facebook::velox::RowVectorPtr PartialUpdateMergeReader::copyRow(
 
   return std::make_shared<facebook::velox::RowVector>(
       pool, output_type_, nullptr, 1, std::move(children));
-}
-
-void PartialUpdateMergeReader::mergeNonNullFields(
-    const facebook::velox::RowVectorPtr& target,
-    const HeapEntry& source) const {
-  auto num_children = target->childrenSize();
-
-  for (decltype(num_children) col = 0; col < num_children; ++col) {
-    // Skip primary key and sequence columns — they are already set
-    // from the latest version and must not be overwritten.
-    if (isKeyOrSequenceColumn(col)) {
-      continue;
-    }
-
-    auto target_child = target->childAt(col);
-    auto source_child = source.batch->childAt(col);
-
-    // Only fill in null fields from older versions.
-    if (target_child->isNullAt(0) && !source_child->isNullAt(source.row)) {
-      target_child->copy(source_child.get(), 0, source.row, 1);
-    }
-  }
 }
 
 bool PartialUpdateMergeReader::isKeyOrSequenceColumn(
