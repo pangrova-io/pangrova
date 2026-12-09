@@ -3,6 +3,7 @@ package org.pangrova.config;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 
 import org.junit.jupiter.api.Test;
@@ -224,6 +225,81 @@ class YamlConfigLoaderTest {
 
         assertThatThrownBy(() -> result.put("new", "val"))
                 .isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    // --- canonical key collisions ---
+
+    @Test
+    void loadRejectsDottedKeyCollidingWithNestedMappingInEitherOrder() throws IOException {
+        for (String document : List.of(
+                "server.port: 9090\nserver:\n  port: 8080\n",
+                "server:\n  port: 8080\nserver.port: 9090\n")) {
+            Path yaml = writeYaml(document);
+            assertThatThrownBy(() -> YamlConfigLoader.load(yaml, Map.of()))
+                    .as("document %s", document)
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("'server.port'")
+                    .hasMessageContaining("\"server.port\"")
+                    .hasMessageContaining("server -> port");
+        }
+    }
+
+    @Test
+    void loadRejectsDeepKeyCollidingWithShorterDottedKey() throws IOException {
+        Path yaml = writeYaml("database:\n  pool:\n    size: 20\ndatabase.pool:\n  size: 5\n");
+        assertThatThrownBy(() -> YamlConfigLoader.load(yaml, Map.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("'database.pool.size'")
+                .hasMessageContaining("database -> pool -> size")
+                .hasMessageContaining("\"database.pool\" -> size");
+    }
+
+    @Test
+    void loadCollisionReportNamesBothShapesAndOmitsValues() throws IOException {
+        Path yaml = writeYaml("credentials.token: s3cr3t-literal\ncredentials:\n  token: s3cr3t-nested\n");
+        assertThatThrownBy(() -> YamlConfigLoader.load(yaml, Map.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("credentials -> token")
+                .hasMessageNotContaining("s3cr3t");
+    }
+
+    @Test
+    void loadRejectsNullValuedKeyShadowedByNestedMapping() throws IOException {
+        Path yaml = writeYaml("server.port:\nserver:\n  port: 8080\n");
+        assertThatThrownBy(() -> YamlConfigLoader.load(yaml, Map.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("'server.port'");
+    }
+
+    @Test
+    void loadRejectsRepeatedKeyInOneMappingWithBothPositions() throws IOException {
+        Path yaml = writeYaml("server:\n  port: 9090\n  port: 8080\n");
+        assertThatThrownBy(() -> YamlConfigLoader.load(yaml, Map.of()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("the mapping key 'port'")
+                .hasMessageContaining("line 2, column 3")
+                .hasMessageContaining("line 3, column 3")
+                .hasMessageNotContaining("9090")
+                .hasMessageNotContaining("8080");
+    }
+
+    @Test
+    void loadAllowsSameKeyWrittenTwiceInDifferentShapesAcrossSources() throws IOException {
+        // The literal key here collides with the classpath default's nested shape, which is the
+        // documented override mechanism, not an ambiguous single document.
+        Path cliYaml = writeYaml("server.host: 0.0.0.0\n");
+        Map<String, String> result = YamlConfigLoader.loadWithDefaults(
+                cliYaml, "test-defaults.yml", Map.of());
+
+        assertThat(result).containsEntry("server.host", "0.0.0.0");
+    }
+
+    @Test
+    void shippedRoleDefaultsLoadWithoutCollision() throws IOException {
+        assertThat(YamlConfigLoader.loadFromClasspath("coordinator.yml", Map.of()))
+                .containsKey("coordinator.port");
+        assertThat(YamlConfigLoader.loadFromClasspath("worker.yml", Map.of()))
+                .isNotEmpty();
     }
 
     // --- substitutePlaceholders (package-private) ---

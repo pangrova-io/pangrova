@@ -21,6 +21,14 @@ coordinator:
     timeout: "5m"   # → coordinator.query.timeout
 ```
 
+A dotted key and the nested mapping that produces it name the same configuration key, so one
+file may not write both forms: `coordinator.port: 8090` beside a `coordinator:` block that also
+sets `port` would otherwise resolve to whichever the YAML happens to list last. Startup fails
+instead, reporting the key and both locations without printing the values. Repeating a key
+inside one mapping is rejected the same way. Writing the dotted form in `--config` to override a
+nested value from the bundled default file remains supported — only a single document has to be
+unambiguous.
+
 All YAML values support environment variable substitution:
 
 ```yaml
