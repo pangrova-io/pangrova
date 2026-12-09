@@ -1407,14 +1407,39 @@ mod tests {
         let fixture = OrdinaryWriterFixture::new();
         let empty = fixture.prepare("empty", LanceWriteOperation::Create, None, &[&[]]);
         assert_eq!(empty.row_count, 0);
+        assert!(empty.inherited_membership.is_empty());
+        // One ordinary winner sidecar, aggregate transaction, and manifest.
+        // No data object exists or needs an ownership claim for zero rows.
+        assert_eq!(empty.objects_count, 3);
         assert_sdk_row_ids(&fixture.snapshot(&empty), &[], 0);
         assert!(fixture.rows(&empty).is_empty());
         let appended = fixture.prepare("first-append", LanceWriteOperation::Append,
             empty.candidate.as_ref(), &[&[1]]);
         assert_eq!(appended.row_count, 1);
+        assert_eq!(appended.inherited_membership, empty.candidate.as_ref().unwrap().membership_id);
         assert_sdk_row_ids(&fixture.snapshot(&appended), &[0], 1);
-        assert_visible_rows(&fixture.rows(&appended), &[(1, Some(1.0))], &[0]);
+        let before_replacement = fixture.rows(&appended);
+        assert_visible_rows(&before_replacement, &[(1, Some(1.0))], &[0]);
+
+        // Zero rows in a replacement must not reset its historical row-ID
+        // allocation. Otherwise the next APPEND could reuse a retired ID.
+        let replaced = fixture.prepare("empty-replacement", LanceWriteOperation::Overwrite,
+            appended.candidate.as_ref(), &[&[]]);
+        assert_eq!(replaced.row_count, 0);
+        assert_eq!(replaced.objects_count, 3);
+        assert!(replaced.inherited_membership.is_empty());
+        assert_sdk_row_ids(&fixture.snapshot(&replaced), &[], 1);
+        assert!(fixture.rows(&replaced).is_empty());
+        let resumed = fixture.prepare("append-after-empty-replacement", LanceWriteOperation::Append,
+            replaced.candidate.as_ref(), &[&[2, 3]]);
+        assert_eq!(resumed.row_count, 2);
+        assert_eq!(resumed.inherited_membership, replaced.candidate.as_ref().unwrap().membership_id);
+        assert_sdk_row_ids(&fixture.snapshot(&resumed), &[1, 2], 3);
+        assert_visible_rows(&fixture.rows(&resumed), &[(2, Some(2.0)), (3, None)], &[1, 2]);
+
         assert!(fixture.rows(&empty).is_empty());
+        assert_eq!(fixture.rows(&appended), before_replacement);
+        assert!(fixture.rows(&replaced).is_empty());
     }
 
 }

@@ -14,6 +14,7 @@ on:
       - 'pangrova-worker-native/dependency-versions.txt'
       - 'pangrova-worker-native/patches/**'
       - 'pangrova-worker-native/bin/setup-native-build-env.sh'
+      - 'pangrova-worker-native/bin/prepare-boost-source.sh'
       - 'pangrova-worker-native/bin/apply-velox-patches.sh'
       - 'pangrova-worker-native/bin/record-function-provenance.sh'
       - 'pangrova-worker-native/bin/prepare-aws-sdk-source.sh'

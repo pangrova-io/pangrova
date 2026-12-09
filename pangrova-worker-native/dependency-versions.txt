@@ -6,4 +6,7 @@
 # change, so cached prefixes are never reused across an incompatible build.
 VELOX_REF=v2026.04.17.00
 XXHASH_VERSION=0.8.2
+# https://archives.boost.io/release/1.84.0/source/boost_1_84_0.tar.gz.json
+BOOST_UNIX_RELEASE_VERSION=1.84.0
+BOOST_UNIX_RELEASE_SHA256=a5800f405508f5df8114558ca9855d2640a2de8f0445f051fa1c7c3383045724
 PANGROVA_DEPENDENCY_BUILD=13

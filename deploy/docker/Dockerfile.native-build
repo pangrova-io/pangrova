@@ -76,6 +76,9 @@ COPY pangrova-worker-native/jni_exported_symbols.map /workspace/pangrova-worker-
 RUN bash /workspace/build-static-system-deps.sh /workspace/pangrova-worker-native/jni_exported_symbols.map /opt/pangrova-system-sources
 COPY pangrova-worker-native/patches/velox-codeload-archives.patch /workspace/pangrova-worker-native/patches/velox-codeload-archives.patch
 COPY pangrova-worker-native/patches/velox-verified-dependency-archives.patch /workspace/pangrova-worker-native/patches/velox-verified-dependency-archives.patch
+COPY pangrova-worker-native/dependency-versions.txt /workspace/pangrova-worker-native/dependency-versions.txt
+COPY pangrova-worker-native/bin/prepare-boost-source.sh /workspace/pangrova-worker-native/bin/prepare-boost-source.sh
+COPY pangrova-worker-native/patches/velox-linux-boost-release-source.patch /workspace/pangrova-worker-native/patches/velox-linux-boost-release-source.patch
 COPY pangrova-worker-native/patches/velox-linux-production-pic-boost.patch /workspace/pangrova-worker-native/patches/velox-linux-production-pic-boost.patch
 COPY pangrova-worker-native/patches/velox-darwin-atomic-link.patch /workspace/pangrova-worker-native/patches/velox-darwin-atomic-link.patch
 COPY pangrova-worker-native/patches/velox-folly-common-build.patch \
