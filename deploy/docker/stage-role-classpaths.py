@@ -836,6 +836,40 @@ def verify_co_resident_catalogs(project, library):
     verify_isolated_catalogs(project, library, [(PAIMON_MODULE, "paimon"), (ICEBERG_MODULE, "iceberg")])
 
 
+def verify_installed_isolated_roles(project, library, selected):
+    """Replay the same positive SDK probes from an already installed or extracted role layout."""
+    modules = {"iceberg": ICEBERG_MODULE, "paimon": PAIMON_MODULE, "lance": LANCE_MODULE}
+    catalog_names = tuple(name for name in selected if name != "lance")
+    properties = ET.parse(project / "pom.xml").getroot().find("{*}properties") if catalog_names else None
+    applications = {}
+    for name in selected:
+        closure = connector_runtime_closure(project, modules[name], name.capitalize())
+        version = properties.findtext(f"{{*}}{name}.version") if name in catalog_names else None
+        applications[name] = (closure[0], version)
+    with tempfile.TemporaryDirectory(prefix="pangrova-installed-role-replay-") as work:
+        warehouse = Path(work) / "warehouse"
+        for name in catalog_names:
+            (warehouse / name).mkdir(parents=True)
+        for role in CONNECTOR_ROLES:
+            role_dir = (library / role).resolve()
+            names = (role_dir / "classpath.list").read_text().splitlines()
+            root = role_dir / "plugins"
+            artifacts = {}
+            for name, (application, _) in applications.items():
+                installed = root / name / application.name
+                if application.name in names or not filecmp.cmp(application, installed, shallow=False):
+                    raise ValueError(f"Installed {name} provider differs from the selected {role} layout")
+                artifacts[name] = installed
+            if catalog_names:
+                arguments = [str(warehouse), str(role == "coordinator").lower(), str(len(catalog_names))]
+                for name in catalog_names:
+                    arguments.extend([name, str(artifacts[name]), applications[name][1]])
+                probe_isolated_connector(role_dir, names, root, "ReleaseIsolatedCatalogProbe",
+                                         ISOLATED_CATALOG_PROBE, (*arguments, *CONNECTOR_ROLES[role]))
+            if "lance" in artifacts:
+                probe_isolated_lance(role, role_dir, names, root, artifacts["lance"])
+
+
 def install_connector_role_inventory(role_dir, names, applications):
     """Stage the exact launcher manifest while keeping the flat regression inventory untouched."""
     manifest = role_dir / "classpath.list"
@@ -964,7 +998,18 @@ if __name__ == "__main__":
                               "configure connector.plugin-directory to that role's plugins directory")
     parser.add_argument("--qualify-isolated-catalogs", action="store_true",
                         help="Qualify both Iceberg and Paimon simultaneously in the actual role inventory")
+    parser.add_argument("--verify-installed-isolated-connector", action="append", default=[],
+                        choices=("iceberg", "lance", "paimon"),
+                        help="Replay an existing installed role qualification after relocation; "
+                             "repeat for each selected private connector")
     args = parser.parse_args()
-    stage(args.project, args.library, args.qualify_isolated_lance, args.install_isolated_lance,
-          args.qualify_isolated_paimon, args.qualify_isolated_iceberg, args.qualify_isolated_catalogs,
-          args.install_isolated_iceberg, args.install_isolated_paimon)
+    if args.verify_installed_isolated_connector:
+        if any((args.qualify_isolated_lance, args.install_isolated_lance, args.qualify_isolated_paimon,
+                args.qualify_isolated_iceberg, args.qualify_isolated_catalogs,
+                args.install_isolated_iceberg, args.install_isolated_paimon)):
+            parser.error("Installed role replay is separate from staging")
+        verify_installed_isolated_roles(args.project, args.library, args.verify_installed_isolated_connector)
+    else:
+        stage(args.project, args.library, args.qualify_isolated_lance, args.install_isolated_lance,
+              args.qualify_isolated_paimon, args.qualify_isolated_iceberg, args.qualify_isolated_catalogs,
+              args.install_isolated_iceberg, args.install_isolated_paimon)

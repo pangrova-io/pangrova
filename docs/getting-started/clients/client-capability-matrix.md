@@ -43,6 +43,7 @@ path exists.
 | Server-side prepared statements | unsupported | unsupported | unsupported | unsupported |
 | Catalog metadata listing | yes | yes | unsupported | yes |
 | Training-dataset API | yes | unsupported | partial | yes |
+| Dataset native Arrow IPC export | yes | unsupported | yes | yes |
 | Stage import API | yes | unsupported | yes | yes |
 | Governed FILE API | yes | unsupported | yes | yes |
 | Server info and API-version discovery | unsupported | unsupported | unsupported | yes |
@@ -69,7 +70,8 @@ declaration or branch.
 | Cancellation | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:268` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:432` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:59` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:287` |
 | Server-side prepared statements | — | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:66` | — | — |
 | Catalog metadata | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:152` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDatabaseMetaData.java:21` | — | `pangrova-client/pangrova-client-python/src/pangrova/client.py:485` |
-| Training datasets | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:157` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetMetadataCommand.java:36` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py:355` |
+| Training datasets | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetMetadataCommand.java` and `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetExportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py` |
+| Dataset native Arrow IPC export | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java:135` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetExportCommand.java:50` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py:518` |
 | Stage import | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:169` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/StageImportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/stage.py` |
 | Governed FILE | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/FileClient.java:45` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/FileOperationCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/files.py` |
 | Server info | — | — | — | `pangrova-client/pangrova-client-python/src/pangrova/client.py:231` |
@@ -79,12 +81,16 @@ declaration or branch.
 
 Narrowed forms:
 
-- **CLI Arrow result stream** is available only through `--query-job-output`; the
-  interactive shell renders an ASCII table.
+- **CLI Arrow result stream** is available through `--query-job-output` and
+  explicit `--dataset-action export`; the interactive shell renders an ASCII table.
 - **JDBC streaming cursor** is forward-only; `isBeforeFirst()` and `isLast()`
   raise an unsupported-operation error.
 - **CLI streaming** renders bounded pages of the same result cursor.
-- **CLI training-dataset API** exposes the `status` action only.
+- **CLI training-dataset API** exposes `status` and `export`. Export writes a
+  new local IPC file for a complete retained snapshot or explicit materialized
+  ordinal range. It does not expose an interactive Dataset cursor or manage an
+  application checkpoint. Java and Python SDKs provide exact page, logical
+  range and full snapshot streaming; JDBC has no dedicated Dataset API.
 - **JDBC prepared statements** substitute literals on the client side; no
   statement is prepared on the server.
 - **Python retry** now retries idempotent methods with exponential backoff on transient errors and 429/503 responses.
@@ -101,8 +107,9 @@ consistency harness must pin down.
    failure with a SQLState and a `[code] message` prefix. The CLI prints
    `Error [CODE]: …`.
 2. **Default timeouts.** The HTTP SDK defaults to a 5 s connect and 30 s
-   request timeout; JDBC overrides both from driver properties; the CLI has no
-   override path and relies on a 30-minute query default; the Python SDK uses a
+   request timeout; JDBC overrides both from driver properties; the CLI supports
+   connect, request and query timeout options with a 30-minute query default;
+   the Python SDK uses a
    single 30 s HTTP timeout plus an 1800 s query budget.
 3. **Session properties.** The HTTP SDK and Python SDK accept an arbitrary
    property map. JDBC forwards arbitrary `setClientInfo` values as session
@@ -114,13 +121,16 @@ consistency harness must pin down.
    `SQLException`. The Python SDK returns `NOT_FOUND` and then attempts
    recovery.
 7. **Result rendering.** The CLI renders an ASCII table by default and exposes
-   Arrow IPC only through `--query-job-output`. JDBC maps Arrow values to JDBC
-   types. The HTTP SDK and Python SDK expose Arrow directly. No client encodes
+   Arrow IPC through `--query-job-output` or `--dataset-action export`. JDBC
+   maps Arrow values to JDBC types. The HTTP SDK and Python SDK expose Arrow directly. No client encodes
    CSV or JSON results.
 
 ## Verification scope
 
-This matrix is derived from static source inspection. It does not claim that any
-client has been exercised against a deployed Coordinator in this revision; live
-cross-client execution requires a packaged native runtime and is covered by the
-client E2E suites.
+This matrix identifies the implemented client code paths. Local Java/Python
+Arrow IPC and CLI Dataset-export fixtures exercise the actual SDK against
+loopback REST and Flight, including exact page close, snapshot schema, caller
+checkpoint ownership and local output publication. They do not prove deployed
+Native Worker execution, object-store throughput or production-scale acceptance.
+Live cross-client execution requires the packaged native runtime and its E2E
+suites.

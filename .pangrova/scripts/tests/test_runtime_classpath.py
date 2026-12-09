@@ -293,6 +293,12 @@ class RuntimeClasspathTest(unittest.TestCase):
                                  [("COORDINATOR",), ("WORKER",), ("COORDINATOR", "WORKER")])
                 self.assertEqual(len({args[0] for _, args in evidence}), 1)
                 self.assertFalse(Path(evidence[0][1][0]).exists())
+                if installed:
+                    evidence.clear()
+                    with patch.object(stage, "probe_isolated_connector", side_effect=probe):
+                        stage.verify_installed_isolated_roles(self.home, library, selected)
+                    self.assertEqual([role for role, _ in evidence], ["coordinator", "worker", "standalone"])
+                    self.assertFalse(Path(evidence[0][1][0]).exists())
                 for role, manifest in manifests.items():
                     role_dir = library / role
                     self.assertEqual((role_dir / "classpath.list").read_text(),
@@ -345,6 +351,9 @@ class RuntimeClasspathTest(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), str(directory / "host.jar"))
         self.assertEqual(flat.read_bytes(), application.read_bytes())
         self.assertEqual(shared_manifest.read_text(), bundled_names)
+        with patch.object(stage, "probe_isolated_lance") as replay:
+            stage.verify_installed_isolated_roles(self.home, self.home / "lib", ("lance",))
+        self.assertEqual([call.args[0] for call in replay.call_args_list], list(stage.CONNECTOR_ROLES))
 
     def test_stager_checks_binary_contents_even_under_unrelated_artifact_names(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")

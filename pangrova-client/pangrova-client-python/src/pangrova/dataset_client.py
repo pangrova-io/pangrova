@@ -417,6 +417,8 @@ def _write_ipc_batches(ipc, output: BinaryIO, batches: Iterator[RecordBatch], sc
             rows += first.num_rows
             del first
         for batch in batches:
+            if not batch.schema.equals(schema, check_metadata=True):
+                raise DatasetReadError("Dataset Arrow IPC batches differ from the exact export schema")
             writer.write_batch(batch)
             rows += batch.num_rows
             del batch
@@ -511,6 +513,30 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
                 raise
             if cleanup is not primary:
                 raise primary from cleanup
+
+
+def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client], request: DatasetRangeRequest,
+                                           output: BinaryIO) -> int:
+    """Stream one complete ordered logical range into a single caller-owned Arrow IPC draft.
+
+    Each immutable page is planned, read and closed before the next is opened.
+    Only a successful return confirms all requested rows and accepted read-close
+    intent; the caller owns draft publication and any application checkpoint.
+    """
+    from pyarrow import ipc
+
+    _require_ipc_output(output)
+    with iter_dataset_range(client_factory, request) as stream:
+        def batches():
+            for _, _, batch in stream:
+                try:
+                    yield batch
+                finally:
+                    del batch
+
+        with closing(batches()) as payload:
+            rows = _write_ipc_batches(ipc, output, payload)
+    return rows
 
 
 @contextmanager

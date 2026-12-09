@@ -92,7 +92,7 @@ final class PaimonCompaction {
         boolean controlled = run.isPresent();
         return switch (table.bucketMode()) {
             case BUCKET_UNAWARE -> compactUnbucketed(table, before, commitUser, tempDir, controlled);
-            case POSTPONE_MODE -> compactPostponedFixed(table, before, commitUser, tempDir, controlled);
+            case POSTPONE_MODE -> compactPostponed(table, before, commitUser, tempDir, controlled);
             case HASH_FIXED, HASH_DYNAMIC, KEY_DYNAMIC -> compactBucketed(table, before, commitUser,
                     tempDir, controlled);
             default -> throw new UnsupportedOperationException("Unsupported Paimon compaction bucket layout");
@@ -155,6 +155,9 @@ final class PaimonCompaction {
                 || !PaimonManifestClosure.ordinaryStorage(table.coreOptions())) {
             throw new UnsupportedOperationException("Unbucketed COMPACT requires ordinary append files");
         }
+        if (table.coreOptions().clusteringIncrementalEnabled()) {
+            return clusterUnbucketed(table, before, commitUser, tempDir, controlled);
+        }
         var tasks = PaimonUnbucketedCompactionPlanning.plan(table, before);
         var manager = table.snapshotManager();
         manager.invalidateCache();
@@ -178,15 +181,29 @@ final class PaimonCompaction {
         return observeAcknowledged(table, before, commitUser, partitions.size(), false, controlled);
     }
 
-    /**
-     * Compacts already resolved fixed buckets in one original postpone-layout snapshot.
-     * The SDK's raw postpone writer has no COMPACT implementation; raw files require their
-     * separate routing stage before a complete maintenance result may be reported.
-     */
-    private static Result compactPostponedFixed(FileStoreTable table, Snapshot before, String commitUser,
+    private static Result clusterUnbucketed(FileStoreTable table, Snapshot before, String commitUser,
             String tempDir, boolean controlled) throws Exception {
-        if (!PostponeUtils.getPostponeRowCounts(table, before.id()).isEmpty()) {
-            throw new UnsupportedOperationException("Raw postponed Paimon files require their original bucket routing");
+        var clusters = PaimonIncrementalClustering.plan(table, before);
+        if (clusters.isEmpty()) return noWork(0, Optional.empty());
+        var commitTable = table.copy(Map.of(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                Long.toString(before.id())));
+        try (var io = new IOManagerImpl(tempDir);
+             var commit = openCompactionCommit(commitTable, commitUser, true)) {
+            var messages = PaimonIncrementalClustering.rewrite(table, before, clusters, commitUser, io);
+            publish(commit, messages, before, clusters.size(), false, controlled);
+        }
+        return observeAcknowledged(table, before, commitUser, clusters.size(), false, controlled);
+    }
+
+    /**
+     * Compacts one original postpone-layout snapshot. Raw files first require the
+     * official SDK's fixed-bucket routing and rewrite, not the raw writer's compact method.
+     */
+    private static Result compactPostponed(FileStoreTable table, Snapshot before, String commitUser,
+            String tempDir, boolean controlled) throws Exception {
+        var raw = PaimonPostponeRawCompaction.plan(table, before);
+        if (raw.isPresent()) {
+            return compactPostponedRaw(table, before, raw.orElseThrow(), commitUser, tempDir, controlled);
         }
         var buckets = PostponeUtils.getLevel0Buckets(table, before.id());
         if (buckets.isEmpty()) return noWork(0, Optional.empty());
@@ -219,6 +236,20 @@ final class PaimonCompaction {
             publish(commit, messages, before, buckets.size(), noDataChange, controlled);
         }
         return observeAcknowledged(table, before, commitUser, buckets.size(), noDataChange, controlled);
+    }
+
+    private static Result compactPostponedRaw(FileStoreTable table, Snapshot before,
+            PaimonPostponeRawCompaction.Plan original, String commitUser, String tempDir, boolean controlled)
+            throws Exception {
+        var commitTable = table.copy(Map.of(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
+                Long.toString(before.id())));
+        PaimonPostponeRawCompaction.Stage stage;
+        try (var io = new IOManagerImpl(tempDir);
+             var commit = openCompactionCommit(commitTable, commitUser, true)) {
+            stage = PaimonPostponeRawCompaction.stage(table, original, commitUser, io);
+            publish(commit, stage.messages(), before, stage.plannedBuckets(), false, controlled);
+        }
+        return observeAcknowledged(table, before, commitUser, stage.plannedBuckets(), false, controlled);
     }
 
     /** Compaction publishes its data-file effect, never the SDK's automatic expiration side effects. */

@@ -197,6 +197,14 @@ an empty snapshot exports its exact schema. Neither function closes the
 caller-owned output. If the read, output or final close fails, discard the
 unpublished draft rather than using its potentially incomplete content.
 
+To supply a complete nonempty logical range as a single Arrow IPC stream,
+use `export_logical_dataset_range_arrow_ipc(connect, request, draft)`. It
+automatically visits the exact bounded planned pages in ordinal order,
+closes each admitted read before planning the next, and preserves one exact
+Arrow schema and its metadata across the complete stream. The return count
+confirms the requested range, not application processing or checkpoint
+commit. Publish the caller-owned draft after success and file close.
+
 ## Ordered materialized range
 
 ```python

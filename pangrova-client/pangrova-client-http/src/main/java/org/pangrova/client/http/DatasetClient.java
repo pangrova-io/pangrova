@@ -13,6 +13,7 @@ import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.net.UriComponents;
+import org.pangrova.transport.client.FlightResultFetcher;
 import org.pangrova.transport.client.ResultCursor;
 
 import java.io.IOException;
@@ -37,10 +38,20 @@ public final class DatasetClient {
                 List<String> columns, OptionalLong exactRows) throws IOException;
     }
 
+    @FunctionalInterface
+    interface IpcSequenceFactory {
+        FlightResultFetcher.IpcSequence open(WritableByteChannel output, List<String> columns) throws IOException;
+    }
+
+    @FunctionalInterface
+    private interface AdmittedIpc {
+        long export() throws IOException;
+    }
+
     /** The REST owner owns result transport and exact admitting-origin query observation. */
     record ReadAccess(BiFunction<ResultEndpoint, Long, ResultCursor> open,
             BiFunction<String, EndpointSelector.Selection, QueryObservation.StatusReader> status,
-            IpcExporter ipc) {}
+            IpcExporter ipc, IpcSequenceFactory sequences) {}
 
     private record Admission(String readId, ResultEndpoint endpoint, Instant expires, QueryObservation observation,
             QueryObservation.StatusReader status, Runnable release) {
@@ -111,10 +122,42 @@ public final class DatasetClient {
             throws IOException {
         Objects.requireNonNull(request, "Dataset range request");
         requireOutput(output);
-        var admission = admit(request.versionStatus(), "/v1/training-datasets/open-range",
-                DatasetMetadataWire.payload(request), node -> DatasetReadWire.range(node, request),
-                new QueryObservation(timeout));
-        return exportIpc(admission, request.columns(), OptionalLong.of(request.stop() - request.start()), output);
+        var admission = admitRange(request, new QueryObservation(timeout));
+        return exportIpc(admission, () -> reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(),
+                output, request.columns(), OptionalLong.of(request.stop() - request.start())));
+    }
+
+    /**
+     * Streams one complete logical ordered range into a single native Arrow IPC draft.
+     * Each exact page reaches FINISHED and accepted close before the next plan. The caller owns publication
+     * and any application checkpoint, and the output remains open.
+     */
+    public long exportLogicalRangeArrowIpc(DatasetRangeRequest request, WritableByteChannel output, Duration timeout)
+            throws IOException {
+        Objects.requireNonNull(request, "Dataset range request");
+        requireOutput(output);
+        var observation = new QueryObservation(timeout);
+        long position = request.start();
+        try (var sequence = reads.sequences().open(output, request.columns())) {
+            while (position < request.stop()) {
+                observation.checkActive();
+                var remaining = new DatasetRangeRequest(request.versionStatus(), position, request.stop(),
+                        request.columns());
+                var page = nextPage(remaining, observation).request();
+                var admission = admitRange(page, observation);
+                exportIpc(admission, () -> sequence.append(admission.endpoint(), admission.deadlineEpochMillis(),
+                        page.stop() - page.start()));
+                position = page.stop();
+            }
+            sequence.finish();
+        }
+        observation.checkActive();
+        return position - request.start();
+    }
+
+    private Admission admitRange(DatasetRangeRequest request, QueryObservation observation) {
+        return admit(request.versionStatus(), "/v1/training-datasets/open-range",
+                DatasetMetadataWire.payload(request), node -> DatasetReadWire.range(node, request), observation);
     }
 
     /**
@@ -128,7 +171,8 @@ public final class DatasetClient {
         var admission = admit(status, versionPath(status.id()) + "/open-snapshot",
                 Map.of("manifestSha256", status.manifestSha256()), node -> DatasetReadWire.snapshot(node, status),
                 new QueryObservation(timeout));
-        return exportIpc(admission, status.columns(), OptionalLong.empty(), output);
+        return exportIpc(admission, () -> reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(),
+                output, status.columns(), OptionalLong.empty()));
     }
 
     private static void requireOutput(WritableByteChannel output) throws IOException {
@@ -138,12 +182,10 @@ public final class DatasetClient {
         }
     }
 
-    private long exportIpc(Admission admission, List<String> columns, OptionalLong expectedRows,
-            WritableByteChannel output) throws IOException {
+    private long exportIpc(Admission admission, AdmittedIpc read) throws IOException {
         long rows;
         try {
-            rows = reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(), output,
-                    columns, expectedRows);
+            rows = read.export();
             admission.checkActive();
             var status = admission.observation().awaitStatus(admission.status(), QueryWaitTarget.TERMINAL);
             if (!"FINISHED".equals(status.state())) {
