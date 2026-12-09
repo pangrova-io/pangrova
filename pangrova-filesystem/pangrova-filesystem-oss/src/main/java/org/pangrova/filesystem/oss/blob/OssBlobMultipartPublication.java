@@ -16,6 +16,7 @@ import com.aliyun.sdk.service.oss2.transport.BinaryData;
 import org.pangrova.filesystem.api.object.ExactUploadStream;
 import org.pangrova.filesystem.api.object.MultipartPartManifest;
 import org.pangrova.filesystem.api.object.UploadedPart;
+import org.pangrova.filesystem.oss.client.OssStorageSettings;
 import org.pangrova.filesystem.oss.transfer.OssMultipartAbort;
 import org.pangrova.filesystem.oss.transfer.OssMultipartAcknowledgement;
 
@@ -24,9 +25,9 @@ import org.pangrova.filesystem.oss.transfer.OssMultipartAcknowledgement;
 final class OssBlobMultipartPublication {
     private static final OperationOptions ONCE = OperationOptions.newBuilder().retryMaxAttempts(1).build();
     private final OSSClient client;
-    private final OssBlobStorage.Settings settings;
+    private final OssStorageSettings settings;
 
-    OssBlobMultipartPublication(OSSClient client, OssBlobStorage.Settings settings) {
+    OssBlobMultipartPublication(OSSClient client, OssStorageSettings settings) {
         this.client = client;
         this.settings = settings;
     }

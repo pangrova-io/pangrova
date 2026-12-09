@@ -1,20 +1,20 @@
-package org.pangrova.filesystem.oss.blob.exception;
+package org.pangrova.filesystem.oss.object;
 
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
 
 import java.io.IOException;
 
 /** Signals that the original OSS revision was observed absent before verification. */
-public final class InitialRevisionAbsence extends IOException {
+final class InitialRevisionAbsence extends IOException {
     private static final long serialVersionUID = 1L;
     private final ExactObjectAbsenceReason reason;
 
-    public InitialRevisionAbsence(ExactObjectAbsenceReason reason) {
+    InitialRevisionAbsence(ExactObjectAbsenceReason reason) {
         super("Original OSS revision was absent before verification");
         this.reason = reason;
     }
 
-    public ExactObjectAbsenceReason reason() {
+    ExactObjectAbsenceReason reason() {
         return reason;
     }
 }

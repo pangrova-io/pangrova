@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.http;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -23,6 +23,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
+import org.pangrova.filesystem.oss.blob.OssBlobStorage;
+import org.pangrova.filesystem.oss.client.OssStorageSettings;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,7 +34,7 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @Execution(ExecutionMode.SAME_THREAD)
 class OssBlobStorageHttpTest {
-    private static final OssBlobStorage.Encryption AES = new OssBlobStorage.Encryption("AES256", "");
+    private static final OssStorageSettings.Encryption AES = new OssStorageSettings.Encryption("AES256", "");
     @TempDir static Path directory;
     private OssHttpFixture http;
 
@@ -302,7 +304,7 @@ class OssBlobStorageHttpTest {
     void readsRejectWrongLengthChecksumEncryptionKeyAndObjectVersion() throws Exception {
         byte[] bytes = {1, 2, 3};
         BlobObjectId object = object(bytes);
-        try (var storage = storage(new OssBlobStorage.Encryption("KMS", "exact-key-id"))) {
+        try (var storage = storage(new OssStorageSettings.Encryption("KMS", "exact-key-id"))) {
             for (OssHttpFixture.Stored bad : java.util.List.of(
                     stored(bytes, object, "AES256", null, null),
                     stored(bytes, object, "KMS", "other-key", null),
@@ -356,7 +358,7 @@ class OssBlobStorageHttpTest {
     @Test
     void aControlResponseReadTimeoutCancelsBeforeClosingTheUnreadEntity() throws Exception {
         var base = http.settings(AES);
-        var settings = new OssBlobStorage.Settings(base.bucket(), base.region(), base.endpoint(), base.prefix(),
+        var settings = new OssStorageSettings(base.bucket(), base.region(), base.endpoint(), base.prefix(),
                 base.encryption(), base.pathStyleAccess(), base.connectTimeout(), Duration.ofSeconds(2));
         byte[] bytes = {1, 2, 3};
         Path draft = Files.write(directory.resolve("control-timeout"), bytes);
@@ -386,7 +388,7 @@ class OssBlobStorageHttpTest {
         assertThat(http.puts).hasValue(0);
     }
 
-    private OssBlobStorage storage(OssBlobStorage.Encryption encryption) throws Exception {
+    private OssBlobStorage storage(OssStorageSettings.Encryption encryption) throws Exception {
         return new OssBlobStorage(http.settings(encryption), new StaticCredentialsProvider("test-id", "test-secret"),
                 http.trustContext());
     }

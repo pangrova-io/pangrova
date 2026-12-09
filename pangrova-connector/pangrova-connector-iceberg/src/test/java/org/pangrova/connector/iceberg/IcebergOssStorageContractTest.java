@@ -5,7 +5,7 @@ import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import org.pangrova.common.enums.StorageType;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;

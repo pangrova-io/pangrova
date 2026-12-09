@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.http;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -26,6 +26,7 @@ import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
 import static org.assertj.core.api.Assertions.assertThat;

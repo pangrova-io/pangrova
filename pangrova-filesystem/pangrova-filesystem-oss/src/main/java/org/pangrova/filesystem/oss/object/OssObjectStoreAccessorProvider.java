@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.object;
 
 import java.net.URI;
 import java.time.Duration;
@@ -14,13 +14,14 @@ import javax.net.ssl.SSLContext;
 import com.aliyun.sdk.service.oss2.OSSClient;
 import com.aliyun.sdk.service.oss2.credentials.CredentialsProvider;
 import com.aliyun.sdk.service.oss2.credentials.EnvironmentVariableCredentialsProvider;
-import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.client.OssSdkClients;
+import org.pangrova.filesystem.oss.client.OssStorageSettings;
 
 /** Owns versioned OSS file-plane clients keyed by complete immutable storage profiles. */
 public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessorProvider {
@@ -44,10 +45,7 @@ public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessor
     }
 
     private static OssObjectStoreAccessorProvider explicit(StorageProfile profile, SSLContext tlsContext) {
-        var explicit = OssExplicitCredentials.require(profile);
-        var credentials = explicit.session()
-                ? new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey(), explicit.token())
-                : new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey());
+        var credentials = OssSdkClients.explicitCredentials(profile);
         return new OssObjectStoreAccessorProvider(credentials, tlsContext);
     }
 
@@ -82,27 +80,24 @@ public final class OssObjectStoreAccessorProvider implements ObjectStoreAccessor
         if (profile.type() != StorageType.OSS) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED, "Expected OSS profile");
         }
-        var encryption = new OssBlobStorage.Encryption(profile.options().getOrDefault("sse-type", "AES256"),
+        var encryption = new OssStorageSettings.Encryption(profile.options().getOrDefault("sse-type", "AES256"),
                 profile.options().getOrDefault("sse-kms-key-id", ""));
         String prefix = profile.prefix().endsWith("/")
                 ? profile.prefix().substring(0, profile.prefix().length() - 1) : profile.prefix();
-        var settings = new OssBlobStorage.Settings(profile.bucket(), profile.region(), URI.create(profile.endpoint()),
+        var settings = new OssStorageSettings(profile.bucket(), profile.region(), URI.create(profile.endpoint()),
                 prefix, encryption, profile.addressingMode(), CONNECT_TIMEOUT, READ_TIMEOUT);
         var credentials = credentials(profile);
         var initial = credentials.getCredentials();
         if (initial == null || !initial.hasKeys()) {
             throw new PangrovaException(PangrovaErrorCode.FILE_STORAGE_NOT_CONFIGURED, "OSS credentials required");
         }
-        var client = OssBlobStorage.buildClient(settings, credentials, tlsContext);
+        var client = OssSdkClients.open(settings, credentials, tlsContext);
         return new Entry(client, new OssObjectStoreAccessor(client, profile, encryption));
     }
 
     private CredentialsProvider credentials(StorageProfile profile) {
         if (profile.credentials().isEmpty()) return defaultCredentials::getCredentials;
-        var explicit = OssExplicitCredentials.require(profile);
-        return explicit.session()
-                ? new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey(), explicit.token())
-                : new StaticCredentialsProvider(explicit.accessKey(), explicit.secretKey());
+        return OssSdkClients.explicitCredentials(profile);
     }
 
     @Override

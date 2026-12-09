@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.http;
 
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
@@ -23,11 +23,12 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
-import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.MultipartUpload;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

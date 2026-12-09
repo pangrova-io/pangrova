@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.http;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
@@ -17,14 +17,16 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
-import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.blob.OssV1SdkClients;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

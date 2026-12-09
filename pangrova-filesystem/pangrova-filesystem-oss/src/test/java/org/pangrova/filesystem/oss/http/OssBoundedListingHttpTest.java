@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.http;
 
 import com.aliyun.sdk.service.oss2.credentials.StaticCredentialsProvider;
 import org.junit.jupiter.api.AfterAll;
@@ -14,6 +14,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 
 import java.nio.file.Path;
 import java.util.ArrayList;

@@ -42,7 +42,7 @@ import org.pangrova.file.api.profile.StorageProfileRevision;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceLookup;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.security.api.authorization.FileSpaceAccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;

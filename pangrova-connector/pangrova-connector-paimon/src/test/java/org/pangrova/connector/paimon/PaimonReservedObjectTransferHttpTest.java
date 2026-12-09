@@ -9,7 +9,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonObjectReservationAuthority;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;

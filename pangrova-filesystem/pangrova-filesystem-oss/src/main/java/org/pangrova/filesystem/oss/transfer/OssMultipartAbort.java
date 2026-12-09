@@ -17,6 +17,7 @@ public final class OssMultipartAbort {
 
     private OssMultipartAbort() { }
 
+    /** Confirms the end of this upload ID, not the absence of its target object. */
     public static void requireAbsent(OSSClient client, String bucket, String key, String uploadId) {
         if (uploadId.isBlank() || uploadId.length() > MAX_UPLOAD_ID_CHARS
                 || uploadId.codePoints().anyMatch(Character::isISOControl)) {

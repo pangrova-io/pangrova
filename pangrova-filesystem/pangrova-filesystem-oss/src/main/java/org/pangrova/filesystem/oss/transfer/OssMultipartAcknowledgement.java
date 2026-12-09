@@ -12,6 +12,7 @@ public final class OssMultipartAcknowledgement {
 
     private OssMultipartAcknowledgement() { }
 
+    /** Returns the provider-issued upload ID only after checking the original target. */
     public static String uploadId(String bucket, String key, InitiateMultipartUploadResult result) {
         var acknowledged = result.initiateMultipartUpload();
         if (result.statusCode() != SUCCESS || acknowledged == null
@@ -22,6 +23,7 @@ public final class OssMultipartAcknowledgement {
         return acknowledged.uploadId();
     }
 
+    /** Returns the original acknowledged part ETag for multipart completion. */
     public static String partEtag(UploadPartResult result) {
         if (result.statusCode() != SUCCESS || result.eTag() == null || result.eTag().isBlank()) {
             throw unavailable("OSS multipart part did not acknowledge successful storage and ETag");
@@ -29,7 +31,9 @@ public final class OssMultipartAcknowledgement {
         return result.eTag();
     }
 
-    public static String completionEtag(String bucket, String key, String encryption, CompleteMultipartUploadResult result) {
+    /** Checks the acknowledged target and encryption identity before returning the completion ETag. */
+    public static String completionEtag(String bucket, String key, String encryption,
+            CompleteMultipartUploadResult result) {
         var completed = result.completeMultipartUpload();
         if (result.statusCode() != SUCCESS || completed == null
                 || !bucket.equals(completed.bucket()) || !key.equals(completed.key())
