@@ -1,6 +1,5 @@
 package org.pangrova.filesystem.api.object;
 
-import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -10,6 +9,7 @@ import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;

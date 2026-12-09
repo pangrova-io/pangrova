@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
-import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
+import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
