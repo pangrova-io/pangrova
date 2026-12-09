@@ -29,6 +29,9 @@ public record RerankIntent(
         org.pangrova.protocol.resource.ModelResourceEnvelopes.resources(modelLimits, inputLimit, false);
         modelSignature = modelSignature.clone();
         modelBindingContract = modelBindingContract.clone();
+        // Retain independent immutable protobuf values alongside the copied digests.
+        modelOutputType = modelOutputType.toBuilder().build();
+        modelLimits = modelLimits.toBuilder().build();
     }
 
     @Override

@@ -28,6 +28,7 @@ import org.pangrova.parser.api.ast.SortItem;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.TimeTravelSpec;
+import org.pangrova.parser.api.ast.UnpivotClause;
 import org.pangrova.parser.api.ast.ValuesTable;
 import org.pangrova.parser.api.ast.WindowSpec;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
@@ -588,8 +589,17 @@ public final class AstPrinter {
                     .append(printExpr(sample.percentage())).append(')');
             sample.seed().ifPresent(seed -> sb.append(" REPEATABLE(").append(printExpr(seed)).append(')'));
         });
+        ref.unpivotClause().ifPresent(unpivot -> sb.append(' ').append(printUnpivot(unpivot)));
         ref.alias().ifPresent(a -> sb.append(" AS ").append(quote(a)));
         return sb.toString();
+    }
+
+    private String printUnpivot(UnpivotClause unpivot) {
+        String columns = unpivot.sourceColumns().stream().map(column -> printId(column.column())
+                        + column.alias().map(label -> " AS " + printLiteral(Literal.ofString(label))).orElse(""))
+                .collect(Collectors.joining(", "));
+        return "UNPIVOT " + unpivot.nullHandling().name() + " NULLS (" + printId(unpivot.valueColumn())
+                + " FOR " + printId(unpivot.nameColumn()) + " IN (" + columns + "))";
     }
 
     private String printTimeTravel(TimeTravelSpec tt) {

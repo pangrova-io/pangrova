@@ -432,14 +432,16 @@ public final class AstToSqlNodeConverter {
         // axisList: the FOR column(s)
         SqlNodeList axisList = new SqlNodeList(
                 List.of(new SqlIdentifier(unpivot.nameColumn().parts(), POS)), POS);
-        // inList: each source column as a SqlNodeList entry
+        // A source tuple and its optional axis-value tuple are distinct operands.
         List<SqlNode> inItems = unpivot.sourceColumns().stream().map(col -> {
-            SqlIdentifier colId = new SqlIdentifier(col.column().parts(), POS);
+            SqlNodeList sourceColumns = new SqlNodeList(
+                    List.of(new SqlIdentifier(col.column().parts(), POS)), POS);
             if (col.alias().isPresent()) {
-                SqlNode alias = SqlLiteral.createCharString(col.alias().get(), POS);
-                return (SqlNode) new SqlNodeList(List.of(colId, alias), POS);
+                SqlNodeList axisValues = new SqlNodeList(
+                        List.of(SqlLiteral.createCharString(col.alias().get(), POS)), POS);
+                return (SqlNode) SqlStdOperatorTable.AS.createCall(POS, sourceColumns, axisValues);
             }
-            return (SqlNode) new SqlNodeList(List.of(colId), POS);
+            return (SqlNode) sourceColumns;
         }).toList();
         SqlNodeList inList = new SqlNodeList(inItems, POS);
         return new SqlUnpivot(POS, source, includeNulls, measureList, axisList, inList);
