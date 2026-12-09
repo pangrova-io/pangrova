@@ -1,8 +1,11 @@
 #include "engine/resource/ScopedArtifactStorage.h"
+#include "engine/resource/NativeMultipartTransfer.h"
 #include "engine/resource/s3/S3ScopedArtifactStorage.h"
 
 #ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/oss/OssScopedArtifactStorage.h"
+#include "engine/resource/oss/OssProviderSession.h"
+#include "engine/resource/oss/OssSdkMultipartClient.h"
 #endif
 
 #include <stdexcept>
@@ -22,6 +25,23 @@ std::unique_ptr<ScopedArtifactStorage> openScopedArtifactStorage(
     throw std::invalid_argument("Unknown scoped artifact provider");
   }
   return openScopedS3ArtifactStorage(binding);
+}
+
+std::unique_ptr<ScopedMultipartTransport> openScopedMultipartTransport(
+    ArtifactObjectProvider provider, const std::string& binding, std::string_view uri,
+    const std::string& workerCaBundle) {
+  if (provider == ArtifactObjectProvider::OSS) {
+#ifdef PANGROVA_LINK_OSS_READER
+    protocol::v2::ObjectStoreExecutionBinding parsed;
+    if (binding.empty() || binding.size() > 64 * 1024 || !parsed.ParseFromString(binding)) {
+      throw std::invalid_argument("Invalid scoped OSS multipart storage binding");
+    }
+    return openScopedOssMultipartClient(parsed, uri, workerCaBundle);
+#else
+    throw std::invalid_argument("Native OSS multipart transport is not linked");
+#endif
+  }
+  throw std::invalid_argument("Provider has no original Native multipart transport");
 }
 
 }  // namespace pangrova::resource
