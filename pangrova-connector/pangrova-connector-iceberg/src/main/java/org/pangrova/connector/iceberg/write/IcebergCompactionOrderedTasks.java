@@ -16,7 +16,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Invocation-owned canonical order of SDK-selected compactable file tasks.
@@ -34,10 +36,7 @@ final class IcebergCompactionOrderedTasks implements AutoCloseable {
 
     private record Entry(String key, byte[] wire) {}
 
-    @FunctionalInterface
-    interface Receiver {
-        void accept(FileScanTask task, int framedBytes) throws IOException;
-    }
+    record OrderedTask(FileScanTask task, int framedBytes) {}
 
     private final IcebergCompactionGroupPlanner.Window window;
     private final String tableLocation;
@@ -109,51 +108,77 @@ final class IcebergCompactionOrderedTasks implements AutoCloseable {
         }
     }
 
-    void visit(Receiver receiver) throws IOException {
+    /** Opens the single canonical input order, which can be paused between descriptors. */
+    Cursor openCursor() throws IOException {
         if (visited) {
             throw new IllegalStateException("Iceberg compactable task order has already been consumed");
         }
         visited = true;
-        String previous = null;
         if (writer == null) {
             buffered.sort(Comparator.comparing(Entry::key, Utf8Order::compareUnsigned));
-            for (var entry : buffered) {
-                previous = visit(entry.key(), entry.wire(), entry.wire().length, previous, receiver);
-            }
-            return;
+            return new Cursor(buffered.iterator(), null);
         }
         writer.close();
         writer = null;
         // The SDK's external sort may create additional transient runs. The
-        // complete admitted input and the sorter memory are bounded; the host
+        // complete admitted input and sorter memory remain bounded; the host
         // owns any stricter physical scratch quota for its invocation.
         var sorter = new SequenceFile.Sorter(FileSystem.getLocal(conf), Text.class, BytesWritable.class, conf);
         sorter.setMemory((int) Math.max(SORT_MEMORY_MIN_BYTES,
                 Math.min(SORT_MEMORY_MAX_BYTES, window.metadataBytes())));
         sorter.setFactor(16);
         sorter.sort(new org.apache.hadoop.fs.Path[]{file("tasks")}, file("ordered"), true);
-        try (var reader = new SequenceFile.Reader(conf, SequenceFile.Reader.file(file("ordered")))) {
-            var key = new Text();
-            var value = new BytesWritable();
-            while (reader.next(key, value)) {
-                previous = visit(key.toString(), value.getBytes(), value.getLength(), previous, receiver);
-            }
-        }
+        return new Cursor(null, new SequenceFile.Reader(conf, SequenceFile.Reader.file(file("ordered"))));
     }
 
-    private static String visit(String key, byte[] wire, int length, String previous, Receiver receiver)
-            throws IOException {
-        if (previous != null && Utf8Order.compareUnsigned(previous, key) >= 0) {
-            throw new IOException("Iceberg compactable SDK file inventory does not have unique canonical order");
+    /** A single decoded descriptor plus its previous canonical ordering key. */
+    static final class Cursor implements AutoCloseable {
+        private final Iterator<Entry> memory;
+        private SequenceFile.Reader reader;
+        private final Text key = new Text();
+        private final BytesWritable value = new BytesWritable();
+        private String previous;
+        private boolean closed;
+
+        Cursor(Iterator<Entry> memory, SequenceFile.Reader reader) {
+            this.memory = memory;
+            this.reader = reader;
         }
-        FileScanTask task;
-        try {
-            task = ScanTaskParser.fromJson(new String(wire, 0, length, StandardCharsets.UTF_8), true);
-        } catch (RuntimeException failure) {
-            throw new IOException("Cannot restore the original ordered Iceberg SDK task", failure);
+
+        Optional<OrderedTask> next() throws IOException {
+            if (closed) throw new IllegalStateException("Iceberg task ordering cursor is closed");
+            if (memory != null) {
+                if (!memory.hasNext()) return Optional.empty();
+                var entry = memory.next();
+                return Optional.of(decode(entry.key(), entry.wire(), entry.wire().length));
+            }
+            return reader.next(key, value)
+                    ? Optional.of(decode(key.toString(), value.getBytes(), value.getLength()))
+                    : Optional.empty();
         }
-        receiver.accept(task, Integer.BYTES + length);
-        return key;
+
+        private OrderedTask decode(String current, byte[] wire, int length) throws IOException {
+            if (previous != null && Utf8Order.compareUnsigned(previous, current) >= 0) {
+                throw new IOException("Iceberg compactable SDK file inventory does not have unique canonical order");
+            }
+            FileScanTask task;
+            try {
+                task = ScanTaskParser.fromJson(new String(wire, 0, length, StandardCharsets.UTF_8), true);
+            } catch (RuntimeException failure) {
+                throw new IOException("Cannot restore the original ordered Iceberg SDK task", failure);
+            }
+            previous = current;
+            return new OrderedTask(task, Integer.BYTES + length);
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (reader != null) {
+                reader.close();
+                reader = null;
+            }
+            closed = true;
+        }
     }
 
     private org.apache.hadoop.fs.Path file(String name) {
@@ -162,13 +187,18 @@ final class IcebergCompactionOrderedTasks implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
-        try (var open = writer) {
-            // Join the owned FileIO writer before removing its private sort files.
-        } finally {
-            if (directory != null
-                    && !FileSystem.getLocal(conf).delete(new org.apache.hadoop.fs.Path(directory.toUri()), true)) {
+        // Only remove private sort files after the owning writer has joined.
+        if (writer != null) {
+            writer.close();
+            writer = null;
+        }
+        if (directory != null) {
+            if (!FileSystem.getLocal(conf).delete(new org.apache.hadoop.fs.Path(directory.toUri()), true)) {
                 throw new IOException("Could not remove Iceberg compaction ordering scratch");
             }
+            directory = null;
         }
+        buffered.clear();
+        bufferedBytes = 0;
     }
 }

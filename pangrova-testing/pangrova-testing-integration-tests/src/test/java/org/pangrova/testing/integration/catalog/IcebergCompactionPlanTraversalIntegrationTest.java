@@ -28,6 +28,7 @@ import org.pangrova.connector.iceberg.write.IcebergCompactionDataStage;
 import org.pangrova.connector.iceberg.write.IcebergCompactionGroupPlanner;
 import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
 import org.pangrova.coordinator.query.statement.CompactionPageExecution;
+import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
 import org.pangrova.coordinator.query.statement.CompactionSettlementReplay;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
@@ -41,6 +42,7 @@ import javax.sql.DataSource;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -97,9 +99,19 @@ class IcebergCompactionPlanTraversalIntegrationTest {
             var expected = pointPages(first, plan);
             assertThat(expected).hasSize(3);
             assertThat(scans.scans).hasValue(3);
+            assertClean(spool);
+            scans.scans.set(0);
+            var firstAuthority = new JdbcCompactionPageAuthority(db);
+            prepareInterruptedCursor(db, first, plan, expected, scans, spool);
+            // A different connector and real catalog view resume the immutable
+            // prepared metadata prefix without re-sorting on each visit.
+            try (var independent = new HadoopCatalog(new Configuration(), warehouse.toString())) {
+                var reopened = new ObservedTable(independent.loadTable(ID));
+                var next = new IcebergCompactionMaintenance(() -> reopened, limits, window, () -> {});
+                resumePreparedPlan(db, next, plan, expected, reopened, spool);
+            }
             scans.scans.set(0);
             var staged = new AtomicInteger();
-            var firstAuthority = new JdbcCompactionPageAuthority(db);
             var firstExecution = execution(first, firstAuthority, staged);
             var pause = new IllegalStateException("ordinary caller interrupted after one durable settlement");
             assertThatThrownBy(() -> firstExecution.advancePlan(plan, () -> {}, state -> {
@@ -131,6 +143,7 @@ class IcebergCompactionPlanTraversalIntegrationTest {
                 assertThat(progress.stagedOutputFiles()).isEqualTo(3);
                 assertThat(reopened.scans).hasValue(1);
                 assertThat(staged).hasValue(3);
+                assertThat(preparedRows(db, plan)).isZero();
                 assertClean(spool);
                 var publication = next.publish(plan, replay.seal(authority).open(() -> {}), () -> {});
                 assertThat(publication).isEqualTo(new CompactionMaintenance.Publication(6, 3, false));
@@ -145,6 +158,56 @@ class IcebergCompactionPlanTraversalIntegrationTest {
                     assertThat(previous).hasSize(6);
                     assertThat(current).hasSize(3);
                 }
+            }
+        }
+    }
+
+    private static void prepareInterruptedCursor(DataSource db, IcebergCompactionMaintenance first,
+            CompactionPlan plan, List<CompactionPlanPage> expected, ObservedTable scans, Path spool) throws Exception {
+        var authority = new JdbcCompactionPageAuthority(db);
+        var start = CompactionPlanPage.Cursor.start(plan);
+        try (var preparation = new CompactionPlanPreparation(plan, first, authority)) {
+            assertThat(preparation.prepareVisit(start, 1, Duration.ofSeconds(30), () -> {})).isTrue();
+            assertThat(preparedRows(db, plan)).isEqualTo(1);
+            assertThat(authority.planPreparation(plan).orElseThrow().sealed()).isFalse();
+            assertThat(authority.load(expected.get(0).cursor())).isEmpty();
+            assertThat(scans.scans).hasValue(1);
+            // Six SDK descriptors exceed the two-file in-memory sorting window.
+            try (var files = Files.list(spool)) {
+                assertThat(files).isNotEmpty();
+            }
+        }
+        assertClean(spool);
+    }
+
+    private static void resumePreparedPlan(DataSource db, IcebergCompactionMaintenance next,
+            CompactionPlan plan, List<CompactionPlanPage> expected, ObservedTable scans, Path spool) throws Exception {
+        var authority = new JdbcCompactionPageAuthority(db);
+        var start = CompactionPlanPage.Cursor.start(plan);
+        int visits = 0;
+        try (var preparation = new CompactionPlanPreparation(plan, next, authority)) {
+            while (preparation.prepareVisit(start, 1, Duration.ofSeconds(30), () -> {})) {
+                visits++;
+                assertThat(preparedRows(db, plan)).isEqualTo(Math.max(1, visits));
+                assertThat(scans.scans).hasValue(1);
+                for (var page : expected) assertThat(authority.load(page.cursor())).isEmpty();
+            }
+        }
+        assertThat(visits).isEqualTo(expected.size());
+        var prepared = authority.planPreparation(plan).orElseThrow();
+        assertThat(prepared.sealed()).isTrue();
+        for (var page : expected) assertThat(prepared.page(page.cursor())).isEqualTo(page);
+        assertClean(spool);
+    }
+
+    private static long preparedRows(DataSource db, CompactionPlan plan) throws Exception {
+        try (var conn = db.getConnection(); var query = conn.prepareStatement("""
+                SELECT count(*) FROM compaction_prepared_plan_pages WHERE run_id=?
+                """)) {
+            query.setObject(1, plan.run().runId());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getLong(1);
             }
         }
     }

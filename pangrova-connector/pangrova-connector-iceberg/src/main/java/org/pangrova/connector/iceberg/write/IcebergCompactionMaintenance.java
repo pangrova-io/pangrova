@@ -23,6 +23,7 @@ import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -117,18 +118,88 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
 
     private void visitOriginalPages(CompactionPlan plan, Consumer<CompactionPlanPage> visitor,
             Runnable requireAuthority) {
-        requireAuthority.run();
+        try (var cursor = openPlanCursor(plan, requireAuthority).orElseThrow()) {
+            while (true) {
+                var page = cursor.next(requireAuthority);
+                visitor.accept(page);
+                requireAuthority.run();
+                if (page.next().isEmpty()) return;
+            }
+        }
+    }
+
+    @Override
+    public Optional<PlanPageCursor> openPlanCursor(CompactionPlan plan, Runnable checkpoint) {
+        checkpoint.run();
         var table = readTable();
         requireIdentity(plan, table);
         long snapshot = requireSnapshot(plan, table);
-        planGroups(table, snapshot, CompactionPlanPage.Cursor.start(plan), page -> {
-            requireAuthority.run();
-            visitor.accept(page);
-            requireAuthority.run();
-            return true;
-        }, requireAuthority);
-        requireSnapshot(plan, table);
-        requireAuthority.run();
+        try {
+            return Optional.of(new OriginalPlanCursor(table, snapshot, plan, checkpoint));
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot open original Iceberg metadata traversal", failure);
+        }
+    }
+
+    /** Owns one SDK-ordered group traversal and at most two completed lookahead pages. */
+    private final class OriginalPlanCursor implements PlanPageCursor {
+        private final Table table;
+        private final CompactionPlan plan;
+        private final ArrayDeque<CompactionPlanPage> ready = new ArrayDeque<>(2);
+        private final PageGroups pages;
+        private IcebergCompactionGroupPlanner.GroupCursor groups;
+        private boolean finished;
+
+        OriginalPlanCursor(Table table, long snapshot, CompactionPlan plan, Runnable checkpoint) throws IOException {
+            this.table = table;
+            this.plan = plan;
+            var admitted = limits.forAdmission(plan.budget());
+            pages = new PageGroups(table, snapshot, CompactionPlanPage.Cursor.start(plan), page -> {
+                if (ready.size() == 2) {
+                    throw new IllegalStateException("Iceberg metadata lookahead exceeded its page window");
+                }
+                ready.addLast(page);
+                return true;
+            }, admitted.targetFileBytes());
+            groups = IcebergCompactionGroupPlanner.openCursor(table, snapshot, admitted, window,
+                    maxGroupWireBytes(plan.budget()), checkpoint);
+        }
+
+        @Override
+        public CompactionPlanPage next(Runnable checkpoint) {
+            if (groups == null || finished && ready.isEmpty()) {
+                throw new IllegalStateException("Original Iceberg metadata traversal is complete");
+            }
+            try {
+                while (ready.isEmpty()) {
+                    checkpoint.run();
+                    var group = groups.next(checkpoint);
+                    if (group.isPresent()) {
+                        pages.accept(group.orElseThrow());
+                    } else {
+                        pages.finish();
+                        requireSnapshot(plan, table);
+                        finished = true;
+                    }
+                }
+                checkpoint.run();
+                return ready.removeFirst();
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot advance original Iceberg metadata traversal", failure);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (groups == null) return;
+            try {
+                groups.close();
+                groups = null;
+                ready.clear();
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot close original Iceberg metadata traversal", failure);
+            }
+        }
     }
 
     @Override
@@ -253,18 +324,28 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
             Predicate<CompactionPlanPage> receiver, Runnable checkpoint) {
         var budget = cursor.plan().budget();
         var admitted = limits.forAdmission(budget);
-        // Base64 must fit the neutral per-reference limit before paging.
-        int maxGroupWire = Math.min(IcebergCompactionGroupCodec.MAX_WIRE_BYTES,
-                budget.maxReferenceBytesPerGroup() / 4 * 3);
         var pages = new PageGroups(table, snapshot, cursor, receiver, admitted.targetFileBytes());
-        try {
-            IcebergCompactionGroupPlanner.plan(table, snapshot, admitted, window, maxGroupWire, pages::accept);
+        try (var groups = IcebergCompactionGroupPlanner.openCursor(table, snapshot, admitted, window,
+                maxGroupWireBytes(budget), checkpoint)) {
+            // Point reads still validate the complete original ordered SDK
+            // inventory, as before; only the requested page is returned.
+            while (true) {
+                var group = groups.next(checkpoint);
+                if (group.isEmpty()) break;
+                pages.accept(group.orElseThrow());
+            }
             checkpoint.run();
             pages.finish();
             checkpoint.run();
         } catch (IOException failure) {
             throw new UncheckedIOException("Iceberg compaction planning failed", failure);
         }
+    }
+
+    private static int maxGroupWireBytes(CompactionPlan.Budget budget) {
+        // Base64 must fit the neutral per-reference limit before paging.
+        return Math.min(IcebergCompactionGroupCodec.MAX_WIRE_BYTES,
+                budget.maxReferenceBytesPerGroup() / 4 * 3);
     }
 
     /**

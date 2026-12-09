@@ -8,11 +8,13 @@ import org.pangrova.common.api.annotation.Internal;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Format-local bounded candidate grouping for whole, unsorted Parquet files without row deletes.
@@ -76,24 +78,110 @@ public final class IcebergCompactionGroupPlanner {
     /** Independently bounds one encoded group while retaining the configured ordering window. */
     static Summary plan(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
             Window window, int maxGroupWireBytes, Receiver receiver) throws IOException {
+        Objects.requireNonNull(receiver, "receiver");
+        try (var cursor = openCursor(table, snapshot, limits, window, maxGroupWireBytes, () -> {})) {
+            for (var group = cursor.next(() -> {}); group.isPresent(); group = cursor.next(() -> {})) {
+                receiver.accept(group.orElseThrow());
+            }
+            return cursor.summary();
+        }
+    }
+
+    /** One original SDK scan and canonical sort, followed by a resumable bounded group traversal. */
+    static GroupCursor openCursor(Table table, long snapshot, IcebergCompactionDataStage.Limits limits,
+            Window window, int maxGroupWireBytes, Runnable checkpoint) throws IOException {
         Objects.requireNonNull(table, "table");
         if (table.currentSnapshot() == null || table.currentSnapshot().snapshotId() != snapshot
                 || (table.sortOrder() != null && !table.sortOrder().isUnsorted())) {
             throw new IllegalArgumentException(
                     "Iceberg plain compaction planning requires its original unsorted snapshot");
         }
-        var planner = new PartitionWindows(table, snapshot, limits, window, maxGroupWireBytes, receiver);
-        try (var ordered = new IcebergCompactionOrderedTasks(window, table.location())) {
+        var ready = new ArrayDeque<Group>();
+        var planner = new PartitionWindows(table, snapshot, limits, window, maxGroupWireBytes, ready::addLast);
+        var ordered = new IcebergCompactionOrderedTasks(window, table.location());
+        IcebergCompactionOrderedTasks.Cursor source = null;
+        try {
+            checkpoint.run();
             try (var tasks = table.newScan().useSnapshot(snapshot).planFiles()) {
                 for (var task : tasks) {
+                    checkpoint.run();
                     byte[] wire = planner.prepare(task);
                     if (wire != null) {
                         ordered.add(task, wire);
                     }
                 }
             }
-            ordered.visit(planner::addEligible);
-            return planner.finish();
+            checkpoint.run();
+            source = ordered.openCursor();
+            checkpoint.run();
+            return new GroupCursor(ordered, source, planner, ready);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                if (source != null) source.close();
+                ordered.close();
+            } catch (IOException | RuntimeException | Error cleanup) {
+                if (cleanup != failure) failure.addSuppressed(cleanup);
+            }
+            throw failure;
+        }
+    }
+
+    /**
+     * Drains emitted groups before reading another ordered task. One input can
+     * evict several buffers, but the queue is limited to that single bounded
+     * active window; it can never accumulate a table-wide set of groups.
+     */
+    static final class GroupCursor implements AutoCloseable {
+        private final IcebergCompactionOrderedTasks ordered;
+        private IcebergCompactionOrderedTasks.Cursor source;
+        private final PartitionWindows planner;
+        private final ArrayDeque<Group> ready;
+        private boolean exhausted;
+        private boolean complete;
+
+        GroupCursor(IcebergCompactionOrderedTasks ordered, IcebergCompactionOrderedTasks.Cursor source,
+                PartitionWindows planner, ArrayDeque<Group> ready) {
+            this.ordered = ordered;
+            this.source = source;
+            this.planner = planner;
+            this.ready = ready;
+        }
+
+        Optional<Group> next(Runnable checkpoint) throws IOException {
+            if (source == null) throw new IllegalStateException("Iceberg compaction group cursor is closed");
+            while (ready.isEmpty()) {
+                checkpoint.run();
+                if (!exhausted) {
+                    var task = source.next();
+                    if (task.isPresent()) {
+                        var descriptor = task.orElseThrow();
+                        planner.addEligible(descriptor.task(), descriptor.framedBytes());
+                        continue;
+                    }
+                    exhausted = true;
+                }
+                if (!planner.finishOne()) {
+                    complete = true;
+                    return Optional.empty();
+                }
+            }
+            checkpoint.run();
+            return Optional.of(ready.removeFirst());
+        }
+
+        Summary summary() {
+            if (!complete) throw new IllegalStateException("Original Iceberg group traversal is incomplete");
+            return planner.summary();
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (source != null) {
+                source.close();
+                source = null;
+            }
+            ordered.close();
+            ready.clear();
         }
     }
 
@@ -233,10 +321,20 @@ public final class IcebergCompactionGroupPlanner {
             groups++;
         }
 
+        boolean finishOne() throws IOException {
+            if (pending.isEmpty()) return false;
+            evict();
+            return true;
+        }
+
         Summary finish() throws IOException {
-            while (!pending.isEmpty()) {
-                evict();
+            while (finishOne()) {
+                // Flush the existing bounded partition windows.
             }
+            return summary();
+        }
+
+        Summary summary() {
             return new Summary(scanned, selected, deferred, other, groups,
                     peakPartitions, peakFiles, peakMetadataBytes);
         }
