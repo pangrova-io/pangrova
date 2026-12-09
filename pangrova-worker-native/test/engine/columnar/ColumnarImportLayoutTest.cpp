@@ -42,7 +42,7 @@ TEST(ColumnarImportLayoutTest, SlicedArrowOwnerSurvivesUntilExportedBatchConsump
     ASSERT_TRUE(normalized->ValidateFull().ok());
     EXPECT_TRUE(normalized->Equals(*input));
     EXPECT_GT(usage.copiedBytes, 0);
-    EXPECT_EQ(usage.allocatedOffsetBytes, 0);
+    EXPECT_EQ(usage.allocatedOffsetBytes, normalized->column(1)->data()->buffers[1]->capacity());
     EXPECT_EQ(normalized->column(0)->data()->buffers[1]->data(),
               original->column(0)->data()->buffers[1]->data() + sizeof(int64_t));
     ArrowCData exported;
@@ -57,6 +57,51 @@ TEST(ColumnarImportLayoutTest, SlicedArrowOwnerSurvivesUntilExportedBatchConsump
     EXPECT_TRUE(reopened->Equals(*input));
   }
   EXPECT_TRUE(retained.expired());
+}
+
+template <typename Builder, typename Array>
+void expectVariableWindow(const std::shared_ptr<arrow::DataType>& type) {
+  constexpr int64_t prefixBytes = 2 * 1024 * 1024;
+  Builder builder;
+  ASSERT_TRUE(builder.Append(std::string(prefixBytes, 'p')).ok());
+  ASSERT_TRUE(builder.AppendNull().ok());
+  ASSERT_TRUE(builder.Append("lake").ok());
+  ASSERT_TRUE(builder.Append("").ok());
+  ASSERT_TRUE(builder.Append("river").ok());
+  ASSERT_TRUE(builder.Append(std::string(prefixBytes, 's')).ok());
+  auto full = std::static_pointer_cast<Array>(builder.Finish().ValueOrDie());
+  auto schema = arrow::schema({arrow::field("media", type, true,
+      arrow::key_value_metadata({"logical"}, {"visible-bytes"}))});
+  auto pool = std::make_shared<memory::ColumnarMemoryPool>(
+      pangrova::test::testLeafPool("visible-variable-import"));
+  auto source = arrow::RecordBatch::Make(schema, 4, {full->Slice(1, 4)});
+  ColumnarImportUsage usage;
+  auto result = normalizeImportLayout(*source, pool, usage).ValueOrDie();
+  ASSERT_TRUE(result->ValidateFull().ok());
+  EXPECT_TRUE(result->Equals(*source));
+  EXPECT_TRUE(result->schema()->Equals(*schema, true));
+  auto actual = std::static_pointer_cast<Array>(result->column(0));
+  EXPECT_EQ(actual->offset(), 0);
+  EXPECT_EQ(actual->value_offset(0), 0);
+  EXPECT_EQ(actual->value_data()->size(), 9);
+  EXPECT_EQ(actual->value_data()->data(), full->value_data()->data() + prefixBytes);
+  EXPECT_EQ(usage.allocatedOffsetBytes, actual->value_offsets()->capacity());
+  EXPECT_EQ(usage.copiedBytes, 1);
+  ColumnarImportUsage prefixUsage;
+  auto prefix = arrow::RecordBatch::Make(schema, 1, {full->Slice(0, 1)});
+  auto retainedPrefix = normalizeImportLayout(*prefix, pool, prefixUsage).ValueOrDie();
+  EXPECT_TRUE(retainedPrefix->Equals(*prefix));
+  auto prefixArray = std::static_pointer_cast<Array>(retainedPrefix->column(0));
+  EXPECT_EQ(prefixArray->value_data()->data(), full->value_data()->data());
+  EXPECT_EQ(prefixArray->value_data()->size(), prefixBytes);
+  EXPECT_EQ(prefixUsage.allocatedOffsetBytes, 0);
+}
+
+TEST(ColumnarImportLayoutTest, VariableWidthImportsOnlyVisiblePayloadWithoutCopying) {
+  expectVariableWindow<arrow::StringBuilder, arrow::StringArray>(arrow::utf8());
+  expectVariableWindow<arrow::BinaryBuilder, arrow::BinaryArray>(arrow::binary());
+  expectVariableWindow<arrow::LargeStringBuilder, arrow::LargeStringArray>(arrow::large_utf8());
+  expectVariableWindow<arrow::LargeBinaryBuilder, arrow::LargeBinaryArray>(arrow::large_binary());
 }
 
 TEST(ColumnarImportLayoutTest, SlicedCanonicalUuidPreservesTypeAndSharesBigEndianPayload) {
@@ -175,8 +220,12 @@ TEST(ColumnarImportLayoutTest, LargeListImportsOnlyVisibleLogicalSequenceWithNul
   EXPECT_EQ(visible->GetString(0), "lake");
   EXPECT_TRUE(visible->IsNull(1));
   EXPECT_EQ(visible->GetString(2), "river");
-  EXPECT_EQ(visible->data()->buffers.at(2), full->values()->data()->buffers.at(2));
-  EXPECT_EQ(usage.allocatedOffsetBytes, actual->data()->buffers.at(1)->capacity());
+  auto originalValues = std::static_pointer_cast<arrow::StringArray>(full->values());
+  EXPECT_EQ(visible->value_data()->data(),
+      originalValues->value_data()->data() + originalValues->value_offset(2));
+  EXPECT_EQ(visible->value_data()->size(), 9);
+  EXPECT_EQ(usage.allocatedOffsetBytes,
+      actual->data()->buffers.at(1)->capacity() + visible->value_offsets()->capacity());
 
   ArrowCData exported;
   ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());
@@ -246,12 +295,20 @@ TEST(ColumnarImportLayoutTest, SlicedListAndMapImportOnlyTheirVisibleChildren) {
   EXPECT_EQ(list->values()->length(), 3);
   EXPECT_EQ(map->keys()->length(), 2);
   EXPECT_EQ(map->items()->length(), 2);
+  auto listValues = std::static_pointer_cast<arrow::StringArray>(list->values());
+  auto mapKeys = std::static_pointer_cast<arrow::StringArray>(map->keys());
   EXPECT_EQ(usage.allocatedOffsetBytes,
-      list->value_offsets()->capacity() + map->value_offsets()->capacity());
-  auto fullValues = std::static_pointer_cast<arrow::ListArray>(fullList)->values();
-  EXPECT_EQ(list->values()->data()->buffers.at(2), fullValues->data()->buffers.at(2));
-  auto fullKeys = std::static_pointer_cast<arrow::MapArray>(fullMap)->keys();
-  EXPECT_EQ(map->keys()->data()->buffers.at(2), fullKeys->data()->buffers.at(2));
+      list->value_offsets()->capacity() + map->value_offsets()->capacity() +
+      listValues->value_offsets()->capacity() + mapKeys->value_offsets()->capacity());
+  auto fullValues = std::static_pointer_cast<arrow::StringArray>(
+      std::static_pointer_cast<arrow::ListArray>(fullList)->values());
+  EXPECT_EQ(listValues->value_data()->data(),
+      fullValues->value_data()->data() + fullValues->value_offset(50000));
+  EXPECT_EQ(listValues->value_data()->size(), 9);
+  auto fullKeys = std::static_pointer_cast<arrow::StringArray>(
+      std::static_pointer_cast<arrow::MapArray>(fullMap)->keys());
+  EXPECT_EQ(mapKeys->value_data()->data(), fullKeys->value_data()->data() + fullKeys->value_offset(50000));
+  EXPECT_EQ(mapKeys->value_data()->size(), 11);
 
   ArrowCData exported;
   ASSERT_TRUE(arrow::ExportRecordBatch(*normalized, &exported.array, &exported.schema).ok());

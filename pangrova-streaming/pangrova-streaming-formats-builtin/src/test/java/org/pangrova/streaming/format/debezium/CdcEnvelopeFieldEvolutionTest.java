@@ -5,6 +5,7 @@ import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
@@ -16,7 +17,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p><b>Validates: Requirements 1.58, 2.58</b></p>
  *
- * <p>Tests cover:
+ * <p>Tests cover:</p>
  * <ul>
  *   <li>Extra unknown fields in CDC events are preserved (schema evolution)</li>
  *   <li>Missing optional fields use defaults</li>
@@ -89,7 +90,8 @@ class CdcEnvelopeFieldEvolutionTest {
         assertThat(after.get("id")).isEqualTo(42);
         assertThat(after.get("name")).isEqualTo("bob");
         assertThat(after.get("active")).isEqualTo(true);
-        assertThat(after.get("score")).isEqualTo(3.14);
+        assertThat(after.get("score")).isEqualTo(new BigDecimal("3.14"));
+        assertThat(after.getDouble("score", 0)).isEqualTo(3.14);
 
         assertThat(envelope.sourceInfo())
                 .containsEntry("db", "testdb")

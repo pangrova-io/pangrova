@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace arrow { class MemoryPool; }
-namespace arrow::io { class ReadableFile; }
+namespace arrow::io { class InputStream; class ReadableFile; }
 namespace arrow::ipc { class RecordBatchStreamReader; }
 
 namespace pangrova::resource {
@@ -59,6 +59,10 @@ class VerifiedTabularRangeReader final {
   struct OpenedFile {
     TabularRangeFile descriptor;
     std::shared_ptr<arrow::io::ReadableFile> file;
+    // Discovered by full receipt preflight; dictionary-free native-endian
+    // streams can start at the first selected complete batch message.
+    int64_t selected_message_offset{0};
+    uint64_t selected_message_row{0};
   };
   VerifiedTabularRangeReader(
       std::shared_ptr<arrow::Schema> source_schema, std::vector<int> included,
@@ -68,7 +72,7 @@ class VerifiedTabularRangeReader final {
 
   arrow::Status live() const;
   arrow::Status verifyIdentity(const OpenedFile& object);
-  arrow::Status verify(const OpenedFile& object);
+  arrow::Status verify(OpenedFile& object);
   arrow::Status validateBatch(const arrow::RecordBatch& batch,
       const std::vector<int>& included) const;
   arrow::Result<std::shared_ptr<arrow::ipc::RecordBatchStreamReader>> projectedReader(
@@ -86,6 +90,7 @@ class VerifiedTabularRangeReader final {
   size_t current_file_{0};
   uint64_t object_position_{0};
   std::shared_ptr<arrow::ipc::RecordBatchStreamReader> current_reader_;
+  std::shared_ptr<arrow::io::InputStream> current_message_stream_;
   std::shared_ptr<arrow::RecordBatch> pending_;
   int64_t pending_position_{0};
   int64_t pending_end_{0};

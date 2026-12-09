@@ -24,6 +24,7 @@
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "capabilities/artifact/TabularExportWriter.h"
 #include "capabilities/artifact/TrainingReadOperator.h"
+#include "engine/observability/ColumnarReadMetrics.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -595,6 +596,24 @@ TEST_F(ArtifactBuildExecutionTest, ReadsNonzeroProjectedImmutableTabularRange) {
   ASSERT_EQ(task->numRunningDrivers(), 0);
   EXPECT_EQ(countries, (std::vector<std::optional<std::string>>{"SG", std::nullopt, "DE", "FR"}));
   EXPECT_EQ(ids, (std::vector<int64_t>{20, 30, 40, 50}));
+  uint64_t copiedBytes = 0, offsetBytes = 0;
+  const auto stats = task->taskStats();
+  for (const auto& pipeline : stats.pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      const auto copied = op.runtimeStats.find(std::string(observability::kColumnarReadCopiedBytes));
+      if (copied != op.runtimeStats.end()) {
+        EXPECT_EQ(copied->second.unit, fv::RuntimeCounter::Unit::kBytes);
+        copiedBytes += copied->second.sum;
+      }
+      const auto offsets = op.runtimeStats.find(std::string(observability::kColumnarReadOffsetBytes));
+      if (offsets != op.runtimeStats.end()) {
+        EXPECT_EQ(offsets->second.unit, fv::RuntimeCounter::Unit::kBytes);
+        offsetBytes += offsets->second.sum;
+      }
+    }
+  }
+  EXPECT_EQ(copiedBytes, 2);
+  EXPECT_GT(offsetBytes, 0);
 }
 
 TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {

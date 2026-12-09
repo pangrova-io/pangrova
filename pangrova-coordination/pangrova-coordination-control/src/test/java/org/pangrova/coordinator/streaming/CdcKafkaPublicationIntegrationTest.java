@@ -1,0 +1,35 @@
+package org.pangrova.coordinator.streaming;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.postgres.MigratedPostgres;
+import org.postgresql.ds.PGSimpleDataSource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+
+import java.nio.file.Path;
+
+@Testcontainers
+class CdcKafkaPublicationIntegrationTest extends ContainerTestBase {
+
+    @Container
+    private static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.0")
+            .withEnv("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+            .withEnv("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1");
+
+    @TempDir Path warehouse;
+
+    @Test
+    void officialKafkaTransactionAcrossPartitionsPublishesPaimonAndRecoversDurableCheckpoint() throws Exception {
+        CdcTypedJsonPublicationIntegrationTest.verifyPaimonKafkaPublication(
+                (PGSimpleDataSource) MigratedPostgres.create(), warehouse, KAFKA.getBootstrapServers());
+    }
+
+    @Test
+    void officialKafkaTransactionAcrossPartitionsPublishesIcebergAndRecoversDurableCheckpoint() throws Exception {
+        CdcTypedJsonPublicationIntegrationTest.verifyIcebergKafkaPublication(
+                (PGSimpleDataSource) MigratedPostgres.create(), warehouse, KAFKA.getBootstrapServers());
+    }
+}

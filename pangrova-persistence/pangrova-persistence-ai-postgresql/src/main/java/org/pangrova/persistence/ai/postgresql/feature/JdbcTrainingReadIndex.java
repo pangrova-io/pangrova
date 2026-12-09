@@ -286,7 +286,10 @@ final class JdbcTrainingReadIndex {
         }
     }
 
-    /** The index seek examines at most one page plus its budget-exceeding boundary segment. */
+    /**
+     * The primary-key seeks bound both ends of the requested range before loading output receipts.
+     * Retain one extra segment beyond the object budget to verify the exact page boundary.
+     */
     static IndexedPage page(Connection connection, Version version, GenerationManifest manifest, Header header,
             long start, long stop, long maxBytes, int maxObjects) throws SQLException {
         if (start < 0 || start >= stop || stop > manifest.rowCount() || maxBytes <= 0
@@ -299,7 +302,12 @@ final class JdbcTrainingReadIndex {
         try (var query = connection.prepareStatement("""
                 SELECT s.segment_index,s.row_start,s.row_stop,s.merkle_proof,o.*
                 FROM (SELECT * FROM training_dataset_read_segments
-                    WHERE tenant_id=? AND job_id=? AND row_stop>? ORDER BY row_stop LIMIT ?) s
+                    WHERE tenant_id=? AND job_id=? AND row_stop>?
+                        AND row_stop<=COALESCE((SELECT terminal.row_stop
+                            FROM training_dataset_read_segments terminal
+                            WHERE terminal.tenant_id=? AND terminal.job_id=? AND terminal.row_stop>=?
+                            ORDER BY terminal.row_stop LIMIT 1), ?)
+                        AND row_start<? ORDER BY row_stop LIMIT ?) s
                 LEFT JOIN LATERAL (SELECT * FROM artifact_build_outputs o
                     WHERE o.tenant_id=s.tenant_id AND o.job_id=s.job_id
                         AND o.page_id=s.page_id AND o.object_id=s.object_id LIMIT 1) o ON TRUE
@@ -307,7 +315,11 @@ final class JdbcTrainingReadIndex {
                 """)) {
             bind(query, version);
             query.setLong(3, start);
-            query.setInt(4, maxObjects + 1);
+            bind(query, version, 4);
+            query.setLong(6, stop);
+            query.setLong(7, stop);
+            query.setLong(8, stop);
+            query.setInt(9, maxObjects + 1);
             String binding = binding(version, manifest);
             try (var rows = query.executeQuery()) {
                 while (rows.next()) {
@@ -389,8 +401,12 @@ final class JdbcTrainingReadIndex {
     }
 
     private static void bind(PreparedStatement statement, Version version) throws SQLException {
-        statement.setString(1, version.definition().key().id().tenantId());
-        statement.setString(2, version.export().orElseThrow().jobId());
+        bind(statement, version, 1);
+    }
+
+    private static void bind(PreparedStatement statement, Version version, int first) throws SQLException {
+        statement.setString(first, version.definition().key().id().tenantId());
+        statement.setString(first + 1, version.export().orElseThrow().jobId());
     }
 
     private static GenerationOutput output(ResultSet rows) throws SQLException {

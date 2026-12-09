@@ -4,7 +4,6 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
-import org.apache.paimon.manifest.FileKind;
 import org.apache.paimon.manifest.ManifestCommittable;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
@@ -14,7 +13,6 @@ import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableCommitImpl;
-import org.apache.paimon.table.source.ScanMode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -26,11 +24,9 @@ import org.pangrova.types.value.TypedRow;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.HexFormat;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.TreeMap;
 
 /**
@@ -45,8 +41,6 @@ final class PaimonCompaction {
     private static final String EMPTY_EFFECT = "pangrova.compaction.empty-effect";
 
     private PaimonCompaction() {}
-
-    private record PartitionBucket(BinaryRow partition, int bucket) {}
 
     /** The actual SDK snapshot, not a guessed current catalog head. */
     record Receipt(long snapshotId, String snapshotUuid, String commitUser) {}
@@ -104,45 +98,47 @@ final class PaimonCompaction {
         // Maintenance targets the captured current snapshot, not a query's historical,
         // incremental, or latest-delta startup selection. The SDK hash and global-key
         // bucket modes share physical partition/bucket identity.
-        Set<PartitionBucket> planned = snapshotBuckets(table, before);
-        if (planned.isEmpty()) {
-            return noWork(0, Optional.empty());
-        }
         var ignoreEmpty = Options.fromMap(table.options())
                 .getOptional(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT).orElse(true);
-        boolean noDataChange;
-        try (var io = new IOManagerImpl(tempDir);
-             var writer = table.newWrite(commitUser).withIgnorePreviousFiles(false);
-             var commit = openCompactionCommit(table, commitUser, ignoreEmpty)) {
-            writer.withIOManager(io);
-            for (var key : planned) {
-                writer.compact(key.partition(), key.bucket(), true);
+        // The SDK's append spill threshold is a resource hint, but spilling
+        // does not release the per-bucket resource containers.
+        int writerWindow = Math.max(1, table.coreOptions().writeMaxWritersToSpill());
+        var messages = new ArrayList<CommitMessage>();
+        int planned = 0;
+        // The exact SDK manifest traversal finishes into a bounded local sort
+        // before opening any data writer. Consume one unique group at a time,
+        // not a table-wide in-memory set of physical partitions and buckets.
+        try (var groups = PaimonCompactionBucketPlan.open(table, before, tempDir)) {
+            var key = groups.next();
+            while (key != null) {
+                try (var io = new IOManagerImpl(tempDir);
+                     var writer = table.newWrite(commitUser).withIgnorePreviousFiles(false)) {
+                    writer.withIOManager(io);
+                    int opened = 0;
+                    while (key != null && opened < writerWindow) {
+                        writer.compact(key.partition(), key.bucket(), true);
+                        opened++;
+                        planned = Math.incrementExact(planned);
+                        key = groups.next();
+                    }
+                    messages.addAll(writer.prepareCommit());
+                }
             }
-            var messages = writer.prepareCommit();
-            noDataChange = messages.stream().allMatch(
-                    message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
-            publish(commit, messages, before, planned.size(), noDataChange, controlled);
+        }
+        if (planned == 0) return noWork(0, Optional.empty());
+        // The metadata sort and all writer windows are already closed. One
+        // original SDK commit publishes every prepared effect atomically.
+        boolean noDataChange = messages.stream().allMatch(
+                message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
+        try (var commit = openCompactionCommit(table, commitUser, ignoreEmpty)) {
+            publish(commit, messages, before, planned, noDataChange, controlled);
         }
 
         // The SDK call already acknowledged. A later observation failure is not
         // an opposite write outcome and must not turn a committed rewrite into
         // a failed procedure. Read only the uniquely owned snapshot, never a
         // concurrent writer's latest snapshot.
-        return observeAcknowledged(table, before, commitUser, planned.size(), noDataChange, controlled);
-    }
-
-    /** Enumerate unique physical groups from the exact immutable SDK manifest selection. */
-    private static Set<PartitionBucket> snapshotBuckets(FileStoreTable table, Snapshot source) {
-        var entries = table.store().newScan().withSnapshot(source).withKind(ScanMode.ALL).readFileIterator();
-        Set<PartitionBucket> groups = new LinkedHashSet<>();
-        while (entries.hasNext()) {
-            var entry = entries.next();
-            if (entry.kind() != FileKind.ADD) {
-                throw new IllegalStateException("Paimon current snapshot scan returned an unresolved file effect");
-            }
-            groups.add(new PartitionBucket(entry.partition().copy(), entry.bucket()));
-        }
-        return groups;
+        return observeAcknowledged(table, before, commitUser, planned, noDataChange, controlled);
     }
 
     /**

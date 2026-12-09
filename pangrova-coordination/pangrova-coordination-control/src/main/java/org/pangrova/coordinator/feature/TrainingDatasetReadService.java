@@ -701,8 +701,27 @@ public final class TrainingDatasetReadService {
 
     static PageWorker selectPageWorker(WorkerSelector selector, String tenant, long objectBytes,
             Predicate<CapabilityInventory> supportsPage) {
-        var worker = selector.selectMatching(tenant, candidate -> {
-            if (!supportsPage.test(candidate.capabilityInventory())) return false;
+        var worker = selectPageCandidate(selector, tenant, objectBytes, supportsPage, candidate -> true);
+        try {
+            return recheckPageWorker(selector, worker, objectBytes);
+        } catch (NoAvailableWorkerException departed) {
+            // No Worker task has been issued. Give the same bounded page one
+            // opportunity to use another qualified live incarnation.
+            try {
+                var replacement = selectPageCandidate(selector, tenant, objectBytes, supportsPage,
+                        candidate -> !sameWorkerIncarnation(worker, candidate));
+                return recheckPageWorker(selector, replacement, objectBytes);
+            } catch (NoAvailableWorkerException unavailable) {
+                if (unavailable != departed) departed.addSuppressed(unavailable);
+                throw departed;
+            }
+        }
+    }
+
+    private static WorkerInfo selectPageCandidate(WorkerSelector selector, String tenant, long objectBytes,
+            Predicate<CapabilityInventory> supportsPage, Predicate<WorkerInfo> available) {
+        return selector.selectMatching(tenant, candidate -> {
+            if (!available.test(candidate) || !supportsPage.test(candidate.capabilityInventory())) return false;
             try {
                 return DatasetReadPageTasks.fitsPage(selector.computeResourceLimit(1, 1, candidate), objectBytes);
             } catch (NoAvailableWorkerException departed) {
@@ -710,6 +729,14 @@ public final class TrainingDatasetReadService {
                 return false;
             }
         });
+    }
+
+    private static boolean sameWorkerIncarnation(WorkerInfo first, WorkerInfo second) {
+        return first.workerId().equals(second.workerId())
+                && Objects.equals(first.workerExecutionIdentity(), second.workerExecutionIdentity());
+    }
+
+    private static PageWorker recheckPageWorker(WorkerSelector selector, WorkerInfo worker, long objectBytes) {
         // Filtering is not a reservation. Recheck the exact selected incarnation before issuing work.
         var grant = selector.computeResourceLimit(1, 1, worker);
         if (!DatasetReadPageTasks.fitsPage(grant, objectBytes)) {

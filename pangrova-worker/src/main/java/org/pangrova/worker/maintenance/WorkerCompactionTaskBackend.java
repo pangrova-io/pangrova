@@ -180,6 +180,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         private final CountDownLatch terminal = new CountDownLatch(1);
         private volatile boolean cancelled;
         private boolean started;
+        private Runnable queuedRun;
         private boolean closingLease;
         private Thread runner;
         private CompactionWorkerResources.Lease retainedLease;
@@ -195,10 +196,12 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
         private synchronized void start() {
             if (status != null) return;
             if (started) throw new IllegalStateException("Compaction stage was already started");
+            queuedRun = () -> ExecutorDrain.runOwned(executor, this::run);
             try {
-                executor.execute(() -> ExecutorDrain.runOwned(executor, this::run));
+                executor.execute(queuedRun);
                 started = true;
             } catch (RuntimeException rejected) {
+                queuedRun = null;
                 pending = failed(rejected);
                 publishIfJoined();
                 throw rejected;
@@ -211,6 +214,13 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
             if (runner != null) {
                 runner.interrupt();
             } else {
+                // Remove only this exact not-yet-entered invocation. The task
+                // may already have been dequeued, in which case run() observes
+                // its terminal state before opening a resource lease.
+                if (queuedRun != null) {
+                    executor.remove(queuedRun);
+                    queuedRun = null;
+                }
                 pending = cancelled();
                 // Cancellation never waits behind connector I/O or claims closure of a live lease.
                 publishIfJoined();
@@ -226,6 +236,7 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
 
         private void run() {
             synchronized (this) {
+                queuedRun = null;
                 if (status != null) return;
                 runner = Thread.currentThread();
             }

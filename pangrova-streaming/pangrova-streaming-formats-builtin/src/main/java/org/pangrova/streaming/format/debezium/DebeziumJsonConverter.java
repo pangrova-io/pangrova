@@ -3,7 +3,6 @@ package org.pangrova.streaming.format.debezium;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
-import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcDecodedRecord;
 import org.pangrova.streaming.api.source.SourceRecord;
@@ -15,6 +14,7 @@ import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.format.json.CdcRowParser;
 
+import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -43,7 +43,7 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
 
     static final String FORMAT_ID = "debezium-json";
 
-    private final ObjectMapper objectMapper = JsonMapperFactory.create();
+    private final ObjectMapper objectMapper = CdcRowParser.newMapper();
 
     @Override
     public String formatId() {
@@ -60,8 +60,9 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
         }
         try {
             JsonNode root = objectMapper.readTree(record.value());
-            JsonNode body = root.has("payload") ? root.get("payload") : root;
-            return CdcDecodedRecord.data(List.of(buildEnvelope(body)));
+            boolean wrapped = root.has("payload");
+            JsonNode body = wrapped ? root.get("payload") : root;
+            return CdcDecodedRecord.data(List.of(buildEnvelope(body, wrapped ? root.get("schema") : null)));
         } catch (CdcRecordConversionException e) {
             throw e;
         } catch (Exception e) {
@@ -70,19 +71,16 @@ public final class DebeziumJsonConverter implements CdcRecordConverter {
         }
     }
 
-    private CdcEnvelope buildEnvelope(JsonNode body) {
+    private CdcEnvelope buildEnvelope(JsonNode body, JsonNode schema) throws IOException {
         JsonNode opNode = body.get("op");
         if (opNode == null || opNode.isNull()) {
             throw new CdcRecordConversionException(
                     "Debezium JSON missing required 'op' field", null);
         }
         CdcOperation op = mapOp(opNode.asText());
-        CdcRow before = op == CdcOperation.INSERT
-                ? CdcRowParser.toCdcRow(body.get("before"))
-                : CdcRowParser.requireRow(body.get("before"), "before");
-        CdcRow after = op == CdcOperation.DELETE
-                ? CdcRowParser.toCdcRow(body.get("after"))
-                : CdcRowParser.requireRow(body.get("after"), "after");
+        DebeziumLogicalRows rows = new DebeziumLogicalRows();
+        CdcRow before = rows.decode(body.get("before"), schema, "before", op != CdcOperation.INSERT);
+        CdcRow after = rows.decode(body.get("after"), schema, "after", op != CdcOperation.DELETE);
 
         // The envelope's own timestamp is connector processing time, not database event time.
         Optional<Instant> eventTime = "r".equals(opNode.asText()) ? Optional.empty()

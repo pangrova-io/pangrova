@@ -18,6 +18,7 @@ import org.pangrova.streaming.api.enums.CdcOperation;
 import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 
@@ -236,7 +237,8 @@ class DebeziumJsonConverterTest {
 
         assertThat(env.after().get("i")).isEqualTo(42);
         assertThat(env.after().get("l")).isEqualTo(9999999999L);
-        assertThat(env.after().get("d")).isEqualTo(3.14);
+        assertThat(env.after().get("d")).isEqualTo(new BigDecimal("3.14"));
+        assertThat(env.after().getDouble("d", 0)).isEqualTo(3.14);
         assertThat(env.after().get("b")).isEqualTo(true);
         assertThat(env.after().get("s")).isEqualTo("text");
     }

@@ -1,11 +1,19 @@
 package org.pangrova.streaming.format.json;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.cfg.JsonNodeFeature;
+
+import org.pangrova.common.json.JsonMapperFactory;
 
 import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.exception.CdcRecordConversionException;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -16,6 +24,12 @@ import java.util.Map;
 public final class CdcRowParser {
 
     private CdcRowParser() {}
+
+    /** Retain exact source decimal scale before mapping the decoded row into typed columns. */
+    public static ObjectMapper newMapper() {
+        return JsonMapperFactory.create().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                .configure(JsonNodeFeature.STRIP_TRAILING_BIGDECIMAL_ZEROES, false);
+    }
 
     /**
      * Converts a JSON object node to a {@link CdcRow}.
@@ -32,7 +46,7 @@ public final class CdcRowParser {
         }
         Map<String, Object> columns = new LinkedHashMap<>();
         node.fields().forEachRemaining(
-                entry -> columns.put(entry.getKey(), extractValue(entry.getValue())));
+                entry -> columns.put(entry.getKey(), decodeValue(entry.getValue())));
         return CdcRow.of(columns);
     }
 
@@ -60,16 +74,28 @@ public final class CdcRowParser {
      * Extracts a typed Java value from a JSON value node.
      *
      * @param valueNode JSON value node
-     * @return typed Java value (Integer, Long, Double, Boolean, String, or null)
+     * @return exact scalar, immutable nested list/map, or explicit null
      */
-    private static Object extractValue(JsonNode valueNode) {
+    public static Object decodeValue(JsonNode valueNode) {
         if (valueNode == null || valueNode.isNull()) {
             return null;
         }
         if (valueNode.isInt()) return valueNode.intValue();
         if (valueNode.isLong()) return valueNode.longValue();
-        if (valueNode.isDouble() || valueNode.isFloat()) return valueNode.doubleValue();
+        if (valueNode.isFloatingPointNumber() || valueNode.isBigInteger()) return valueNode.decimalValue();
         if (valueNode.isBoolean()) return valueNode.booleanValue();
-        return valueNode.asText();
+        if (valueNode.isTextual()) return valueNode.textValue();
+        if (valueNode.isArray()) {
+            List<Object> elements = new ArrayList<>(valueNode.size());
+            valueNode.forEach(element -> elements.add(decodeValue(element)));
+            return Collections.unmodifiableList(elements);
+        }
+        if (valueNode.isObject()) {
+            Map<String, Object> members = new LinkedHashMap<>();
+            valueNode.fields().forEachRemaining(entry ->
+                    members.put(entry.getKey(), decodeValue(entry.getValue())));
+            return Collections.unmodifiableMap(members);
+        }
+        throw new CdcRecordConversionException("Unsupported CDC JSON value type " + valueNode.getNodeType(), null);
     }
 }

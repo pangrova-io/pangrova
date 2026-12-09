@@ -6,6 +6,7 @@
 #include <arrow/array.h>
 #include <arrow/io/file.h>
 #include <arrow/ipc/reader.h>
+#include <arrow/ipc/dictionary.h>
 #include <arrow/util/byte_size.h>
 #include <openssl/evp.h>
 
@@ -154,7 +155,7 @@ arrow::Status VerifiedTabularRangeReader::verifyIdentity(const OpenedFile& objec
   return live();
 }
 
-arrow::Status VerifiedTabularRangeReader::verify(const OpenedFile& object) {
+arrow::Status VerifiedTabularRangeReader::verify(OpenedFile& object) {
   ARROW_RETURN_NOT_OK(verifyIdentity(object));
   const auto size = static_cast<int64_t>(object.descriptor.size_bytes);
   // Verify the complete physical IPC schema, then decode only the authorized
@@ -178,19 +179,47 @@ arrow::Status VerifiedTabularRangeReader::verify(const OpenedFile& object) {
   ARROW_ASSIGN_OR_RAISE(auto stream, arrow::io::RandomAccessFile::GetStream(object.file, 0, size));
   ARROW_ASSIGN_OR_RAISE(auto reader, arrow::ipc::RecordBatchStreamReader::Open(stream, options));
   uint64_t rows = 0;
+  const bool can_seek = object.descriptor.start_row > 0 &&
+      arrow::ipc::DictionaryFieldMapper(*source_schema_).num_fields() == 0;
+  int64_t first_selected_message = 0;
+  uint64_t first_selected_row = 0;
   for (;;) {
     ARROW_RETURN_NOT_OK(live());
+    int64_t message_offset = 0;
+    if (can_seek && first_selected_message == 0 && rows > 0 && rows <= object.descriptor.start_row) {
+      ARROW_ASSIGN_OR_RAISE(message_offset, stream->Tell());
+    }
     ARROW_ASSIGN_OR_RAISE(auto batch, reader->Next());
     if (!batch) break;
     ARROW_RETURN_NOT_OK(validateBatch(*batch, verification_fields));
     if (static_cast<uint64_t>(batch->num_rows()) > object.descriptor.row_count - rows) {
       return arrow::Status::Invalid("Training object contains more rows than its immutable receipt");
     }
-    rows += static_cast<uint64_t>(batch->num_rows());
+    auto next_row = rows + static_cast<uint64_t>(batch->num_rows());
+    if (message_offset > 0 && object.descriptor.start_row < next_row) {
+      first_selected_message = message_offset;
+      first_selected_row = rows;
+    }
+    rows = next_row;
   }
   ARROW_ASSIGN_OR_RAISE(auto consumed, stream->Tell());
   if (rows != object.descriptor.row_count || consumed != size) {
     return arrow::Status::Invalid("Training object row count or exact stream extent differs from its receipt");
+  }
+  if (first_selected_message > 0 && first_selected_message < size) {
+    // The ordinary writer uses native-endian, dictionary-free IPC. Inspect
+    // the original schema rather than assuming the full reader did not
+    // normalize endianness. Other streams retain their existing cursor path.
+    ARROW_RETURN_NOT_OK(live());
+    auto raw_stream = arrow::io::RandomAccessFile::GetStream(object.file, 0, size);
+    if (raw_stream.ok()) {
+      auto raw_schema = arrow::ipc::ReadSchema(raw_stream->get(), nullptr);
+      if (raw_schema.ok() && (*raw_schema)->is_native_endian() &&
+          (*raw_schema)->Equals(*source_schema_, true)) {
+        object.selected_message_offset = first_selected_message;
+        object.selected_message_row = first_selected_row;
+      }
+    }
   }
   return live();
 }
@@ -241,12 +270,13 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> VerifiedTabularRangeReader::n
     auto& object = files_[current_file_];
     if (object_position_ >= object.descriptor.stop_row) {
       current_reader_.reset();
+      current_message_stream_.reset();
       object.file.reset();
       ++current_file_;
       object_position_ = 0;
       continue;
     }
-    if (!current_reader_) {
+    if (!current_reader_ && !current_message_stream_) {
       if (!object.file) {
         ARROW_ASSIGN_OR_RAISE(auto file, arrow::io::ReadableFile::Open(object.descriptor.local_path, pool_));
         OpenedFile reopened{object.descriptor, std::move(file)};
@@ -256,9 +286,22 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> VerifiedTabularRangeReader::n
         ARROW_RETURN_NOT_OK(verifyIdentity(reopened));
         object.file = std::move(reopened.file);
       }
-      ARROW_ASSIGN_OR_RAISE(current_reader_, projectedReader(object));
+      if (object.selected_message_offset > 0) {
+        ARROW_ASSIGN_OR_RAISE(current_message_stream_, arrow::io::RandomAccessFile::GetStream(
+            object.file, object.selected_message_offset,
+            static_cast<int64_t>(object.descriptor.size_bytes) - object.selected_message_offset));
+        object_position_ = object.selected_message_row;
+      } else {
+        ARROW_ASSIGN_OR_RAISE(current_reader_, projectedReader(object));
+      }
     }
-    ARROW_ASSIGN_OR_RAISE(auto batch, current_reader_->Next());
+    auto next = [&]() -> arrow::Result<std::shared_ptr<arrow::RecordBatch>> {
+      if (!current_message_stream_) return current_reader_->Next();
+      auto options = readOptions(pool_);
+      options.included_fields = included_;
+      return arrow::ipc::ReadRecordBatch(source_schema_, nullptr, options, current_message_stream_.get());
+    };
+    ARROW_ASSIGN_OR_RAISE(auto batch, next());
     if (!batch) return arrow::Status::Invalid("Verified training stream ended before its requested range");
     ARROW_RETURN_NOT_OK(validateBatch(*batch, included_));
     if (static_cast<uint64_t>(batch->num_rows()) > object.descriptor.row_count - object_position_) {

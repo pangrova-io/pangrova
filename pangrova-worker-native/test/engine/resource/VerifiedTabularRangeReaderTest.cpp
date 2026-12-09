@@ -3,6 +3,7 @@
 #include <arrow/array.h>
 #include <arrow/builder.h>
 #include <arrow/io/file.h>
+#include <arrow/memory_pool.h>
 #include <arrow/ipc/writer.h>
 #include <openssl/evp.h>
 
@@ -86,6 +87,81 @@ TEST(VerifiedTabularRangeReaderTest, ReadsExactRangeAcrossObjectsWithProjectionA
   }
   EXPECT_EQ(values, (std::vector<int64_t>{2, 3, 4, 5, 6, 7}));
   EXPECT_TRUE(null_seen);
+}
+
+TEST(VerifiedTabularRangeReaderTest, ReadsLateProjectedRangeWithoutReplayingVerifiedPrefixBatches) {
+  pangrova::test::TestTempDirectory directory;
+  auto first = writeObject(directory.path() / "a.arrow", 0, 512, 501, 512);
+  auto second = writeObject(directory.path() / "b.arrow", 512, 530, 0, 8);
+  arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+  auto result = VerifiedTabularRangeReader::open({first, second}, sourceSchema(), {"label", "id"},
+      19, kBound, kBound, &pool, [] { return false; }, {0, 2});
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto reader = std::move(*result);
+  auto before = pool.num_allocations();
+  int64_t expected = 501;
+  while (auto next = reader->next(3).ValueOrDie()) {
+    auto ids = std::static_pointer_cast<arrow::Int64Array>(next->column(1));
+    auto labels = std::static_pointer_cast<arrow::StringArray>(next->column(0));
+    for (int64_t row = 0; row < next->num_rows(); ++row, ++expected) {
+      EXPECT_EQ(ids->Value(row), expected);
+      EXPECT_EQ(labels->GetString(row), "row-" + std::to_string(expected));
+    }
+  }
+  EXPECT_EQ(expected, 520);
+  // The full receipt and required-field preflight ran before collecting this
+  // count. The requested range no longer re-decodes 250 unrelated batches.
+  EXPECT_LT(pool.num_allocations() - before, 200);
+  reader.reset();
+  EXPECT_EQ(pool.bytes_allocated(), 0);
+}
+
+TEST(VerifiedTabularRangeReaderTest, RetainsSequentialDictionaryStateForLateRanges) {
+  pangrova::test::TestTempDirectory directory;
+  auto dictionaryType = arrow::dictionary(arrow::int32(), arrow::utf8());
+  auto schema = arrow::schema({arrow::field("id", arrow::int64()), arrow::field("label", dictionaryType)});
+  arrow::StringBuilder dictionaryBuilder;
+  for (const auto* value : {"north", "east", "south", "west"}) {
+    ASSERT_TRUE(dictionaryBuilder.Append(value).ok());
+  }
+  auto dictionary = dictionaryBuilder.Finish().ValueOrDie();
+  auto path = directory.path() / "dictionary.arrow";
+  auto sink = arrow::io::FileOutputStream::Open(path.string()).ValueOrDie();
+  auto writer = arrow::ipc::MakeStreamWriter(sink, schema).ValueOrDie();
+  for (int64_t start = 0; start < 12; start += 2) {
+    arrow::Int64Builder ids;
+    arrow::Int32Builder indices;
+    for (int64_t row = start; row < start + 2; ++row) {
+      ASSERT_TRUE(ids.Append(row).ok());
+      ASSERT_TRUE(indices.Append(static_cast<int32_t>(row % 4)).ok());
+    }
+    auto labels = arrow::DictionaryArray::FromArrays(dictionaryType,
+        indices.Finish().ValueOrDie(), dictionary).ValueOrDie();
+    auto batch = arrow::RecordBatch::Make(schema, 2, {ids.Finish().ValueOrDie(), labels});
+    ASSERT_TRUE(writer->WriteRecordBatch(*batch).ok());
+  }
+  ASSERT_TRUE(writer->Close().ok());
+  ASSERT_TRUE(sink->Close().ok());
+  TabularRangeFile file{path.string(), std::filesystem::file_size(path), fileSha(path), 12, 7, 11};
+  arrow::ProxyMemoryPool pool(arrow::default_memory_pool());
+  auto result = VerifiedTabularRangeReader::open({file}, schema, {"label", "id"},
+      4, kBound, kBound, &pool, [] { return false; }, {0});
+  ASSERT_TRUE(result.ok()) << result.status();
+  auto reader = std::move(*result);
+  const std::vector<std::string> values{"north", "east", "south", "west"};
+  int64_t expected = 7;
+  while (auto next = reader->next(3).ValueOrDie()) {
+    auto ids = std::static_pointer_cast<arrow::Int64Array>(next->column(1));
+    auto labels = std::static_pointer_cast<arrow::DictionaryArray>(next->column(0));
+    auto dictionaryValues = std::static_pointer_cast<arrow::StringArray>(labels->dictionary());
+    for (int64_t row = 0; row < next->num_rows(); ++row, ++expected) {
+      EXPECT_EQ(ids->Value(row), expected);
+      EXPECT_EQ(dictionaryValues->GetString(labels->GetValueIndex(row)), values.at(expected % 4));
+    }
+  }
+  EXPECT_EQ(expected, 11);
+  reader.reset();
+  EXPECT_EQ(pool.bytes_allocated(), 0);
 }
 
 TEST(VerifiedTabularRangeReaderTest, LargeExactCohortUsesBoundedFileHandlesAndReopensReceipts) {
