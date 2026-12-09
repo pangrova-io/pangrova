@@ -217,6 +217,14 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             CoordinatorTaskTracker tracker, CdcTaskCompletionRegistry completions,
             CanonicalTaskReportValidator validator, JdbcQueryStateJournal taskJournal, CdcWorkerTaskBackend backend,
             Runnable afterRelease) {
+        return joinedWorkerDispatch(anchor, workerId, tracker, completions, validator, taskJournal, backend,
+                5_000, afterRelease);
+    }
+
+    static CdcTaskDispatchPort joinedWorkerDispatch(ExecutionAnchor anchor, WorkerExecutionIdentity workerId,
+            CoordinatorTaskTracker tracker, CdcTaskCompletionRegistry completions,
+            CanonicalTaskReportValidator validator, JdbcQueryStateJournal taskJournal, CdcWorkerTaskBackend backend,
+            int waitMillis, Runnable afterRelease) {
         return request -> {
             var issued = request.toBuilder().setAttempt(request.getAttempt().toBuilder()
                     .setWorkerExecutionIdentity(workerId.toProto())).build();
@@ -239,7 +247,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             long handle = backend.create(issued);
             backend.start(handle);
             try {
-                assertThat(backend.awaitFinished(handle, 5_000)).isTrue();
+                assertThat(backend.awaitFinished(handle, waitMillis)).isTrue();
                 var fragments = backend.getCommitFragments(handle);
                 byte[] terminal = backend.release(handle).orElseThrow();
                 var report = TaskStatusReport.fromAttempt(issued.getAttempt(), "CDC_INGEST", "worker",
@@ -265,7 +273,17 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             JdbcQueryStateJournal journal, JdbcCdcPreparedExecutionStore prepared, JdbcStreamOffsetStore offsets,
             StreamState stream, ExecutionAnchor original, WriteCommitEntry intent,
             BiConsumer<HighAvailabilityCoordinationService, ExecutionAnchor> reconcile) {
-        assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(Map.of(PARTITION, 0L));
+        recoverPrepared(db, anchors, journal, prepared, offsets, stream, original, intent,
+                new CheckpointOffsets(Map.of(PARTITION, 0L), Map.of(PARTITION, 2L)), reconcile);
+    }
+
+    record CheckpointOffsets(Map<TopicPartitionOffset, Long> starts, Map<TopicPartitionOffset, Long> ends) { }
+
+    static void recoverPrepared(DataSource db, JdbcExecutionAnchorStore anchors,
+            JdbcQueryStateJournal journal, JdbcCdcPreparedExecutionStore prepared, JdbcStreamOffsetStore offsets,
+            StreamState stream, ExecutionAnchor original, WriteCommitEntry intent, CheckpointOffsets checkpoint,
+            BiConsumer<HighAvailabilityCoordinationService, ExecutionAnchor> reconcile) {
+        assertThat(offsets.loadOffsets(stream.streamName())).isEqualTo(checkpoint.starts());
         try (var authority = new CoordinatorExecutionAuthority(anchors, "successor", UUID.randomUUID().toString(),
                     Duration.ofMinutes(1));
                 var ha = new HighAvailabilityCoordinationService(new JdbcDistributedLease(db), anchors)) {
@@ -282,8 +300,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             // The actual replacement stream owner runs the normal checkpoint transaction.
             var replacement = stream.withReacquisition("successor");
             new JdbcStreamStateStore(db).saveStateIfEpoch(replacement, stream.epoch());
-            assertThat(offsets.acknowledgeCommitted(replacement, intent.commitFingerprint()))
-                    .isEqualTo(Map.of(PARTITION, 2L));
+            assertThat(offsets.acknowledgeCommitted(replacement, intent.commitFingerprint())).isEqualTo(checkpoint.ends());
             var next = claim(ha, original.executionId());
             var scheduler = Executors.newSingleThreadScheduledExecutor();
             var executor = Executors.newSingleThreadExecutor();
