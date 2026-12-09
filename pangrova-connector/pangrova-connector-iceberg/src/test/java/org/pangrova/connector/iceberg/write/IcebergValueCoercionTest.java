@@ -48,6 +48,17 @@ class IcebergValueCoercionTest {
     }
 
     @Test
+    void declaredZonedTimestampsPreserveInstantWhileNaiveTimestampsKeepWallTime() {
+        var wall = java.time.LocalDateTime.of(2026, 12, 9, 4, 5, 6, 123_456_000);
+        var offset = wall.atOffset(java.time.ZoneOffset.ofHours(8));
+        var utc = offset.withOffsetSameInstant(java.time.ZoneOffset.UTC);
+        assertThat(IcebergValueCoercion.coerceValue(offset, Types.TimestampType.withZone())).isEqualTo(utc);
+        assertThat(IcebergValueCoercion.coerceValue(utc.toLocalDateTime(), Types.TimestampType.withZone())).isEqualTo(utc);
+        assertThat(IcebergValueCoercion.coerceValue(offset, Types.TimestampType.withoutZone())).isEqualTo(wall);
+        assertThat(IcebergValueCoercion.coerceValue(wall, Types.TimestampType.withoutZone())).isEqualTo(wall);
+    }
+
+    @Test
     void nestedListsOfStructsCoerceValuesAndPreserveNullElements() {
         Types.StructType item = Types.StructType.of(
                 Types.NestedField.optional(2, "quantity", Types.LongType.get()),

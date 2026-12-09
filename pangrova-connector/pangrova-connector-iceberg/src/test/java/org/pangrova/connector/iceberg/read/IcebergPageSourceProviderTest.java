@@ -463,6 +463,56 @@ class IcebergPageSourceProviderTest {
         assertThat(rows.get(1).getRaw("media")).isNull();
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = org.apache.iceberg.FileFormat.class,
+            names = {"PARQUET", "ORC"})
+    void selectedZonedTimestampRetainsUtcInstantInExistingTypedPage(org.apache.iceberg.FileFormat format)
+            throws IOException {
+        createNamespace("db");
+        String name = "zoned_" + format.name().toLowerCase(java.util.Locale.ROOT);
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "event_time", Types.TimestampType.withZone()),
+                Types.NestedField.optional(3, "wall_time", Types.TimestampType.withoutZone()));
+        var table = catalog.createTable(TableIdentifier.of("db", name), schema);
+        var output = table.io().newOutputFile(table.location() + "/data/item." + format.name().toLowerCase(
+                java.util.Locale.ROOT));
+        DataWriter<Record> writer = switch (format) {
+            case PARQUET -> Parquet.writeData(output).schema(table.schema())
+                    .createWriterFunc(GenericParquetWriter::create).withSpec(table.spec()).build();
+            case ORC -> org.apache.iceberg.orc.ORC.writeData(output).schema(table.schema())
+                    .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                    .withSpec(table.spec()).build();
+            default -> throw new AssertionError(format);
+        };
+        var wall = java.time.LocalDateTime.of(2026, 12, 9, 4, 5, 6, 123_456_000);
+        var zoned = wall.atOffset(java.time.ZoneOffset.ofHours(8));
+        try (writer) {
+            var row = GenericRecord.create(table.schema());
+            row.setField("id", 7L);
+            row.setField("event_time", zoned);
+            row.setField("wall_time", wall);
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", name)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, firstSplit(table), selected.handle(),
+                List.of(columns.get("event_time"), columns.get("wall_time")), NO_FILTER);
+        try {
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.getNextNativePage()).isNull();
+            assertThat(source.getNextPage().rows()).singleElement().satisfies(row -> {
+                assertThat(row.getTimestamp("event_time")).isEqualTo(
+                        zoned.withOffsetSameInstant(java.time.ZoneOffset.UTC).toLocalDateTime());
+                assertThat(row.getTimestamp("wall_time")).isEqualTo(wall);
+            });
+        } finally {
+            source.close();
+        }
+    }
+
     @Test
     void singleRowFile() throws IOException {
         Table table = createTableWithData("db", "single", 1);
