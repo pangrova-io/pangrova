@@ -1,4 +1,4 @@
-package org.pangrova.metadata.catalog.handle;
+package org.pangrova.metadata.catalog.federation;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -21,7 +21,7 @@ import org.pangrova.metadata.api.catalog.ChangeListener;
  * Federation query reads share table projections for an immutable catalog deployment. Statistics
  * have a separate short-lived per-handle cache. The handle retains the raw source for sync and health.
  */
-public final class CachingFederatedCatalog implements FederatedCatalog {
+final class CachingFederatedCatalog implements FederatedCatalog {
 
     private static final Logger LOG = LoggerFactory.getLogger(CachingFederatedCatalog.class);
 
@@ -33,13 +33,13 @@ public final class CachingFederatedCatalog implements FederatedCatalog {
     private final CatalogDeploymentIdentity deployment;
     private final Cache<String, TableStatistics> localStatsCache;
 
-    public CachingFederatedCatalog(FederatedCatalog delegate, TieredMetadataCache cache,
+    CachingFederatedCatalog(FederatedCatalog delegate, TieredMetadataCache cache,
             CatalogDeploymentIdentity deployment) {
         this(delegate, cache, deployment, DEFAULT_STATS_MAX_SIZE, DEFAULT_STATS_TTL);
     }
 
     /** Creates a caching wrapper with custom local statistics cache bounds. */
-    public CachingFederatedCatalog(FederatedCatalog delegate, TieredMetadataCache cache,
+    CachingFederatedCatalog(FederatedCatalog delegate, TieredMetadataCache cache,
             CatalogDeploymentIdentity deployment,
                                    long statsMaxSize, Duration statsTtl) {
         this.delegate = Objects.requireNonNull(delegate, "delegate must not be null");
@@ -120,28 +120,19 @@ public final class CachingFederatedCatalog implements FederatedCatalog {
     }
 
     /**
-     * Drops cached metadata and statistics for a single table. Called from
-     * federation DML completion hooks so the next read sees fresh state.
+     * Drops cached metadata and statistics for a single table in this read view.
      */
-    public void invalidate(String schema, String table) {
+    void invalidate(String schema, String table) {
         cache.invalidateTable(deployment.catalogName(), schema, table);
         localStatsCache.invalidate(statsKey(schema, table));
     }
 
     /**
-     * Drops every cached entry for this catalog. Called when the catalog is
-     * dropped or fully resynced.
+     * Drops shared metadata for this catalog and statistics held by this read view.
      */
-    public void invalidateAll() {
+    void invalidateAll() {
         cache.invalidateCatalog(deployment.catalogName());
         localStatsCache.invalidateAll();
-    }
-
-    /**
-     * Returns the underlying adapter — primarily for tests and diagnostics.
-     */
-    public FederatedCatalog delegate() {
-        return delegate;
     }
 
     private static String statsKey(String schema, String table) {

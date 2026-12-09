@@ -20,7 +20,7 @@ import org.pangrova.ai.api.reranking.RerankingProvider;
 import org.pangrova.function.api.registry.FunctionFactory;
 import org.pangrova.function.api.scalar.ScalarFunction;
 import org.pangrova.ai.worker.governance.AiInvocationAuthorizer;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 import org.pangrova.ai.worker.governance.observer.CompositeAiInvocationObserver;
 import org.pangrova.ai.worker.invocation.AiInvocationService;
 import org.pangrova.ai.worker.governance.ConfigurableAiInvocationAuthorizer;

@@ -1,4 +1,4 @@
-package org.pangrova.connector.paimon;
+package org.pangrova.connector.paimon.statistics;
 
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;

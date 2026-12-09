@@ -1,4 +1,4 @@
-package org.pangrova.connector.paimon;
+package org.pangrova.connector.paimon.statistics;
 
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.paimon.Snapshot;
@@ -6,6 +6,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.stats.ColStats;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.RowType;
 import org.pangrova.connector.paimon.read.PaimonRowExtractor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,13 +18,13 @@ import java.util.Map;
  * Builds {@link TableStatistics} for a Paimon table from snapshot summary
  * and optional table-level column statistics.
  */
-final class PaimonTableStatisticsReader {
+public final class PaimonTableStatisticsReader {
     private static final Logger LOG = LoggerFactory.getLogger(PaimonTableStatisticsReader.class);
 
     private PaimonTableStatisticsReader() {}
 
     /** Builds table statistics for the given Paimon table. */
-    static TableStatistics build(FileStoreTable table, Snapshot snapshot, org.apache.paimon.types.RowType schema) {
+    public static TableStatistics build(FileStoreTable table, Snapshot snapshot, RowType schema) {
         if (snapshot == null) return new TableStatistics(0, 0, 0, Map.of());
         var columnStats = new LinkedHashMap<String, TableStatistics.ColumnStatistics>();
         var originalStats = originalStats(table, snapshot);

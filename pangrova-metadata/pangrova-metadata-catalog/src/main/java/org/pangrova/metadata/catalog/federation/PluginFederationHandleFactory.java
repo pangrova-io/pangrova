@@ -2,7 +2,6 @@ package org.pangrova.metadata.catalog.federation;
 
 import org.pangrova.metadata.api.catalog.FederatedCatalog;
 import org.pangrova.metadata.cache.TieredMetadataCache;
-import org.pangrova.metadata.catalog.handle.CachingFederatedCatalog;
 import org.pangrova.metadata.api.catalog.FederatedCatalogFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.catalog.CatalogHandle;

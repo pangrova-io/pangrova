@@ -1,5 +1,9 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.display.TerminalStyle;
+
+import org.pangrova.client.cli.display.ResultDisplay;
+
 import org.pangrova.client.cli.exception.QueryTimeoutException;
 import org.pangrova.client.http.QueryClient;
 import org.pangrova.client.http.QueryExecution;
@@ -21,8 +25,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * Read-Eval-Print Loop for interactive SQL execution.
@@ -36,7 +38,6 @@ final class SqlShell {
 
     private static final Logger LOG = LoggerFactory.getLogger(SqlShell.class);
     private static final Duration REVOCATION_STATUS_BUDGET = Duration.ofMillis(500);
-    private static final int DISPLAY_PAGE_ROWS = 128;
     private static final String PROMPT = "pangrova> ";
     private static final String CONTINUATION_PROMPT = "     -> ";
     private static final int COMPACT_BANNER_WIDTH = 80;
@@ -127,7 +128,8 @@ final class SqlShell {
         }
         output.println();
         output.println(style.bold("Pangrova SQL Shell") + ". Type \\q or exit to quit.");
-        output.println(style.dim("End statements with ';'. Results are paged in groups of up to 128 rows."));
+        output.println(style.dim("End statements with ';'. Results are paged in groups of up to "
+                + ResultDisplay.PAGE_ROWS + " rows."));
         output.println();
     }
 
@@ -324,49 +326,6 @@ final class SqlShell {
             LOG.warn("Failed to cancel query {}", query.submission().queryId(), failure);
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
-        }
-    }
-
-    static final class ResultDisplay {
-        private final List<String> headers;
-        private final PrintStream output;
-        private final TerminalStyle style;
-        private final List<List<String>> page = new ArrayList<>(DISPLAY_PAGE_ROWS);
-        private long rowCount;
-
-        ResultDisplay(List<String> headers, PrintStream output) {
-            this(headers, output, TerminalStyle.plain());
-        }
-
-        ResultDisplay(List<String> headers, PrintStream output, TerminalStyle style) {
-            this.headers = headers;
-            this.output = output;
-            this.style = style;
-        }
-
-        void add(ResultCursor cursor) {
-            if (page.size() == DISPLAY_PAGE_ROWS) {
-                printPage();
-                page.clear();
-            }
-            var row = new ArrayList<String>(headers.size());
-            for (int column = 0; column < headers.size(); column++) {
-                row.add(TableFormatter.formatCell(cursor.value(column)));
-            }
-            page.add(row);
-            rowCount++;
-        }
-
-        void finish() {
-            printPage();
-            if (!headers.isEmpty()) {
-                output.println(style.dim(rowCount + (rowCount == 1 ? " row" : " rows")));
-            }
-        }
-
-        private void printPage() {
-            output.print(TableFormatter.formatPage(headers, page, style));
-            if (output.checkError()) throw new IllegalStateException("Failed to write query results");
         }
     }
 

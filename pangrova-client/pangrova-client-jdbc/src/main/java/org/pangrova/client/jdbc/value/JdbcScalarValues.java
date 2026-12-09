@@ -1,4 +1,4 @@
-package org.pangrova.client.jdbc;
+package org.pangrova.client.jdbc.value;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -20,7 +20,7 @@ import java.util.Map;
 import java.util.UUID;
 
 /** Shared JDBC scalar conversions over one already detached cell, never over a whole result or FILE. */
-final class JdbcScalarValues {
+public final class JdbcScalarValues {
     private static final String INVALID_VALUE = "22018";
     private static final String OUT_OF_RANGE = "22003";
     private static final int MAX_DECIMAL_SCALE = 38;
@@ -48,7 +48,8 @@ final class JdbcScalarValues {
 
     private JdbcScalarValues() {}
 
-    static String string(Object value) {
+    /** Converts a detached cell to its JDBC string representation. */
+    public static String string(Object value) {
         if (value == null) return null;
         if (value instanceof float[] vector) return Arrays.toString(vector);
         if (value instanceof double[] vector) return Arrays.toString(vector);
@@ -58,7 +59,8 @@ final class JdbcScalarValues {
         return value.toString();
     }
 
-    static boolean bool(Object value) throws SQLException {
+    /** Converts a detached cell to a JDBC boolean. */
+    public static boolean bool(Object value) throws SQLException {
         if (value == null) return false;
         if (value instanceof Boolean bool) return bool;
         if (value instanceof String text) {
@@ -76,15 +78,18 @@ final class JdbcScalarValues {
         throw invalid("BOOLEAN", null);
     }
 
-    static byte tinyInt(Object value) throws SQLException {
+    /** Converts a detached cell to a signed byte. */
+    public static byte tinyInt(Object value) throws SQLException {
         return (byte) boundedInteger(value, Byte.MIN_VALUE, Byte.MAX_VALUE);
     }
 
-    static short smallInt(Object value) throws SQLException {
+    /** Converts a detached cell to a signed short. */
+    public static short smallInt(Object value) throws SQLException {
         return (short) boundedInteger(value, Short.MIN_VALUE, Short.MAX_VALUE);
     }
 
-    static int integer(Object value) throws SQLException {
+    /** Converts a detached cell to a signed integer. */
+    public static int integer(Object value) throws SQLException {
         return (int) boundedInteger(value, Integer.MIN_VALUE, Integer.MAX_VALUE);
     }
 
@@ -98,7 +103,8 @@ final class JdbcScalarValues {
         return number;
     }
 
-    static long bigInt(Object value) throws SQLException {
+    /** Converts a detached cell to a signed long. */
+    public static long bigInt(Object value) throws SQLException {
         if (value == null) return 0L;
         if (isIntegral(value)) {
             return ((Number) value).longValue();
@@ -116,7 +122,8 @@ final class JdbcScalarValues {
         }
     }
 
-    static BigDecimal decimal(Object value) throws SQLException {
+    /** Converts a detached cell to a JDBC decimal. */
+    public static BigDecimal decimal(Object value) throws SQLException {
         if (value == null) return null;
         if (value instanceof BigDecimal amount) return amount;
         if (value instanceof BigInteger integer) return new BigDecimal(integer);
@@ -142,7 +149,8 @@ final class JdbcScalarValues {
         throw invalid("DECIMAL", null);
     }
 
-    static BigDecimal decimal(Object value, int scale) throws SQLException {
+    /** Converts a detached cell to a JDBC decimal. */
+    public static BigDecimal decimal(Object value, int scale) throws SQLException {
         BigDecimal amount = decimal(value);
         if (amount == null) return null;
         // Pangrova DECIMAL supports at most 38 fractional digits. Avoid an unbounded
@@ -160,7 +168,8 @@ final class JdbcScalarValues {
         }
     }
 
-    static double doubleValue(Object value) throws SQLException {
+    /** Converts a detached cell to a double. */
+    public static double doubleValue(Object value) throws SQLException {
         if (value == null) return 0.0;
         if (value instanceof Double number) return number;
         if (value instanceof Float number) return number.doubleValue();
@@ -173,7 +182,8 @@ final class JdbcScalarValues {
         return converted;
     }
 
-    static float floatValue(Object value) throws SQLException {
+    /** Converts a detached cell to a float. */
+    public static float floatValue(Object value) throws SQLException {
         if (value == null) return 0.0f;
         if (value instanceof Float number) return number;
         if (value instanceof Double number) {
@@ -193,13 +203,15 @@ final class JdbcScalarValues {
         return converted;
     }
 
-    static byte[] bytes(Object value) throws SQLException {
+    /** Returns the binary representation of a detached cell. */
+    public static byte[] bytes(Object value) throws SQLException {
         if (value == null) return null;
         if (value instanceof byte[] binary) return binary;
         throw invalid("VARBINARY", null);
     }
 
-    static <T> T object(Object value, Class<T> type) throws SQLException {
+    /** Converts a detached cell to the explicitly requested JDBC target type. */
+    public static <T> T object(Object value, Class<T> type) throws SQLException {
         if (type == null) throw new SQLException("Requested Java type is required", "HY009");
         Conversion conversion = OBJECT_CONVERSIONS.get(type);
         if (conversion == null) {

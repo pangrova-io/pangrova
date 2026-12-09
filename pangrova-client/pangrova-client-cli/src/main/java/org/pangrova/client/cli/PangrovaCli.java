@@ -1,5 +1,7 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.display.TerminalStyle;
+
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.common.client.query.SqlSessionSelection;
 import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;

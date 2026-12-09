@@ -1,5 +1,7 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.display.TerminalStyle;
+
 import org.pangrova.client.cli.exception.QueryTimeoutException;
 import org.pangrova.client.http.QueryClient;
 import org.pangrova.client.http.QueryExecution;

@@ -11,13 +11,17 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-package org.pangrova.ai.worker.governance.observer;
+package org.pangrova.ai.api.invocation;
 
 import org.pangrova.ai.api.exception.AiInvocationException;
-import org.pangrova.ai.api.invocation.AiInvocationRequest;
-import org.pangrova.ai.api.invocation.AiInvocationResult;
+import org.pangrova.common.api.annotation.Experimental;
 
-/** Receives one terminal audit event for every unified AI invocation. */
+/**
+ * Receives terminal events for unified AI invocations. Optional observers implement this
+ * contract using the AI API alone and register through {@link java.util.ServiceLoader}.
+ * The Worker retains responsibility for its built-in observer and for delivery.
+ */
+@Experimental
 public interface AiInvocationObserver {
 
     void onSuccess(AiInvocationRequest request, AiInvocationResult result);

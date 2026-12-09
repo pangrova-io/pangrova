@@ -2,7 +2,7 @@ package org.pangrova.ai.worker.invocation;
 
 import org.pangrova.ai.api.enums.AiExecutionMode;
 import org.pangrova.ai.api.enums.AiOperation;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 import org.pangrova.ai.worker.governance.AiInvocationAuthorizer;
 import org.pangrova.ai.api.model.AiModelIdentity;
 import org.pangrova.ai.api.invocation.AiInvocationRequest;

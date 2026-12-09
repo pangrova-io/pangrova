@@ -17,7 +17,7 @@ import org.pangrova.ai.worker.enums.EmbeddingInputKind;
 
 import org.pangrova.ai.api.enums.AiFinishReason;
 import org.pangrova.ai.api.enums.AiFailureCategory;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 import org.pangrova.ai.worker.governance.AiInvocationAuthorizer;
 
 import static org.pangrova.ai.worker.invocation.AiInvocationFailures.classify;

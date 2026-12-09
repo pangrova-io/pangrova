@@ -12,6 +12,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.paimon.scan.PaimonReadSchema;
+import org.pangrova.connector.paimon.statistics.PaimonTableStatisticsReader;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;

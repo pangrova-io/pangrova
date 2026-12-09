@@ -1,4 +1,4 @@
-package org.pangrova.client.jdbc;
+package org.pangrova.client.jdbc.value;
 
 import java.sql.Date;
 import java.sql.SQLException;
@@ -14,7 +14,7 @@ import java.time.ZoneId;
 import java.util.Calendar;
 
 /** Exact java.time values and explicitly requested JDBC legacy calendar conversions. */
-final class JdbcTemporalValues {
+public final class JdbcTemporalValues {
     private static final String INVALID_VALUE = "22018";
     private static final String INVALID_DATETIME = "22008";
     private static final int NANOS_PER_MILLISECOND = 1_000_000;
@@ -35,11 +35,13 @@ final class JdbcTemporalValues {
         return timestamp == null ? null : timestamp.toInstant();
     }
 
-    static Date date(Object value) throws SQLException {
+    /** Converts a date using the requested JDBC calendar or the default zone. */
+    public static Date date(Object value) throws SQLException {
         return dateAtZone(value, ZoneId.systemDefault());
     }
 
-    static Date date(Object value, Calendar calendar) throws SQLException {
+    /** Converts a date using the requested JDBC calendar or the default zone. */
+    public static Date date(Object value, Calendar calendar) throws SQLException {
         return dateAtZone(value, requireZone(calendar));
     }
 
@@ -53,11 +55,13 @@ final class JdbcTemporalValues {
         }
     }
 
-    static Time time(Object value) throws SQLException {
+    /** Converts a time using the requested JDBC calendar or the default zone. */
+    public static Time time(Object value) throws SQLException {
         return timeAtZone(value, ZoneId.systemDefault());
     }
 
-    static Time time(Object value, Calendar calendar) throws SQLException {
+    /** Converts a time using the requested JDBC calendar or the default zone. */
+    public static Time time(Object value, Calendar calendar) throws SQLException {
         return timeAtZone(value, requireZone(calendar));
     }
 
@@ -75,11 +79,13 @@ final class JdbcTemporalValues {
         }
     }
 
-    static Timestamp timestamp(Object value) throws SQLException {
+    /** Converts a timestamp using the requested JDBC calendar or the default zone. */
+    public static Timestamp timestamp(Object value) throws SQLException {
         return timestampAtZone(value, null);
     }
 
-    static Timestamp timestamp(Object value, Calendar calendar) throws SQLException {
+    /** Converts a timestamp using the requested JDBC calendar or the default zone. */
+    public static Timestamp timestamp(Object value, Calendar calendar) throws SQLException {
         return timestampAtZone(value, requireZone(calendar));
     }
 

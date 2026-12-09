@@ -1,10 +1,10 @@
-package org.pangrova.client.cli;
+package org.pangrova.client.cli.display;
 
 /**
  * ANSI presentation shared by the interactive shell and result tables.
  * Color is only enabled on an attached console and honors {@code NO_COLOR}.
  */
-final class TerminalStyle {
+public final class TerminalStyle {
 
     private static final String ESC = "\u001B[";
     private static final String RESET = ESC + "0m";
@@ -22,16 +22,17 @@ final class TerminalStyle {
     private final boolean color;
     private final int width;
 
-    TerminalStyle(boolean color, int width) {
+    public TerminalStyle(boolean color, int width) {
         this.color = color;
         this.width = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, width));
     }
 
-    static TerminalStyle plain() {
+    public static TerminalStyle plain() {
         return new TerminalStyle(false, DEFAULT_WIDTH);
     }
 
-    static TerminalStyle detect() {
+    /** Detects the attached terminal capabilities for CLI presentation. */
+    public static TerminalStyle detect() {
         String noColor = System.getenv("NO_COLOR");
         String term = System.getenv("TERM");
         String launcherTerminal = System.getProperty("pangrova.cli.terminal");
@@ -55,35 +56,35 @@ final class TerminalStyle {
         }
     }
 
-    int width() {
+    public int width() {
         return width;
     }
 
-    String accent(String text) {
+    public String accent(String text) {
         return wrap(ACCENT, text);
     }
 
-    String header(String text) {
+    public String header(String text) {
         return wrap(HEADER, text);
     }
 
-    String prompt(String text) {
+    public String prompt(String text) {
         return wrap(PROMPT, text);
     }
 
-    String bold(String text) {
+    public String bold(String text) {
         return wrap(BOLD, text);
     }
 
-    String dim(String text) {
+    public String dim(String text) {
         return wrap(DIM, text);
     }
 
-    String success(String text) {
+    public String success(String text) {
         return wrap(SUCCESS, text);
     }
 
-    String error(String text) {
+    public String error(String text) {
         return wrap(ERROR, text);
     }
 

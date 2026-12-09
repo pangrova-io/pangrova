@@ -346,6 +346,7 @@ artifacts:
     path: pangrova-client/pangrova-client-cli
     mainPackages:
       - org.pangrova.client.cli
+      - org.pangrova.client.cli.display
       - org.pangrova.client.cli.enums
       - org.pangrova.client.cli.exception
     pomDependencies:
@@ -719,6 +720,7 @@ artifacts:
       - org.pangrova.connector.paimon.read
       - org.pangrova.connector.paimon.scan
       - org.pangrova.connector.paimon.schema
+      - org.pangrova.connector.paimon.statistics
       - org.pangrova.connector.paimon.system
       - org.pangrova.connector.paimon.type
       - org.pangrova.connector.paimon.write
@@ -2099,7 +2101,6 @@ artifacts:
       - org.pangrova.metadata.cache
       - org.pangrova.metadata.catalog
       - org.pangrova.metadata.catalog.federation
-      - org.pangrova.metadata.catalog.handle
       - org.pangrova.metadata.catalog.handle.internal
       - org.pangrova.metadata.catalog.registry
       - org.pangrova.metadata.connector

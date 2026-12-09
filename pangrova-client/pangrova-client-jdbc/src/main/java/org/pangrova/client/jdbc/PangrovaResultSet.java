@@ -13,6 +13,9 @@
  */
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.jdbc.value.JdbcScalarValues;
+import org.pangrova.client.jdbc.value.JdbcTemporalValues;
+
 import org.pangrova.client.jdbc.value.VectorSqlArray;
 import org.pangrova.transport.client.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;

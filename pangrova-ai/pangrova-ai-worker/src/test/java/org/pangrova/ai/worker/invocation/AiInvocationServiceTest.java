@@ -16,7 +16,7 @@ package org.pangrova.ai.worker.invocation;
 import org.pangrova.ai.api.enums.AiFailureCategory;
 import org.pangrova.ai.api.enums.AiExecutionMode;
 import org.pangrova.ai.api.enums.AiOperation;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;

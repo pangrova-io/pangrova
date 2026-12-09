@@ -1,4 +1,4 @@
-package org.pangrova.client.cli;
+package org.pangrova.client.cli.display;
 
 import org.pangrova.transport.client.ArrowBatchDecoder;
 import org.pangrova.transport.client.ColumnDescriptor;
@@ -281,7 +281,7 @@ class ResultDisplayTest {
                  public Object value(int column) { return column == 0 ? row : "value-" + row; }
                  public void close() {}
              }) {
-            var display = new SqlShell.ResultDisplay(batch.columnNames(), print);
+            var display = new ResultDisplay(batch.columnNames(), print);
             for (int index = 0; index < 129; index++) {
                 assertThat(cursor.next()).isTrue();
                 display.add(cursor);
@@ -313,7 +313,7 @@ class ResultDisplayTest {
                  public Object value(int column) { return rows.get(row)[column]; }
                  public void close() {}
              }) {
-            var display = new SqlShell.ResultDisplay(batch.columnNames(), print);
+            var display = new ResultDisplay(batch.columnNames(), print);
             while (cursor.next()) display.add(cursor);
             display.finish();
         }

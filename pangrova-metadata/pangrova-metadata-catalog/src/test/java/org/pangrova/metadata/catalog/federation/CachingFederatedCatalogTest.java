@@ -1,10 +1,11 @@
-package org.pangrova.metadata.catalog.handle;
+package org.pangrova.metadata.catalog.federation;
 
 import org.pangrova.metadata.cache.TieredMetadataCache;
 import org.pangrova.metadata.api.object.ColumnMetadata;
 import org.pangrova.metadata.api.object.ColumnType;
 import org.pangrova.metadata.api.object.TableMetadata;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -15,7 +16,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import org.pangrova.metadata.api.catalog.FederatedCatalog;
-import org.pangrova.metadata.catalog.federation.FederationConnectorMetadata;
 
 /**
  * Validates F-CHAIN-META-06 fix: federated catalog reads now hit the shared
@@ -33,6 +33,11 @@ class CachingFederatedCatalogTest {
         backing = new CountingFederatedCatalog();
         cache = new TieredMetadataCache();
         caching = new CachingFederatedCatalog(backing, cache, new org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity("fed_cat", "incarnation", 1));
+    }
+
+    @AfterEach
+    void closeCache() {
+        cache.close();
     }
 
     @Test

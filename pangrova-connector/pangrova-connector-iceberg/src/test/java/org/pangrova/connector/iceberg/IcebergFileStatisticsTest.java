@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.index.IcebergFileStatistics;
 import org.pangrova.connector.iceberg.write.IcebergDeleteWriter;
 import org.pangrova.connector.api.index.statistics.FileColumnStatistics;
 import org.pangrova.connector.api.enums.ColumnComparisonOperator;
@@ -37,21 +38,8 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Verifies G-INDEX-07 fixes for the Iceberg connector's
- * file-statistics path:
- *
- * <ol>
- *   <li>{@link IcebergFileStatisticsReader#liveRowCount} returns
- *       {@code recordCount - |deletedPositions|} for files with v3 DV
- *       Puffin delete files (deletion-vector awareness).</li>
- *   <li>{@link IcebergFileStatisticsReader#buildFileColumnStatistics} threads
- *       Puffin NDV (Iceberg standard) into per-file column statistics.</li>
- * </ol>
- *
- * <p>Uses real HadoopCatalog on local filesystem (no mocks per pangrova-rules §12).
- */
-class IcebergFileStatisticsReaderTest {
+/** Exercises selected file evidence, including real Parquet bounds and Iceberg deletion vectors. */
+class IcebergFileStatisticsTest {
 
     @TempDir
     Path warehouse;
@@ -80,7 +68,7 @@ class IcebergFileStatisticsReaderTest {
         writeDataFile(table, 10);
 
         FileScanTask task = singleScanTask(table);
-        long live = IcebergFileStatisticsReader.liveRowCount(table, task);
+        long live = fileStats(table, task).rowCount();
 
         assertThat(live).isEqualTo(10L);
         assertThat(task.deletes()).isEmpty();
@@ -93,7 +81,7 @@ class IcebergFileStatisticsReaderTest {
         commitDvFor(table, dataFilePath, List.of(1L, 3L, 5L, 7L, 9L));
 
         FileScanTask task = singleScanTask(table);
-        long live = IcebergFileStatisticsReader.liveRowCount(table, task);
+        long live = fileStats(table, task).rowCount();
 
         assertThat(live).isEqualTo(15L); // 20 - 5 deleted
         assertThat(task.deletes()).isNotEmpty();
@@ -124,7 +112,7 @@ class IcebergFileStatisticsReaderTest {
         var counts = new java.util.HashMap<String, Long>();
         try (var tasks = table.newScan().planFiles()) {
             tasks.forEach(task -> counts.put(task.file().location(),
-                    IcebergFileStatisticsReader.liveRowCount(table, task)));
+                    fileStats(table, task).rowCount()));
         }
         assertThat(counts).isEqualTo(Map.of(small, 3L, large, 7L));
     }
@@ -205,9 +193,13 @@ class IcebergFileStatisticsReaderTest {
         assertThat(nonNullStats.allRowsSatisfy(ColumnComparisonOperator.EQUAL, "same")).isTrue();
     }
 
+    private static org.pangrova.connector.api.index.statistics.DataFileStatistics fileStats(
+            Table table, FileScanTask task) {
+        return IcebergFileStatistics.read(table, task, table.schema(), table.currentSnapshot().snapshotId());
+    }
+
     private FileColumnStatistics nameStats(Table table) {
-        return findColumn(IcebergFileStatisticsReader.buildFileColumnStatistics(
-                table, singleScanTask(table), table.schema(), Map.of()), "name");
+        return findColumn(fileStats(table, singleScanTask(table)).columnStatistics(), "name");
     }
 
     private FileColumnStatistics publicFileStats(Table table, String path, String column) {
@@ -252,7 +244,7 @@ class IcebergFileStatisticsReaderTest {
         commitDvFor(table, dataFilePath, List.of(0L, 1L, 2L, 3L, 4L));
 
         FileScanTask task = singleScanTask(table);
-        long live = IcebergFileStatisticsReader.liveRowCount(table, task);
+        long live = fileStats(table, task).rowCount();
 
         assertThat(live).isEqualTo(0L);
     }
@@ -266,8 +258,8 @@ class IcebergFileStatisticsReaderTest {
         FileScanTask task = singleScanTask(table);
 
         assertThat(task.deletes()).isNotEmpty();
-        assertThat(IcebergFileStatisticsReader.liveRowCount(table, task))
-                .isEqualTo(IcebergFileStatisticsReader.UNKNOWN_ROW_COUNT);
+        assertThat(fileStats(table, task).rowCount())
+                .isEqualTo(-1L);
     }
 
     @Test
@@ -278,13 +270,12 @@ class IcebergFileStatisticsReaderTest {
 
         FileScanTask task = singleScanTask(table);
 
-        List<FileColumnStatistics> stats = IcebergFileStatisticsReader
-                .buildFileColumnStatistics(table, task, table.schema(), Map.of());
+        List<FileColumnStatistics> stats = fileStats(table, task).columnStatistics();
 
         assertThat(stats).isNotEmpty();
         for (FileColumnStatistics cs : stats) {
             assertThat(cs.rowCount())
-                    .isEqualTo(IcebergFileStatisticsReader.UNKNOWN_ROW_COUNT);
+                    .isEqualTo(-1L);
         }
     }
 
@@ -295,8 +286,7 @@ class IcebergFileStatisticsReaderTest {
 
         FileScanTask task = singleScanTask(table);
 
-        List<FileColumnStatistics> stats = IcebergFileStatisticsReader
-                .buildFileColumnStatistics(table, task, table.schema(), Map.of());
+        List<FileColumnStatistics> stats = fileStats(table, task).columnStatistics();
 
         assertThat(stats).isNotEmpty();
         // No Puffin stats → NDV reported as -1 (unknown), distinct from 0.
@@ -306,41 +296,37 @@ class IcebergFileStatisticsReaderTest {
     }
 
     @Test
-    void buildFileColumnStatistics_withPuffinNdv_threadsNdvIntoColumnStats() {
-        Table table = createV3Table("stats_with_puffin");
-        writeDataFile(table, 12);
-
-        FileScanTask task = singleScanTask(table);
-        // Simulate: Spark/Trino ANALYZE would have produced these per Iceberg field id.
-        Map<Integer, Long> puffinNdv = Map.of(1, 12L, 2, 11L);
-
-        List<FileColumnStatistics> stats = IcebergFileStatisticsReader
-                .buildFileColumnStatistics(table, task, table.schema(), puffinNdv);
-
-        assertThat(stats).hasSizeGreaterThanOrEqualTo(1);
-        FileColumnStatistics idStats = findColumn(stats, "id");
-        assertThat(idStats).isNotNull();
-        assertThat(idStats.approximateNdv()).isEqualTo(12L);
+    void twoFilesWithDifferentDistributionsDoNotInheritSnapshotNdv() throws IOException {
+        Table table = createV3Table("file_scope_ndv");
+        DataFile repeated = writeDataFileWithColumn(table, "name", "a", "a", "a");
+        DataFile varied = writeDataFileWithColumn(table, "name", "b", "c");
+        table.newAppend().appendFile(repeated).appendFile(varied).commit();
+        var snapshot = table.currentSnapshot();
+        // The metadata declaration is sufficient to test scoping; this is not a sketch decoder test.
+        String type = org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1;
+        var blob = new org.apache.iceberg.GenericBlobMetadata(type, snapshot.snapshotId(), snapshot.sequenceNumber(),
+                List.of(table.schema().findField("name").fieldId()), Map.of("ndv", "3"));
+        table.updateStatistics().setStatistics(new org.apache.iceberg.GenericStatisticsFile(snapshot.snapshotId(),
+                table.location() + "/metadata/ndv.puffin", 128, 32, List.of(blob))).commit();
+        table.refresh();
+        assertThat(table.statisticsFiles()).singleElement().satisfies(statistics ->
+                assertThat(statistics.blobMetadata().get(0).properties()).containsEntry("ndv", "3"));
+        var first = publicFileStats(table, repeated.location(), "name");
+        var second = publicFileStats(table, varied.location(), "name");
+        assertThat(first.approximateNdv()).isEqualTo(-1L);
+        assertThat(second.approximateNdv()).isEqualTo(-1L);
+        assertThat(first.minValue()).isEqualTo("a");
+        assertThat(second.maxValue()).isEqualTo("c");
     }
 
     @Test
-    void buildFileColumnStatistics_capsNdvByLiveRowCount_afterDeletes() {
-        Table table = createV3Table("stats_dv_caps_ndv");
-        String dataFilePath = writeDataFile(table, 20);
-        commitDvFor(table, dataFilePath, List.of(0L, 1L, 2L, 3L, 4L)); // 5 deletes, live=15
-
-        FileScanTask task = singleScanTask(table);
-        // Puffin reports a stale NDV of 20 (pre-deletion).
-        Map<Integer, Long> puffinNdv = Map.of(1, 20L);
-
-        List<FileColumnStatistics> stats = IcebergFileStatisticsReader
-                .buildFileColumnStatistics(table, task, table.schema(), puffinNdv);
-
-        FileColumnStatistics idStats = findColumn(stats, "id");
-        assertThat(idStats).isNotNull();
-        // NDV must be capped by live row count to remain a valid upper bound.
-        assertThat(idStats.approximateNdv()).isLessThanOrEqualTo(15L);
-        assertThat(idStats.rowCount()).isEqualTo(15L);
+    void aDeletionVectorAdjustsLiveRowsButDoesNotEstablishDistinctValues() {
+        Table table = createV3Table("stats_dv_not_ndv");
+        String path = writeDataFile(table, 20);
+        commitDvFor(table, path, List.of(0L, 1L, 2L, 3L, 4L));
+        var stats = publicFileStats(table, path, "id");
+        assertThat(stats.rowCount()).isEqualTo(15L);
+        assertThat(stats.approximateNdv()).isEqualTo(-1L);
     }
 
     @Test
@@ -350,8 +336,7 @@ class IcebergFileStatisticsReaderTest {
         commitDvFor(table, dataFilePath, List.of(0L, 5L, 10L)); // 3 deletes, live=27
 
         FileScanTask task = singleScanTask(table);
-        List<FileColumnStatistics> stats = IcebergFileStatisticsReader
-                .buildFileColumnStatistics(table, task, table.schema(), Map.of());
+        List<FileColumnStatistics> stats = fileStats(table, task).columnStatistics();
 
         assertThat(stats).isNotEmpty();
         for (FileColumnStatistics cs : stats) {

@@ -107,6 +107,7 @@ class PaimonNeutralStatisticsIntegrationTest {
             var metadata = new PaimonMetadata(catalog, "metrics", registry);
             var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION, NAME));
             assertThat(selected.statistics().rowCount()).isEqualTo(2);
+            assertThat(metadata.getTableStatistics(SESSION, selected.handle())).isEqualTo(selected.statistics());
             var bounds = selected.statistics().columnStats();
             assertBound(bounds.get("id"), 1L, 2L);
             assertBound(bounds.get("label"), "alpha", "zeta");

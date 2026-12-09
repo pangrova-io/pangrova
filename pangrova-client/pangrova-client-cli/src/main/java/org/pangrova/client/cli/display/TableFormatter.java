@@ -1,4 +1,4 @@
-package org.pangrova.client.cli;
+package org.pangrova.client.cli.display;
 
 import java.util.ArrayList;
 import java.util.Arrays;

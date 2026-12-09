@@ -1,4 +1,4 @@
-package org.pangrova.client.cli;
+package org.pangrova.client.cli.display;
 
 import org.junit.jupiter.api.Test;
 
