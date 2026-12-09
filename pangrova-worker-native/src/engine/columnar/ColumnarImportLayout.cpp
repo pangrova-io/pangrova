@@ -83,6 +83,7 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> alignedBitmap(
 
 arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     const std::shared_ptr<arrow::ArrayData>& source,
+    const std::shared_ptr<arrow::DataType>& normalized_type,
     const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage);
 
@@ -104,7 +105,7 @@ arrow::Status normalizeFixedList(
       memory::retainArrowBuffer(std::move(offsets), pool)};
   auto child = source->child_data.at(0)->Slice(source->offset * dimension,
       source->length * dimension);
-  ARROW_ASSIGN_OR_RAISE(output.child_data.at(0), normalizeData(child, pool, usage));
+  ARROW_ASSIGN_OR_RAISE(output.child_data.at(0), normalizeData(child, output.type->field(0)->type(), pool, usage));
   return arrow::Status::OK();
 }
 
@@ -120,7 +121,7 @@ arrow::Status normalizeList(const std::shared_ptr<arrow::ArrayData>& source,
   }
   output.buffers = {output.buffers.at(0), std::move(window.offsets)};
   auto child = source->child_data.at(0)->Slice(window.childStart, window.childLength);
-  ARROW_ASSIGN_OR_RAISE(output.child_data.at(0), normalizeData(child, pool, usage));
+  ARROW_ASSIGN_OR_RAISE(output.child_data.at(0), normalizeData(child, output.type->field(0)->type(), pool, usage));
   return arrow::Status::OK();
 }
 
@@ -238,10 +239,11 @@ arrow::Status normalizeOffsetBuffers(
 
 arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
     const std::shared_ptr<arrow::ArrayData>& source,
+    const std::shared_ptr<arrow::DataType>& normalized_type,
     const std::shared_ptr<arrow::MemoryPool>& pool,
     ColumnarImportUsage& usage) {
   auto output = source->Copy();
-  ARROW_ASSIGN_OR_RAISE(output->type, normalizeType(source->type));
+  output->type = normalized_type;
   const bool recodeDictionary = source->type->id() == arrow::Type::DICTIONARY &&
       static_cast<const arrow::DictionaryType&>(*source->type).index_type()->id() != arrow::Type::INT32;
   if (recodeDictionary) {
@@ -273,12 +275,27 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> normalizeData(
   } else {
     for (size_t index = 0; index < source->child_data.size(); ++index) {
       auto child = source->child_data[index];
-      if (source->type->id() == arrow::Type::STRUCT) child = child->Slice(source->offset, source->length);
-      ARROW_ASSIGN_OR_RAISE(output->child_data[index], normalizeData(child, pool, usage));
+      if (source->type->id() == arrow::Type::STRUCT) {
+        child = child->Slice(source->offset, source->length);
+        ARROW_ASSIGN_OR_RAISE(output->child_data[index],
+            normalizeData(child, normalized_type->field(static_cast<int>(index))->type(), pool, usage));
+      } else {
+        // For other nested layouts the original normalizeType contract keeps
+        // their parent type unchanged; preserve their independent child pass.
+        ARROW_ASSIGN_OR_RAISE(auto child_type, normalizeType(child->type));
+        ARROW_ASSIGN_OR_RAISE(output->child_data[index], normalizeData(child, child_type, pool, usage));
+      }
     }
   }
   if (source->dictionary) {
-    ARROW_ASSIGN_OR_RAISE(output->dictionary, normalizeData(source->dictionary, pool, usage));
+    if (normalized_type->id() == arrow::Type::DICTIONARY) {
+      const auto& dictionary = static_cast<const arrow::DictionaryType&>(*normalized_type);
+      ARROW_ASSIGN_OR_RAISE(output->dictionary,
+          normalizeData(source->dictionary, dictionary.value_type(), pool, usage));
+    } else {
+      ARROW_ASSIGN_OR_RAISE(auto value_type, normalizeType(source->dictionary->type));
+      ARROW_ASSIGN_OR_RAISE(output->dictionary, normalizeData(source->dictionary, value_type, pool, usage));
+    }
   }
   output->offset = 0;
   return output;
@@ -302,8 +319,12 @@ arrow::Result<std::shared_ptr<arrow::RecordBatch>> normalizeImportLayout(
   ARROW_RETURN_NOT_OK(batch.ValidateFull());
   ARROW_ASSIGN_OR_RAISE(auto schema, normalizeImportSchema(*batch.schema()));
   arrow::ArrayVector columns;
-  for (const auto& column : batch.columns()) {
-    ARROW_ASSIGN_OR_RAISE(auto data, normalizeData(column->data(), pool, usage));
+  // The schema already contains the complete normalized type tree. Reuse
+  // those child types during data conversion instead of recreating every
+  // ancestor's entire subtree for each nested array in every batch.
+  for (int index = 0; index < batch.num_columns(); ++index) {
+    ARROW_ASSIGN_OR_RAISE(auto data,
+        normalizeData(batch.column(index)->data(), schema->field(index)->type(), pool, usage));
     columns.push_back(arrow::MakeArray(std::move(data)));
   }
   auto output = arrow::RecordBatch::Make(std::move(schema), batch.num_rows(), std::move(columns));

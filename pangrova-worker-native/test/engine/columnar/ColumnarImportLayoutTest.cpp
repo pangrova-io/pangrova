@@ -529,6 +529,31 @@ TEST(ColumnarImportLayoutTest, SlicedVectorUsesRealPayloadOffsetAndCountsOnlyBit
       actual->data()->buffers[0]->capacity() + values->data()->buffers[0]->capacity());
 }
 
+TEST(ColumnarImportLayoutTest, NormalizedSchemaSharesItsNestedTypeTreeWithData) {
+  auto source = fixedVectors();
+  auto episode = arrow::StructArray::Make({source},
+      {arrow::field("embedding", source->type(), true)}).ValueOrDie();
+  auto records = arrow::StructArray::Make({episode},
+      {arrow::field("episode", episode->type(), true)}).ValueOrDie();
+  auto pool = std::make_shared<arrow::ProxyMemoryPool>(arrow::default_memory_pool());
+  ColumnarImportUsage usage;
+  auto converted = normalizeImportLayout(*batch(records->Slice(1, 2)), pool, usage).ValueOrDie();
+  ASSERT_TRUE(converted->ValidateFull().ok());
+  auto outer = std::static_pointer_cast<arrow::StructArray>(converted->column(0));
+  auto inner = std::static_pointer_cast<arrow::StructArray>(outer->field(0));
+  auto vectors = std::static_pointer_cast<arrow::ListArray>(inner->field(0));
+  EXPECT_EQ(outer->type(), converted->schema()->field(0)->type());
+  EXPECT_EQ(inner->type(), outer->type()->field(0)->type());
+  EXPECT_EQ(vectors->type(), inner->type()->field(0)->type());
+  EXPECT_EQ(vectors->values()->type(), vectors->type()->field(0)->type());
+  EXPECT_TRUE(vectors->IsNull(0));
+  EXPECT_FALSE(vectors->IsNull(1));
+  auto values = std::static_pointer_cast<arrow::DoubleArray>(vectors->values());
+  EXPECT_DOUBLE_EQ(values->Value(5), 5.0);
+  EXPECT_EQ(values->data()->buffers[1]->data(),
+      source->data()->child_data[0]->buffers[1]->data() + 3 * sizeof(double));
+}
+
 TEST(ColumnarImportLayoutTest, NestedStructSlicePreservesFieldIdentityAndOffsets) {
   auto source = fixedVectors();
   auto rows = arrow::StructArray::Make({source}, {arrow::field("vector-field", source->type(), true)}).ValueOrDie();
