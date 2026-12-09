@@ -384,9 +384,12 @@ Optional `pattern`, `schema_pattern` and `table_pattern` use JDBC-style
 case-sensitive `%`, `_` and backslash escape, applied to actual returned
 names. `list_columns(namespace, table, pattern=...)` filters DESCRIBE columns;
 it does not invent JDBC nullability or field identifiers not returned by SQL.
-`describe_table_extended` explicitly requests the three-column extended schema. It returns
+`describe_table_extended` explicitly requests the four-column extended schema. It returns
 `file_storage` as `MANAGED`, `EXTERNAL` or `None` for ordinary columns; incomplete
 FILE declaration evidence is a query error, not a fabricated ownership mode.
+The `write_default` field is textual metadata for the selected scalar write default,
+or `None` when no non-null default is declared. Empty default text remains `""`.
+This value is not the historical read default or an expression to execute.
 
 Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,

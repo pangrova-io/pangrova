@@ -101,7 +101,7 @@ class DescribeExtendedSdkIntegrationTest {
     private static final UserIdentity READER = new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH);
     private static final SchemaTableName CORPUS = new SchemaTableName("db", "corpus");
     private static final List<String> LEGACY = List.of("column_name", "data_type");
-    private static final List<String> EXTENDED = List.of("column_name", "data_type", "file_storage");
+    private static final List<String> EXTENDED = List.of("column_name", "data_type", "file_storage", "write_default");
     @TempDir Path warehouse;
 
     @Test
@@ -233,7 +233,10 @@ class DescribeExtendedSdkIntegrationTest {
                 var metadataReader = authority(List.of(PrivilegeGrant.of(
                         "reader-role", Privilege.SELECT, "TABLE", "pai", "db", "corpus", null)));
                 var system = results.read(task, metadataReader, "DESCRIBE pai.db.corpus$snapshots EXTENDED", EXTENDED);
-                assertThat(system).isNotEmpty().allSatisfy(row -> assertThat(row.get(2)).isNull());
+                assertThat(system).isNotEmpty().allSatisfy(row -> {
+                    assertThat(row.get(2)).isNull();
+                    assertThat(row.get(3)).isNull();
+                });
                 assertThat(system).extracting(row -> row.get(0)).contains("snapshot_id")
                         .doesNotContain("managed");
                 sdk.alterTable(id, List.of(SchemaChange.setOption(STORAGE + "managed", "EXTERNAL")), false);
@@ -271,7 +274,7 @@ class DescribeExtendedSdkIntegrationTest {
     }
 
     private static List<String> row(String name, String type, String storage) {
-        return Arrays.asList(name, type, storage);
+        return Arrays.asList(name, type, storage, null);
     }
 
     private static ConnectorTableMetadata.Column file(String name) {
@@ -372,7 +375,9 @@ class DescribeExtendedSdkIntegrationTest {
                         .containsExactlyElementsOf(columns);
                 assertThat(root.getSchema().getFields()).allSatisfy(field -> {
                     assertThat(field.getType()).isEqualTo(ArrowType.Utf8.INSTANCE);
-                    if (field.getName().equals("file_storage")) assertThat(field.isNullable()).isTrue();
+                    if (field.getName().equals("file_storage") || field.getName().equals("write_default")) {
+                        assertThat(field.isNullable()).isTrue();
+                    }
                 });
                 var rows = new java.util.ArrayList<List<String>>();
                 for (int i = 0; i < root.getRowCount(); i++) {
