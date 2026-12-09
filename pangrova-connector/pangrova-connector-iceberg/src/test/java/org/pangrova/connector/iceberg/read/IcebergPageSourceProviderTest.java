@@ -206,13 +206,41 @@ class IcebergPageSourceProviderTest {
                 original.withRange(boundary, data.fileSizeInBytes() - boundary));
         var expected = java.util.stream.LongStream.range(1, rowCount - 1).boxed().toList();
         var observed = new ArrayList<Long>();
+        int count = 0;
         for (var range : ranges) {
             var rows = flattenRows(drainPages("db", "range_rows", table, range,
                     List.of(allColumnHandles().get(0))));
             assertThat(rows).isNotEmpty().hasSizeLessThan(rowCount - 2);
             observed.addAll(rows.stream().map(row -> row.getLong("id")).toList());
+            var countPages = drainPages("db", "range_rows", table, range, List.of());
+            assertThat(countPages).allSatisfy(page -> assertThat(page.columns()).isEmpty());
+            count += countPages.stream().mapToInt(Page::getPositionCount).sum();
         }
         assertThat(observed).containsExactlyElementsOf(expected);
+        assertThat(count).isEqualTo(rowCount - 2);
+    }
+
+    @Test
+    void emptyProjectionCountsRowsWithoutConsumingUnsupportedNativePage() throws IOException {
+        var table = createTableWithData("db", "count_only", 5);
+        var split = firstSplit(table);
+        var handle = IcebergTableHandleFactory.fromTable("db", "count_only", table);
+        var source = provider.createPageSource(TX, SESSION, split, handle, List.of(), NO_FILTER);
+        int count = 0;
+        try {
+            assertThat(source.getNextNativePage()).isNull();
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.isFinished()).isFalse();
+            while (!source.isFinished()) {
+                var page = source.getNextPage();
+                if (page == null) continue;
+                assertThat(page.columns()).isEmpty();
+                count += page.getPositionCount();
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(count).isEqualTo(5);
     }
 
     @Test

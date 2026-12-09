@@ -46,14 +46,17 @@ public class IcebergPageSource implements ConnectorPageSource {
 
     private final CloseableIterable<Record> records;
     private final List<IcebergColumnHandle> projectedColumns;
+    private final List<String> columnNames;
     private CloseableIterator<Record> iterator;
     private boolean finished;
 
+    /** Owns the selected SDK record iterable and its projected output columns. */
     public IcebergPageSource(
             CloseableIterable<Record> records,
             List<IcebergColumnHandle> projectedColumns) {
         this.records = records;
         this.projectedColumns = List.copyOf(projectedColumns);
+        this.columnNames = this.projectedColumns.stream().map(IcebergColumnHandle::name).toList();
         this.finished = false;
     }
 
@@ -67,20 +70,18 @@ public class IcebergPageSource implements ConnectorPageSource {
             finished = true;
             return null;
         }
-        List<String> columnNames = projectedColumns.stream()
-                .map(IcebergColumnHandle::name)
-                .toList();
         return new Page(columnNames, rows);
     }
 
     @Override
     public PageOutputFormat preferredFormat() {
-        return PageOutputFormat.NATIVE;
+        // CUSTOM_BINARY intentionally has no representation for a nonempty zero-column page.
+        return columnNames.isEmpty() ? PageOutputFormat.ROW : PageOutputFormat.NATIVE;
     }
 
     @Override
     public NativePage getNextNativePage() {
-        if (finished) {
+        if (finished || columnNames.isEmpty()) {
             return null;
         }
         List<TypedRow> rows = readBatchSafe();
@@ -88,9 +89,6 @@ public class IcebergPageSource implements ConnectorPageSource {
             finished = true;
             return null;
         }
-        List<String> columnNames = projectedColumns.stream()
-                .map(IcebergColumnHandle::name)
-                .toList();
         return ConnectorBinaryPageCodec.fromPage(new Page(columnNames, rows));
     }
 
