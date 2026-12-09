@@ -81,6 +81,36 @@ class DatasetNativePartitionPlanTest {
     }
 
     @Test
+    void selectedPageRemovesAnUnusedMediaColumnBeforeExactReceiptPlanning() throws Exception {
+        var original = Plan.parseFrom(protectedPlan());
+        var root = original.getRelations(0).getRoot();
+        var read = root.getInput().getRead();
+        var image = Type.newBuilder().setBinary(Type.Binary.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)).build();
+        var wideSchema = NamedStruct.newBuilder().addNames("image").addNames("key")
+                .setStruct(Type.Struct.newBuilder().addTypes(image).addTypes(read.getBaseSchema().getStruct().getTypes(0)));
+        var wide = original.toBuilder().setRelations(0, PlanRel.newBuilder().setRoot(root.toBuilder().clearNames()
+                .addNames("image").addNames("key").setInput(Rel.newBuilder().setRead(
+                        read.toBuilder().setBaseSchema(wideSchema))))).build();
+        var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
+        byte[] page = new PhysicalLocatorPagePlan(wide.toByteArray(), List.of("lake", "db", "records"))
+                .page(checkpoint.confirmedPosition(), 64, List.of("key"));
+        var fixture = new ReceiptFixture(route, accepted);
+        var raw = split(7);
+        var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, raw, route, session(), fixture);
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(Plan.parseFrom(page)).requireSplit(raw))
+                .containsExactly("key", "$pangrova$row_position");
+        var selected = NativeDatasetReadReceiptCodec.decodeOriginalSelection(
+                prepared.split().getFileDetail().getScanPartition());
+        assertThat(selected.objects()).containsExactly(fixture.first, fixture.second);
+        assertThat(selected.manifest().revision().versionId()).isEqualTo("manifest-v1");
+        assertThat(prepared.split().getFileDetail().getScanPartition().getPartitionId()).isEqualTo(7);
+        assertThat(prepared.split().getFileDetail().getScanPartition().getPhysicalRows()).isEqualTo(32);
+        assertThat(prepared.exactObjectBytes()).isEqualTo(17);
+        assertThat(prepared.exactObjectCount()).isEqualTo(3);
+    }
+
+    @Test
     void partitionPageBuildsTheExistingExactTaskOwnerAndDirectFlightPlan() {
         var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
         byte[] page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records"))

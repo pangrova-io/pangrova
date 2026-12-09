@@ -9,6 +9,7 @@ import io.substrait.proto.Plan;
 import io.substrait.proto.ProjectRel;
 import io.substrait.proto.RelCommon;
 import io.substrait.proto.Rel;
+import io.substrait.proto.RelRoot;
 import io.substrait.proto.SortField;
 import io.substrait.proto.SortRel;
 import io.substrait.proto.Type;
@@ -24,6 +25,7 @@ import org.pangrova.protocol.function.catalog.FunctionCatalogView;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
+import org.pangrova.planner.generation.PhysicalRowLocatorProjection;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
@@ -147,6 +149,18 @@ final class PhysicalLocatorPagePlan {
             throw new IllegalArgumentException("Physical locator page bounds are invalid");
         }
         var root = template.getRelations(0).getRoot();
+        var schema = SubstraitRelationLayout.rootSchema(root);
+        var full = SubstraitRelationLayout.topLevelNames(schema);
+        var original = full.subList(1, full.size());
+        var selected = Projection.resolve(original, columns);
+        boolean subset = !selected.columns().equals(original);
+        var ordinals = new ArrayList<Integer>(selected.ordinals().size() + 1);
+        ordinals.add(0);
+        selected.ordinals().forEach(index -> ordinals.add(Math.addExact(index, 1)));
+        // Prune only where the original protected map and exact output schema can be preserved.
+        var narrowed = subset && !template.hasAdvancedExtensions() && template.getUnknownFields().asMap().isEmpty()
+                ? PhysicalRowLocatorProjection.narrow(root, ordinals) : Optional.<RelRoot>empty();
+        root = narrowed.orElse(root);
         var key = SubstraitRelationLayout.rootFieldReference(0);
         var after = Expression.newBuilder().setScalarFunction(Expression.ScalarFunction.newBuilder()
                 .setFunctionReference(comparisonAnchor)
@@ -163,17 +177,9 @@ final class PhysicalLocatorPagePlan {
         // Output is bounded by a per-page keyset and retains sparse physical positions, not an OFFSET.
         var fetch = Rel.newBuilder().setFetch(FetchRel.newBuilder().setInput(sort)
                 .setOffsetExpr(literal(0)).setCountExpr(literal(maxRows)));
-        var schema = SubstraitRelationLayout.rootSchema(root);
-        var full = SubstraitRelationLayout.topLevelNames(schema);
-        var original = full.subList(1, full.size());
-        var selected = Projection.resolve(original, columns);
         var pageRoot = root.toBuilder().setInput(fetch);
-        if (!selected.columns().equals(original)) {
-            // Select only final, already-protected outputs. The original physical scan schema and
-            // filter remain unchanged, and the locator is always first even for reordered columns.
-            var ordinals = new ArrayList<Integer>(selected.ordinals().size() + 1);
-            ordinals.add(0);
-            selected.ordinals().forEach(index -> ordinals.add(Math.addExact(index, 1)));
+        if (subset && narrowed.isEmpty()) {
+            // Unproven source narrowing retains the original scan and projects only its final outputs.
             var projected = SubstraitRelationLayout.projectSchema(schema, ordinals);
             pageRoot.setInput(Rel.newBuilder().setProject(ProjectRel.newBuilder().setInput(fetch)
                     .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder()

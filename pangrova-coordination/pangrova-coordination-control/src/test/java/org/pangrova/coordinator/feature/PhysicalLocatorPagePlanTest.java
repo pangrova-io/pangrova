@@ -1,6 +1,12 @@
 package org.pangrova.coordinator.feature;
 
+import io.substrait.proto.FilterRel;
+import io.substrait.proto.NamedStruct;
 import io.substrait.proto.Plan;
+import io.substrait.proto.ReadRel;
+import io.substrait.proto.Rel;
+import io.substrait.proto.RelCommon;
+import io.substrait.proto.Type;
 import io.substrait.proto.SortField;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.type.RelDataType;
@@ -14,6 +20,8 @@ import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
+
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -82,6 +90,98 @@ class PhysicalLocatorPagePlanTest {
     }
 
     @Test
+    void actualWideSourceProjectionRemapsPredicateAndComputedFieldsBeforeNativeScan() throws Exception {
+        var original = compile("SELECT image, text AS body, id, quality, "
+                + "CASE WHEN quality > 4 THEN id ELSE quality END AS derived "
+                + "FROM rows WHERE quality > 1", true);
+        var scan = sourceRead(original.getRelations(0).getRoot().getInput());
+        var plan = new PhysicalLocatorPagePlan(original.toByteArray(), scan.getNamedTable().getNamesList());
+        var full = Plan.parseFrom(plan.page(17, 3)).getRelations(0).getRoot();
+        var selected = Plan.parseFrom(plan.page(17, 3, List.of("body", "id"))).getRelations(0).getRoot();
+        assertThat(selected.getNamesList()).containsExactly(
+                BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN, "body", "id");
+        var expected = SubstraitRelationLayout.projectSchema(SubstraitRelationLayout.rootSchema(full),
+                List.of(0, 2, 3));
+        assertThat(SubstraitRelationLayout.rootSchema(selected)).isEqualTo(expected);
+        var read = sourceRead(selected.getInput());
+        assertThat(read.getNamedTable()).isEqualTo(scan.getNamedTable());
+        assertThat(SubstraitRelationLayout.topLevelNames(read.getBaseSchema())).containsExactly(
+                "id", "text", "quality", BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN);
+        // Check both original row filter and retained CASE dependencies in the actual rewritten tree.
+        var filter = selected.getInput().getFetch().getInput().getSort().getInput().getFilter();
+        assertThat(filter.getCondition().getScalarFunction().getArguments(0).getValue().getSelection()
+                .getDirectReference().getStructField().getField()).isZero();
+        assertThat(ordinaryFilter(filter.getInput()).getCondition().getScalarFunction().getArguments(0).getValue()
+                .getSelection().getDirectReference().getStructField().getField())
+                .isEqualTo(2);
+        var originalRoot = original.getRelations(0).getRoot();
+        assertThat(sourceRead(originalRoot.getInput())).isEqualTo(scan);
+        assertThat(SubstraitRelationLayout.topLevelNames(sourceRead(full.getInput()).getBaseSchema()))
+                .contains("image");
+    }
+
+    @Test
+    void unusedComputedOutputStillRetainsItsOrdinaryInputDependency() throws Exception {
+        var original = compile("SELECT image, text AS body, id, quality + 1 AS score "
+                + "FROM rows WHERE id > 1", true);
+        var scan = sourceRead(original.getRelations(0).getRoot().getInput());
+        var plan = new PhysicalLocatorPagePlan(original.toByteArray(), scan.getNamedTable().getNamesList());
+        var selected = Plan.parseFrom(plan.page(1, 32, List.of("body"))).getRelations(0).getRoot();
+        var source = sourceRead(selected.getInput());
+        assertThat(SubstraitRelationLayout.topLevelNames(source.getBaseSchema())).containsExactly(
+                "id", "text", "quality", BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN);
+        assertThat(selected.getNamesList()).containsExactly(
+                BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN, "body");
+    }
+
+    @Test
+    void retainsNestedDfsNamesAndDuplicateInputAliasesInSelectedOutputOrder() throws Exception {
+        var original = compile("SELECT id FROM rows");
+        var root = original.getRelations(0).getRoot();
+        var simple = sourceRead(root.getInput());
+        var integer = Type.newBuilder().setI64(Type.I64.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED)).build();
+        var pose = Type.newBuilder().setStruct(Type.Struct.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_NULLABLE)
+                .addTypes(integer).addTypes(integer)).build();
+        var schema = NamedStruct.newBuilder().addAllNames(List.of("image", "pose", "x", "y", "id"))
+                .setStruct(Type.Struct.newBuilder().addTypes(integer).addTypes(pose).addTypes(integer));
+        var read = simple.toBuilder().setBaseSchema(schema).setCommon(RelCommon.newBuilder()
+                .setEmit(RelCommon.Emit.newBuilder().addAllOutputMapping(List.of(1, 2, 2))));
+        var exact = original.toBuilder().setRelations(0, original.getRelations(0).toBuilder()
+                .setRoot(root.toBuilder().setInput(Rel.newBuilder().setRead(read)).clearNames()
+                        .addAllNames(List.of("pose", "x", "y", "id", "alias")))).build();
+        var pages = new PhysicalLocatorPagePlan(exact.toByteArray(), simple.getNamedTable().getNamesList());
+        var complete = Plan.parseFrom(pages.page(2, 8)).getRelations(0).getRoot();
+        var selected = Plan.parseFrom(pages.page(2, 8, List.of("alias", "pose"))).getRelations(0).getRoot();
+        assertThat(SubstraitRelationLayout.rootSchema(selected)).isEqualTo(
+                SubstraitRelationLayout.projectSchema(SubstraitRelationLayout.rootSchema(complete), List.of(0, 3, 1)));
+        var narrowed = sourceRead(selected.getInput()).getBaseSchema();
+        assertThat(narrowed.getNamesList()).containsExactly(
+                "pose", "x", "y", "id", BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN);
+        assertThat(narrowed.getStruct().getTypes(0)).isEqualTo(pose);
+    }
+
+    private static ReadRel sourceRead(Rel relation) {
+        return switch (relation.getRelTypeCase()) {
+            case READ -> relation.getRead();
+            case PROJECT -> sourceRead(relation.getProject().getInput());
+            case FILTER -> sourceRead(relation.getFilter().getInput());
+            case FETCH -> sourceRead(relation.getFetch().getInput());
+            case SORT -> sourceRead(relation.getSort().getInput());
+            default -> throw new AssertionError("Expected one linear physical locator source");
+        };
+    }
+
+    private static FilterRel ordinaryFilter(Rel relation) {
+        return switch (relation.getRelTypeCase()) {
+            case FILTER -> relation.getFilter();
+            case PROJECT -> ordinaryFilter(relation.getProject().getInput());
+            default -> throw new AssertionError("Expected retained source predicate");
+        };
+    }
+
+    @Test
     void projectedLogicalVectorTypesFollowFinalColumnOrderBeforeLocatorOffset() {
         var first = org.pangrova.protocol.v2.ResultColumnLogicalType.newBuilder().setColumnIndex(0)
                 .setLogicalType(org.pangrova.protocol.type.VectorLogicalType.create(3)).build();
@@ -105,10 +205,17 @@ class PhysicalLocatorPagePlanTest {
     }
 
     private static Plan compile(String sql) throws Exception {
+        return compile(sql, false);
+    }
+
+    private static Plan compile(String sql, boolean wide) throws Exception {
         CalciteSchema schema = CalciteSchema.createRootSchema(false);
         schema.add("rows", new AbstractTable() {
             @Override public RelDataType getRowType(RelDataTypeFactory factory) {
-                return factory.builder().add("id", SqlTypeName.BIGINT).add("text", SqlTypeName.VARCHAR, 100).build();
+                var builder = factory.builder().add("id", SqlTypeName.BIGINT)
+                        .add("text", SqlTypeName.VARCHAR, 100);
+                if (wide) builder.add("image", SqlTypeName.VARBINARY, 16_777_216).add("quality", SqlTypeName.BIGINT);
+                return builder.build();
             }
         });
         var relation = new PangrovaPlanner(schema).plan(sql).plan();
