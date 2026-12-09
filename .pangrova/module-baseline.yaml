@@ -1331,6 +1331,7 @@ artifacts:
       - org.pangrova.file.api.enums
       - org.pangrova.file.api.exception
       - org.pangrova.file.api.importing
+      - org.pangrova.file.api.importing.enums
       - org.pangrova.file.api.profile
       - org.pangrova.file.api.space
       - org.pangrova.file.directory
@@ -1358,6 +1359,7 @@ artifacts:
       - org.pangrova.file.api.enums
       - org.pangrova.file.api.exception
       - org.pangrova.file.api.importing
+      - org.pangrova.file.api.importing.enums
       - org.pangrova.file.api.profile
       - org.pangrova.file.api.space
       - org.pangrova.file.directory
@@ -2696,6 +2698,7 @@ artifacts:
       - org.pangrova.persistence.file.api.directory
       - org.pangrova.persistence.file.api.enums
       - org.pangrova.persistence.file.api.importing
+      - org.pangrova.persistence.file.api.importing.enums
       - org.pangrova.persistence.file.api.profile
       - org.pangrova.persistence.file.api.space
     pomDependencies:
@@ -2723,6 +2726,7 @@ artifacts:
       - org.pangrova.persistence.file.api.directory
       - org.pangrova.persistence.file.api.enums
       - org.pangrova.persistence.file.api.importing
+      - org.pangrova.persistence.file.api.importing.enums
       - org.pangrova.persistence.file.api.profile
       - org.pangrova.persistence.file.api.space
     providers:
@@ -2733,8 +2737,8 @@ artifacts:
       - org.pangrova.persistence.file.postgresql.claim
       - org.pangrova.persistence.file.postgresql.copy
       - org.pangrova.persistence.file.postgresql.directory
-      - org.pangrova.persistence.file.postgresql.enums
       - org.pangrova.persistence.file.postgresql.importing
+      - org.pangrova.persistence.file.postgresql.importing.enums
       - org.pangrova.persistence.file.postgresql.profile
       - org.pangrova.persistence.file.postgresql.space
     pomDependencies:

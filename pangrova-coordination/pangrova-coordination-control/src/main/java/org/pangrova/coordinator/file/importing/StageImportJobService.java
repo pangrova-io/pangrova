@@ -1,6 +1,6 @@
 package org.pangrova.coordinator.file.importing;
 
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import org.pangrova.common.client.stage.StageImportRequest;

@@ -1,6 +1,6 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import org.junit.jupiter.api.Test;
@@ -8,7 +8,7 @@ import org.pangrova.common.file.StageSourceSelection;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.importing.StageImportRows;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
-import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;

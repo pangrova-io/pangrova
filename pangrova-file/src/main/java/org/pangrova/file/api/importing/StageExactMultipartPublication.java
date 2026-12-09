@@ -24,7 +24,7 @@ import org.pangrova.file.api.importing.StageExactPublication.Admission;
 import org.pangrova.file.api.importing.StageExactPublication.OriginalAcknowledgement;
 import org.pangrova.file.api.importing.StageExactPublication.Reservation;
 import org.pangrova.file.api.importing.StageExactPublication.Selection;
-import org.pangrova.file.api.enums.StageTransferKind;
+import org.pangrova.file.api.importing.enums.StageTransferKind;
 import org.pangrova.file.api.importing.StageExactPublication.VerifiedReadback;
 import org.pangrova.file.api.importing.StageImportManifest.CopyReceipt;
 import org.pangrova.filesystem.api.object.ExactUploadStream;

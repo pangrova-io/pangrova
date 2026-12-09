@@ -1,6 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;

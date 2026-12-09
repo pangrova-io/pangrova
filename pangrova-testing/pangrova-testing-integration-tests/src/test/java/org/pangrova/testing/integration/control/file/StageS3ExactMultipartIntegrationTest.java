@@ -17,7 +17,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.StageImportJobStore;
 import org.pangrova.persistence.file.postgresql.importing.JdbcStageImportJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;

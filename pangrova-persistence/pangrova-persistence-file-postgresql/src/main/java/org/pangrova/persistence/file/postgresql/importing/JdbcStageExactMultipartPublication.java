@@ -1,6 +1,6 @@
 package org.pangrova.persistence.file.postgresql.importing;
 
-import org.pangrova.file.api.enums.StageTransferKind;
+import org.pangrova.file.api.importing.enums.StageTransferKind;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Objects;

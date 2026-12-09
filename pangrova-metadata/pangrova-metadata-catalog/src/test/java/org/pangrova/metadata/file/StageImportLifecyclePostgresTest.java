@@ -2,7 +2,7 @@ package org.pangrova.metadata.file;
 
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 
 import org.flywaydb.core.Flyway;
