@@ -29,6 +29,8 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 import java.util.function.Function;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 
 /** Private candidate for a retained Native manifest partition; does not admit a Worker or a public cursor. */
 final class DatasetNativePartitionPlan {
@@ -40,7 +42,7 @@ final class DatasetNativePartitionPlan {
         var source = read.version().definition().source();
         var fence = read.session().snapshotReadFence().orElseThrow();
         if (ExactSourceReadContract.locatorKind(source.format())
-                    != ExactSourceReadContract.LocatorKind.MANIFEST_PARTITION
+                    != ExactSourceLocatorKind.MANIFEST_PARTITION
                 || read.members().size() != 1) {
             throw new IllegalArgumentException("Native partition inventory requires one retained Lance source");
         }
@@ -76,7 +78,7 @@ final class DatasetNativePartitionPlan {
                             DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),
                                     read.session(), read.relation(), registry, retention, read.validateOwner(),
                                     DatasetPhysicalSplitPlan.durableEnrollmentBudget(),
-                                    DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR,
+                                    RetainedDescriptorUse.PHYSICAL_LOCATOR,
                                     split -> visitor.accept(verifier.enroll(split))),
                     member -> decode(verifier, member));
             return new Stored(read, context, route, manifest, descriptor);

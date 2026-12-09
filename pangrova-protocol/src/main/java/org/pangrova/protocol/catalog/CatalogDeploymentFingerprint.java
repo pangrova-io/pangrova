@@ -1,7 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;

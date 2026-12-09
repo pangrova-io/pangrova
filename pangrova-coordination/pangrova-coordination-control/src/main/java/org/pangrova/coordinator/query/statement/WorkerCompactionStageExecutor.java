@@ -4,7 +4,6 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.coordinator.maintenance.CompactionPageExecution;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;

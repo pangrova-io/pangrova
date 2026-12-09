@@ -17,14 +17,13 @@ import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** The two immutable metadata outputs of one already joined bounded mutation, never a publication grant.
  * Inline SDK deletion carriers are part of the manifest bytes, not a second storage object.
  */
-public record SourceMutationOutput(String fingerprint, Kind kind, String root, String relativePath,
+public record SourceMutationOutput(String fingerprint, SourceMutationOutputKind kind, String root, String relativePath,
         ExactObjectRevision.Target target, String sha256) {
-    public enum Kind { MANIFEST, TRANSACTION }
-
     public SourceMutationOutput {
         if (!Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(sha256)
                 || relativePath.startsWith("/") || target.sizeBytes() <= 0) {
@@ -39,7 +38,7 @@ public record SourceMutationOutput(String fingerprint, Kind kind, String root, S
     }
 
     /** Derive only from the original joined SDK response and exact accepted source. */
-    public static SourceMutationOutput expected(SourceSchemaMutationAuthority.Issued issued, Kind kind) {
+    public static SourceMutationOutput expected(SourceSchemaMutationAuthority.Issued issued, SourceMutationOutputKind kind) {
         return frozenSchema(issued, kind).output();
     }
 
@@ -58,7 +57,7 @@ public record SourceMutationOutput(String fingerprint, Kind kind, String root, S
     }
 
     /** The immutable schema candidate payload for the existing V263 physical writer. */
-    public static Frozen frozenSchema(SourceSchemaMutationAuthority.Issued issued, Kind kind) {
+    public static Frozen frozenSchema(SourceSchemaMutationAuthority.Issued issued, SourceMutationOutputKind kind) {
         var result = issued.joined().orElseThrow(() -> new IllegalStateException("Original SDK response is absent"));
         var candidate = NativeDatasetMutationCodec.requireCandidate(issued.request(), result);
         requireOriginal(issued.reservation(), issued.request().getExecutionId(), issued.request().getCatalog(),
@@ -72,7 +71,7 @@ public record SourceMutationOutput(String fingerprint, Kind kind, String root, S
      * that its data dependency set contains only original admitted objects.
      */
     public static Frozen frozenRowDeletion(SourcePublicationReservation reservation,
-            PrepareRowDeleteRequest request, PrepareRowDeleteResult result, Kind kind) {
+            PrepareRowDeleteRequest request, PrepareRowDeleteResult result, SourceMutationOutputKind kind) {
         var candidate = NativeDatasetMutationCodec.requireCandidate(request, result);
         requireOriginal(reservation, request.getExecutionId(), request.getCatalog(), request.getSource());
         return frozen(reservation, candidate, result.getTransactionBytes(), kind);
@@ -91,14 +90,14 @@ public record SourceMutationOutput(String fingerprint, Kind kind, String root, S
     }
 
     private static Frozen frozen(SourcePublicationReservation base, LanceMutationCandidate candidate,
-            ByteString transaction, Kind kind) {
-        var path = kind == Kind.MANIFEST ? base.manifestRelativePath() : candidate.getTransactionRelativePath();
-        if (kind == Kind.TRANSACTION && !path.equals("_transactions/" + base.base().version() + "-"
+            ByteString transaction, SourceMutationOutputKind kind) {
+        var path = kind == SourceMutationOutputKind.MANIFEST ? base.manifestRelativePath() : candidate.getTransactionRelativePath();
+        if (kind == SourceMutationOutputKind.TRANSACTION && !path.equals("_transactions/" + base.base().version() + "-"
                 + candidate.getIntent().getTransactionUuid() + ".txn")) {
             throw new IllegalArgumentException("Mutation transaction does not match the frozen SDK identity");
         }
-        var bytes = kind == Kind.MANIFEST ? candidate.getCandidateManifestBytes() : transaction;
-        var hash = kind == Kind.MANIFEST ? candidate.getCandidateManifestSha256() : candidate.getTransactionSha256();
+        var bytes = kind == SourceMutationOutputKind.MANIFEST ? candidate.getCandidateManifestBytes() : transaction;
+        var hash = kind == SourceMutationOutputKind.MANIFEST ? candidate.getCandidateManifestSha256() : candidate.getTransactionSha256();
         var root = base.base().datasetUri();
         var uri = URI.create(root + "/" + path);
         var target = new ExactObjectRevision.Target(

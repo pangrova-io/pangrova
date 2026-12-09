@@ -2,7 +2,7 @@ package org.pangrova.metadata.connector;
 
 import org.pangrova.connector.api.enums.ConnectorHealthStatus;
 import org.pangrova.connector.api.plugin.Connector;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;

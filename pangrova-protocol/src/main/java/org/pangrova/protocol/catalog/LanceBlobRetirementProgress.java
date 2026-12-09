@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 
 import java.util.HexFormat;
 import java.util.Objects;
+import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
 /**
  * One reconciliation observation tied to the exact durable retirement receipt.
@@ -14,25 +15,21 @@ import java.util.Objects;
  */
 @Internal
 public record LanceBlobRetirementProgress(String executionId, String fingerprint, String invocationId,
-        String workerEndpoint, String requestSha256, String retirementSha256, State state, int attempts) {
-    public enum State {
-        ACKNOWLEDGED, ABSENT, UNRESOLVED
-    }
-
+        String workerEndpoint, String requestSha256, String retirementSha256, LanceBlobRetirementState state, int attempts) {
     public LanceBlobRetirementProgress {
         Objects.requireNonNull(state);
         if (executionId == null || executionId.isBlank() || invocationId == null || invocationId.isBlank()
                 || workerEndpoint == null || workerEndpoint.isBlank()
                 || !Sha256Digests.isSha256Hex(fingerprint) || !Sha256Digests.isSha256Hex(requestSha256)
                 || !Sha256Digests.isSha256Hex(retirementSha256) || attempts < 0
-                || (state != State.UNRESOLVED && attempts == 0)) {
+                || (state != LanceBlobRetirementState.UNRESOLVED && attempts == 0)) {
             throw new IllegalArgumentException("Incomplete original retirement reconciliation");
         }
     }
 
     /** Verifies the exact retained proof before reporting the separate cache state. */
     public static LanceBlobRetirementProgress observed(SourcePrepareInvocation invocation,
-            byte[] retirement, State state, int attempts) {
+            byte[] retirement, LanceBlobRetirementState state, int attempts) {
         LanceBlobStageRetirement.verify(invocation, retirement);
         return new LanceBlobRetirementProgress(invocation.executionId(), invocation.fingerprint(),
                 invocation.invocationId(), invocation.workerEndpoint(),
@@ -40,5 +37,5 @@ public record LanceBlobRetirementProgress(String executionId, String fingerprint
                 state, attempts);
     }
 
-    public boolean replayCacheClosed() { return state == State.ACKNOWLEDGED || state == State.ABSENT; }
+    public boolean replayCacheClosed() { return state == LanceBlobRetirementState.ACKNOWLEDGED || state == LanceBlobRetirementState.ABSENT; }
 }

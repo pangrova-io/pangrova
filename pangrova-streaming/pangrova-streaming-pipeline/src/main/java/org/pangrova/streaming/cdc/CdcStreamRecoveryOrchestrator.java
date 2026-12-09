@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import org.pangrova.streaming.cdc.enums.RecoveryAction;
 
 /**
  * Orchestrates distributed recovery of CDC streams after coordinator or Worker failures.
@@ -203,12 +204,6 @@ public final class CdcStreamRecoveryOrchestrator {
         return recovered.size();
     }
 
-    private enum RecoveryAction {
-        REASSIGN_ORPHAN,
-        RECOVER_FAILED,
-        RECOVER_IN_FLIGHT,
-        SKIP
-    }
 
     /**
      * Resolves the commit coordinator for a given source provider.

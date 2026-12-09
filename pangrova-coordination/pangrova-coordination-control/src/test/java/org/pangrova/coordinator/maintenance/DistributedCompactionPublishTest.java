@@ -25,6 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.coordinator.query.statement.CompactionPageExecution;
+import org.pangrova.coordinator.query.statement.CompactionSettlementReplay;
 
 /**
  * Tests for distributed COMPACT with persistent paging and atomic publish.

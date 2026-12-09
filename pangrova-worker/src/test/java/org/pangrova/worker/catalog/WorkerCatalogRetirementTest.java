@@ -22,7 +22,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;

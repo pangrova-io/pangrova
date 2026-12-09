@@ -5,6 +5,7 @@ import org.pangrova.materialization.usecase.GcReport;
 import org.pangrova.materialization.usecase.GenerationGarbageCollector;
 
 import java.util.Objects;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 /**
  * Adapts the existing {@link GenerationGarbageCollector} to the unified

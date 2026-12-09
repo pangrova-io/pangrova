@@ -96,10 +96,10 @@ public final class TaskStatusReceiver {
      * @return true if the report was accepted, false if rejected as stale
      */
     private volatile org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry cdcCompletions;
-    private volatile CompactionStageReports compactionStageReports;
+    private volatile CompactionStageReportSink compactionStageReports;
 
     /** Installs the sole explicitly qualified durable compaction report route. */
-    public synchronized void setCompactionStageReports(CompactionStageReports reports) {
+    public synchronized void setCompactionStageReports(CompactionStageReportSink reports) {
         java.util.Objects.requireNonNull(reports);
         if (compactionStageReports != null) {
             throw new IllegalStateException("Compaction stage report owner is already installed");

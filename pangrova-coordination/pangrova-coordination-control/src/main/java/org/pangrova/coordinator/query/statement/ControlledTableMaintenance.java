@@ -4,8 +4,6 @@ import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 
 import org.pangrova.coordinator.clustering.WorkerReclusterDispatcher;
-import org.pangrova.coordinator.maintenance.CompactionPageExecution;
-import org.pangrova.coordinator.maintenance.CompactionSettlementReplay;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
@@ -43,7 +41,7 @@ import org.pangrova.parser.api.ast.statement.ShowClusteringStatusStatement;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
-import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy.RetentionBound;
+import org.pangrova.connector.api.enums.RetentionBound;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -837,7 +835,7 @@ public final class ControlledTableMaintenance {
         if (operation.isCompaction()) {
             var authority = this.compactionAuthority;
             var connector = authority == null ? Optional.<CompactionMaintenance>empty()
-                    : metadata.compactionMaintenance(session, handle, run);
+                    : org.pangrova.connector.api.compaction.CompactionBinding.resolve(metadata, session, handle, run);
             if (connector.isPresent()) {
                 rows = executeDistributedCompaction(connector.orElseThrow(), authority, run,
                         admittedIdentity, requireAuthority);

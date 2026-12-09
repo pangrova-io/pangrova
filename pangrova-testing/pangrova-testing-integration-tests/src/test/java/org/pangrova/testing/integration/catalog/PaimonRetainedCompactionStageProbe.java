@@ -101,7 +101,7 @@ final class PaimonRetainedCompactionStageProbe {
             // installed distributed host independently qualifies its production run service.
             assertThat(metadata.getTableCapabilities(session, tableHandle).allowsMaintenanceOperation("COMPACT")).isFalse();
             assertThat(metadata.requiresQualifiedWorkerCompaction(session, tableHandle)).isTrue();
-            var planner = metadata.compactionMaintenance(session, tableHandle, admitted.run()).orElseThrow();
+            var planner = org.pangrova.connector.api.compaction.CompactionBinding.resolve(metadata, session, tableHandle, admitted.run()).orElseThrow();
             var plan = planner.plan(admitted.run(), metadata.getTableIdentity(session, tableHandle).orElseThrow(),
                     budget, () -> {});
             var page = planner.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
@@ -273,7 +273,7 @@ final class PaimonRetainedCompactionStageProbe {
                     root.deployment().catalog(), Map.of());
             var metadata = connector.getMetadata(session);
             var table = metadata.getTableHandle(session, admitted.key().table());
-            var planner = metadata.compactionMaintenance(session, table, admitted.run()).orElseThrow();
+            var planner = org.pangrova.connector.api.compaction.CompactionBinding.resolve(metadata, session, table, admitted.run()).orElseThrow();
             var plan = planner.plan(admitted.run(), metadata.getTableIdentity(session, table).orElseThrow(),
                     new CompactionPlan.Budget(1, 65_536, 16, 16_000_000,
                             16_000_000_000L, 8, 16_000_000), () -> {});

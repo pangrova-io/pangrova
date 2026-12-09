@@ -15,7 +15,7 @@ import org.pangrova.security.secret.resolution.SecretTemplates;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.slf4j.Logger;

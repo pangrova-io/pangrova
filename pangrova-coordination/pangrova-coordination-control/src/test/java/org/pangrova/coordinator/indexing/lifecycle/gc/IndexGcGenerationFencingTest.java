@@ -39,6 +39,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 
 /**
  * Verifies index versioning with generation fencing in GC:

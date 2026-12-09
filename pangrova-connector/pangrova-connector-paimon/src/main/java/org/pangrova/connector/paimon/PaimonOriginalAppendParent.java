@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /**
  * Writer-only latest view of an already authorized original append parent, not a table history API. The SDK
@@ -43,11 +44,11 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
     private final long committedAt;
     private final long count;
     private final String membership;
-    private final PaimonAcceptedRequest.Kind kind;
+    private final PaimonAcceptedRequestKind kind;
     private final boolean compactHistory;
 
     private PaimonOriginalAppendParent(PaimonSnapshotCommitPolicy.Head planned, String wire,
-            Root root, PaimonRetainedPublication accepted, long committedAt, PaimonAcceptedRequest.Kind kind,
+            Root root, PaimonRetainedPublication accepted, long committedAt, PaimonAcceptedRequestKind kind,
             boolean compactHistory) {
         this.wire = wire;
         this.kind = kind;
@@ -81,7 +82,7 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
         }
         if (planned.snapshotId() == 0 && known.isEmpty()) {
             return new PaimonOriginalAppendParent(planned, null, expected, null, 0,
-                    PaimonAcceptedRequest.Kind.APPEND, false);
+                    PaimonAcceptedRequestKind.APPEND, false);
         }
         var receipt = known.orElseThrow(() -> new IllegalArgumentException("Missing nonempty Paimon original parent"));
         var accepted = receipt.accepted();
@@ -99,11 +100,11 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
         boolean markedHistory = PaimonSnapshotCommitPolicy.markedCompactionHistory(request.getSnapshot());
         return new PaimonOriginalAppendParent(planned, json, expected, accepted,
                 request.getSnapshot().timeMillis(), receipt.kind(),
-                receipt.kind() == PaimonAcceptedRequest.Kind.COMPACT || markedHistory);
+                receipt.kind() == PaimonAcceptedRequestKind.COMPACT || markedHistory);
     }
 
     private static boolean matchesSnapshot(PaimonSnapshotCommitPolicy.Head planned, PaimonRetainedPublication accepted,
-            CommitTableRequest request, PaimonAcceptedRequest.Kind kind) {
+            CommitTableRequest request, PaimonAcceptedRequestKind kind) {
         var snapshot = request.getSnapshot();
         if (snapshot == null) return false;
         PaimonSnapshotCommitPolicy.requireAcceptedSdkIdentity(snapshot, kind);

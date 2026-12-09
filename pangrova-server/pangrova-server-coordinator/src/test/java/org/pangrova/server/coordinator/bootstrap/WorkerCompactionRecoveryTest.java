@@ -28,6 +28,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.table.api.enums.ExecutionState;
 
 /** Real backend lifecycle for metadata-only plans with no physical dispatch, not SDK qualification. */
 @Tag("integration")
@@ -62,7 +63,7 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         assertThat(restarted.recoverUnissuedWorkerCompaction(previous.run())).isEmpty();
         var original = status(restarted, previous);
         assertThat(original.observation().orElseThrow().executionState())
-                .isEqualTo(WorkerCompactionStatus.ExecutionState.ORIGINAL_ACTIVE);
+                .isEqualTo(ExecutionState.ORIGINAL_ACTIVE);
         assertThat(original.observation().orElseThrow().originalLeaseLive()).contains(true);
         assertThat(original.observation().orElseThrow().latestPage()).isEmpty();
 
@@ -81,7 +82,7 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         assertThat(observed.run()).isEqualTo(recovered);
         assertThat(observed.recoveryDisposition()).contains("RETIRED_BEFORE_FIRST_PAGE");
         assertThat(observed.observation().orElseThrow().executionState())
-                .isEqualTo(WorkerCompactionStatus.ExecutionState.RETIRED);
+                .isEqualTo(ExecutionState.RETIRED);
         assertThat(observed.observation().orElseThrow().originalLeaseLive()).contains(false);
         assertThat(observed.observation().orElseThrow().latestPage()).isEmpty();
 
@@ -111,7 +112,7 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         assertThat(observed.run()).isEqualTo(recovered);
         assertThat(observed.recoveryDisposition()).contains("RETIRED_BEFORE_FIRST_WORKER");
         assertThat(observed.observation().orElseThrow().executionState())
-                .isEqualTo(WorkerCompactionStatus.ExecutionState.RETIRED);
+                .isEqualTo(ExecutionState.RETIRED);
         assertThat(observed.observation().orElseThrow().latestPage())
                 .contains(new WorkerCompactionStatus.Page(0, 1, 0, 0, 0, false));
         assertThat(restarted.findPendingWorkerCompaction(previous.run().tableId())).isEmpty();
@@ -209,13 +210,13 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         assertThat(original.yield(previous.anchor())).isTrue();
         var history = new TableControlMaintenanceService(new JdbcTableControlMaintenanceStore(db));
         assertThat(status(history, previous).observation().orElseThrow().executionState())
-                .isEqualTo(WorkerCompactionStatus.ExecutionState.EXPIRED);
+                .isEqualTo(ExecutionState.EXPIRED);
         var restarted = new JdbcExecutionAnchorStore(db);
         var claim = restarted.claimExpired("successor", UUID.randomUUID().toString(), LEASE, 256).stream()
                 .filter(anchor -> anchor.executionId().equals(previous.run().runId().toString()))
                 .findFirst().orElseThrow();
         assertThat(status(history, previous).observation().orElseThrow().executionState())
-                .isEqualTo(WorkerCompactionStatus.ExecutionState.RECOVERY_ACTIVE);
+                .isEqualTo(ExecutionState.RECOVERY_ACTIVE);
         assertThat(restarted.release(claim)).isTrue();
         assertThat(restarted.isQueryRetired(claim.executionId())).isTrue();
     }

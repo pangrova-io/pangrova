@@ -78,6 +78,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
@@ -698,10 +699,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             original.request().requireResponse(result);
             result.requireSchemaOutputProof(proof);
             JdbcSourceMutationOutputs.requireVerified(connection,
-                    original.expectedSchemaOutput(SourceMutationOutput.Kind.MANIFEST),
+                    original.expectedSchemaOutput(SourceMutationOutputKind.MANIFEST),
                     proof.targetManifest());
             JdbcSourceMutationOutputs.requireVerified(connection,
-                    original.expectedSchemaOutput(SourceMutationOutput.Kind.TRANSACTION),
+                    original.expectedSchemaOutput(SourceMutationOutputKind.TRANSACTION),
                     proof.targetTransaction());
             var next = intent.target();
             var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
@@ -746,9 +747,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalArgumentException("Observed row count differs from original selected target");
             }
             JdbcSourceMutationOutputs.requireVerified(connection,
-                    original.expectedRowOutput(SourceMutationOutput.Kind.MANIFEST), proof.manifest());
+                    original.expectedRowOutput(SourceMutationOutputKind.MANIFEST), proof.manifest());
             JdbcSourceMutationOutputs.requireVerified(connection,
-                    original.expectedRowOutput(SourceMutationOutput.Kind.TRANSACTION), proof.transaction());
+                    original.expectedRowOutput(SourceMutationOutputKind.TRANSACTION), proof.transaction());
             var result = original.joined().orElseThrow();
             var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
                     next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),

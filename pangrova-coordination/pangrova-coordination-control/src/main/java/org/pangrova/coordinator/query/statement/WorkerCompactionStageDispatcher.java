@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.coordinator.query.statement.enums.Status;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.TaskJournalEventContext;
@@ -49,11 +50,6 @@ public final class WorkerCompactionStageDispatcher {
                 String attemptSha256, byte[] receipt);
     }
 
-    public enum Status {
-        DISPATCH_ACKNOWLEDGED,
-        ORIGINAL_REMAINS_OWNED,
-        ORIGINAL_DRAIN_RETAINED
-    }
 
     /** Connects stage-only dispatch and recovery to the admitted durable authority. */
     public WorkerCompactionStageDispatcher(TaskDispatcher dispatcher, QueryStateJournal journal,

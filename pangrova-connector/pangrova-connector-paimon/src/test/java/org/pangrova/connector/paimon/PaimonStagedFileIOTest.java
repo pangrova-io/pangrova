@@ -51,6 +51,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 class PaimonStagedFileIOTest {
     @TempDir java.nio.file.Path scratch;
@@ -99,7 +100,7 @@ class PaimonStagedFileIOTest {
             fixture.store.replace(entry.getKey(), UUID.randomUUID().toString(), new byte[(int) entry.getValue().size()]);
         }
         var second = append(catalog, schema, location, fixture, root, next,
-                Optional.of(new PaimonAcceptedRequest(published, first.proposal, PaimonAcceptedRequest.Kind.APPEND)),
+                Optional.of(new PaimonAcceptedRequest(published, first.proposal, PaimonAcceptedRequestKind.APPEND)),
                 Optional.of(first.acceptedInventory(root.scope())), 202L);
         var previousData = first.receipts.stream().filter(r -> r.uri().endsWith(".parquet")).toList();
         var currentData = second.receipts.stream().filter(r -> r.uri().endsWith(".parquet")).toList();
@@ -126,7 +127,7 @@ class PaimonStagedFileIOTest {
             PaimonSharedObjectFileIOTest.Owner fixture, PaimonRetainedPublication.Root root,
             PaimonSnapshotCommitPolicy.Head head, PaimonRetainedPublication receipt, Capture captured) throws Exception {
         var loader = PaimonOriginalAppendParent.from(head, root, root.schemaFingerprint(),
-                Optional.of(new PaimonAcceptedRequest(receipt, captured.proposal, PaimonAcceptedRequest.Kind.APPEND)));
+                Optional.of(new PaimonAcceptedRequest(receipt, captured.proposal, PaimonAcceptedRequestKind.APPEND)));
         try (var io = PaimonSharedObjectFileIO.published(root.scope().tableRoot(), location,
                 new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
                 captured.acceptedInventory(root.scope()), loader)) {
@@ -176,11 +177,11 @@ class PaimonStagedFileIOTest {
                         first.receipts.size());
                 var second = append(catalog, schema, location, fixture, root, next,
                         Optional.of(new PaimonAcceptedRequest(firstPublished, first.proposal,
-                                PaimonAcceptedRequest.Kind.APPEND)), Optional.of(first.acceptedInventory(scope)), 2L);
+                                PaimonAcceptedRequestKind.APPEND)), Optional.of(first.acceptedInventory(scope)), 2L);
                 var published = new PaimonRetainedPublication(root, UUID.randomUUID(), 2,
                         second.proposal.fingerprint(), second.proposal.requestDigest(),
                         second.proposal.membershipDigest(), second.receipts.size());
-                var accepted = new PaimonAcceptedRequest(published, second.proposal, PaimonAcceptedRequest.Kind.APPEND);
+                var accepted = new PaimonAcceptedRequest(published, second.proposal, PaimonAcceptedRequestKind.APPEND);
                 var run = new ConnectorMaintenanceRun(UUID.randomUUID(),
                         UUID.randomUUID(), "leader", 1,
                         PaimonCompactionAuthority.version(published).token());
@@ -258,7 +259,7 @@ class PaimonStagedFileIOTest {
                             DataFilePathFactory.INDEX_PATH_SUFFIX))).hasSize(1);
                     new PaimonSdkCatalogFormat().verifyCompactionProposal(recorded, prepared.proposal);
                     var compactRequest = new PaimonAcceptedRequest(acceptedCompact, prepared.proposal,
-                            PaimonAcceptedRequest.Kind.COMPACT);
+                            PaimonAcceptedRequestKind.COMPACT);
                     // The real SDK reads the selected COMPACT generation from exact immutable
                     // receipts, even when every mutable provider key has an unrelated version.
                     for (var entry : fixture.store.current.entrySet()) {

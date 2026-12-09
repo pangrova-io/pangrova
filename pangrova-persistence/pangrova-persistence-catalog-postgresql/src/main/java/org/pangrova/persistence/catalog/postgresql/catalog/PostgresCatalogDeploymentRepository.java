@@ -2,7 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.catalog;
 
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.common.json.CanonicalJsonMapper;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;

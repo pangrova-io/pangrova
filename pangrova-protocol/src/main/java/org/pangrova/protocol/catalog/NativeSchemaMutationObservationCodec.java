@@ -17,6 +17,7 @@ import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** Bounded read-only mutation observations. Native supplies format-selected members; the catalog supplies receipts. */
 public final class NativeSchemaMutationObservationCodec {
@@ -27,8 +28,8 @@ public final class NativeSchemaMutationObservationCodec {
     public static ObserveSchemaMutationRequest bind(SourceSchemaMutationAuthority.Issued issued,
             ExactReceipt manifest, ExactReceipt transaction, ExecutionOwnerIdentity owner, long epoch, long deadline) {
         var result = issued.joined().orElseThrow();
-        var manifestOutput = SourceMutationOutput.expected(issued, SourceMutationOutput.Kind.MANIFEST);
-        var txnOutput = SourceMutationOutput.expected(issued, SourceMutationOutput.Kind.TRANSACTION);
+        var manifestOutput = SourceMutationOutput.expected(issued, SourceMutationOutputKind.MANIFEST);
+        var txnOutput = SourceMutationOutput.expected(issued, SourceMutationOutputKind.TRANSACTION);
         if (!manifestOutput.verified(manifest.revision(), manifest.sha256()).equals(manifest)
                 || !txnOutput.verified(transaction.revision(), transaction.sha256()).equals(transaction)) {
             throw new IllegalArgumentException("Observation differs from original verified SDK outputs");

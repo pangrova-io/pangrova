@@ -22,6 +22,7 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
+import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
 
 class RecoveredTaskDrainPollTest {
     @Test
@@ -205,10 +206,10 @@ class RecoveredTaskDrainPollTest {
         }, executor, 25)) {
             poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
                 @Override public boolean owns(ExecutionAnchor claim) { return original.equals(claim); }
-                @Override public RecoveredTaskDrainPoll.CompactionVisit visit(ExecutionAnchor claim) {
+                @Override public CompactionVisit visit(ExecutionAnchor claim) {
                     // Routing-only test; the format/PG terminal proof is independently verified.
                     visited.complete(claim);
-                    return RecoveredTaskDrainPoll.CompactionVisit.RETIRED;
+                    return CompactionVisit.RETIRED;
                 }
                 @Override public void defer(ExecutionAnchor claim) {
                     throw new AssertionError("Terminal route was already completed");
@@ -240,8 +241,8 @@ class RecoveredTaskDrainPollTest {
                 }, executor, 25)) {
             poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
                 @Override public boolean owns(ExecutionAnchor claim) { return original.equals(claim); }
-                @Override public RecoveredTaskDrainPoll.CompactionVisit visit(ExecutionAnchor claim) {
-                    return RecoveredTaskDrainPoll.CompactionVisit.COLLECT_DRAINS;
+                @Override public CompactionVisit visit(ExecutionAnchor claim) {
+                    return CompactionVisit.COLLECT_DRAINS;
                 }
                 @Override public void defer(ExecutionAnchor claim) { deferred.complete(claim); }
             });

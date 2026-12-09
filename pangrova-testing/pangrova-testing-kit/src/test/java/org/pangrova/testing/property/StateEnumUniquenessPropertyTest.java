@@ -77,7 +77,15 @@ class StateEnumUniquenessPropertyTest {
             "pangrova-materialization-api:PinState",
             "pangrova-materialization-api:ScheduleState",
             "pangrova-shuffle-service:ShuffleAllocationState",
-            "pangrova-testing-benchmark:PerformanceRegressionStatus"
+            "pangrova-testing-benchmark:PerformanceRegressionStatus",
+            // Module-owned physical maintenance/topology observations, not distributed query lifecycles.
+            "pangrova-coordination-control:DomainStatus",
+            "pangrova-coordination-control:PurgeState",
+            "pangrova-coordination-control:Status",
+            "pangrova-coordination-control:TransactionState",
+            "pangrova-persistence-indexing-api:MappingRetirementState",
+            "pangrova-protocol:LanceBlobRetirementState",
+            "pangrova-table:ExecutionState"
     );
 
     private static final java.util.regex.Pattern STATE_TERM =

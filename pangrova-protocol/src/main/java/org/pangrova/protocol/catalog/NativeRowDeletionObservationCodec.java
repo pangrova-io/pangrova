@@ -15,6 +15,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.Optional;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** Selected stable-row visibility observed from the original joined immutable SDK candidate. */
 public final class NativeRowDeletionObservationCodec {
@@ -25,9 +26,9 @@ public final class NativeRowDeletionObservationCodec {
             PrepareRowDeleteRequest preparation, PrepareRowDeleteResult joined, ExactReceipt manifest,
             ExactReceipt transaction, ExecutionOwnerIdentity owner, long epoch, long deadline) {
         var manifestOutput = SourceMutationOutput.frozenRowDeletion(
-                reservation, preparation, joined, SourceMutationOutput.Kind.MANIFEST).output();
+                reservation, preparation, joined, SourceMutationOutputKind.MANIFEST).output();
         var txnOutput = SourceMutationOutput.frozenRowDeletion(
-                reservation, preparation, joined, SourceMutationOutput.Kind.TRANSACTION).output();
+                reservation, preparation, joined, SourceMutationOutputKind.TRANSACTION).output();
         if (!manifestOutput.verified(manifest.revision(), manifest.sha256()).equals(manifest)
                 || !txnOutput.verified(transaction.revision(), transaction.sha256()).equals(transaction)) {
             throw new IllegalArgumentException("Row observation differs from its original verified SDK outputs");

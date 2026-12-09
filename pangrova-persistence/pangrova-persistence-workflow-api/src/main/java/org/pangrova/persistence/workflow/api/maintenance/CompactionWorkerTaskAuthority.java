@@ -12,7 +12,7 @@ import java.util.UUID;
 @Experimental
 public interface CompactionWorkerTaskAuthority {
     int MAX_STAGE_REQUEST_BYTES =
-            org.pangrova.common.maintenance.CompactionControlLimits.MAX_CANONICAL_STAGE_BYTES;
+            org.pangrova.common.maintenance.constants.CompactionControlLimits.MAX_CANONICAL_STAGE_BYTES;
 
     /** One stable journal event and task identity per maintenance group attempt. */
     static String taskId(UUID groupAttemptId) {

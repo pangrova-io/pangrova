@@ -93,6 +93,7 @@ import java.util.function.Supplier;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import org.pangrova.server.coordinator.bootstrap.enums.CdcVisit;
 
 /** Actual JVM Worker drain and PostgreSQL receipt lifecycle with a local component source/sink. */
 class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
@@ -254,7 +255,7 @@ class CdcPreparedWorkerExecutionTest extends ContainerTestBase {
             assertThat(ha.isLeader("successor")).isTrue();
             var runtime = new CdcPreparedRecoveryRuntime(ha, prepared);
             var first = claim(ha, original.executionId());
-            assertThat(runtime.visit(first)).isEqualTo(RecoveredTaskDrainPoll.CdcVisit.DEFERRED);
+            assertThat(runtime.visit(first)).isEqualTo(CdcVisit.DEFERRED);
             assertThat(anchors.isQueryRetired(original.executionId())).isFalse();
             assertThat(prepared.observe(original.executionId())).hasSize(1);
 

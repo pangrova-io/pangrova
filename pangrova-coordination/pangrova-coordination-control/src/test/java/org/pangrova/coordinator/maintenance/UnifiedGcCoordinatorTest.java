@@ -2,8 +2,6 @@ package org.pangrova.coordinator.maintenance;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
-import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainStatus;
-import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.GcDomain;
 import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
 import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
 
@@ -15,6 +13,9 @@ import java.util.function.Supplier;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.pangrova.coordinator.maintenance.enums.DomainStatus;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
+import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
 
 class UnifiedGcCoordinatorTest {
 

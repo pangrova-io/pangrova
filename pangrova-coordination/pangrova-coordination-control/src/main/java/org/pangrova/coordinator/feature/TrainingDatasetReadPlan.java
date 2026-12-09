@@ -30,6 +30,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
+import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
 /** Builds one Native leaf from a revalidated immutable export, never from caller-supplied paths. */
 final class TrainingDatasetReadPlan {
@@ -64,12 +65,12 @@ final class TrainingDatasetReadPlan {
     static ReadPlan create(TrainingDatasetStatementService.PublishedPage publication,
             String readId, long start, long stop, List<String> columns) {
         return create(publication, readId, start, stop, columns,
-                TrainingDatasetStatementService.MaterializedReadAdmission.ORDINARY);
+                MaterializedReadAdmission.ORDINARY);
     }
 
     static ReadPlan create(TrainingDatasetStatementService.PublishedPage publication,
             String readId, long start, long stop, List<String> columns,
-            TrainingDatasetStatementService.MaterializedReadAdmission admission) {
+            MaterializedReadAdmission admission) {
         var manifest = publication.manifest();
         validateRange(publication, start, stop);
         var source = sourceSchema(publication);
@@ -91,7 +92,7 @@ final class TrainingDatasetReadPlan {
                 .setSplitRowCount(manifest.rowCount()).setRangeStart(start).setRangeStop(stop)
                 .setFormat(BuiltInCapabilityCatalog.tabularExportFormat())
                 .setStorageAuthority(storageAuthority(publication));
-        boolean candidate = admission == TrainingDatasetStatementService.MaterializedReadAdmission.QUALIFICATION;
+        boolean candidate = admission == MaterializedReadAdmission.QUALIFICATION;
         boolean oss = org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.isOssCandidate(
                 read.getStorageAuthority());
         if (oss && (!candidate || !publication.version().definition()

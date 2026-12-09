@@ -34,6 +34,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import javax.annotation.concurrent.GuardedBy;
+import org.pangrova.coordinator.query.statement.enums.Result;
 
 /**
  * Process-owned, bounded lifetime for actual distributed maintenance. SQL and automated
@@ -587,7 +588,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         if (remaining.isNegative() || remaining.isZero()) return;
         Duration wait = remaining.compareTo(interval) < 0 ? remaining : interval;
         try {
-            if (progress.await(wait.toMillis()) == CompactionRunWakeup.Result.CLOSED || isClosed()) {
+            if (progress.await(wait.toMillis()) == Result.CLOSED || isClosed()) {
                 throw new IllegalStateException("Compaction host closed during a pending visit");
             }
         } catch (InterruptedException interrupted) {

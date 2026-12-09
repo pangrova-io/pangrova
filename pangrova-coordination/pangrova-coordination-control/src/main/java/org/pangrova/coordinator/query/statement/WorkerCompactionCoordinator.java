@@ -8,7 +8,6 @@ import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordinator.coordination.LocalExecutionOwnership;
 import org.pangrova.table.maintenance.TableControlMaintenanceService;
-import org.pangrova.coordinator.query.task.CompactionStageReports;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;

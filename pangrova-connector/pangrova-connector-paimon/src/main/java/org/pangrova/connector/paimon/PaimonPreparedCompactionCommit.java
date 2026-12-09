@@ -17,6 +17,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** Private exact successor callback; the SDK must never rebase after an uncertain original publication. */
 final class PaimonPreparedCompactionCommit implements SnapshotCommit {
@@ -60,7 +61,7 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
         active.run();
         var head = PaimonCatalogAppendSession.head(plan.root(), plan.parentRevision(), plan.parentSnapshot());
         PaimonSnapshotCommitPolicy.requireSdkBase(head, baseUuid, suppliedBase, snapshot,
-                PaimonAcceptedRequest.Kind.COMPACT);
+                PaimonAcceptedRequestKind.COMPACT);
         if (!plan.root().branch().equals(branch) || !plan.fingerprint().equals(snapshot.commitUser())
                 || snapshot.id() != Math.addExact(plan.parentSnapshot(), 1)) {
             throw new IllegalArgumentException("SDK compact changed the original catalog plan");
@@ -82,7 +83,7 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
             var claim = new PaimonSnapshotCommitPolicy.Claim(plan.fingerprint(),
                     PaimonSnapshotCommitPolicy.requestDigest(request));
             proposal = PaimonSnapshotCommitPolicy.proposal(head, claim, selection.membership(), request,
-                    PaimonAcceptedRequest.Kind.COMPACT);
+                    PaimonAcceptedRequestKind.COMPACT);
             members = selection.receipts();
         }
         active.run();
@@ -101,7 +102,7 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
                 CommitTableRequest.class);
         var snapshot = request.getSnapshot();
         PaimonSnapshotCommitPolicy.requireSdkBase(head, baseUuid, request.getBaseSnapshotUuid(), snapshot,
-                PaimonAcceptedRequest.Kind.COMPACT);
+                PaimonAcceptedRequestKind.COMPACT);
         PaimonSnapshotCommitPolicy.requireCompactionHistory(snapshot, true);
         if (!proposal.tableUuid().equals(head.tableId()) || !proposal.branch().equals(head.branch())
                 || !proposal.parentRevision().equals(head.revision()) || proposal.parentSnapshot() != head.snapshotId()

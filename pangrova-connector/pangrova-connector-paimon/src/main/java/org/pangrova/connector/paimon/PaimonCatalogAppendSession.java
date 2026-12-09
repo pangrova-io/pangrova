@@ -39,6 +39,7 @@ import java.util.Iterator;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import org.pangrova.connector.paimon.enums.IssuedMode;
 
 /**
  * Private coordinator assembly for the qualified append subset; not a client route or a general SDK table.
@@ -94,7 +95,6 @@ public final class PaimonCatalogAppendSession {
                 (table, publish, messages) -> publish.commit(messages));
     }
 
-    private enum IssuedMode { ROWS, SINGLE, FIXED }
 
     @FunctionalInterface
     private interface AppendOperation {

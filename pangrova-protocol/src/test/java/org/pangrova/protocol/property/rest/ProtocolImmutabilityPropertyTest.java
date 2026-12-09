@@ -7,7 +7,7 @@ import org.pangrova.common.client.metadata.MetadataNamePattern;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StagePreparationCapability;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 import org.junit.jupiter.params.ParameterizedTest;

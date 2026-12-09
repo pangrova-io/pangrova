@@ -1116,6 +1116,7 @@ class ModuleDependencyPropertyTest {
                     .filter(path -> !path.toString().contains("/target/"))
                     .filter(path -> !path.toString().contains("/node_modules/"))
                     .filter(path -> !path.toString().contains("/.git/"))
+                    .filter(path -> !path.toString().contains("/.qoder/"))
                     .forEach(pom -> {
                         String relative = root.relativize(pom.getParent()).toString().replace('\\', '/');
                         poms.put(pomArtifactId(pom), relative.isEmpty() ? "." : relative);

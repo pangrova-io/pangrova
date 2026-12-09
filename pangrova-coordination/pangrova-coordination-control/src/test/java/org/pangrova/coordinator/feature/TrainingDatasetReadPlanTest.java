@@ -39,6 +39,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
 class TrainingDatasetReadPlanTest {
     private static final String ROOT = "s3://acceptance/export/generation";
@@ -147,7 +148,7 @@ class TrainingDatasetReadPlanTest {
         var candidate = new TrainingDatasetStatementService.PublishedPage(
                 page.version(), page.manifest(), page.page(), sources);
         var planned = TrainingDatasetReadPlan.create(candidate, "candidate", 0, 3, List.of("id"),
-                TrainingDatasetStatementService.MaterializedReadAdmission.QUALIFICATION);
+                MaterializedReadAdmission.QUALIFICATION);
         var detail = Plan.parseFrom(planned.bytes()).getRelations(0).getRoot().getInput()
                 .getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class).getTrainingRead();
         var object = detail.getObjectRanges(0).getObject();

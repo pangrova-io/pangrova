@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
+import org.pangrova.coordinator.query.statement.CompactionPageExecution;
 
 class CompactionPageExecutionTest {
     private static final CompactionPlan PLAN = new CompactionPlan(

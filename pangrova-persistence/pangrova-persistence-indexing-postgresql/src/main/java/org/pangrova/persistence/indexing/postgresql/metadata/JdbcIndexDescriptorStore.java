@@ -8,7 +8,7 @@ import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.Inde
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.NativeSubmissionCandidate;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.DroppedMappingRetirement;
-import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappingRetirementState;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import org.pangrova.indexing.api.exception.IndexAlreadyExistsException;
 import org.pangrova.persistence.catalog.api.exception.MetastoreException;
 import org.pangrova.indexing.api.evolution.IndexSchemaRebuildPolicy;

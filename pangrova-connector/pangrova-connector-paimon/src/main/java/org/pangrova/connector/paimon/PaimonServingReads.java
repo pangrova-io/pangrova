@@ -51,7 +51,8 @@ import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.v2.DataSplit;
 
 /** Observes schema before query admission and holds the original physical publication until query drain. */
-final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManager {
+final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManager,
+        org.pangrova.connector.api.compaction.CompactionBinding {
     private static final TableCapabilities CAPABILITIES = new TableCapabilities(false, false, false, true, false,
             false, Set.of(), Set.of(), WriterFenceKind.NONE);
     private final String catalog;

@@ -73,7 +73,7 @@ final class JdbcCatalogWriteGuard {
                             new com.fasterxml.jackson.core.type.TypeReference<java.util.Set<String>>() {});
                 String storageJson = row.getString(4);
                 var storage = storageJson == null ? null : CanonicalJsonMapper.readValue(storageJson,
-                        org.pangrova.connector.api.plugin.ConnectorStorageContract.class);
+                        org.pangrova.connector.api.metadata.ConnectorStorageContract.class);
                 return new SourceCatalogDeclaration(deployment, row.getString(1), properties, tenants, storage);
             } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
                 throw new IllegalStateException("Invalid stored catalog deployment declaration", failure);

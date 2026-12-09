@@ -75,6 +75,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** Real PostgreSQL migration, ownership and issuance; receipt/SDK bytes are ordinary wire fixtures. */
 class JdbcSourceMutationIssuanceIntegrationTest {
@@ -120,8 +121,8 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         var catalog = fixture.catalog();
         fixture.moveOwner();
         var recovered = catalog.reopenRowDeletion(intent).orElseThrow();
-        var manifest = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutput.Kind.MANIFEST);
-        var transaction = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutput.Kind.TRANSACTION);
+        var manifest = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutputKind.MANIFEST);
+        var transaction = verifyFixtureOutput(catalog, intent, recovered, SourceMutationOutputKind.TRANSACTION);
         var old = catalog.acceptedExactClosure(intent.base().reference()).orElseThrow();
         var baseMembers = members(catalog, intent.base().reference());
         assertThat(baseMembers).hasSize(2);
@@ -247,7 +248,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
     }
 
     private static ExactReceipt verifyFixtureOutput(JdbcManagedSourceCatalog catalog, SourceRowDeletionIntent intent,
-            SourceRowDeletionAuthority.Issued issued, SourceMutationOutput.Kind kind) {
+            SourceRowDeletionAuthority.Issued issued, SourceMutationOutputKind kind) {
         var output = SourceMutationOutput.frozenRowDeletion(
                 issued.reservation(), issued.request(), issued.joined().orElseThrow(), kind).output();
         catalog.reserveRowOutput(intent, issued, output);

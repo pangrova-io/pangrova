@@ -54,7 +54,8 @@ import java.util.function.Consumer;
  * Acts as anti-corruption layer: Iceberg SDK types stay within this module.
  */
 public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePublicationMetadata,
-        org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata {
+        org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata,
+        org.pangrova.connector.api.compaction.CompactionBinding {
 
     static final long DEFAULT_PIN_TTL_MS = 1_800_000L; // 30 minutes
     static final long DEFAULT_COMMIT_TIMEOUT_MS = 30_000L; // 30 seconds

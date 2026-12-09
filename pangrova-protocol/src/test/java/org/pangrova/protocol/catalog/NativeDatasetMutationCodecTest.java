@@ -42,6 +42,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 class NativeDatasetMutationCodecTest {
     private static final String ROOT = "s3://bucket/db/t";
@@ -122,9 +123,9 @@ class NativeDatasetMutationCodecTest {
                 .setManifestSha256(candidate.getSourceManifestSha256()).setNewVersion(4).setSdkJoined(true)
                 .setCandidate(candidate).build();
         var frozenManifest = SourceMutationOutput.frozenRowDeletion(
-                reservation, request, result, SourceMutationOutput.Kind.MANIFEST);
+                reservation, request, result, SourceMutationOutputKind.MANIFEST);
         var frozenTransaction = SourceMutationOutput.frozenRowDeletion(
-                reservation, request, result, SourceMutationOutput.Kind.TRANSACTION);
+                reservation, request, result, SourceMutationOutputKind.TRANSACTION);
         assertThat(frozenManifest.bytes()).isEqualTo(candidate.getCandidateManifestBytes());
         assertThat(frozenTransaction.bytes()).isEqualTo(result.getTransactionBytes());
         assertThat(frozenManifest.output().relativePath()).isEqualTo(reservation.manifestRelativePath());

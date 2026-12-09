@@ -11,6 +11,7 @@ import jakarta.ws.rs.core.Response;
 
 import java.util.List;
 import java.util.Objects;
+import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
 
 /**
  * JAX-RS resource exposing external Lance snapshot registration.
@@ -56,7 +57,7 @@ public final class LanceSnapshotResource {
         LanceSnapshotRegistry.RegisteredSnapshot persisted;
         try {
             persisted = registry.register(snapshot);
-        } catch (LanceSnapshotRegistry.SnapshotConflictException conflict) {
+        } catch (SnapshotConflictException conflict) {
             return Response.status(Response.Status.CONFLICT)
                     .entity("{\"error\":\"" + conflict.getMessage().replace("\"", "'") + "\"}")
                     .build();

@@ -22,6 +22,8 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorCallbackLifetime;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
+import org.pangrova.server.coordinator.bootstrap.enums.CdcVisit;
 
 /** Collects compact Worker exit evidence independently of logical query replay. */
 final class RecoveredTaskDrainPoll implements AutoCloseable {
@@ -30,7 +32,6 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
     // Bound network fan-out independently of the shared cleanup executor.
     static final int MAX_IN_FLIGHT_PAGES = 4;
 
-    enum CompactionVisit { OTHER, RETIRED, RETRY, COLLECT_DRAINS, DEFERRED }
 
     /** Separate format-owned terminal decision, never a generic SQL retirement inference. */
     interface CompactionRecovery {
@@ -39,8 +40,6 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         void defer(ExecutionAnchor claim);
     }
 
-    /** CDC completion uses committed source progress and the original joined cohort, not SQL evidence. */
-    enum CdcVisit { OTHER, RETIRED, RETRY, DEFERRED }
 
     private volatile java.util.function.Function<ExecutionAnchor, CdcVisit> cdcRecovery;
     private volatile CompactionRecovery compactionRecovery;

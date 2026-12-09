@@ -32,6 +32,7 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 
 class ExactSourceReadContractTest {
     private static final String URI = "s3://bucket/warehouse/file.parquet";
@@ -57,11 +58,11 @@ class ExactSourceReadContractTest {
     @Test
     void neutralLocatorKindsAndAcceptedPublicationKeepCanonicalIdentity() {
         assertThat(ExactSourceReadContract.locatorKind("ICEBERG"))
-                .isEqualTo(ExactSourceReadContract.LocatorKind.OBJECT_REVISION);
+                .isEqualTo(ExactSourceLocatorKind.OBJECT_REVISION);
         assertThat(ExactSourceReadContract.locatorKind("PAIMON"))
-                .isEqualTo(ExactSourceReadContract.LocatorKind.OBJECT_REVISION);
+                .isEqualTo(ExactSourceLocatorKind.OBJECT_REVISION);
         assertThat(ExactSourceReadContract.locatorKind("LANCE"))
-                .isEqualTo(ExactSourceReadContract.LocatorKind.MANIFEST_PARTITION);
+                .isEqualTo(ExactSourceLocatorKind.MANIFEST_PARTITION);
         var split = lanceSplit();
         var catalog = split.getCatalog();
         String member = "b".repeat(64);

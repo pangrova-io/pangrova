@@ -35,6 +35,7 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** SPI ownership/stream tests; protocol qualification lives in the actual S3/OSS SDK tests. */
 class PaimonSharedObjectFileIOTest {
@@ -477,7 +478,7 @@ class PaimonSharedObjectFileIOTest {
                     original.fingerprint(), original.requestDigest(), original.membershipDigest(), selected.receipts().size());
             parent = PaimonOriginalAppendParent.from(planned, root, schema,
                     Optional.of(new org.pangrova.protocol.catalog.PaimonAcceptedRequest(accepted, original,
-                            org.pangrova.protocol.catalog.PaimonAcceptedRequest.Kind.APPEND)));
+                            PaimonAcceptedRequestKind.APPEND)));
         }
         var reader = new Owner(provider, false);
         var fresh = stagedObjects(table, snapshot, local, reader, head, budget);

@@ -23,6 +23,7 @@ import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerReg
 import org.pangrova.persistence.query.memory.transaction.InMemoryWriteCommitJournal;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServer;
 import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
+import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
 
 class LanceSnapshotResourceTest {
 

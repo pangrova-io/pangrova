@@ -3,6 +3,7 @@ package org.pangrova.coordinator.maintenance;
 import java.time.Instant;
 import java.util.List;
 import java.util.Objects;
+import org.pangrova.coordinator.maintenance.enums.TransactionState;
 
 /**
  * Durable record of a cross-authority directory transaction.
@@ -34,5 +35,4 @@ public record DirectoryTransactionRecord(String transactionId, DirectoryOperatio
     }
 
     /** Transaction lifecycle states. */
-    public enum TransactionState { PENDING, COMMITTED, ABORTED }
 }

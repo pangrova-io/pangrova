@@ -62,6 +62,7 @@ import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** Deployment assembly, not SDK execution or a declaration of full physical acceptance. */
 class PaimonCompactionDeploymentFactoryTest {
@@ -263,7 +264,7 @@ class PaimonCompactionDeploymentFactoryTest {
                 UUID.randomUUID(), 0, "c".repeat(64), requestDigest, wire, "d".repeat(64));
         var publication = new PaimonRetainedPublication(root, UUID.randomUUID(), 1,
                 proposal.fingerprint(), requestDigest, proposal.membershipDigest(), 1);
-        var accepted = new PaimonAcceptedRequest(publication, proposal, PaimonAcceptedRequest.Kind.APPEND);
+        var accepted = new PaimonAcceptedRequest(publication, proposal, PaimonAcceptedRequestKind.APPEND);
         var seed = new PaimonInitialSchema(root.schemaFingerprint(),
                 scope.tableRoot() + "/schema/schema-0", "{}", Sha256Digests.sha256Hex("{}"));
         var source = PaimonCompactionAuthority.version(publication);

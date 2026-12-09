@@ -39,6 +39,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** Real Paimon 2.1.1 SDK plain append compaction; structural closure only, no retained publication authority. */
 class PaimonCompactionManifestClosureTest {
@@ -201,7 +202,7 @@ class PaimonCompactionManifestClosureTest {
                         .digest(head.scope());
                 assertThat(PaimonSnapshotCommitPolicy.properties(head, sealed.membership())).containsValue(digest);
                 // Real SDK bytes and exact immutable fixture receipts, not a catalog acceptance grant.
-                compacted = acceptedFixture(head, parent, current, sealed, PaimonAcceptedRequest.Kind.COMPACT,
+                compacted = acceptedFixture(head, parent, current, sealed, PaimonAcceptedRequestKind.COMPACT,
                         PaimonTableIdentity.schemaFingerprint(table.schema()), false);
                 var acceptedHead = PaimonCatalogAppendSession.head(compacted.accepted().root(),
                         compacted.accepted().revision(), compacted.accepted().snapshot());
@@ -262,7 +263,7 @@ class PaimonCompactionManifestClosureTest {
             var proposal = journal.restore().orElseThrow();
             var accepted = new PaimonAcceptedRequest(new PaimonRetainedPublication(compacted.accepted().root(),
                     UUID.randomUUID(), next.id(), proposal.fingerprint(), proposal.requestDigest(),
-                    proposal.membershipDigest(), journal.receipts.size()), proposal, PaimonAcceptedRequest.Kind.APPEND);
+                    proposal.membershipDigest(), journal.receipts.size()), proposal, PaimonAcceptedRequestKind.APPEND);
             try (var exact = PaimonSharedObjectFileIOTest.appendCompactedInput(table, next, io, nextHead, budget)) {
                 var acceptedHead = PaimonCatalogAppendSession.head(accepted.accepted().root(),
                         accepted.accepted().revision(), accepted.accepted().snapshot());
@@ -307,7 +308,7 @@ class PaimonCompactionManifestClosureTest {
 
     private static PaimonAcceptedRequest acceptedFixture(PaimonSnapshotCommitPolicy.Head parent,
             Snapshot original, Snapshot sdk, PaimonSnapshotCommitPolicy.VerifiedSelection selection,
-            PaimonAcceptedRequest.Kind kind, String schema, boolean compactHistory) throws Exception {
+            PaimonAcceptedRequestKind kind, String schema, boolean compactHistory) throws Exception {
         var root = new PaimonRetainedPublication.Root(new SourceCatalogDeployment("lake", "installed", 1),
                 "tenant", parent.tableId(), parent.branch(), "db", "events", parent.scope(), sdk.schemaId(), schema);
         var marked = PaimonSnapshotCommitPolicy.mark(sdk,

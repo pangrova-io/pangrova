@@ -6,6 +6,7 @@ import org.pangrova.common.api.annotation.Stable;
 
 import java.util.Map;
 import java.util.Set;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
 /**
  * Factory for creating {@link Connector} instances.

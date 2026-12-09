@@ -5,7 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -29,6 +29,7 @@ import java.util.jar.JarOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.connector.api.enums.RoutePolicy;
 
 class ExternalCatalogRolesIntegrationTest {
     @TempDir Path root;
@@ -94,7 +95,7 @@ class ExternalCatalogRolesIntegrationTest {
                             new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
                     assertThat(descriptor.storageContract()).isEqualTo(storage);
                     assertThat(storage.policyFor(descriptor.properties()))
-                            .isEqualTo(ConnectorStorageContract.RoutePolicy.REQUIRE_STANDARD_BINDING);
+                            .isEqualTo(RoutePolicy.REQUIRE_STANDARD_BINDING);
                     var binding = CatalogExecutionBindingFactory.from(descriptor);
                     assertThat(binding).isNotEqualTo(CatalogExecutionBindingFactory.from(original));
                     var security = SecurityContext.newBuilder().setPrincipal("user").setTenantId("tenant").build();

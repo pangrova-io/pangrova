@@ -16,6 +16,7 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
+import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
 
 /** Private format decision route within the existing bounded HA task-drain owner. */
 final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.CompactionRecovery {
@@ -67,46 +68,46 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         });
     }
 
-    @Override public RecoveredTaskDrainPoll.CompactionVisit visit(ExecutionAnchor claim) {
+    @Override public CompactionVisit visit(ExecutionAnchor claim) {
         var observed = original(claim);
-        if (observed.isEmpty()) return RecoveredTaskDrainPoll.CompactionVisit.OTHER;
-        if (!serving) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
-        if (!concurrent.tryAcquire()) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
+        if (observed.isEmpty()) return CompactionVisit.OTHER;
+        if (!serving) return CompactionVisit.RETRY;
+        if (!concurrent.tryAcquire()) return CompactionVisit.RETRY;
         try {
             var run = observed.orElseThrow();
             if (run.state() == MaintenanceRunState.SUCCEEDED || run.state() == MaintenanceRunState.SKIPPED) {
                 return retire(claim);
             }
             if (retirement.confirmUnstarted(claim)) return retireConfirmed(claim);
-            if (unstartedTerminal(run)) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
+            if (unstartedTerminal(run)) return CompactionVisit.RETRY;
             if (!retirement.hasRetainedPreparation(run.runId())) {
                 // Collect only original Worker drain evidence; no new physical work is issued.
-                return RecoveredTaskDrainPoll.CompactionVisit.COLLECT_DRAINS;
+                return CompactionVisit.COLLECT_DRAINS;
             }
             if (publication.isEmpty()) {
                 // A retained proposal is not a deployment qualification. Preserve it for later recovery.
                 defer(claim);
-                return RecoveredTaskDrainPoll.CompactionVisit.DEFERRED;
+                return CompactionVisit.DEFERRED;
             }
             var table = tables.findById(run.tableId()).filter(record -> record.state() == TableControlState.ACTIVE
                     && record.ownershipMode() == OwnershipMode.MANAGED
                     && history.policyFor(record).allows(run.operation()));
             if (table.isEmpty()) {
                 defer(claim);
-                return RecoveredTaskDrainPoll.CompactionVisit.DEFERRED;
+                return CompactionVisit.DEFERRED;
             }
             var recovery = factory.preparedRecovery(table.orElseThrow(), run, publication.orElseThrow());
             if (recovery.isEmpty()) {
                 defer(claim);
-                return RecoveredTaskDrainPoll.CompactionVisit.DEFERRED;
+                return CompactionVisit.DEFERRED;
             }
             var acquired = leases.tryAcquire("table-maintenance:" + run.tableId(),
                     claim.ownerId() + ":recovery:" + UUID.randomUUID(), leaseTtl);
-            if (acquired.isEmpty()) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
+            if (acquired.isEmpty()) return CompactionVisit.RETRY;
             var lease = acquired.orElseThrow();
             try (var guard = new MaintenanceLeaseGuard(leases, lease, leaseTtl)) {
                 guard.requireHeld();
-                if (!recovery.orElseThrow().publish(claim, lease)) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
+                if (!recovery.orElseThrow().publish(claim, lease)) return CompactionVisit.RETRY;
             } finally {
                 // Exact successor lease only; no original owner or format objects are retired here.
                 leases.release(lease.leaseKey(), lease.holderId(), lease.epoch());
@@ -117,9 +118,9 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         }
     }
 
-    private RecoveredTaskDrainPoll.CompactionVisit retire(ExecutionAnchor claim) {
-        if (coordination.isQueryRetired(claim.executionId())) return RecoveredTaskDrainPoll.CompactionVisit.RETIRED;
-        if (!retirement.confirm(claim)) return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
+    private CompactionVisit retire(ExecutionAnchor claim) {
+        if (coordination.isQueryRetired(claim.executionId())) return CompactionVisit.RETIRED;
+        if (!retirement.confirm(claim)) return CompactionVisit.RETRY;
         return retireConfirmed(claim);
     }
 
@@ -130,25 +131,25 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
                 || "RETIRED_BEFORE_FIRST_WORKER".equals(disposition);
     }
 
-    private RecoveredTaskDrainPoll.CompactionVisit retireConfirmed(ExecutionAnchor claim) {
+    private CompactionVisit retireConfirmed(ExecutionAnchor claim) {
         try {
             if (coordination.releaseDrainedRecoveryClaim(claim, false)
                     || coordination.isQueryRetired(claim.executionId())) {
-                return RecoveredTaskDrainPoll.CompactionVisit.RETIRED;
+                return CompactionVisit.RETIRED;
             }
         } catch (RuntimeException uncertain) {
             // Retirement itself may already have committed. This is an observation,
             // not another permission to delete or a substitute for the format proof.
             try {
                 if (coordination.isQueryRetired(claim.executionId())) {
-                    return RecoveredTaskDrainPoll.CompactionVisit.RETIRED;
+                    return CompactionVisit.RETIRED;
                 }
             } catch (RuntimeException unavailable) {
                 if (unavailable != uncertain) uncertain.addSuppressed(unavailable);
             }
             throw uncertain;
         }
-        return RecoveredTaskDrainPoll.CompactionVisit.RETRY;
+        return CompactionVisit.RETRY;
     }
 
     @Override public void defer(ExecutionAnchor claim) {

@@ -8,7 +8,7 @@ import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Optional;
 
-import static org.pangrova.table.api.maintenance.WorkerCompactionStatus.ExecutionState;
+import org.pangrova.table.api.enums.ExecutionState;
 
 /** Read-only observation of one original run. Page work is bounded by its existing admitted group limit. */
 final class JdbcWorkerCompactionObservation {

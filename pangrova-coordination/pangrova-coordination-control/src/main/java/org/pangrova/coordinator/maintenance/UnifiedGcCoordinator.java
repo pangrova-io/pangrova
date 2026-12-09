@@ -3,8 +3,6 @@ package org.pangrova.coordinator.maintenance;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.common.VisibleForTesting;
 import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainObservation;
-import org.pangrova.coordinator.maintenance.GcCoordinatorReport.DomainStatus;
-import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.GcDomain;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -16,6 +14,8 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.pangrova.coordinator.maintenance.enums.DomainStatus;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 /**
  * Unified physical garbage-collection coordinator.
@@ -34,7 +34,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(UnifiedGcCoordinator.class);
 
-    private final Map<PhysicalGcExecutor.GcDomain, PhysicalGcExecutor> executors;
+    private final Map<GcDomain, PhysicalGcExecutor> executors;
     private final MaintenanceLeaderElection leaderElection;
     private final GcCoordinatorSettings settings;
     private final AtomicBoolean running = new AtomicBoolean();
@@ -51,7 +51,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
         Objects.requireNonNull(executors, "executors");
         Objects.requireNonNull(leaderElection, "leaderElection");
         Objects.requireNonNull(settings, "settings");
-        this.executors = new EnumMap<>(PhysicalGcExecutor.GcDomain.class);
+        this.executors = new EnumMap<>(GcDomain.class);
         for (PhysicalGcExecutor executor : executors) {
             if (this.executors.put(executor.domain(), executor) != null) {
                 throw new IllegalArgumentException(
@@ -150,7 +150,7 @@ public final class UnifiedGcCoordinator implements AutoCloseable {
      * Returns the set of registered GC domains.
      */
     @VisibleForTesting
-    java.util.Set<PhysicalGcExecutor.GcDomain> registeredDomains() {
+    java.util.Set<GcDomain> registeredDomains() {
         return java.util.Set.copyOf(executors.keySet());
     }
 

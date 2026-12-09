@@ -1,7 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
+import org.pangrova.connector.api.enums.RoutePolicy;
 import org.pangrova.connector.api.enums.ConnectorRole;
 
 import java.util.Map;

@@ -32,6 +32,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 
 class DatasetPhysicalSplitPlanTest {
     private static final String TABLE_ROOT = "s3://bucket/warehouse/table";
@@ -61,8 +62,8 @@ class DatasetPhysicalSplitPlanTest {
         var paimonRoute = ObjectLocation.forRoot(ExactSourceReadContract.PAIMON_REVISION_PROFILE,
                 StorageType.S3, TABLE_ROOT, "", "us-east-1", Map.of(), Map.of());
         var retained = retainedPaimon(paimonRoute);
-        var coverage = DatasetRetainedSourceAuthority.RetainedDescriptorUse.COVERAGE.fromPaimon(retained);
-        var serving = DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR.fromPaimon(retained);
+        var coverage = RetainedDescriptorUse.COVERAGE.fromPaimon(retained);
+        var serving = RetainedDescriptorUse.PHYSICAL_LOCATOR.fromPaimon(retained);
         assertThat(coverage).isEqualTo(retained.candidate().descriptor());
         assertThat(ExactSourceReadContract.publicationScope(coverage)).isEmpty();
         assertThat(serving.getPaimonExactTableRoot()).isEqualTo(TABLE_ROOT);

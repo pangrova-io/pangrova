@@ -16,6 +16,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HexFormat;
 import java.util.Objects;
+import org.pangrova.ai.control.enums.DatasetPhysicalLocatorDomain;
 
 /**
  * Internal immutable physical member identity. A manifest partition is not a provider object:
@@ -23,11 +24,8 @@ import java.util.Objects;
  */
 @Internal
 public sealed interface DatasetPhysicalLocator {
-    /** Stable physical identity domain independent of the descriptor's encoding. */
-    enum Domain { OBJECT_REVISION, MANIFEST_PARTITION }
-
     /** Exact uniqueness key inside one already-enrolled source publication. */
-    record Identity(Domain domain, String key, String revision) {}
+    record Identity(DatasetPhysicalLocatorDomain domain, String key, String revision) {}
 
     Identity identity();
 
@@ -48,7 +46,7 @@ public sealed interface DatasetPhysicalLocator {
 
         @Override
         public Identity identity() {
-            return new Identity(Domain.OBJECT_REVISION, revision.objectKey(), revision.versionId());
+            return new Identity(DatasetPhysicalLocatorDomain.OBJECT_REVISION, revision.objectKey(), revision.versionId());
         }
 
         @Override
@@ -72,7 +70,7 @@ public sealed interface DatasetPhysicalLocator {
         @Override
         public Identity identity() {
             // A single frozen manifest may contain multiple partitions in a shared carrier object.
-            return new Identity(Domain.MANIFEST_PARTITION, publication.membershipId() + ":" + partitionId,
+            return new Identity(DatasetPhysicalLocatorDomain.MANIFEST_PARTITION, publication.membershipId() + ":" + partitionId,
                     publication.manifestSha256());
         }
 

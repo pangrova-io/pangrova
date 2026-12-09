@@ -3,9 +3,9 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.enums.ConnectorFormat;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.protocol.v2.OssExecutionSettings;
 
 import java.net.URI;

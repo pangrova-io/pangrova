@@ -109,6 +109,7 @@ import java.util.function.Consumer;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** Single genuine SDK -> filesystem SPI fixture -> PG -> official HTTP -> retained SDK scan qualification. */
 final class PaimonSdkSessionTests {
@@ -301,7 +302,7 @@ final class PaimonSdkSessionTests {
         assertThat(objects.ranges()).isEqualTo(beforeReplayReads);
         afterFirstPublication.run();
         inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen,
-                PaimonAcceptedRequest.Kind.APPEND), objects, seed,
+                PaimonAcceptedRequestKind.APPEND), objects, seed,
                 resumed, schema, location, drafts, workerTrustMaterial);
     }
 
@@ -357,7 +358,7 @@ final class PaimonSdkSessionTests {
             var admission = maintenance.inspect(key, "alice", context);
             assertThat(admission.publication()).isEqualTo(retained).isEqualTo(selected.publication());
             assertThat(admission.source()).isEqualTo(original);
-            assertThat(admission.source().kind()).isEqualTo(PaimonAcceptedRequest.Kind.APPEND);
+            assertThat(admission.source().kind()).isEqualTo(PaimonAcceptedRequestKind.APPEND);
             assertThat(admission.source().original().requestWire()).containsExactly(original.original().requestWire());
             assertThat(admission.seed()).isEqualTo(selected.seed()).isEqualTo(seed);
             assertThat(admission.declaration()).isEqualTo(declaration);
@@ -566,7 +567,7 @@ final class PaimonSdkSessionTests {
             var retainedAuthority = new JdbcPaimonRetainedPublications(db);
             try (var hold = PaimonDatasetReferenceTests.enrollServing(db, retainedAuthority, publishedCompact)) {
                 var accepted = retainedAuthority.acceptedRequest(publishedCompact, hold.owner());
-                assertThat(accepted.kind()).isEqualTo(PaimonAcceptedRequest.Kind.COMPACT);
+                assertThat(accepted.kind()).isEqualTo(PaimonAcceptedRequestKind.COMPACT);
                 var members = new ArrayList<CatalogObjectMembership.Receipt>();
                 while (members.size() < publishedCompact.memberCount()) {
                     members.addAll(retainedAuthority.members(publishedCompact, hold.owner(), members.size(), 256));

@@ -27,6 +27,7 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /**
  * Private conformance contract for a catalog-managed Paimon object table.
@@ -220,11 +221,11 @@ public final class PaimonSnapshotCommitPolicy {
     /** Only the format can construct the canonical request after checking the durable write seal and exact closure. */
     public static PaimonCatalogProposal proposal(Head parent, Claim seal, Membership closure,
             CommitTableRequest request) {
-        return proposal(parent, seal, closure, request, PaimonAcceptedRequest.Kind.APPEND);
+        return proposal(parent, seal, closure, request, PaimonAcceptedRequestKind.APPEND);
     }
 
     static PaimonCatalogProposal proposal(Head parent, Claim seal, Membership closure,
-            CommitTableRequest request, PaimonAcceptedRequest.Kind kind) {
+            CommitTableRequest request, PaimonAcceptedRequestKind kind) {
         requireApplicable(parent, seal, closure, request, kind);
         var out = new BoundedRequest();
         try {
@@ -342,10 +343,10 @@ public final class PaimonSnapshotCommitPolicy {
 
     /** A current SDK snapshot has its own generated UUID, writer identity and explicitly authored append operation. */
     static String requireSdkIdentity(Snapshot snapshot) {
-        return requireAcceptedSdkIdentity(snapshot, PaimonAcceptedRequest.Kind.APPEND);
+        return requireAcceptedSdkIdentity(snapshot, PaimonAcceptedRequestKind.APPEND);
     }
 
-    static String requireAcceptedSdkIdentity(Snapshot snapshot, PaimonAcceptedRequest.Kind kind) {
+    static String requireAcceptedSdkIdentity(Snapshot snapshot, PaimonAcceptedRequestKind kind) {
         Objects.requireNonNull(snapshot, "Paimon SDK snapshot");
         var expected = switch (kind) {
             case APPEND -> Snapshot.CommitKind.APPEND;
@@ -381,11 +382,11 @@ public final class PaimonSnapshotCommitPolicy {
     }
 
     static void requireSdkBase(Head planned, String expectedBase, String suppliedBase, Snapshot snapshot) {
-        requireSdkBase(planned, expectedBase, suppliedBase, snapshot, PaimonAcceptedRequest.Kind.APPEND);
+        requireSdkBase(planned, expectedBase, suppliedBase, snapshot, PaimonAcceptedRequestKind.APPEND);
     }
 
     static void requireSdkBase(Head planned, String expectedBase, String suppliedBase, Snapshot snapshot,
-            PaimonAcceptedRequest.Kind kind) {
+            PaimonAcceptedRequestKind kind) {
         requireParentUuid(planned, expectedBase);
         String created = requireAcceptedSdkIdentity(snapshot, kind);
         if (!Objects.equals(expectedBase, suppliedBase) || created.equals(expectedBase)) {
@@ -456,13 +457,13 @@ public final class PaimonSnapshotCommitPolicy {
      */
     static void requireApplicable(Head current, Claim authoritativeClaim, Membership actualMembers,
             CommitTableRequest request) {
-        requireApplicable(current, authoritativeClaim, actualMembers, request, PaimonAcceptedRequest.Kind.APPEND);
+        requireApplicable(current, authoritativeClaim, actualMembers, request, PaimonAcceptedRequestKind.APPEND);
     }
 
     private static void requireApplicable(Head current, Claim authoritativeClaim, Membership actualMembers,
-            CommitTableRequest request, PaimonAcceptedRequest.Kind kind) {
+            CommitTableRequest request, PaimonAcceptedRequestKind kind) {
         Snapshot snapshot = Objects.requireNonNull(request.getSnapshot());
-        var expected = properties(current, actualMembers, kind == PaimonAcceptedRequest.Kind.COMPACT);
+        var expected = properties(current, actualMembers, kind == PaimonAcceptedRequestKind.COMPACT);
         if (!current.tableId().toString().equals(request.getTableId())
                 || !authoritativeClaim.journalFingerprint().equals(snapshot.commitUser()) || snapshot.version() != 3
                 || !authoritativeClaim.requestSha256().equals(requestDigest(request))

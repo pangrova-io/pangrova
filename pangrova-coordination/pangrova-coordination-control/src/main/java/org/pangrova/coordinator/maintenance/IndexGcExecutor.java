@@ -4,6 +4,7 @@ import org.pangrova.coordinator.indexing.lifecycle.gc.IndexGarbageCollector;
 import org.pangrova.coordinator.indexing.lifecycle.gc.GcResult;
 
 import java.util.Objects;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 /**
  * Adapts the existing {@link IndexGarbageCollector} to the unified

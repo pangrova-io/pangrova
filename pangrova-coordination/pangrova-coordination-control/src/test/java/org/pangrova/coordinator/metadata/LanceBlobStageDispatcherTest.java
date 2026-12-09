@@ -50,6 +50,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
 /** Real loopback metadata transport; the authority/SDK inventory are recording fixtures, not Native execution. */
 class LanceBlobStageDispatcherTest {
@@ -214,19 +215,19 @@ class LanceBlobStageDispatcherTest {
             assertThat(candidateRequests).isEmpty();
             int beforeRetire = calls.size();
             var retired = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
-            assertThat(retired.progress().state()).isEqualTo(LanceBlobRetirementProgress.State.UNRESOLVED);
+            assertThat(retired.progress().state()).isEqualTo(LanceBlobRetirementState.UNRESOLVED);
             assertThat(retired.progress().attempts()).isEqualTo(2);
             assertThat(retired.progress().replayCacheClosed()).isFalse();
             assertThat(authority.retirement).isEqualTo(retired.receipt());
             var reentered = dispatcher.reconcileRetirement(reservation, execution, () -> {}).orElseThrow();
-            assertThat(reentered.state()).isEqualTo(LanceBlobRetirementProgress.State.ACKNOWLEDGED);
+            assertThat(reentered.state()).isEqualTo(LanceBlobRetirementState.ACKNOWLEDGED);
             assertThat(reentered.replayCacheClosed()).isTrue();
             assertThat(reentered.invocationId()).isEqualTo(retired.progress().invocationId());
             assertThat(reentered.retirementSha256()).isEqualTo(retired.progress().retirementSha256());
             assertThat(reentered.requestSha256()).isEqualTo(retired.progress().requestSha256());
             var recovered = dispatcher.retire(reservation, execution, () -> {}).orElseThrow();
             assertThat(recovered.receipt()).isEqualTo(retired.receipt());
-            assertThat(recovered.progress().state()).isEqualTo(LanceBlobRetirementProgress.State.ABSENT);
+            assertThat(recovered.progress().state()).isEqualTo(LanceBlobRetirementState.ABSENT);
             assertThat(recovered.progress().replayCacheClosed()).isTrue();
             assertThat(recovered.candidate()).isEqualTo(retired.candidate());
             assertThat(recovered.candidate().inventory()).isEqualTo(inventory());

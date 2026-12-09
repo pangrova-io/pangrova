@@ -12,6 +12,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.Objects;
+import org.pangrova.protocol.catalog.enums.PaimonStageOperation;
 
 /** Explicit JSON control envelope with bounded wire bytes. No class name or polymorphic deserialization on the wire. */
 @Internal
@@ -23,7 +24,7 @@ public final class PaimonStageMessages {
 
     private PaimonStageMessages() {}
 
-    public record Call(PaimonStageExchange.Ref ref, PaimonStageExchange.Operation operation, JsonNode value) {
+    public record Call(PaimonStageExchange.Ref ref, PaimonStageOperation operation, JsonNode value) {
         public Call {
             Objects.requireNonNull(ref);
             Objects.requireNonNull(operation);

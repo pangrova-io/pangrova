@@ -21,6 +21,8 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Optional;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.protocol.source.enums.PhysicalLocatorDomain;
 
 /** The immutable ordinary source-file receipt is separate from a storage path and a table snapshot. */
 public final class ExactSourceReadContract {
@@ -129,52 +131,12 @@ public final class ExactSourceReadContract {
         return publicationScope(split).map(PublicationScope::tableRoot);
     }
 
-    /** Physical descriptor identity only; this is not a connector admission or reader capability. */
-    public enum LocatorKind { OBJECT_REVISION, MANIFEST_PARTITION }
-
     /** Interpret the canonical selected format at the protocol boundary. */
-    public static LocatorKind locatorKind(String format) {
+    public static ExactSourceLocatorKind locatorKind(String format) {
         return switch (ConnectorFormat.fromFormatName(format)) {
-            case ICEBERG, PAIMON -> LocatorKind.OBJECT_REVISION;
-            case LANCE -> LocatorKind.MANIFEST_PARTITION;
+            case ICEBERG, PAIMON -> ExactSourceLocatorKind.OBJECT_REVISION;
+            case LANCE -> ExactSourceLocatorKind.MANIFEST_PARTITION;
         };
-    }
-
-    /**
-     * The exact whole-Parquet row domains supported by the private locator candidate.
-     * These are protocol shapes, not connector SDK implementations or public serving grants.
-     */
-    private enum PhysicalLocatorDomain {
-        ICEBERG_SNAPSHOT(ConnectorFormat.ICEBERG) {
-            @Override void requireWholeObject(DataSplit split, ExactObjectRevision revision) {
-                requireWholeParquet(split, revision);
-            }
-        },
-        PAIMON_APPEND(ConnectorFormat.PAIMON) {
-            @Override void requireWholeObject(DataSplit split, ExactObjectRevision revision) {
-                PaimonExactSourceFileContract.requireShape(split, revision);
-            }
-        };
-
-        private final ConnectorFormat format;
-
-        PhysicalLocatorDomain(ConnectorFormat format) { this.format = format; }
-
-        static PhysicalLocatorDomain forFormat(ConnectorFormat format) {
-            return switch (format) {
-                case ICEBERG -> ICEBERG_SNAPSHOT;
-                case PAIMON -> PAIMON_APPEND;
-                case LANCE -> throw new IllegalArgumentException(
-                        "Logical partition needs its own exact physical-locator domain");
-            };
-        }
-
-        // Both domains use the already version-aware DWIO whole-file reader. The
-        // Paimon canonical cohort additionally has exactly one append Parquet file,
-        // complete physical rows and immutable schema, without merge/deletes.
-        abstract void requireWholeObject(DataSplit split, ExactObjectRevision revision);
-
-        PublicationScope scope(String root) { return new PublicationScope(format, root); }
     }
 
     /**
@@ -186,7 +148,7 @@ public final class ExactSourceReadContract {
             String tableRoot, String scopeSha256) {
         public PhysicalLocatorPublication {
             var domain = PhysicalLocatorDomain.forFormat(format);
-            var scope = domain.scope(tableRoot);
+            var scope = new PublicationScope(domain.format(), tableRoot);
             if (provider != StorageType.S3 || !scope.scopeProfile().equals(scopeProfile)
                     || !Sha256Digests.isSha256Hex(scopeSha256)) {
                 throw new IllegalArgumentException("Unsupported physical-locator publication cohort");
@@ -201,7 +163,7 @@ public final class ExactSourceReadContract {
         public static PhysicalLocatorPublication forSelectedSource(String format, String tableRoot,
                 String scopeSha256) {
             var typedFormat = ConnectorFormat.fromFormatName(format);
-            var scope = PhysicalLocatorDomain.forFormat(typedFormat).scope(tableRoot);
+            var scope = new PublicationScope(typedFormat, tableRoot);
             return new PhysicalLocatorPublication(typedFormat, StorageType.S3, scope.scopeProfile(),
                     tableRoot, scopeSha256);
         }
@@ -211,7 +173,7 @@ public final class ExactSourceReadContract {
             var revision = require(split);
             var domain = PhysicalLocatorDomain.forFormat(format);
             if (revision.provider() != provider || !scopeSha256.equals(revision.scopeSha256())
-                    || !publicationScope(split).filter(domain.scope(tableRoot)::equals).isPresent()) {
+                    || !publicationScope(split).filter(new PublicationScope(domain.format(), tableRoot)::equals).isPresent()) {
                 throw new IllegalArgumentException("Physical split differs from its qualified publication");
             }
             // require() already validated the domain's canonical whole-file shape.
@@ -256,8 +218,8 @@ public final class ExactSourceReadContract {
             StorageObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
                     split.getOpaqueLocation());
         }
-        PhysicalLocatorDomain.forFormat(ConnectorFormat.fromConnectorId(split.getConnectorId()))
-                .requireWholeObject(split, revision);
+        requireWholeObject(PhysicalLocatorDomain.forFormat(
+                ConnectorFormat.fromConnectorId(split.getConnectorId())), split, revision);
         requireCanonicalUri(split.getOpaqueLocation(), revision);
     }
 
@@ -273,6 +235,17 @@ public final class ExactSourceReadContract {
                 || split.getSourceId().isBlank() || !split.getUnknownFields().asMap().isEmpty()
                 || !catalog.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
+        }
+    }
+
+    // Both domains use the already version-aware DWIO whole-file reader. The
+    // Paimon canonical cohort additionally has exactly one append Parquet file,
+    // complete physical rows and immutable schema, without merge/deletes.
+    private static void requireWholeObject(
+            PhysicalLocatorDomain domain, DataSplit split, ExactObjectRevision revision) {
+        switch (domain) {
+            case ICEBERG_SNAPSHOT -> requireWholeParquet(split, revision);
+            case PAIMON_APPEND -> PaimonExactSourceFileContract.requireShape(split, revision);
         }
     }
 

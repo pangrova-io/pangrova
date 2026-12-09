@@ -5,7 +5,7 @@ import org.pangrova.indexing.api.descriptor.IndexDescriptor;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
-import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappingRetirementState;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappedArtifactRetirement;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.SharedPostgresContainer;

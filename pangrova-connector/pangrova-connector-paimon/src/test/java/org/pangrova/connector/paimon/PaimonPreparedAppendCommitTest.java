@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 class PaimonPreparedAppendCommitTest {
     @TempDir java.nio.file.Path directory;
@@ -236,7 +237,7 @@ class PaimonPreparedAppendCommitTest {
                 genesis.namespaceId(), UUID.randomUUID(), 1);
         var accepted = new PaimonRetainedPublication(root, next.revision(), 1, journal.prepared.fingerprint(),
                 journal.prepared.requestDigest(), journal.prepared.membershipDigest(), journal.rows.size());
-        var pair = new PaimonAcceptedRequest(accepted, journal.prepared, PaimonAcceptedRequest.Kind.APPEND);
+        var pair = new PaimonAcceptedRequest(accepted, journal.prepared, PaimonAcceptedRequestKind.APPEND);
         assertThatThrownBy(() -> PaimonOriginalAppendParent.from(next, root, first.schemaFingerprint(),
                 Optional.empty())).hasMessageContaining("Missing");
         var pinned = PaimonOriginalAppendParent.from(next, root, first.schemaFingerprint(), Optional.of(pair));

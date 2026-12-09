@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.pangrova.connector.lance.enums.RowCountAuthority;
 
 /** Retains at most 256 descriptors; network enumeration never runs under a Java monitor. */
 final class LancePartitionSplitSource implements ConnectorSplitSource {
@@ -32,9 +33,6 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
     private long enumeratedRows;
     private RowCountAuthority rowCountAuthority;
 
-    private enum RowCountAuthority {
-        PHYSICAL_ONLY, VISIBLE
-    }
 
     LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control,

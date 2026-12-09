@@ -11,6 +11,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 
 import java.sql.Connection;
 import java.sql.Statement;
+import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
 
 class JdbcLanceSnapshotRegistryTest {
 
@@ -113,7 +114,7 @@ class JdbcLanceSnapshotRegistryTest {
                 "s3://bucket/ds", 1L, "path-b", "eeff", "0011");
 
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> registry.register(conflicting))
-                .isInstanceOf(LanceSnapshotRegistry.SnapshotConflictException.class);
+                .isInstanceOf(SnapshotConflictException.class);
         assertThat(registry.listByDataset("s3://bucket/ds").get(0).manifestPath()).isEqualTo("path-a");
     }
 

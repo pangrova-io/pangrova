@@ -1,8 +1,8 @@
-package org.pangrova.connector.api.plugin;
+package org.pangrova.connector.api.metadata;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 
 import java.util.EnumMap;
 import java.util.Map;

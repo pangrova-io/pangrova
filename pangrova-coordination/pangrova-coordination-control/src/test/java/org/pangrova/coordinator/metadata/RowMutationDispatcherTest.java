@@ -72,6 +72,7 @@ import java.util.UUID;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** Real independent loopback RPC and the actual shared writer; SDK/provider/catalog facts are recording fixtures. */
 class RowMutationDispatcherTest {
@@ -132,8 +133,8 @@ class RowMutationDispatcherTest {
                         return independent;
                     });
             assertThat(first.table().rows()).isOne();
-            assertThat(fixture.writes).containsExactly(SourceMutationOutput.Kind.TRANSACTION,
-                    SourceMutationOutput.Kind.MANIFEST);
+            assertThat(fixture.writes).containsExactly(SourceMutationOutputKind.TRANSACTION,
+                    SourceMutationOutputKind.MANIFEST);
             assertThat(fixture.reads).isEqualTo(2);
             var recovered = fixture.authority.reopenRowDeletion(fixture.intent).orElseThrow();
             var second = dispatcher.complete(fixture.intent, recovered, fixture.storage, fixture.location,
@@ -190,8 +191,8 @@ class RowMutationDispatcherTest {
                 fixture.location, () -> {}).stage();
         assertThat(first.manifest().sha256()).isEqualTo(Sha256Digests.sha256Hex(MANIFEST.toByteArray()));
         assertThat(first.transaction().sha256()).isEqualTo(Sha256Digests.sha256Hex(TRANSACTION.toByteArray()));
-        assertThat(fixture.writes).containsExactly(SourceMutationOutput.Kind.TRANSACTION,
-                SourceMutationOutput.Kind.MANIFEST);
+        assertThat(fixture.writes).containsExactly(SourceMutationOutputKind.TRANSACTION,
+                SourceMutationOutputKind.MANIFEST);
         var replay = SourceMutationOutputWriter.schema(authority, intent, issued, fixture.storage,
                 fixture.location, () -> {}).stage();
         assertThat(replay).isEqualTo(first);
@@ -215,10 +216,10 @@ class RowMutationDispatcherTest {
         final ObjectLocation location = new ObjectLocation(new StorageProfile("fixture", StorageType.S3,
                 "bucket", "warehouse/table.lance", "https://fixture.invalid", "us-east-1", Map.of(), Map.of()),
                 "warehouse/table.lance");
-        final Map<SourceMutationOutput.Kind, SourceMutationOutput.Recorded> outputs =
-                new EnumMap<>(SourceMutationOutput.Kind.class);
+        final Map<SourceMutationOutputKind, SourceMutationOutput.Recorded> outputs =
+                new EnumMap<>(SourceMutationOutputKind.class);
         final Map<ExactObjectRevision, byte[]> payloads = new HashMap<>();
-        final List<SourceMutationOutput.Kind> writes = new ArrayList<>();
+        final List<SourceMutationOutputKind> writes = new ArrayList<>();
         int reads;
         int adoptions;
         final SourceRowDeletionIntent intent;
@@ -384,7 +385,7 @@ class RowMutationDispatcherTest {
                     var path = (String) args[1];
                     var bytes = ((InputStream) args[2]).readAllBytes();
                     var kind = path.equals(original.reservation().manifestRelativePath())
-                            ? SourceMutationOutput.Kind.MANIFEST : SourceMutationOutput.Kind.TRANSACTION;
+                            ? SourceMutationOutputKind.MANIFEST : SourceMutationOutputKind.TRANSACTION;
                     assertThat(outputs.get(kind).state()).isEqualTo(CatalogWriteObjectState.STARTED);
                     writes.add(kind);
                     var revision = location.exactRevision(path, "fixture-" + kind.name(), bytes.length);

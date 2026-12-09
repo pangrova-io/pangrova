@@ -52,6 +52,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.pangrova.coordinator.query.statement.enums.Result;
+import org.pangrova.coordinator.query.statement.enums.Status;
 
 class WorkerCompactionStageDispatcherTest {
     @Test
@@ -80,16 +82,16 @@ class WorkerCompactionStageDispatcherTest {
     @Test
     void exactOriginalIssuancePrecedesDispatchAndRecoveryRetainsOnlyDrain() throws Exception {
         var f = new Fixture();
-        assertEquals(WorkerCompactionStageDispatcher.Status.DISPATCH_ACKNOWLEDGED,
+        assertEquals(Status.DISPATCH_ACKNOWLEDGED,
                 f.adapter.issue(f.request, f.worker(), f.anchor));
         assertEquals(List.of("atomic-enrollment", "dispatch"), f.calls);
-        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
+        assertEquals(Status.ORIGINAL_REMAINS_OWNED,
                 f.adapter.issue(f.request, f.worker(), f.anchor));
         assertEquals(2, f.calls.size());
-        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
+        assertEquals(Status.ORIGINAL_DRAIN_RETAINED,
                 f.adapter.recover(f.work, f.successor()));
         assertEquals(List.of("atomic-enrollment", "dispatch", "recover", "retain"), f.calls);
-        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
+        assertEquals(Status.ORIGINAL_DRAIN_RETAINED,
                 f.adapter.recover(f.work, f.successor()));
         assertEquals(4, f.calls.size());
     }
@@ -104,7 +106,7 @@ class WorkerCompactionStageDispatcherTest {
         assertTrue(!f.bound);
         assertEquals(List.of("atomic-enrollment"), f.calls);
         f.holdAssociation = false;
-        assertEquals(WorkerCompactionStageDispatcher.Status.DISPATCH_ACKNOWLEDGED,
+        assertEquals(Status.DISPATCH_ACKNOWLEDGED,
                 f.adapter.issue(f.request, f.worker(), f.anchor));
         assertEquals(List.of("atomic-enrollment", "atomic-enrollment", "dispatch"), f.calls);
     }
@@ -114,7 +116,7 @@ class WorkerCompactionStageDispatcherTest {
         var f = new Fixture();
         f.originalWorkerAvailable = true;
         f.loseAcknowledgement = true;
-        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_REMAINS_OWNED,
+        assertEquals(Status.ORIGINAL_REMAINS_OWNED,
                 f.adapter.issue(f.request, f.worker(), f.anchor));
         assertEquals(List.of("atomic-enrollment", "dispatch"), f.calls);
         var reopened = new WorkerCompactionStageDispatcher(f, f.journal, f.recovered, f, f.tracker);
@@ -157,7 +159,7 @@ class WorkerCompactionStageDispatcherTest {
                 new org.pangrova.query.api.journal.TaskIssuance("localhost", 8080,
                         f.anchor.ownerIncarnation(), f.anchor.fencingToken(), seal.toByteArray()));
         f.bound = true;
-        assertEquals(WorkerCompactionStageDispatcher.Status.ORIGINAL_DRAIN_RETAINED,
+        assertEquals(Status.ORIGINAL_DRAIN_RETAINED,
                 f.adapter.recover(f.work, f.successor()));
         assertEquals(List.of("recover", "retain"), f.calls);
         // An exit-only recovery is not proof of a staged output inventory.
@@ -696,7 +698,7 @@ class WorkerCompactionStageDispatcherTest {
         f.tracker.markScheduled(attempt.getQueryOrJobId(), attempt.getTaskId());
         var progress = new ArrayList<String>();
         var wakeup = new CompactionRunWakeup();
-        var receiver = new org.pangrova.coordinator.query.task.CompactionStageReports(f.tracker, f.adapter, id -> {
+        var receiver = new org.pangrova.coordinator.query.statement.CompactionStageReports(f.tracker, f.adapter, id -> {
             progress.add(id);
             wakeup.signal();
         });
@@ -708,7 +710,7 @@ class WorkerCompactionStageDispatcherTest {
         assertTrue(receiver.accept(f.request, stage, validator.validate(stage, f.request)));
         assertTrue(f.tracker.acknowledgesReportPublication(stage));
         assertEquals(List.of(attempt.getQueryOrJobId()), progress);
-        assertEquals(CompactionRunWakeup.Result.SIGNALLED, wakeup.await(0));
+        assertEquals(Result.SIGNALLED, wakeup.await(0));
         assertEquals(Optional.of(receipt), f.adapter.recoverStageReceipt(f.work));
         assertTrue(f.tracker.executionDrainReceipt(attempt.getTaskId()).isEmpty());
         assertEquals("SCHEDULED", f.tracker.getTaskState(attempt.getQueryOrJobId(), attempt.getTaskId()).name());
@@ -734,7 +736,7 @@ class WorkerCompactionStageDispatcherTest {
         assertEquals(List.of(physical), observed);
         assertTrue(f.tracker.acknowledgesReportPublication(drain));
         assertEquals(List.of(attempt.getQueryOrJobId(), attempt.getQueryOrJobId()), progress);
-        assertEquals(CompactionRunWakeup.Result.SIGNALLED, wakeup.await(0));
+        assertEquals(Result.SIGNALLED, wakeup.await(0));
         assertEquals(Optional.of(physical), f.tracker.executionDrainReceipt(attempt.getTaskId()));
         assertTrue(f.tracker.isRetiredDrainedAttempt(attempt.getQueryOrJobId(), attempt.getTaskId(), drain.attempt()));
         assertTrue(f.tracker.getTaskRequest(attempt.getTaskId()) == null);

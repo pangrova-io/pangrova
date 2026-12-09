@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Objects;
+import org.pangrova.connector.runtime.lifecycle.exception.IoFailure;
 
 /** Caller-owned streams whose operations retain the connector that opened them. */
 final class ConnectorStreams {
@@ -155,11 +156,4 @@ final class ConnectorStreams {
         @Override public void close() throws IOException { run(loader, owner, true, delegate::close); }
     }
 
-    private static final class IoFailure extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-
-        IoFailure(IOException cause) {
-            super(cause);
-        }
-    }
 }

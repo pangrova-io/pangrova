@@ -8,7 +8,7 @@ import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;

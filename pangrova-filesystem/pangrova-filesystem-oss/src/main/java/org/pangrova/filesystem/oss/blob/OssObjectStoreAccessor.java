@@ -53,6 +53,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.blob.exception.InitialRevisionAbsence;
 
 /** Versioned OSS file-plane adapter. Every data mutation is bound to a real acknowledged generation. */
 final class OssObjectStoreAccessor implements ObjectStoreAccessor {
@@ -528,7 +529,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             }
             return Optional.empty();
         } catch (InitialRevisionAbsence absence) {
-            return Optional.of(absence.reason);
+            return Optional.of(absence.reason());
         }
     }
 
@@ -554,15 +555,6 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
                 "bytes " + offset + "-" + end + "/" + receipt.sizeBytes());
     }
 
-    private static final class InitialRevisionAbsence extends IOException {
-        private static final long serialVersionUID = 1L;
-        private final ExactObjectAbsenceReason reason;
-
-        private InitialRevisionAbsence(ExactObjectAbsenceReason reason) {
-            super("Original OSS revision was absent before verification");
-            this.reason = reason;
-        }
-    }
 
     private ExactObjectAbsenceReason confirmExactAbsence(GetObjectRequest request) {
         GetObjectResult unexpected;

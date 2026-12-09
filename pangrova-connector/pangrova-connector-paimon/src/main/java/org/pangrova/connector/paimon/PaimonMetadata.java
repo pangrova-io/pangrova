@@ -50,7 +50,7 @@ import java.util.OptionalLong;
  * Paimon metadata implementation delegating to real Paimon Catalog API.
  * Acts as anti-corruption layer: Paimon SDK types stay within this module.
  */
-public class PaimonMetadata implements ConnectorMetadata,
+public class PaimonMetadata implements org.pangrova.connector.api.compaction.CompactionBinding, ConnectorMetadata,
         org.pangrova.connector.api.metadata.DistributedWriteStagingCleanup {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaimonMetadata.class);

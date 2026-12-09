@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.Set;
 import java.util.function.Consumer;
+import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 
 /** Checks complete durable member authority before selecting protected sources; no new source is implied. */
 @org.pangrova.common.api.annotation.Internal
@@ -474,18 +475,6 @@ public final class DatasetRetainedSourceAuthority {
                 receipt.version().definition().privateSingletonQualification());
     }
 
-    /** Candidate transcript and serving receipt are intentionally distinct identity domains. */
-    enum RetainedDescriptorUse {
-        COVERAGE,
-        PHYSICAL_LOCATOR;
-
-        DataSplit fromPaimon(org.pangrova.protocol.catalog.PaimonRetainedFileRead file) {
-            return switch (this) {
-                case COVERAGE -> file.candidate().descriptor();
-                case PHYSICAL_LOCATOR -> file.submissionSplit();
-            };
-        }
-    }
 
     /** Both descriptor domains are derived from the same exact retained source observation. */
     private record RetainedSplitEvidence(DatasetSourceHold hold, DataSplit ordinary,

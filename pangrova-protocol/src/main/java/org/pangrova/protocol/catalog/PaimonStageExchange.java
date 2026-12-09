@@ -3,7 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.common.maintenance.CompactionControlLimits;
+import org.pangrova.common.maintenance.constants.CompactionControlLimits;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -13,6 +13,7 @@ import org.pangrova.protocol.v2.TaskRequest;
 import java.time.Instant;
 import java.util.Objects;
 import java.util.UUID;
+import org.pangrova.protocol.catalog.enums.PaimonStageOperation;
 
 /** Private, bounded control messages. No credentials, publisher or arbitrary SQL cross the Worker boundary. */
 @Internal
@@ -23,7 +24,6 @@ public final class PaimonStageExchange {
 
     private PaimonStageExchange() {}
 
-    public enum Operation { OPEN, ACTIVE, MEMBERS, BEGIN, RESERVE, START, ACKNOWLEDGE, OBSERVED, CONFIRM, SEAL }
 
     /** A locator, never authority. The coordinator reopens the exact original assigned to the authenticated peer. */
     public record Ref(UUID run, long page, long group, UUID attempt, String requestSha256) {

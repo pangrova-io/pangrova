@@ -1,7 +1,6 @@
-package org.pangrova.coordinator.query.task;
+package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.coordinator.query.statement.WorkerCompactionStageDispatcher;
 import org.pangrova.coordinator.task.CompactionTaskReports;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -10,6 +9,7 @@ import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.coordinator.query.task.CompactionStageReportSink;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -20,7 +20,7 @@ import java.util.function.Consumer;
  * Uses the original task tracker and durable journal; never invokes query or table publication.
  */
 @Internal
-public final class CompactionStageReports {
+public final class CompactionStageReports implements CompactionStageReportSink {
     private final CompactionTaskReports tracker;
     private final WorkerCompactionStageDispatcher dispatcher;
     private final Consumer<String> progress;
@@ -34,6 +34,7 @@ public final class CompactionStageReports {
     }
 
     /** Accepts one previously validated and sequence-owned ordinary report. */
+    @Override
     public boolean accept(SubmitTaskRequest expected, TaskStatusReport report, Optional<TaskReport> canonical) {
         var request = expected.taskRequest();
         String taskId = request.getAttempt().getTaskId();
@@ -42,7 +43,7 @@ public final class CompactionStageReports {
                 || !expected.equals(tracker.getTaskRequest(taskId))) {
             return false;
         }
-        if (!TaskStatusReceiver.isTerminalTaskState(report.state())) {
+        if (!isTerminalTaskState(report.state())) {
             return tracker.updateTaskState(queryId, taskId, report.state());
         }
         if (canonical.isEmpty() || !canonical.get().equals(report.canonicalStatus())) return false;
@@ -88,5 +89,9 @@ public final class CompactionStageReports {
         // The host may wake early, but must re-read the exact page authority.
         if (advanced) progress.accept(queryId);
         return true;
+    }
+
+    private static boolean isTerminalTaskState(String state) {
+        return "FINISHED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state);
     }
 }

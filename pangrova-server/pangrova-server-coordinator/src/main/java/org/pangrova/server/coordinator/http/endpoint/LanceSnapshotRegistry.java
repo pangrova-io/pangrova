@@ -2,6 +2,7 @@ package org.pangrova.server.coordinator.http.endpoint;
 
 import java.util.List;
 import java.util.Optional;
+import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
 
 /**
  * Storage port for external Lance snapshot registrations.
@@ -19,12 +20,6 @@ public interface LanceSnapshotRegistry {
      */
     RegisteredSnapshot register(RegisteredSnapshot snapshot);
 
-    /** The same dataset version was already registered with different immutable content. */
-    final class SnapshotConflictException extends RuntimeException {
-        public SnapshotConflictException(String message) {
-            super(message);
-        }
-    }
 
     /** Returns all registered snapshots for the given dataset URI. */
     List<RegisteredSnapshot> listByDataset(String datasetUri);

@@ -57,6 +57,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
 /** Authorized immutable Training Dataset SQL operations, backed by the shared Native export engine. */
 public final class TrainingDatasetStatementService {
@@ -580,9 +582,8 @@ public final class TrainingDatasetStatementService {
         return describeVersion(key, session, MaterializedReadAdmission.ORDINARY);
     }
 
-    /** Internal process-selected mode; no caller metadata or public route can select qualification. */
-    enum MaterializedReadAdmission { ORDINARY, QUALIFICATION }
 
+    /** Internal process-selected mode; no caller metadata or public route can select qualification. */
     private VersionDescription describeVersion(Key key, QuerySession session, MaterializedReadAdmission admission) {
         var candidate = requireOwner(key, session);
         Version version = requireVersion(key);
@@ -846,7 +847,7 @@ public final class TrainingDatasetStatementService {
         }
     }
 
-    static org.pangrova.protocol.source.ExactSourceReadContract.LocatorKind locatorDomain(SnapshotRead read) {
+    static ExactSourceLocatorKind locatorDomain(SnapshotRead read) {
         return org.pangrova.protocol.source.ExactSourceReadContract.locatorKind(
                 read.version().definition().source().format());
     }

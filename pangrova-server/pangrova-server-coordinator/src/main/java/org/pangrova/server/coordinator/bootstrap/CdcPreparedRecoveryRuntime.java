@@ -13,6 +13,7 @@ import org.pangrova.protocol.v2.TaskReportOrigin;
 import org.pangrova.protocol.v2.TaskState;
 
 import java.util.Objects;
+import org.pangrova.server.coordinator.bootstrap.enums.CdcVisit;
 
 /** Dedicated positive recovery for already joined, committed CDC Worker executions. */
 final class CdcPreparedRecoveryRuntime {
@@ -25,36 +26,36 @@ final class CdcPreparedRecoveryRuntime {
         this.prepared = Objects.requireNonNull(prepared);
     }
 
-    RecoveredTaskDrainPoll.CdcVisit visit(ExecutionAnchor claim) {
+    CdcVisit visit(ExecutionAnchor claim) {
         var original = prepared.observe(claim.executionId());
-        if (original.isEmpty()) return RecoveredTaskDrainPoll.CdcVisit.OTHER;
+        if (original.isEmpty()) return CdcVisit.OTHER;
         if (original.stream().anyMatch(task -> !isJoinedOriginal(claim, task))) {
             // No trustworthy original validation means no eligible retirement. Keep evidence intact.
             coordination.yieldExecution(claim);
-            return RecoveredTaskDrainPoll.CdcVisit.DEFERRED;
+            return CdcVisit.DEFERRED;
         }
         if (!prepared.confirmRecovered(claim, original)) {
             // The stream's legitimate maintenance owner applies the exact committed offset receipt.
             // Do not steal its checkpoint grant or keep an idle HA recovery lease indefinitely.
             coordination.yieldExecution(claim);
-            return RecoveredTaskDrainPoll.CdcVisit.DEFERRED;
+            return CdcVisit.DEFERRED;
         }
         try {
             if (coordination.releaseDrainedRecoveryClaim(claim, false)
                     || coordination.isQueryRetired(claim.executionId())) {
-                return RecoveredTaskDrainPoll.CdcVisit.RETIRED;
+                return CdcVisit.RETIRED;
             }
         } catch (RuntimeException uncertain) {
             try {
                 if (coordination.isQueryRetired(claim.executionId())) {
-                    return RecoveredTaskDrainPoll.CdcVisit.RETIRED;
+                    return CdcVisit.RETIRED;
                 }
             } catch (RuntimeException unavailable) {
                 if (uncertain != unavailable) uncertain.addSuppressed(unavailable);
             }
             throw uncertain;
         }
-        return RecoveredTaskDrainPoll.CdcVisit.RETRY;
+        return CdcVisit.RETRY;
     }
 
     private static boolean isJoinedOriginal(ExecutionAnchor claim, RetainedTask retained) {

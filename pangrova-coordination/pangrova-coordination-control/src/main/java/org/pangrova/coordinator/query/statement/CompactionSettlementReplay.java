@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.maintenance;
+package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;

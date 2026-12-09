@@ -3,7 +3,7 @@ package org.pangrova.connector.runtime.discovery;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.constants.ConnectorFactoryContract;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.slf4j.Logger;

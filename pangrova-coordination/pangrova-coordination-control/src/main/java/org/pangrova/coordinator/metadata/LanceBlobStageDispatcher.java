@@ -33,6 +33,7 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Optional;
 import java.util.function.Supplier;
+import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
 /** Private V269 dispatch. An uncertain SDK invocation is observed on its original Worker, never reissued. */
 final class LanceBlobStageDispatcher {
@@ -260,7 +261,7 @@ final class LanceBlobStageDispatcher {
         long window = Math.min(MAX_RETIREMENT_ACK_WINDOW_MS, (execution.deadline() - started) / 4);
         if (window <= 0) {
             return LanceBlobRetirementProgress.observed(issued.invocation(), proof,
-                    LanceBlobRetirementProgress.State.UNRESOLVED, 0);
+                    LanceBlobRetirementState.UNRESOLVED, 0);
         }
         long cleanupDeadline = started + window;
         int attempts = 0;
@@ -277,14 +278,14 @@ final class LanceBlobStageDispatcher {
                 var result = call(issued, RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT,
                         request, deadline);
                 var state = result.getState() == LanceBlobStageControlResult.State.ACKNOWLEDGED
-                        ? LanceBlobRetirementProgress.State.ACKNOWLEDGED : LanceBlobRetirementProgress.State.ABSENT;
+                        ? LanceBlobRetirementState.ACKNOWLEDGED : LanceBlobRetirementState.ABSENT;
                 return LanceBlobRetirementProgress.observed(issued.invocation(), proof, state, attempts);
             } catch (NativeDatasetControlRpcException | InvalidProtocolBufferException uncertain) {
                 // Reconcile the same original response, never rerun a retired stage.
             }
         }
         return LanceBlobRetirementProgress.observed(issued.invocation(), proof,
-                LanceBlobRetirementProgress.State.UNRESOLVED, attempts);
+                LanceBlobRetirementState.UNRESOLVED, attempts);
     }
 
     /** Read the actual durable candidate independently of the original retired SDK Worker. */

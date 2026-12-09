@@ -39,6 +39,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 
 /**
  * Content-addressed preparation of a narrow stable physical plan. A content commitment is not a
@@ -221,7 +222,7 @@ public final class DatasetPhysicalSplitPlan {
                     var verifier = new DatasetPhysicalManifest.MemberVerifier(version, context.storageScopeSha256());
                     DatasetRetainedSourceAuthority.visitRetainedSplits(version, read.members(), guarded, relation,
                             registry, retention, read.validateOwner(), durableEnrollmentBudget(),
-                            DatasetRetainedSourceAuthority.RetainedDescriptorUse.PHYSICAL_LOCATOR, split -> {
+                            RetainedDescriptorUse.PHYSICAL_LOCATOR, split -> {
                                 var file = new QualifiedFile(split);
                                 requireQualified(context, route, publication, file);
                                 visitor.accept(verifier.enroll(split));

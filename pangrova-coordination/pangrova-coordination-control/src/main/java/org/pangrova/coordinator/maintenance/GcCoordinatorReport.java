@@ -1,6 +1,5 @@
 package org.pangrova.coordinator.maintenance;
 
-import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.GcDomain;
 import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
 
 import java.time.Duration;
@@ -9,6 +8,9 @@ import java.util.EnumSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.coordinator.maintenance.enums.DomainStatus;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
+import org.pangrova.coordinator.maintenance.PhysicalGcExecutor.Result;
 
 /**
  * One unified GC pass. A domain with no completed observation must not be
@@ -31,13 +33,6 @@ public record GcCoordinatorReport(Map<GcDomain, DomainObservation> observations,
         }));
     }
 
-    public enum DomainStatus {
-        UNREGISTERED,
-        NOT_SCHEDULED,
-        NOT_RUN,
-        COMPLETED,
-        FAILED
-    }
 
     /**
      * One domain observation; pass-level failure is distinct from known

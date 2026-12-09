@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.maintenance;
 
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 /**
  * SPI for exact physical garbage collection of one resource domain.
  *
@@ -44,14 +45,4 @@ public interface PhysicalGcExecutor {
     /**
      * Resource domains managed by the unified GC coordinator.
      */
-    enum GcDomain {
-        /** Index files and metadata. */
-        INDEX,
-        /** Materialization physical generations. */
-        MATERIALIZATION,
-        /** Governed FILE namespace entries. */
-        FILE,
-        /** Table-format snapshot retained sets. */
-        SNAPSHOT
-    }
 }

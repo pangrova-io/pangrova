@@ -2,7 +2,7 @@ package org.pangrova.protocol.rest.catalog;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.annotation.JsonInclude;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 
 import java.util.Map;
 import java.util.Set;

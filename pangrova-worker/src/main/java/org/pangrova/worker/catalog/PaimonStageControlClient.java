@@ -28,6 +28,7 @@ import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import org.pangrova.protocol.catalog.enums.PaimonStageOperation;
 
 /** Worker-only stage control client. No JDBC connection, publisher, namespace deletion, or client-selected SQL. */
 @Internal
@@ -79,45 +80,45 @@ public final class PaimonStageControlClient implements AutoCloseable {
         private RemoteStage(SourceCatalogDeclaration declaration, TaskRequest request) {
             work = CompactionStageCodec.decodeTask(request);
             ref = PaimonStageExchange.Ref.of(request);
-            original = exchange(PaimonStageExchange.Operation.OPEN, null, PaimonStageExchange.Source.class)
+            original = exchange(PaimonStageOperation.OPEN, null, PaimonStageExchange.Source.class)
                     .reopen(request, declaration);
         }
 
         @Override public CompactionStage.Attempt attempt() { return work.attempt(); }
         @Override public PaimonCompactionAuthority.Recorded recorded() { return original; }
-        @Override public void requireActive() { action(PaimonStageExchange.Operation.ACTIVE, null); }
-        @Override public void beginStage() { action(PaimonStageExchange.Operation.BEGIN, null); }
+        @Override public void requireActive() { action(PaimonStageOperation.ACTIVE, null); }
+        @Override public void beginStage() { action(PaimonStageOperation.BEGIN, null); }
         @Override public List<CatalogObjectMembership.Receipt> originalMembers(long start, int limit) {
-            var response = exchange(PaimonStageExchange.Operation.MEMBERS, new PaimonStageExchange.Page(start, limit),
+            var response = exchange(PaimonStageOperation.MEMBERS, new PaimonStageExchange.Page(start, limit),
                     CatalogObjectMembership.Receipt[].class);
             if (response.length > limit) throw new IllegalStateException("Original membership reply exceeded its page");
             return List.of(response);
         }
         @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String hash) {
-            return exchange(PaimonStageExchange.Operation.RESERVE, new PaimonStageExchange.Reserve(plan, uri, bytes,
+            return exchange(PaimonStageOperation.RESERVE, new PaimonStageExchange.Reserve(plan, uri, bytes,
                     hash), PaimonStagedObject.class);
         }
-        @Override public void start(PaimonStagedObject slot) { action(PaimonStageExchange.Operation.START, slot); }
+        @Override public void start(PaimonStagedObject slot) { action(PaimonStageOperation.START, slot); }
         @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision revision) {
-            action(PaimonStageExchange.Operation.ACKNOWLEDGE, new PaimonStageExchange.Acknowledged(slot, revision));
+            action(PaimonStageOperation.ACKNOWLEDGE, new PaimonStageExchange.Acknowledged(slot, revision));
         }
         @Override public ExactObjectRevision observed(PaimonStagedObject slot) {
-            return exchange(PaimonStageExchange.Operation.OBSERVED, slot, ExactObjectRevision.class);
+            return exchange(PaimonStageOperation.OBSERVED, slot, ExactObjectRevision.class);
         }
         @Override public CatalogObjectMembership.Receipt confirm(PaimonStagedObject slot, ExactObjectRevision rev,
                 String digest) {
-            return exchange(PaimonStageExchange.Operation.CONFIRM, new PaimonStageExchange.Confirmed(slot, rev,
+            return exchange(PaimonStageOperation.CONFIRM, new PaimonStageExchange.Confirmed(slot, rev,
                     digest), CatalogObjectMembership.Receipt.class);
         }
         @Override public void sealOutputs(CompactionStage.Receipt receipt,
                 PaimonStageOutputCommitment out) {
-            action(PaimonStageExchange.Operation.SEAL, new PaimonStageExchange.Seal(
+            action(PaimonStageOperation.SEAL, new PaimonStageExchange.Seal(
                     CompactionStageCodec.encodeReceipt(receipt).toByteArray(), out));
         }
-        private void action(PaimonStageExchange.Operation operation, Object input) {
+        private void action(PaimonStageOperation operation, Object input) {
             if (!exchange(operation, input, Boolean.class)) throw new IllegalStateException("Stage operation rejected");
         }
-        private <T> T exchange(PaimonStageExchange.Operation op, Object input, Class<T> type) {
+        private <T> T exchange(PaimonStageOperation op, Object input, Class<T> type) {
             try {
                 var call = new PaimonStageMessages.Call(ref, op, PaimonStageMessages.value(input));
                 var bytes = PaimonStageMessages.write(call, PaimonStageExchange.MAX_COMMAND_BYTES);

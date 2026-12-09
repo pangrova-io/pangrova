@@ -49,6 +49,7 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
 /** Real Arrow IPC bytes and PostgreSQL control-plane publication; the Worker report is a positive protocol fixture. */
 final class DatasetMaterializedOutputFixture {
@@ -67,7 +68,7 @@ final class DatasetMaterializedOutputFixture {
         assertThatThrownBy(() -> statements.publishedPage(key, session, manifest, 1, 3, 64 << 20, 256))
                 .hasMessageContaining("no public description");
         var page = statements.publishedPage(key, session, manifest, 1, 3, 64 << 20, 256,
-                TrainingDatasetStatementService.MaterializedReadAdmission.QUALIFICATION);
+                MaterializedReadAdmission.QUALIFICATION);
         assertThat(page.sourceSnapshots()).containsExactlyInAnyOrderEntriesOf(
                 Map.of("lake.raw.a", "42", "lake.raw.b", "17"));
         var next = TrainingDatasetReadPlan.nextPage(page, 1, 3, List.of("id"));

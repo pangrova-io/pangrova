@@ -467,12 +467,6 @@ public interface ConnectorMetadata
         return false;
     }
 
-    /** Binds distributed compaction maintenance to the exact selected table and admitted run. */
-    default java.util.Optional<org.pangrova.connector.api.compaction.CompactionMaintenance> compactionMaintenance(
-            ConnectorSession session, ConnectorTableHandle table,
-            org.pangrova.connector.api.metadata.ConnectorMaintenanceRun run) {
-        return java.util.Optional.empty();
-    }
 
     /**
      * Returns snapshot-aware metadata for snapshot-diff based incremental indexing

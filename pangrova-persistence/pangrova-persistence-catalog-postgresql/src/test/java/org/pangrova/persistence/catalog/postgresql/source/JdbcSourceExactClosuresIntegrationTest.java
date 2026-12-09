@@ -55,6 +55,7 @@ import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /**
  * Real temporary PostgreSQL lifecycle tests. The bounded receipt strings are explicitly protocol
@@ -391,9 +392,9 @@ class JdbcSourceExactClosuresIntegrationTest {
         var outputs = new ArrayList<ExactReceipt>();
         try (var client = mutationProviderClient(provider, location)) {
             var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
-            for (var kind : List.of(SourceMutationOutput.Kind.TRANSACTION, SourceMutationOutput.Kind.MANIFEST)) {
+            for (var kind : List.of(SourceMutationOutputKind.TRANSACTION, SourceMutationOutputKind.MANIFEST)) {
                 var output = SourceMutationOutput.expected(joined, kind);
-                var bytes = kind == SourceMutationOutput.Kind.MANIFEST ? manifestBytes : transactionBytes;
+                var bytes = kind == SourceMutationOutputKind.MANIFEST ? manifestBytes : transactionBytes;
                 var transfer = outputTransfer(catalog, intent, joined, output, storage, location, bytes);
                 var direct = provider.historicalObject(output.target().objectKey(), transfer.revision().versionId())
                         .orElseThrow();
@@ -415,7 +416,7 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertThat(recovered.joined()).contains(result);
         try (var client = mutationProviderClient(provider, location)) {
             var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
-            for (var kind : SourceMutationOutput.Kind.values()) {
+            for (var kind : SourceMutationOutputKind.values()) {
                 var output = SourceMutationOutput.expected(recovered, kind);
                 var exact = ReservedObjectTransfer.recoverAcknowledged(storage, location, output.relativePath(),
                         new MutationReservation(catalog, intent, recovered, output));

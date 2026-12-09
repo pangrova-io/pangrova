@@ -1,7 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.catalog;
 
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.junit.jupiter.api.BeforeAll;
@@ -104,10 +104,10 @@ class PostgresCatalogDeploymentRepositoryTest {
         var original = seed("sealed_successor", "warehouse");
         repository.saveCatalogDescriptor(original);
         var contract = new ConnectorStorageContract(original.provider(), 1, Map.of(
-                ConnectorStorageContract.WarehouseRoute.S3,
-                ConnectorStorageContract.RoutePolicy.REQUIRE_STANDARD_BINDING,
-                ConnectorStorageContract.WarehouseRoute.OSS, ConnectorStorageContract.RoutePolicy.VALIDATE_ONLY,
-                ConnectorStorageContract.WarehouseRoute.OTHER, ConnectorStorageContract.RoutePolicy.VALIDATE_ONLY));
+                WarehouseRoute.S3,
+                RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
         var successor = new CatalogDescriptor(original.name(), original.type(), original.provider(), original.state(),
                 original.properties(), original.comment(), original.allowedTenants(), original.incarnationId(), 2)
                 .withStorageContract(contract);

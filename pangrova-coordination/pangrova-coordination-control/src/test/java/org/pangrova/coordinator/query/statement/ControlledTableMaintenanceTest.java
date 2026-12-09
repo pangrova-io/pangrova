@@ -826,7 +826,8 @@ class ControlledTableMaintenanceTest {
         @Override public ConnectorPageSourceProvider getPageSourceProvider() { return null; }
     }
 
-    private static final class TestMetadata implements ConnectorMetadata {
+    private static final class TestMetadata implements ConnectorMetadata,
+            org.pangrova.connector.api.compaction.CompactionBinding {
 
         private final Map<String, ConnectorTableMetadata> tables = new LinkedHashMap<>();
         private final Map<String, String> uuids = new LinkedHashMap<>();

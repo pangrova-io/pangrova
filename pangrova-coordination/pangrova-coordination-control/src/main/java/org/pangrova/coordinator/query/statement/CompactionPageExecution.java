@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.maintenance;
+package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
@@ -31,7 +31,7 @@ public final class CompactionPageExecution {
         this(connector, authority, stages, System::nanoTime);
     }
 
-    CompactionPageExecution(CompactionMaintenance connector, CompactionPageAuthority authority,
+    public CompactionPageExecution(CompactionMaintenance connector, CompactionPageAuthority authority,
             StageExecutor stages, LongSupplier monotonicNanos) {
         this(connector, authority, synchronous(stages), monotonicNanos);
     }

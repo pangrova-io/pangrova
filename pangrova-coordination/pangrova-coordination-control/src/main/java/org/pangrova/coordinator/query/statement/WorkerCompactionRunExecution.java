@@ -5,8 +5,6 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
-import org.pangrova.coordinator.maintenance.CompactionPageExecution;
-import org.pangrova.coordinator.maintenance.CompactionSettlementReplay;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 

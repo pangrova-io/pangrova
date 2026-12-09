@@ -16,6 +16,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.TreeMap;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /**
  * Structural proof of one ordinary bounded SDK inline-row deletion. The actual Native observer must
@@ -88,9 +89,9 @@ public final class LanceInlineRowDeletionProof {
             AcceptedSourceClosure accepted, Observation original, RowDeletion deletion) {
         var source = NativeDatasetMutationCodec.requireRequest(request);
         var frozenManifest = SourceMutationOutput.frozenRowDeletion(
-                reservation, request, joined, SourceMutationOutput.Kind.MANIFEST);
+                reservation, request, joined, SourceMutationOutputKind.MANIFEST);
         var frozenTransaction = SourceMutationOutput.frozenRowDeletion(
-                reservation, request, joined, SourceMutationOutput.Kind.TRANSACTION);
+                reservation, request, joined, SourceMutationOutputKind.TRANSACTION);
         var existing = sourceReceiptSet(source, request, accepted);
         var baseManifest = original.manifest();
         var candidateManifest = deletion.candidate().manifest();

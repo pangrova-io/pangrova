@@ -5,9 +5,9 @@ import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 
 import java.net.URI;
 import java.nio.file.Path;

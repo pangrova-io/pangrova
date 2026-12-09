@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.PaimonStageOperation;
 
 /** Transport-only qualification using actual local TLS, independent peer credentials and bounded calls. */
 class PaimonStageControlTransportTest {
@@ -126,6 +127,6 @@ class PaimonStageControlTransportTest {
 
     private static PaimonStageMessages.Call call() {
         var ref = new PaimonStageExchange.Ref(UUID.randomUUID(), 0, 0, UUID.randomUUID(), "a".repeat(64));
-        return new PaimonStageMessages.Call(ref, PaimonStageExchange.Operation.ACTIVE, PaimonStageMessages.value(null));
+        return new PaimonStageMessages.Call(ref, PaimonStageOperation.ACTIVE, PaimonStageMessages.value(null));
     }
 }

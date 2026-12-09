@@ -58,6 +58,7 @@ import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.ai.control.enums.DatasetPhysicalLocatorDomain;
 
 class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
     private static final Instant NOW = Instant.parse("2026-09-19T00:00:00Z");
@@ -139,7 +140,7 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
             pages++;
             for (var member : located.page().members()) {
                 var locator = (DatasetPhysicalLocator.ManifestPartition) verifier.require(member);
-                assertThat(locator.identity().domain()).isEqualTo(DatasetPhysicalLocator.Domain.MANIFEST_PARTITION);
+                assertThat(locator.identity().domain()).isEqualTo(DatasetPhysicalLocatorDomain.MANIFEST_PARTITION);
                 assertThat(locator.publication().membershipId()).isEqualTo(MEMBERSHIP);
                 assertThat(locator.physicalRows()).isEqualTo(locator.partitionId() + 1);
                 assertThat(encountered.add(locator.partitionId())).isTrue();

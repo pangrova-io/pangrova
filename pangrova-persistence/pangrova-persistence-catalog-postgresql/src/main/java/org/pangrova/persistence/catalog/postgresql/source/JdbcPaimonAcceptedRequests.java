@@ -17,6 +17,7 @@ import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** Immutable lookup inside an already-authorized transaction; grants no access to either readers or writers. */
 final class JdbcPaimonAcceptedRequests {
@@ -146,8 +147,8 @@ final class JdbcPaimonAcceptedRequests {
                 if (!row.next() || row.getBoolean("ordinary") == row.getBoolean("compact")) {
                     throw new IllegalStateException("No typed accepted Paimon publication owner");
                 }
-                var kind = row.getBoolean("ordinary") ? PaimonAcceptedRequest.Kind.APPEND
-                        : PaimonAcceptedRequest.Kind.COMPACT;
+                var kind = row.getBoolean("ordinary") ? PaimonAcceptedRequestKind.APPEND
+                        : PaimonAcceptedRequestKind.COMPACT;
                 return new PaimonAcceptedRequest(proof, original(c, proof), kind);
             }
         }

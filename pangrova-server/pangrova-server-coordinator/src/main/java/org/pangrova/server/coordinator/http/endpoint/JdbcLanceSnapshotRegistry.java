@@ -9,6 +9,7 @@ import java.util.Objects;
 import javax.sql.DataSource;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.server.coordinator.http.endpoint.exception.SnapshotConflictException;
 
 /**
  * JDBC-backed external Lance snapshot registration store.

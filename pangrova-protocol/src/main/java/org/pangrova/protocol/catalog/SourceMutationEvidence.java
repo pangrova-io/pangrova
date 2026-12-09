@@ -20,6 +20,7 @@ import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** Host-only canonical projection of mutation wire evidence for catalog persistence. */
 public final class SourceMutationEvidence {
@@ -239,11 +240,11 @@ public final class SourceMutationEvidence {
                     Objects.requireNonNull(request.row), joined.map(response -> response.row), firstDispatch);
         }
 
-        public SourceMutationOutput expectedSchemaOutput(SourceMutationOutput.Kind kind) {
+        public SourceMutationOutput expectedSchemaOutput(SourceMutationOutputKind kind) {
             return SourceMutationOutput.expected(schema(), kind);
         }
 
-        public SourceMutationOutput expectedRowOutput(SourceMutationOutput.Kind kind) {
+        public SourceMutationOutput expectedRowOutput(SourceMutationOutputKind kind) {
             var issued = row();
             return SourceMutationOutput.frozenRowDeletion(reservation, issued.request(),
                     issued.joined().orElseThrow(), kind).output();

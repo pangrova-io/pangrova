@@ -236,7 +236,7 @@ class JdbcScalarIndexAuthorityTest extends ContainerTestBase {
         var retired = indexes.retireDroppedIndexMappingPage(
                 dropped.indexId(), dropped.updatedAt(), dropped.generation(), 256);
         assertThat(retired.state()).isEqualTo(
-                org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappingRetirementState.DRAINED);
+                org.pangrova.persistence.indexing.api.enums.MappingRetirementState.DRAINED);
         assertThat(retired.retiredCount()).isEqualTo(1);
         assertThat(indexes.getIndexFileMappings(descriptor.indexId())).isEmpty();
         var retirement = indexes.pollMappedArtifactRetirements(10).get(0);

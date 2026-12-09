@@ -2,6 +2,7 @@ package org.pangrova.table.api.maintenance;
 
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.table.api.enums.ExecutionState;
 
 /** Durable original receipt with optional, read-only physical progress from the same store snapshot. */
 public record WorkerCompactionStatus(TableMaintenanceRun run, Optional<Observation> observation) {
@@ -12,15 +13,6 @@ public record WorkerCompactionStatus(TableMaintenanceRun run, Optional<Observati
         Objects.requireNonNull(observation);
     }
 
-    /** No current ownership is inferred solely from a logical maintenance state. */
-    public enum ExecutionState {
-        ORIGINAL_ACTIVE,
-        RECOVERY_ACTIVE,
-        EXPIRED,
-        RETIRED,
-        UNRESOLVED,
-        UNAVAILABLE
-    }
 
     public record Observation(ExecutionState executionState, Optional<Boolean> originalLeaseLive,
             Optional<Page> latestPage) {

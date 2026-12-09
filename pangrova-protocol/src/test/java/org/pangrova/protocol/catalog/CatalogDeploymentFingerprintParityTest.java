@@ -4,7 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.common.json.JsonMapperFactory;
 
 import java.util.HashMap;

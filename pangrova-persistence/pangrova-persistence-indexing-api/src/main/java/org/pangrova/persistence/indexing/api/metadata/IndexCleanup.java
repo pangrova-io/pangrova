@@ -2,6 +2,7 @@ package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.enums.IndexState;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -17,12 +18,6 @@ public interface IndexCleanup {
     default DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
             int expectedGeneration, int limit) {
         throw new UnsupportedOperationException("Durable dropped index mapping retirement is required");
-    }
-
-    enum MappingRetirementState {
-        FENCE_CHANGED,
-        MORE_MAPPINGS,
-        DRAINED
     }
 
     record DroppedMappingRetirement(MappingRetirementState state, int retiredCount) {

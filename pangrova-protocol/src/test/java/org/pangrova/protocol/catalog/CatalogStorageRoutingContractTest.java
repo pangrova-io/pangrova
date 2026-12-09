@@ -1,9 +1,9 @@
 package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.RoutePolicy;
-import org.pangrova.connector.api.plugin.ConnectorStorageContract.WarehouseRoute;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 
 import java.util.HashMap;
 import java.util.Map;

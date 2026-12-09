@@ -1,8 +1,10 @@
-package org.pangrova.connector.api.plugin;
+package org.pangrova.connector.api.metadata;
 
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import org.pangrova.connector.api.enums.WarehouseRoute;
+import org.pangrova.connector.api.enums.RoutePolicy;
 
 /**
  * Connector-owned, immutable declaration of the standard catalog storage routing contract.
@@ -41,17 +43,5 @@ public record ConnectorStorageContract(String provider, int revision, Map<Wareho
         return routes.get(route);
     }
 
-    /** Raw declaration categories, not a list of supported physical backends. */
-    public enum WarehouseRoute {
-        S3,
-        OSS,
-        OTHER
-    }
 
-    /** Validation and standard Native binding requirements remain separate from backend qualification. */
-    public enum RoutePolicy {
-        OUTSIDE_STANDARD_ROUTING,
-        VALIDATE_ONLY,
-        REQUIRE_STANDARD_BINDING
-    }
 }

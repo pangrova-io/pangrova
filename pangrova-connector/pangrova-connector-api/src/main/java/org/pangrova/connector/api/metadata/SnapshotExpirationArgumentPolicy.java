@@ -5,6 +5,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.connector.api.enums.RetentionBound;
 
 /**
  * Describes how a connector's governed snapshot-expiration procedure represents
@@ -51,19 +52,6 @@ public record SnapshotExpirationArgumentPolicy(
         }
     }
 
-    /** Semantic bounds independent of a particular connector or SDK. */
-    public enum RetentionBound {
-        MINIMUM_RETAIN_COUNT,
-        MAXIMUM_EXPIRATION_CUTOFF;
-
-        /** Tests whether the requested argument respects the coordinator's policy limit. */
-        public boolean permits(long requested, long limit) {
-            return switch (this) {
-                case MINIMUM_RETAIN_COUNT -> requested >= limit && requested <= Integer.MAX_VALUE;
-                case MAXIMUM_EXPIRATION_CUTOFF -> requested <= limit;
-            };
-        }
-    }
 
     /**
      * Optional ordering constraint for count-window procedures.

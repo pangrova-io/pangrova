@@ -31,6 +31,7 @@ import org.apache.hc.core5.io.CloseMode;
 import org.apache.hc.core5.util.Timeout;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.concurrency.NotThreadSafe;
+import org.pangrova.filesystem.oss.blob.exception.OversizedControlResponse;
 
 /** Synchronous SDK transport: verified TLS, no redirects/retries and cancellation before remote-body close. */
 @ThreadSafe
@@ -134,13 +135,6 @@ final class OssHttpTransport implements HttpClient, AutoCloseable {
         return false;
     }
 
-    private static final class OversizedControlResponse extends IOException {
-        private static final long serialVersionUID = 1L;
-
-        private OversizedControlResponse() {
-            super("OSS control response exceeds its byte limit");
-        }
-    }
 
     private static void abort(HttpUriRequestBase request, ClassicHttpResponse response) {
         request.cancel(); // Closing the live socket first prevents graceful entity close from draining it.

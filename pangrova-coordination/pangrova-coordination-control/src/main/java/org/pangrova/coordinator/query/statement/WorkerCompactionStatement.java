@@ -56,7 +56,7 @@ final class WorkerCompactionStatement {
         return Optional.of(new WorkerCompactionRunHost.Target(
                 source.record(), operation, mode, version, physical.orElseThrow(),
                 CatalogExecutionBindingFactory.from(descriptor), security,
-                run -> metadata.compactionMaintenance(session, source.handle(), run), () -> {
+                run -> org.pangrova.connector.api.compaction.CompactionBinding.resolve(metadata, session, source.handle(), run), () -> {
                     requireActive.run();
                     var fresh = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
                     control.requireActiveIdentity(

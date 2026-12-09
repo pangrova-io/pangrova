@@ -5,7 +5,7 @@ import org.pangrova.coordinator.indexing.lifecycle.IndexLifecycleMetrics;
 import org.pangrova.coordinator.indexing.lifecycle.MaintenanceLeaderElection;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappedArtifactRetirement;
-import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.MappingRetirementState;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
 import org.pangrova.indexing.storage.IndexStorageLayout;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
@@ -23,6 +23,7 @@ import java.util.Map;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import org.pangrova.coordinator.indexing.lifecycle.gc.enums.PurgeState;
 
 /**
  * Scheduled garbage collector for index files and metadata.
@@ -282,7 +283,6 @@ public final class IndexGarbageCollector implements AutoCloseable {
         return false;
     }
 
-    private enum PurgeState { SKIPPED, DEFERRED, PURGED, FAILED }
 
     private record PurgeAttempt(PurgeState state, int mappingsRetired) {}
 

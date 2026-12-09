@@ -54,6 +54,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import org.pangrova.connector.runtime.lifecycle.exception.InvocationFailure;
 
 /**
  * One catalog's owner scope for executable SPI services returned by an isolated plugin.
@@ -344,13 +345,6 @@ final class ConnectorInvocationScope {
         }
     }
 
-    private static final class InvocationFailure extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-
-        InvocationFailure(Throwable cause) {
-            super(cause);
-        }
-    }
 
     private static final class IdentityKey extends WeakReference<Object> {
         private final int hash;

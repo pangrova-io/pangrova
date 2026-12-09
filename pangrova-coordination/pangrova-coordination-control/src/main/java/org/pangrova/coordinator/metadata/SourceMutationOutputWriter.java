@@ -15,6 +15,7 @@ import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority.Issued;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** One immutable metadata output lifecycle for schema and inline-row mutations. */
 final class SourceMutationOutputWriter {
@@ -46,7 +47,7 @@ final class SourceMutationOutputWriter {
     }
 
     private interface OutputPlan {
-        SourceMutationOutput.Frozen frozen(SourceMutationOutput.Kind kind);
+        SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind);
         Optional<SourceMutationOutput.Recorded> inspect(SourceMutationOutput output);
         SourceMutationOutput.Recorded reserve(SourceMutationOutput output);
         void start(SourceMutationOutput output);
@@ -57,7 +58,7 @@ final class SourceMutationOutputWriter {
 
     private record SchemaPlan(SourceSchemaMutationAuthority authority, SourceSchemaEvolutionIntent intent,
             Issued original) implements OutputPlan {
-        @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutput.Kind kind) {
+        @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind) {
             return SourceMutationOutput.frozenSchema(original, kind);
         }
         @Override public Optional<SourceMutationOutput.Recorded> inspect(SourceMutationOutput output) {
@@ -82,7 +83,7 @@ final class SourceMutationOutputWriter {
 
     private record RowPlan(SourceRowDeletionAuthority authority, SourceRowDeletionIntent intent,
             SourceRowDeletionAuthority.Issued original) implements OutputPlan {
-        @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutput.Kind kind) {
+        @Override public SourceMutationOutput.Frozen frozen(SourceMutationOutputKind kind) {
             return SourceMutationOutput.frozenRowDeletion(
                     original.reservation(), original.request(), original.joined().orElseThrow(), kind);
         }
@@ -110,12 +111,12 @@ final class SourceMutationOutputWriter {
 
     Outputs stage() throws IOException {
         // The official SDK transaction is persisted before the newly prepared immutable manifest.
-        var transaction = stage(SourceMutationOutput.Kind.TRANSACTION);
-        var manifest = stage(SourceMutationOutput.Kind.MANIFEST);
+        var transaction = stage(SourceMutationOutputKind.TRANSACTION);
+        var manifest = stage(SourceMutationOutputKind.MANIFEST);
         return new Outputs(manifest, transaction);
     }
 
-    private ExactReceipt stage(SourceMutationOutput.Kind kind) throws IOException {
+    private ExactReceipt stage(SourceMutationOutputKind kind) throws IOException {
         var frozen = plan.frozen(kind);
         var output = frozen.output();
         var target = new ReservedObjectTransfer.Intent(output.target(), output.sha256());

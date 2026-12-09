@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import org.pangrova.coordinator.maintenance.enums.PublishOutcome;
 
 /**
  * Cross-authority directory transactional publish and recovery.
@@ -55,6 +56,25 @@ public final class DirectoryTransactionPublisher {
      * @param authorities ordered list of authority targets
      * @return publish outcome
      */
+
+    /**
+     * Result of a single publish attempt.
+     *
+     * @param transactionId durable transaction identifier
+     * @param outcome       final outcome
+     * @param committed     authorities that applied successfully
+     * @param failed        authorities that failed (empty when COMMITTED)
+     */
+    public record PublishResult(String transactionId, PublishOutcome outcome,
+            List<String> committed, List<String> failed) {
+        public PublishResult {
+            Objects.requireNonNull(transactionId, "transactionId");
+            Objects.requireNonNull(outcome, "outcome");
+            committed = List.copyOf(committed);
+            failed = List.copyOf(failed);
+        }
+    }
+
     public PublishResult publish(DirectoryOperation operation, List<String> authorities) {
         Objects.requireNonNull(operation, "operation");
         Objects.requireNonNull(authorities, "authorities");
@@ -153,25 +173,4 @@ public final class DirectoryTransactionPublisher {
         return true;
     }
 
-    /** Outcome of a directory publish attempt. */
-    public enum PublishOutcome { COMMITTED, ABORTED }
-
-    /**
-     * Result of a single publish attempt.
-     *
-     * @param transactionId durable transaction identifier
-     * @param outcome       final outcome
-     * @param committed     authorities that applied successfully
-     * @param failed        authorities that failed (empty when COMMITTED)
-     */
-    public record PublishResult(String transactionId, PublishOutcome outcome,
-            List<String> committed, List<String> failed) {
-
-        public PublishResult {
-            Objects.requireNonNull(transactionId, "transactionId");
-            Objects.requireNonNull(outcome, "outcome");
-            committed = List.copyOf(committed);
-            failed = List.copyOf(failed);
-        }
-    }
 }

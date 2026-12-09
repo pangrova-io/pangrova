@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import org.pangrova.coordinator.maintenance.enums.GcDomain;
 
 /**
  * Policy settings for the unified GC coordinator.
@@ -12,7 +13,7 @@ import java.util.Set;
  * @param domainPriority ordered list of domains to process (highest priority first)
  */
 public record GcCoordinatorSettings(Duration retention,
-        List<PhysicalGcExecutor.GcDomain> domainPriority) {
+        List<GcDomain> domainPriority) {
 
     public GcCoordinatorSettings {
         if (retention == null || retention.isNegative()) {
@@ -31,9 +32,9 @@ public record GcCoordinatorSettings(Duration retention,
     /** Default settings: 1-hour retention, standard domain priority. */
     public static GcCoordinatorSettings defaults() {
         return new GcCoordinatorSettings(Duration.ofHours(1),
-                List.of(PhysicalGcExecutor.GcDomain.INDEX,
-                        PhysicalGcExecutor.GcDomain.MATERIALIZATION,
-                        PhysicalGcExecutor.GcDomain.FILE,
-                        PhysicalGcExecutor.GcDomain.SNAPSHOT));
+                List.of(GcDomain.INDEX,
+                        GcDomain.MATERIALIZATION,
+                        GcDomain.FILE,
+                        GcDomain.SNAPSHOT));
     }
 }

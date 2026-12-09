@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.statement;
 
+import org.pangrova.coordinator.query.statement.enums.Result;
 import org.pangrova.common.concurrency.ThreadSafe;
 
 import javax.annotation.concurrent.GuardedBy;
@@ -8,7 +9,6 @@ import java.util.concurrent.TimeUnit;
 /** One coalesced advisory notification per active compaction run, independent of durable settlement. */
 @ThreadSafe
 final class CompactionRunWakeup {
-    enum Result { SIGNALLED, TIMED_OUT, CLOSED }
 
     @GuardedBy("this")
     private boolean signalled;
