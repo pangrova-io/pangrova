@@ -33,8 +33,13 @@ final class PaimonReadBinder {
 
     static ConnectorReadSelection bind(Catalog catalog, PaimonTableHandle selector) {
         FileStoreTable table = load(catalog, selector);
+        String originalIdentity = selector.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY);
+        if (originalIdentity != null) requireSelectedTable(table, selector);
         Snapshot snapshot = selectedSnapshot(table, selector);
         String identity = identity(table, snapshot);
+        if (originalIdentity != null && !originalIdentity.equals(identity)) {
+            throw new IllegalStateException("Selected snapshot changed while reopening the read");
+        }
         var schema = PaimonReadSchema.resolve(selector, table, snapshot);
         var columns = PaimonTypeMapper.toPangrovaColumns(schema.rowType(), schema.options());
         var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
@@ -43,11 +48,12 @@ final class PaimonReadBinder {
                 TableDeclarationEvidence.EXACT);
         var properties = new LinkedHashMap<>(schema.options());
         properties.put(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
-        if (selector.snapshotId().isEmpty()) properties.put(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY, "true");
+        if (selector.snapshotId().isEmpty()
+                || "true".equals(selector.properties().get(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY))) {
+            properties.put(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY, "true");
+        }
         var bound = new PaimonTableHandle(selector.schemaName(), selector.tableName(),
-                table.location().toString(), table.uuid(),
-                org.pangrova.connector.paimon.handle.PaimonTableIdentity
-                        .schemaFingerprint(table.schema()),
+                table.location().toString(), table.uuid(), schema.schemaFingerprint(),
                 snapshot == null ? Optional.empty() : Optional.of(snapshot.id()),
                 org.apache.paimon.utils.JsonSerdeUtil.toFlatJson(schema.rowType()),
                 table.primaryKeys(), table.partitionKeys(), properties, selector.pushedLimit(),
