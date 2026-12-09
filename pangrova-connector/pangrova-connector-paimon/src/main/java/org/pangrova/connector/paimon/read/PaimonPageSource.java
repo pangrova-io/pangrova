@@ -172,8 +172,8 @@ public final class PaimonPageSource implements ConnectorPageSource {
     private TypedRow extractRow(InternalRow row) {
         TypedRow.Builder builder = TypedRow.builder();
         for (int i = 0; i < projectedOrdinals.length; i++) {
-            builder.putRaw(columnNames.get(i),
-                    PaimonRowExtractor.getValue(row, projectedOrdinals[i], projectedTypes[i]));
+            builder.put(columnNames.get(i),
+                    PaimonRowExtractor.getColumnValue(row, projectedOrdinals[i], projectedTypes[i]));
         }
         return builder.build();
     }

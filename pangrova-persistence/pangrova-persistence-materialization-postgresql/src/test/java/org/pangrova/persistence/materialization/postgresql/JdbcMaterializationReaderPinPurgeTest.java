@@ -13,6 +13,8 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import javax.sql.DataSource;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -22,6 +24,47 @@ class JdbcMaterializationReaderPinPurgeTest extends ContainerTestBase {
     @Test
     void boundedExpiryKeepsRenewedQueriesAndRefreshAttemptPins() throws Exception {
         verifyPurge(MigratedPostgres.create());
+    }
+
+    @Test
+    void renewsBoundedQueryCohortsAcrossIndependentRepositories() throws Exception {
+        verifyBatchRenewal(MigratedPostgres.create());
+    }
+
+    static void verifyBatchRenewal(DataSource source) throws Exception {
+        JdbcMaterializationRepositoryTest.verifySuccessiveScheduledPublications(source);
+        var head = publishedGeneration(source);
+        var owner = new JdbcMaterializationRepository(source);
+        Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var retired = owner.findCollectableGenerations(now.plusSeconds(1), now.plusSeconds(1), 10).get(0).id();
+        List<QueryId> active = new ArrayList<>();
+        for (int i = 0; i < 513; i++) {
+            var query = new QueryId("renewal-" + i);
+            active.add(query);
+            owner.pinReader(new ReaderPin(head, ReaderId.query(query), "query", now.plusSeconds(60), now));
+            owner.pinReader(new ReaderPin(retired, ReaderId.query(query), "query", now.plusSeconds(60), now));
+        }
+        var refresh = ReaderId.refreshAttempt(AttemptId.random());
+        var refreshPin = new ReaderPin(retired, refresh, "refresh", now.plusSeconds(60), now);
+        owner.pinReader(refreshPin);
+        var peer = new JdbcMaterializationRepository(source);
+        int limit = MaterializationRepository.MAX_QUERY_RENEWAL_BATCH;
+        for (int offset = 0; offset < active.size(); offset += limit) {
+            owner.renewQueryReaderPins(active.subList(offset, Math.min(active.size(), offset + limit)),
+                    now.plusSeconds(360), now.plusSeconds(60));
+        }
+        // Reopening another Coordinator with an earlier observation cannot move a lease backwards.
+        peer.renewQueryReaderPins(active.subList(0, limit), now.plusSeconds(180), now.plusSeconds(10));
+        assertThat(peer.findReaderPins(head)).hasSize(513).allSatisfy(pin -> {
+            assertThat(pin.heartbeatAt()).isEqualTo(now.plusSeconds(60));
+            assertThat(pin.expiresAt()).isEqualTo(now.plusSeconds(360));
+        });
+        assertThat(peer.findReaderPins(retired)).filteredOn(pin -> !pin.reader().equals(refresh))
+                .hasSize(513).allSatisfy(pin -> {
+                    assertThat(pin.heartbeatAt()).isEqualTo(now.plusSeconds(60));
+                    assertThat(pin.expiresAt()).isEqualTo(now.plusSeconds(360));
+                });
+        assertThat(peer.findReaderPins(retired)).contains(refreshPin);
     }
 
     static void verifyPurge(DataSource source) throws Exception {

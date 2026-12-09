@@ -36,7 +36,8 @@ final class IcebergValueCoercion {
             case LONG -> (value instanceof Number n) ? n.longValue() : value;
             case FLOAT -> (value instanceof Number n) ? n.floatValue() : value;
             case DOUBLE -> (value instanceof Number n) ? n.doubleValue() : value;
-            case TIMESTAMP, TIMESTAMP_NANO -> coerceTimestamp(value);
+            case TIMESTAMP -> coerceTimestamp(value, ((Types.TimestampType) icebergType).shouldAdjustToUTC());
+            case TIMESTAMP_NANO -> coerceTimestamp(value, ((Types.TimestampNanoType) icebergType).shouldAdjustToUTC());
             case DATE -> coerceDate(value);
             case DECIMAL -> coerceDecimal(value, (Types.DecimalType) icebergType);
             case LIST -> coerceList(value, (Types.ListType) icebergType.asNestedType());
@@ -97,15 +98,17 @@ final class IcebergValueCoercion {
         return value;
     }
 
-    private static Object coerceTimestamp(Object value) {
-        if (value instanceof java.time.LocalDateTime) {
-            return value;
+    private static Object coerceTimestamp(Object value, boolean zoned) {
+        // The neutral timestamp contract carries UTC LocalDateTime for declared zoned columns.
+        // Iceberg's zoned SDK writer requires OffsetDateTime; naive columns retain wall-time semantics.
+        if (value instanceof java.time.OffsetDateTime offset) {
+            return zoned ? offset.withOffsetSameInstant(java.time.ZoneOffset.UTC) : offset.toLocalDateTime();
         }
-        if (value instanceof java.time.OffsetDateTime odt) {
-            return odt.toLocalDateTime();
+        if (value instanceof String text) {
+            value = java.time.LocalDateTime.parse(text);
         }
-        if (value instanceof String s) {
-            return java.time.LocalDateTime.parse(s);
+        if (value instanceof java.time.LocalDateTime time && zoned) {
+            return time.atOffset(java.time.ZoneOffset.UTC);
         }
         return value;
     }

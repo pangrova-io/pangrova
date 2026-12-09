@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.RowType;
@@ -82,7 +83,7 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
         }
         long schemaId = snapshot.schemaId();
         var schemaPath = table.schemaManager().toSchemaPath(schemaId);
-        org.apache.paimon.schema.TableSchema schema;
+        TableSchema schema;
         try {
             schema = SchemaManager.tryFromPath(table.fileIO(), schemaPath);
         } catch (FileNotFoundException missing) {
@@ -91,8 +92,17 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
         if (schema.id() != schemaId) {
             throw missingSnapshot(table, version, "exact schema-id=" + schemaId + " is unavailable", null);
         }
+        requireBoundHistoricalSchema(handle, schema);
         return new PaimonReadSchema(schema.logicalRowType(), schema.options(),
-                org.pangrova.connector.paimon.handle.PaimonTableIdentity.schemaFingerprint(schema));
+                PaimonTableIdentity.schemaFingerprint(schema));
+    }
+
+    /** Reopened historical metadata and scan views must use the originally bound schema. */
+    public static void requireBoundHistoricalSchema(PaimonTableHandle handle, TableSchema selected) {
+        if (handle.properties().containsKey(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY)
+                && !handle.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(selected))) {
+            throw new IllegalStateException("Selected Paimon historical schema differs from the bound read");
+        }
     }
 
     private static FileStoreTable requirePinnedTable(PaimonTableHandle handle, Table current, long version) {

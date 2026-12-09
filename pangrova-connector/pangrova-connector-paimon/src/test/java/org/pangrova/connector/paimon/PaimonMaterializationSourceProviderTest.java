@@ -3,7 +3,11 @@ package org.pangrova.connector.paimon;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -12,9 +16,12 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
@@ -155,6 +162,62 @@ class PaimonMaterializationSourceProviderTest {
                     .isInstanceOf(MaterializationSourceException.class)
                     .extracting(failure -> ((MaterializationSourceException) failure).reason())
                     .isEqualTo(MaterializationSourceFailureReason.CHANGESET_UNSUPPORTED);
+        }
+    }
+
+    @Test
+    void exactAppendProofReadsEachOrdinarySnapshotOnceThenReobservesOnlyEndpoints() throws Exception {
+        var io = new SnapshotReadIo();
+        try (var catalog = new FileSystemCatalog(io, new org.apache.paimon.fs.Path(warehouse.toString()))) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var first = exactSelection(catalog);
+            var from = provider.pin(SOURCE, "t1", provider.describeExactSelected(SOURCE, "t1", first, POLICY),
+                    "interval-before");
+            for (long value = 2; value <= 4; value++) commit(catalog, value);
+            var last = exactSelection(catalog);
+            var to = provider.pin(SOURCE, "t1", provider.describeExactSelected(SOURCE, "t1", last, POLICY),
+                    "interval-target");
+            var table = (FileStoreTable) catalog.getTable(Identifier.create("db", "items"));
+            var manager = table.snapshotManager();
+            long start = first.snapshotId().orElseThrow();
+            long end = last.snapshotId().orElseThrow();
+            assertThat(end - start).isEqualTo(3);
+            for (long id = start; id <= end; id++) io.snapshotPaths.add(manager.snapshotPath(id));
+            var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
+            assertThat(io.existenceProbes).isZero();
+            assertThat(io.opens).hasSize(4).allSatisfy((path, count) -> assertThat(count).isOne());
+
+            io.opens.clear();
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
+            assertThat(io.existenceProbes).isZero();
+            assertThat(io.opens).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    manager.snapshotPath(start), 2, manager.snapshotPath(start + 1), 1,
+                    manager.snapshotPath(start + 2), 1, manager.snapshotPath(end), 2));
+            var values = new java.util.ArrayList<>(rows(table.copy(Map.of("scan.snapshot-id", Long.toString(start)))));
+            values.addAll(rows(table.copyWithoutTimeTravel(Map.of("scan.mode", "incremental", "incremental-between",
+                    start + "," + end))));
+            assertThat(values).containsExactlyInAnyOrder(new Row(1L, "val-1"), new Row(2L, "val-2"),
+                    new Row(3L, "val-3"), new Row(4L, "val-4"));
+            provider.unpin(from);
+            provider.unpin(to);
+        }
+    }
+
+    private static final class SnapshotReadIo extends LocalFileIO {
+        private final Set<org.apache.paimon.fs.Path> snapshotPaths = new HashSet<>();
+        private final Map<org.apache.paimon.fs.Path, Integer> opens = new HashMap<>();
+        private int existenceProbes;
+
+        @Override public boolean exists(org.apache.paimon.fs.Path path) throws IOException {
+            if (snapshotPaths.contains(path)) existenceProbes++;
+            return super.exists(path);
+        }
+
+        @Override public SeekableInputStream newInputStream(org.apache.paimon.fs.Path path) throws IOException {
+            if (snapshotPaths.contains(path)) opens.merge(path, 1, Integer::sum);
+            return super.newInputStream(path);
         }
     }
 

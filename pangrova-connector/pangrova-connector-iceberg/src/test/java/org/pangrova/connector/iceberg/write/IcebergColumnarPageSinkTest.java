@@ -79,6 +79,29 @@ class IcebergColumnarPageSinkTest {
     }
 
     @Test
+    void writesUtcCanonicalTimestampForDeclaredZonedAndKeepsNaiveWallTime() throws Exception {
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "event_time", Types.TimestampType.withZone()),
+                Types.NestedField.optional(3, "wall_time", Types.TimestampType.withoutZone()));
+        Table table = new HadoopTables(new Configuration())
+                .create(schema, PartitionSpec.unpartitioned(), warehouse.resolve("zoned_table").toString());
+        var wall = java.time.LocalDateTime.of(2026, 12, 9, 4, 5, 6, 123_456_000);
+        var utc = wall.minusHours(8);
+        byte[] metadata;
+        try (var sink = sink(table, false)) {
+            var row = org.pangrova.types.value.TypedRow.builder().putLong("id", 7L)
+                    .putRaw("event_time", utc).putRaw("wall_time", wall).build();
+            sink.appendPage(new org.pangrova.batch.api.page.Page(List.of("id", "event_time", "wall_time"),
+                    List.of(row)));
+            metadata = sink.finishWithMetadata();
+        }
+        assertThat(readFiles(table, metadata)).singleElement().satisfies(row -> {
+            assertThat(row.getField("event_time")).isEqualTo(utc.atOffset(java.time.ZoneOffset.UTC));
+            assertThat(row.getField("wall_time")).isEqualTo(wall);
+        });
+    }
+
+    @Test
     void recomputesOrdinalsForReorderedAndMissingColumns() throws Exception {
         Table table = createTable(false);
         byte[] metadata;

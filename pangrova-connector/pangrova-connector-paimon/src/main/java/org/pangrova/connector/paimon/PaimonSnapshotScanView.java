@@ -7,6 +7,7 @@ import org.apache.paimon.schema.SchemaValidation;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.pangrova.connector.paimon.scan.PaimonReadSchema;
 
 import java.util.List;
 
@@ -22,9 +23,12 @@ final class PaimonSnapshotScanView {
         options.set(CoreOptions.SCAN_SNAPSHOT_ID, snapshot.id());
         CoreOptions.setDefaultValues(options);
         boolean currentSchema = "true".equals(handle.properties().get(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY));
-        if (!currentSchema && schema.id() != snapshot.schemaId()) {
-            schema = table.schemaManager().schema(snapshot.schemaId());
-            restoreSelectedFieldOptions(options, schema);
+        if (!currentSchema) {
+            if (schema.id() != snapshot.schemaId()) {
+                schema = table.schemaManager().schema(snapshot.schemaId());
+                restoreSelectedFieldOptions(options, schema);
+            }
+            PaimonReadSchema.requireBoundHistoricalSchema(handle, schema);
         }
         var scanSchema = schema.copy(options.toMap());
         SchemaValidation.validateTableSchema(scanSchema);

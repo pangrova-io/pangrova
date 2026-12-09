@@ -21,8 +21,18 @@ final class IcebergReadValues {
             case STRUCT -> struct(type.asStructType(), (StructLike) value);
             case LIST -> array(type.asListType(), (List<?>) value);
             case MAP -> map(type.asMapType(), (Map<?, ?>) value);
+            case TIMESTAMP, TIMESTAMP_NANO -> timestamp(value);
             default -> ColumnValue.of(value);
         };
+    }
+
+    private static ColumnValue timestamp(Object value) {
+        // Typed rows represent a declared zoned timestamp as its UTC wall value, just like Arrow BatchValues.
+        if (value instanceof java.time.OffsetDateTime time) {
+            return new ColumnValue.TimestampValue(
+                    time.withOffsetSameInstant(java.time.ZoneOffset.UTC).toLocalDateTime());
+        }
+        return ColumnValue.of(value);
     }
 
     private static ColumnValue.RowValue struct(Types.StructType type, StructLike value) {

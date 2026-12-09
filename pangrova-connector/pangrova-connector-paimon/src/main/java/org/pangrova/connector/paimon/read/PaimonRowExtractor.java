@@ -1,11 +1,21 @@
 package org.pangrova.connector.paimon.read;
 
+import org.apache.paimon.data.DataGetters;
+import org.apache.paimon.data.InternalArray;
+import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.types.value.ColumnValue;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 
 /**
  * Extracts typed values from Paimon InternalRow by ordinal and DataType.
@@ -24,11 +34,62 @@ public final class PaimonRowExtractor {
         return extractNonNull(row, ordinal, type);
     }
 
+    /** Detaches a selected SDK field into the existing typed row representation. */
+    public static ColumnValue getColumnValue(InternalRow row, int ordinal, DataType type) {
+        return typed(row, ordinal, type);
+    }
+
+    private static ColumnValue typed(DataGetters values, int ordinal, DataType type) {
+        if (values.isNullAt(ordinal)) return new ColumnValue.NullValue();
+        return switch (type.getTypeRoot()) {
+            case DATE -> new ColumnValue.DateValue(java.time.LocalDate.ofEpochDay(values.getInt(ordinal)));
+            case ARRAY -> array(values.getArray(ordinal), (ArrayType) type);
+            case MAP -> map(values.getMap(ordinal), (MapType) type);
+            case ROW -> {
+                var rowType = (RowType) type;
+                yield struct(values.getRow(ordinal, rowType.getFieldCount()), rowType);
+            }
+            default -> ColumnValue.of(extractNonNull(values, ordinal, type));
+        };
+    }
+
+    private static ColumnValue.ArrayValue array(InternalArray array, ArrayType type) {
+        var values = new ArrayList<Object>(array.size());
+        for (int i = 0; i < array.size(); i++) {
+            values.add(raw(array, i, type.getElementType()));
+        }
+        return new ColumnValue.ArrayValue(values);
+    }
+
+    private static ColumnValue.MapValue map(InternalMap map, MapType type) {
+        var keys = map.keyArray();
+        var values = map.valueArray();
+        var entries = new LinkedHashMap<Object, Object>();
+        for (int i = 0; i < map.size(); i++) {
+            entries.put(raw(keys, i, type.getKeyType()), raw(values, i, type.getValueType()));
+        }
+        return new ColumnValue.MapValue(entries);
+    }
+
+    private static ColumnValue.RowValue struct(InternalRow row, RowType type) {
+        var fields = type.getFields();
+        var values = new ArrayList<Object>(fields.size());
+        for (int i = 0; i < fields.size(); i++) {
+            values.add(raw(row, i, fields.get(i).type()));
+        }
+        return new ColumnValue.RowValue(values);
+    }
+
+    private static Object raw(DataGetters values, int ordinal, DataType type) {
+        return ColumnValue.toRaw(typed(values, ordinal, type));
+    }
+
     /** Canonical non-null TypedRow representation of the exact SDK value. */
     static Class<?> canonicalValueClass(DataType type) {
         return switch (type.getTypeRoot()) {
             case BOOLEAN -> Boolean.class;
-            case TINYINT, SMALLINT, INTEGER, DATE, TIME_WITHOUT_TIME_ZONE -> Integer.class;
+            case TINYINT, SMALLINT, INTEGER, TIME_WITHOUT_TIME_ZONE -> Integer.class;
+            case DATE -> java.time.LocalDate.class;
             case BIGINT -> Long.class;
             case FLOAT -> Float.class;
             case DOUBLE -> Double.class;
@@ -40,7 +101,7 @@ public final class PaimonRowExtractor {
         };
     }
 
-    private static Object extractNonNull(InternalRow row, int ordinal, DataType type) {
+    private static Object extractNonNull(DataGetters row, int ordinal, DataType type) {
         return switch (type.getTypeRoot()) {
             case BOOLEAN -> row.getBoolean(ordinal);
             case TINYINT -> row.getByte(ordinal);

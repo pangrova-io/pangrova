@@ -22,6 +22,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.pangrova.execution.api.identity.QueryId;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.domain.DefinitionRevision;
@@ -57,6 +58,9 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
  */
 @Experimental
 public interface MaterializationRepository {
+
+    /** Maximum active query identities in one durable lease renewal. */
+    int MAX_QUERY_RENEWAL_BATCH = 256;
 
     /**
      * Finds an object header.
@@ -531,6 +535,12 @@ public interface MaterializationRepository {
      * @param heartbeatAt heartbeat instant
      */
     void renewReaderPins(ReaderId reader, Instant expiresAt, Instant heartbeatAt);
+
+    /**
+     * Renews all existing QUERY pins for one nonempty bounded batch of active
+     * query identities. Timestamps can only advance; no pin is created.
+     */
+    void renewQueryReaderPins(List<QueryId> queries, Instant expiresAt, Instant heartbeatAt);
 
     /**
      * Deletes one bounded page of expired query reader pins.

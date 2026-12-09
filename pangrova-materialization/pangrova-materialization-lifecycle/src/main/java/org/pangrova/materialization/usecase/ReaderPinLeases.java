@@ -3,6 +3,8 @@ package org.pangrova.materialization.usecase;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -97,23 +99,27 @@ public final class ReaderPinLeases {
     public void renew(Collection<QueryId> queries) {
         Instant now = clock.now();
         RuntimeException failure = null;
+        Set<QueryId> batch = new LinkedHashSet<>();
         for (QueryId query : queries) {
-            if (!leased.contains(query)) {
-                continue;
-            }
-            try {
-                repository.renewReaderPins(ReaderId.query(query), now.plus(lease), now);
-            } catch (RuntimeException renewalFailure) {
-                if (failure == null) {
-                    failure = renewalFailure;
-                } else {
-                    failure.addSuppressed(renewalFailure);
-                }
+            if (!leased.contains(query) || !batch.add(query)) continue;
+            if (batch.size() == MaterializationRepository.MAX_QUERY_RENEWAL_BATCH) {
+                failure = renewBatch(batch, now, failure);
+                batch.clear();
             }
         }
-        if (failure != null) {
-            throw failure;
+        if (!batch.isEmpty()) failure = renewBatch(batch, now, failure);
+        if (failure != null) throw failure;
+    }
+
+    private RuntimeException renewBatch(Set<QueryId> batch, Instant now, RuntimeException failure) {
+        try {
+            repository.renewQueryReaderPins(List.copyOf(batch), now.plus(lease), now);
+        } catch (RuntimeException renewalFailure) {
+            // Continue other bounded batches; the existing periodic tick retries failed leases.
+            if (failure == null) return renewalFailure;
+            failure.addSuppressed(renewalFailure);
         }
+        return failure;
     }
 
     /**
