@@ -9,6 +9,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.coordination.api.lease.LeaseEntry;
 import org.pangrova.coordinator.query.statement.CompactionPageExecution;
+import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
 import org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
@@ -42,6 +43,7 @@ import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.HashMap;
@@ -111,7 +113,7 @@ final class PaimonRetainedCompactionStageProbe {
                     budget, () -> {});
             var staged = new ArrayList<SettledStage>();
             var cursor = CompactionPlanPage.Cursor.start(plan);
-            prepareOriginalPrefix(db, planner, plan);
+            prepareOriginalPrefix(db, planner, plan, coordinatorOpens);
             while (true) {
                 var page = issuePreparedPage(db, planner, plan, cursor, coordinatorOpens);
                 staged.add(stagePage(db, authority, recorded, planner, page, stores, drafts, worker, issuer));
@@ -198,35 +200,52 @@ final class PaimonRetainedCompactionStageProbe {
         return pages.load(cursor).orElseThrow().issued().page();
     }
 
-    private static void prepareOriginalPrefix(DataSource db, CompactionMaintenance planner, CompactionPlan plan) {
+    private static void prepareOriginalPrefix(DataSource db, CompactionMaintenance planner, CompactionPlan plan,
+            AtomicInteger coordinatorOpens) throws Exception {
         var authority = new JdbcCompactionPageAuthority(db);
-        var preparation = authority.planPreparation(plan).orElseThrow();
-        var pause = new IllegalStateException("ordinary interruption after durable metadata prefix");
-        try {
-            planner.planPages(plan, () -> {}).orElseThrow().visit(page -> {
-                preparation.append(page);
-                if (page.next().isPresent()) throw pause;
-            });
-            assertThat(preparation.sealed()).isTrue();
-        } catch (IllegalStateException interrupted) {
-            if (interrupted != pause) throw interrupted;
-            assertThat(preparation.sealed()).isFalse();
+        var cursor = CompactionPlanPage.Cursor.start(plan);
+        int before = coordinatorOpens.get();
+        try (var first = new CompactionPlanPreparation(plan, planner, authority)) {
+            assertThat(first.prepareVisit(cursor, 1, Duration.ofSeconds(30), () -> {})).isTrue();
+            assertThat(preparedRows(db, plan)).isEqualTo(1);
+            assertThat(coordinatorOpens).hasValue(before + 1);
         }
-        assertThat(authority.load(CompactionPlanPage.Cursor.start(plan))).isEmpty();
+        assertThat(authority.load(cursor)).isEmpty();
+        var reopened = new JdbcCompactionPageAuthority(db);
+        var original = reopened.planPreparation(plan).orElseThrow();
+        boolean needsMore = !original.sealed();
+        // Restart with a new run-local cursor: replay the previous exact page,
+        // then one new metadata page per quantum. Never issue before the seal.
+        try (var resumed = new CompactionPlanPreparation(plan, planner, reopened)) {
+            long previous = preparedRows(db, plan);
+            while (resumed.prepareVisit(cursor, 1, Duration.ofSeconds(30), () -> {})) {
+                long rows = preparedRows(db, plan);
+                assertThat(rows).isBetween(previous, previous + 1);
+                previous = rows;
+                assertThat(reopened.load(cursor)).isEmpty();
+            }
+        }
+        assertThat(coordinatorOpens).hasValue(before + (needsMore ? 2 : 1));
+        assertThat(original.sealed()).isTrue();
+        assertThat(reopened.load(cursor)).isEmpty();
     }
 
-    private static void requireAllPreparedPagesConsumed(DataSource db, CompactionPlan plan) throws Exception {
-        var authority = new JdbcCompactionPageAuthority(db);
-        assertThat(authority.planPreparation(plan).orElseThrow().sealed()).isTrue();
+    private static long preparedRows(DataSource db, CompactionPlan plan) throws Exception {
         try (var conn = db.getConnection(); var query = conn.prepareStatement("""
                 SELECT count(*) FROM compaction_prepared_plan_pages WHERE run_id=?
                 """)) {
             query.setObject(1, plan.run().runId());
             try (var rows = query.executeQuery()) {
                 assertThat(rows.next()).isTrue();
-                assertThat(rows.getLong(1)).isZero();
+                return rows.getLong(1);
             }
         }
+    }
+
+    private static void requireAllPreparedPagesConsumed(DataSource db, CompactionPlan plan) throws Exception {
+        var authority = new JdbcCompactionPageAuthority(db);
+        assertThat(authority.planPreparation(plan).orElseThrow().sealed()).isTrue();
+        assertThat(preparedRows(db, plan)).isZero();
     }
 
     private static long originalDataBytes(PaimonCompactionAuthority authority,

@@ -91,6 +91,18 @@ public final class WorkerCompactionRunExecution {
         return progress.pending() && !scheduler.hasUnvisitedPendingGroups(progress);
     }
 
+    /** Joins any invocation-owned provider planning resources before the host yields ownership. */
+    void closePreparation() {
+        synchronized (this) {
+            beginOperation();
+        }
+        try {
+            scheduler.closePreparation();
+        } finally {
+            endOperation();
+        }
+    }
+
     private synchronized void acceptSettlement(CompactionPageAuthority.State state) {
         settlements.append(state);
         var page = state.issued().page();

@@ -539,6 +539,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         }
 
         private void retire() {
+            if (execution != null) execution.closePreparation();
             if (!coordination.releaseLocallyDrainedQuery(anchor, Optional.empty())
                     && !coordination.isQueryRetired(runId.toString())) {
                 throw new IllegalStateException("Compaction terminal exists but execution retirement is unconfirmed");
@@ -572,6 +573,7 @@ public final class WorkerCompactionRunHost implements WorkerCompactionExecution,
         private void yieldOwnership() {
             // Stop renewing and let ordinary recovery retain physical drain facts. No
             // release or new maintenance admission is allowed solely because the visitor stopped.
+            if (execution != null) execution.closePreparation();
             if (guard != null) guard.close();
             if (anchor != null) coordination.yieldExecution(anchor);
             handedToRecovery = true;

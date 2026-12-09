@@ -209,12 +209,7 @@ public final class CompactionPageExecution {
             Duration elapsedLimit, Runnable requireAuthority,
             java.util.function.Consumer<CompactionPageAuthority.State> onSettled) {
         Objects.requireNonNull(onSettled, "settlement observer");
-        if (pageLimit <= 0 || pageLimit > MAX_PAGES_PER_BATCH) {
-            throw new IllegalArgumentException("Compaction batch must request between 1 and "
-                    + MAX_PAGES_PER_BATCH + " pages");
-        }
-        long quantum = Objects.requireNonNull(elapsedLimit, "elapsed limit").toNanos();
-        if (quantum <= 0) throw new IllegalArgumentException("Compaction elapsed limit must be positive");
+        long quantum = requireVisitBounds(pageLimit, elapsedLimit);
         var next = Optional.of(Objects.requireNonNull(requested, "requested cursor"));
         Objects.requireNonNull(requireAuthority, "authority fence");
         var statistics = Optional.of(CompactionWorkStatistics.empty());
@@ -224,7 +219,7 @@ public final class CompactionPageExecution {
             if (completed > 0 && monotonicNanos.getAsLong() - started >= quantum) break;
             var settled = advanceAvailable(next.orElseThrow(), requireAuthority);
             if (settled.isEmpty()) {
-                return new VisitProgress(next, completed, statistics, true);
+                return new VisitProgress(next, completed, statistics, true, false);
             }
             var state = settled.orElseThrow();
             onSettled.accept(state);
@@ -232,17 +227,34 @@ public final class CompactionPageExecution {
             next = state.issued().page().next();
             completed++;
         }
-        return new VisitProgress(next, completed, statistics, false);
+        return new VisitProgress(next, completed, statistics, false, false);
     }
 
-    /** Read-only scheduler continuation, including the still-owned pending page when present. */
+    static long requireVisitBounds(int pageLimit, Duration elapsedLimit) {
+        if (pageLimit <= 0 || pageLimit > MAX_PAGES_PER_BATCH) {
+            throw new IllegalArgumentException("Compaction batch must request between 1 and "
+                    + MAX_PAGES_PER_BATCH + " pages");
+        }
+        long quantum = Objects.requireNonNull(elapsedLimit, "elapsed limit").toNanos();
+        if (quantum <= 0) throw new IllegalArgumentException("Compaction elapsed limit must be positive");
+        return quantum;
+    }
+
+    static VisitProgress preparing(CompactionPlanPage.Cursor requested) {
+        return new VisitProgress(Optional.of(requested), 0, Optional.of(CompactionWorkStatistics.empty()),
+                false, true);
+    }
+
+    /** Read-only scheduler continuation; preparation does not imply any issued Worker or settled work. */
     public record VisitProgress(Optional<CompactionPlanPage.Cursor> next, int completedPages,
-            Optional<CompactionWorkStatistics> statistics, boolean pending) {
+            Optional<CompactionWorkStatistics> statistics, boolean pending, boolean preparing) {
         public VisitProgress {
             Objects.requireNonNull(next, "next cursor");
             Objects.requireNonNull(statistics, "work statistics");
             if (completedPages < 0 || completedPages > MAX_PAGES_PER_BATCH
-                    || pending && next.isEmpty() || !pending && completedPages == 0) {
+                    || pending && next.isEmpty()
+                    || preparing && (pending || completedPages != 0 || next.isEmpty())
+                    || !pending && !preparing && completedPages == 0) {
                 throw new IllegalArgumentException("Invalid compaction visit progress");
             }
         }
@@ -274,11 +286,11 @@ public final class CompactionPageExecution {
     private CompactionPlanPage plannedPage(CompactionPlanPage.Cursor requested, Runnable requireAuthority) {
         if (prepareBeforeIssue) {
             var preparation = authority.planPreparation(requested.plan());
-            var source = preparation.isPresent() ? connector.planPages(requested.plan(), requireAuthority)
-                    : Optional.<CompactionMaintenance.PlanPageSource>empty();
-            if (preparation.isPresent() && source.isPresent()) {
+            if (preparation.isPresent()) {
                 var plan = preparation.orElseThrow();
-                if (!plan.sealed()) {
+                if (plan.sealed()) return plan.page(requested);
+                var source = connector.planPages(requested.plan(), requireAuthority);
+                if (source.isPresent()) {
                     source.orElseThrow().visit(page -> {
                         requireAuthority.run();
                         plan.append(page);
@@ -287,8 +299,8 @@ public final class CompactionPageExecution {
                     if (!plan.sealed()) {
                         throw new IllegalStateException("Compaction original metadata preparation is incomplete");
                     }
+                    return plan.page(requested);
                 }
-                return plan.page(requested);
             }
         }
         return connector.nextPage(requested, requireAuthority);

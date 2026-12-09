@@ -116,19 +116,56 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
 
     private synchronized void visitOriginalPlan(CompactionPlan plan, Consumer<CompactionPlanPage> visitor,
             Runnable checkpoint) {
-        requirePlan(plan);
-        try (var session = open(original(), plan.budget(), checkpoint)) {
-            var cursor = CompactionPlanPage.Cursor.start(plan);
+        try (var cursor = openPlanCursor(plan, checkpoint).orElseThrow()) {
             while (true) {
-                checkpoint.run();
-                var page = session.nextPage(cursor, checkpoint);
+                var page = cursor.next(checkpoint);
                 visitor.accept(page);
                 checkpoint.run();
                 if (page.next().isEmpty()) return;
-                cursor = page.next().orElseThrow();
             }
+        }
+    }
+
+    @Override
+    public synchronized Optional<PlanPageCursor> openPlanCursor(CompactionPlan plan, Runnable checkpoint) {
+        requirePlan(plan);
+        try {
+            return Optional.of(new OriginalPlanCursor(open(original(), plan.budget(), checkpoint), plan));
         } catch (IOException failure) {
-            throw new UncheckedIOException("Cannot traverse original retained Paimon compaction plan", failure);
+            throw new UncheckedIOException("Cannot open retained Paimon metadata traversal", failure);
+        }
+    }
+
+    private static final class OriginalPlanCursor implements PlanPageCursor {
+        private PaimonRetainedCompactionSession session;
+        private CompactionPlanPage.Cursor cursor;
+
+        OriginalPlanCursor(PaimonRetainedCompactionSession session, CompactionPlan plan) {
+            this.session = session;
+            cursor = CompactionPlanPage.Cursor.start(plan);
+        }
+
+        @Override
+        public CompactionPlanPage next(Runnable checkpoint) {
+            if (session == null || cursor == null) {
+                throw new IllegalStateException("Original Paimon metadata traversal is complete");
+            }
+            checkpoint.run();
+            var page = session.nextPage(cursor, checkpoint);
+            cursor = page.next().orElse(null);
+            return page;
+        }
+
+        @Override
+        public void close() {
+            if (session == null) return;
+            try {
+                session.close();
+                session = null;
+                cursor = null;
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot close retained Paimon metadata traversal", failure);
+            }
         }
     }
 

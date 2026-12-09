@@ -24,6 +24,7 @@ public final class WorkerCompactionRunScheduler {
     private final CompactionMaintenance connector;
     private final CompactionPageAuthority authority;
     private final WorkerCompactionStageExecutor stages;
+    private final CompactionPlanPreparation preparation;
 
     /** Composes the admitted plan, original authority and already qualified stage dispatch port. */
     public WorkerCompactionRunScheduler(CompactionPlan plan, CompactionMaintenance connector,
@@ -33,6 +34,7 @@ public final class WorkerCompactionRunScheduler {
         this.authority = Objects.requireNonNull(authority, "page authority");
         this.stages = Objects.requireNonNull(stages, "Worker stage executor");
         stages.requireRun(plan);
+        preparation = new CompactionPlanPreparation(plan, connector, authority);
     }
 
     /**
@@ -57,8 +59,14 @@ public final class WorkerCompactionRunScheduler {
         if (!plan.equals(requested.plan())) {
             throw new IllegalArgumentException("Compaction visitor requires its original admitted plan");
         }
+        if (preparation.prepareVisit(requested, pageLimit, elapsedLimit, requireAuthority)) {
+            return CompactionPageExecution.preparing(requested);
+        }
         var execution = CompactionPageExecution.withDeferredStages(
                 connector, authority, stages.forVisit(elapsedLimit));
         return execution.advanceAvailableBatch(requested, pageLimit, elapsedLimit, requireAuthority, onSettled);
     }
+
+    /** The original run owner joins provider metadata resources before releasing its ownership. */
+    void closePreparation() { preparation.close(); }
 }

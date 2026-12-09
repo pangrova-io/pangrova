@@ -48,6 +48,27 @@ public interface CompactionMaintenance {
         void visit(Consumer<CompactionPlanPage> visitor);
     }
 
+    /**
+     * Optional invocation-owned traversal for bounded asynchronous metadata preparation.
+     * The original cursor starts at page zero, including after a restart. The caller
+     * may pause between pages and must close the cursor before releasing its run.
+     * Each next call receives the current owner's checkpoint. This grants no Worker
+     * issuance, settlement, publication, or cleanup authority.
+     */
+    default Optional<PlanPageCursor> openPlanCursor(CompactionPlan plan, Runnable requireAuthority) {
+        return Optional.empty();
+    }
+
+    /** An exclusively visited traversal of the exact original metadata plan. */
+    interface PlanPageCursor extends AutoCloseable {
+        /** Returns the next bounded page; the last page has no continuation. */
+        CompactionPlanPage next(Runnable requireAuthority);
+
+        /** Joins the provider-owned read resources. */
+        @Override
+        void close();
+    }
+
     /** Stages only one group's exact input on an admitted Worker; does not commit or delete source data. */
     CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive);
 
