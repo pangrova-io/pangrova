@@ -365,7 +365,7 @@ public final class IcebergCompactionMaintenance implements CompactionMaintenance
      * Shared canonical page boundary for both point lookup and one traversal.
      * Owns one bounded page and one lookahead group, never a page queue.
      */
-    private final class PageGroups {
+    private static final class PageGroups {
         private final Predicate<CompactionPlanPage> receiver;
         private final List<CompactionPlan.Group> collected = new ArrayList<>();
         private final String layout;

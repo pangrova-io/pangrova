@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.apache.iceberg.ManifestContent;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.Table;
 
 /**
@@ -31,7 +32,8 @@ public final class IcebergManifestsSystemTable implements ConnectorSystemTable {
     /** The connector passes a snapshot from its frozen SDK catalog view. */
     public IcebergManifestsSystemTable(Table table, Snapshot selected) {
         this.table = table;
-        this.selected = selected;
+        // Own an SDK snapshot reconstructed from its complete canonical metadata.
+        this.selected = selected == null ? null : SnapshotParser.fromJson(SnapshotParser.toJson(selected, false));
     }
 
     @Override

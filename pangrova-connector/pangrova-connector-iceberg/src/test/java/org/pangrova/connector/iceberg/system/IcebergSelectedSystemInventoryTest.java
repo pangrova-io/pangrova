@@ -3,6 +3,7 @@ package org.pangrova.connector.iceberg.system;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SnapshotParser;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
@@ -13,7 +14,8 @@ import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.ConnectorSystemTable;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -47,19 +49,27 @@ class IcebergSelectedSystemInventoryTest {
 
     @TempDir Path warehouse;
 
-    @Test
-    void ordinaryFilesAndManifestsUseOriginalSelectedAndCapturedHead() throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"1", "2", "3"})
+    void ordinaryFilesAndManifestsUseOriginalSelectedAndCapturedHead(String formatVersion) throws Exception {
         HadoopTestGuard.assumeHadoopCompatible();
-        verify(() -> new HadoopCatalog(new Configuration(), warehouse.toString()));
+        verify(() -> new HadoopCatalog(new Configuration(), warehouse.toString()), formatVersion);
     }
 
-    static <C extends Catalog & SupportsNamespaces & AutoCloseable> void verify(Supplier<C> catalogs)
-            throws Exception {
+    static <C extends Catalog & SupportsNamespaces & AutoCloseable> void verify(Supplier<C> catalogs,
+            String formatVersion) throws Exception {
         try (var first = catalogs.get(); var second = catalogs.get()) {
             first.createNamespace(Namespace.of("db"));
-            var table = first.buildTable(TABLE, SCHEMA).withProperty("format-version", "2").create();
+            var table = first.buildTable(TABLE, SCHEMA).withProperty("format-version", formatVersion).create();
             var a = append(table, 1);
-            long original = table.currentSnapshot().snapshotId();
+            var originalSnapshot = table.currentSnapshot();
+            long original = originalSnapshot.snapshotId();
+            var encoded = SnapshotParser.toJson(originalSnapshot, false);
+            var copy = SnapshotParser.fromJson(encoded);
+            assertThat(copy).isNotSameAs(originalSnapshot);
+            assertThat(SnapshotParser.toJson(copy, false)).isEqualTo(encoded);
+            var firstFiles = new IcebergFilesSystemTable(table, originalSnapshot).rows();
+            var firstManifests = new IcebergManifestsSystemTable(table, originalSnapshot).rows();
             var b = append(table, 2);
             long before = table.currentSnapshot().snapshotId();
             var oldManifests = manifestPaths(table, original);
@@ -75,6 +85,12 @@ class IcebergSelectedSystemInventoryTest {
 
             var c = append(table, 3);
             assertThat(paths(historicalFiles, "file_path")).containsExactly(a.location());
+            assertThat(historicalFiles.rows()).containsExactlyInAnyOrderElementsOf(firstFiles);
+            assertThat(historicalManifests.rows()).containsExactlyInAnyOrderElementsOf(firstManifests);
+            assertThat(new IcebergFilesSystemTable(table, copy).rows())
+                    .containsExactlyInAnyOrderElementsOf(firstFiles);
+            assertThat(new IcebergManifestsSystemTable(table, copy).rows())
+                    .containsExactlyInAnyOrderElementsOf(firstManifests);
             assertThat(paths(historicalManifests, "path")).containsExactlyInAnyOrderElementsOf(oldManifests);
             assertThat(paths(capturedFiles, "file_path")).containsExactlyInAnyOrder(a.location(), b.location());
             assertThat(paths(capturedManifests, "path")).containsExactlyInAnyOrderElementsOf(beforeManifests);
