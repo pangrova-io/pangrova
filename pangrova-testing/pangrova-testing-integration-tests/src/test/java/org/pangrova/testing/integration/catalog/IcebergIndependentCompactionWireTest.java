@@ -145,15 +145,30 @@ class IcebergIndependentCompactionWireTest {
         exerciseS3(MigratedPostgres.create(), directory);
     }
 
+    @Test
+    @Timeout(180)
+    void independentOfficialS3SdkWorkerCompactsMixedFormatsIntoOrc() throws Exception {
+        exerciseS3Orc(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseS3Orc(DataSource db, Path directory) throws Exception {
+        exerciseS3(db, directory, FileFormat.ORC,
+                List.of(FileFormat.PARQUET, FileFormat.ORC, FileFormat.ORC, FileFormat.PARQUET));
+    }
+
     static void exerciseS3(DataSource db, Path directory) throws Exception {
+        exerciseS3(db, directory, FileFormat.PARQUET, Collections.nCopies(4, FileFormat.PARQUET));
+    }
+
+    private static void exerciseS3(DataSource db, Path directory, FileFormat output, List<FileFormat> inputs)
+            throws Exception {
         S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture -> {
             fixture.wire().allowOrdinaryCurrentReads("warehouse/compact_db/independent_items/");
             var properties = storageProperties(db, fixture.wire().endpoint(), "s3", "us-west-1");
             var catalog = declareCatalog(db, properties);
             Path trust = directory.resolve("s3-worker-trust.jks");
             fixture.wire().writeTrustStore(trust, "test-fixture".toCharArray());
-            exercise(db, FileFormat.PARQUET, InputCohort.ROWS,
-                    Collections.nCopies(4, FileFormat.PARQUET), catalog,
+            exercise(db, output, InputCohort.ROWS, inputs, catalog,
                     () -> IcebergIndependentCompactionWorker.scopedCatalog(properties),
                     location -> IcebergIndependentCompactionWorker.startScoped(directory.resolve("worker"),
                             properties, trust, location, catalog));
@@ -170,14 +185,29 @@ class IcebergIndependentCompactionWireTest {
         exerciseOss(MigratedPostgres.create(), directory);
     }
 
+    @Test
+    @Timeout(180)
+    void independentOfficialOssV1SdkWorkerCompactsMixedFormatsIntoOrc() throws Exception {
+        exerciseOssOrc(MigratedPostgres.create(), directory);
+    }
+
+    static void exerciseOssOrc(DataSource db, Path directory) throws Exception {
+        exerciseOss(db, directory, FileFormat.ORC,
+                List.of(FileFormat.PARQUET, FileFormat.ORC, FileFormat.ORC, FileFormat.PARQUET));
+    }
+
     static void exerciseOss(DataSource db, Path directory) throws Exception {
+        exerciseOss(db, directory, FileFormat.PARQUET, Collections.nCopies(4, FileFormat.PARQUET));
+    }
+
+    private static void exerciseOss(DataSource db, Path directory, FileFormat output, List<FileFormat> inputs)
+            throws Exception {
         IcebergOrdinaryOssV1WireFixture.exercise(directory,
                 "/fixture-bucket/warehouse/compact_db/independent_items/", fixture -> {
                     var properties = storageProperties(db, fixture.endpoint(), "oss", "cn-hangzhou");
                     var catalog = declareCatalog(db, properties);
                     Path trust = directory.resolve("ordinary-oss-v1-trust.jks");
-                    exercise(db, FileFormat.PARQUET, InputCohort.ROWS,
-                            Collections.nCopies(4, FileFormat.PARQUET), catalog,
+                    exercise(db, output, InputCohort.ROWS, inputs, catalog,
                             () -> IcebergIndependentCompactionWorker.scopedCatalog(properties),
                             location -> IcebergIndependentCompactionWorker.startScoped(directory.resolve("worker"),
                                     properties, trust, location, catalog));
