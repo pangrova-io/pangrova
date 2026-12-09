@@ -410,7 +410,7 @@ public final class FlightResultFetcher implements AutoCloseable {
                         + detail(endpoint), -1, null);
             }
             if (readColumnDescriptors) {
-                columns = List.copyOf(ArrowBatchDecoder.buildColumns(root.getSchema()));
+                columns = List.copyOf(ArrowBatchDecoder.buildColumns(root.getSchema(), stream.getDictionaryProvider()));
             }
         }
 
@@ -518,7 +518,8 @@ public final class FlightResultFetcher implements AutoCloseable {
             if (closed || exhausted || row < 0) throw new IllegalStateException("Result cursor has no current row");
             if (readFailure != null) throw readFailure;
             try {
-                return ArrowBatchDecoder.extractValue(root.getVector(column), row, columns.get(column));
+                return ArrowBatchDecoder.extractValue(root.getVector(column), row, columns.get(column),
+                        stream.getDictionaryProvider());
             } catch (TransportException failure) {
                 readFailure = failure;
                 throw failure;

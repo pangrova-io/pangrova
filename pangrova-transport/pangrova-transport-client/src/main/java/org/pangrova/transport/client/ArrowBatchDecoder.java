@@ -20,6 +20,7 @@ import org.pangrova.protocol.v2.LogicalType;
 
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BaseIntVector;
 import org.apache.arrow.vector.BigIntVector;
 import org.apache.arrow.vector.BitVector;
 import org.apache.arrow.vector.FieldVector;
@@ -30,12 +31,14 @@ import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.FixedSizeListVector;
 import org.apache.arrow.vector.complex.ListVector;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.extension.UuidType;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.ExtensionTypeRegistry;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.arrow.vector.util.DictionaryUtility;
 import org.apache.arrow.vector.util.Text;
 
 import java.io.ByteArrayInputStream;
@@ -45,6 +48,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.time.DateTimeException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -107,7 +111,7 @@ public final class ArrowBatchDecoder {
 
     private static ResultBatch readAllBatches(ArrowStreamReader reader, int maxRows) throws IOException {
         VectorSchemaRoot root = reader.getVectorSchemaRoot();
-        List<ColumnDescriptor> columns = buildColumns(root.getSchema());
+        List<ColumnDescriptor> columns = buildColumns(root.getSchema(), reader);
         if (columns.isEmpty()) {
             return ResultBatch.EMPTY;
         }
@@ -117,32 +121,61 @@ public final class ArrowBatchDecoder {
                 throw new TransportException("RESULT_ROW_LIMIT_EXCEEDED",
                         "Result exceeds the requested row limit", null);
             }
-            appendRows(root, columns, rows);
+            appendRows(root, columns, rows, reader);
         }
         return new ResultBatch(columns, rows);
     }
 
-    private static void appendRows(VectorSchemaRoot root, List<ColumnDescriptor> columns, List<Object[]> rows) {
+    private static void appendRows(VectorSchemaRoot root, List<ColumnDescriptor> columns, List<Object[]> rows,
+            DictionaryProvider dictionaries) {
         int rowCount = root.getRowCount();
         List<FieldVector> vectors = root.getFieldVectors();
         for (int row = 0; row < rowCount; row++) {
             Object[] values = new Object[vectors.size()];
             for (int col = 0; col < vectors.size(); col++) {
-                values[col] = extractValue(vectors.get(col), row, columns.get(col));
+                values[col] = extractValue(vectors.get(col), row, columns.get(col), dictionaries);
             }
             rows.add(values);
         }
     }
 
-    static Object extractValue(FieldVector vector, int row, ColumnDescriptor column) {
+    static Object extractValue(FieldVector vector, int row, ColumnDescriptor column,
+            DictionaryProvider dictionaries) {
+        var encoding = vector.getField().getDictionary();
+        if (encoding != null) {
+            if (vector.isNull(row)) {
+                return nullableValue(column);
+            }
+            var dictionary = dictionaries.lookup(encoding.getId());
+            if (dictionary == null || !(vector instanceof BaseIntVector indexes)) {
+                throw new TransportException("DECODE_FAILED",
+                        "Arrow dictionary is missing its integer index data", null);
+            }
+            long selected = indexes.getValueAsLong(row);
+            if (selected < 0 || selected >= dictionary.getVector().getValueCount()) {
+                throw new TransportException("DECODE_FAILED",
+                        "Arrow dictionary index differs from its value domain", null);
+            }
+            // Dereference only this requested value. No decoded dictionary batch
+            // or Java row collection is allocated by a live cursor.
+            return extractPhysicalValue(dictionary.getVector(), (int) selected, column);
+        }
+        return extractPhysicalValue(vector, row, column);
+    }
+
+    private static Object nullableValue(ColumnDescriptor column) {
+        if (!column.allowsNull()) {
+            throw new TransportException("DECODE_FAILED", "Required Arrow result field is null", null);
+        }
+        return null;
+    }
+
+    private static Object extractPhysicalValue(FieldVector vector, int row, ColumnDescriptor column) {
         if (column.logicalType().isPresent()) {
             return decodeVectorField(vector, row, column.precision(), column.allowsNull());
         }
         if (vector.isNull(row)) {
-            if (!column.allowsNull()) {
-                throw new TransportException("DECODE_FAILED", "Required Arrow result field is null", null);
-            }
-            return null;
+            return nullableValue(column);
         }
         if (vector instanceof IntVector iv) return iv.get(row);
         if (vector instanceof BigIntVector bv) return bv.get(row);
@@ -316,11 +349,14 @@ public final class ArrowBatchDecoder {
         return result;
     }
 
-    static List<ColumnDescriptor> buildColumns(Schema schema) {
+    static List<ColumnDescriptor> buildColumns(Schema schema, DictionaryProvider dictionaries) {
         List<Field> fields = schema.getFields();
         List<ColumnDescriptor> columns = new ArrayList<>(fields.size());
+        var usedDictionaries = new HashSet<Long>();
         for (Field field : fields) {
-            columns.add(toDescriptor(field));
+            // Arrow Flight/IPC exposes memory-format integer indexes. The official
+            // schema conversion restores the logical dictionary value type.
+            columns.add(toDescriptor(DictionaryUtility.toMessageFormat(field, dictionaries, usedDictionaries)));
         }
         return columns;
     }

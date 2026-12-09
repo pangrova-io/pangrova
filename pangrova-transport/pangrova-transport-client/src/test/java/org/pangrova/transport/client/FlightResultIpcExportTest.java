@@ -79,6 +79,29 @@ class FlightResultIpcExportTest {
     }
 
     @Test
+    void actualFlightRowCursorDereferencesLogicalDictionaryValues() throws Exception {
+        try (var allocator = new RootAllocator(WINDOW);
+                var first = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
+                        new DictionaryProducer(allocator)).build().start();
+                var second = FlightServer.builder(allocator, Location.forGrpcInsecure("127.0.0.1", 0),
+                        new DictionaryProducer(allocator, "river", "harbor")).build().start();
+                var fetcher = new FlightResultFetcher()) {
+            var values = new ArrayList<Object>();
+            for (var server : List.of(first, second)) {
+                try (var cursor = fetcher.open(endpoint(server), deadline())) {
+                    assertThat(cursor.columns()).hasSize(1);
+                    assertThat(cursor.columns().get(0).name()).isEqualTo("label");
+                    assertThat(cursor.columns().get(0).sqlType()).isEqualTo(java.sql.Types.VARCHAR);
+                    while (cursor.next()) {
+                        values.add(cursor.value(0));
+                    }
+                }
+            }
+            assertThat(values).containsExactly("湖", null, "warehouse", "湖", "river", null, "harbor", "river");
+        }
+    }
+
+    @Test
     void sequencePreservesDictionaryReplacementAcrossIndependentFlightClients(@TempDir Path directory)
             throws Exception {
         Path output = directory.resolve("page-sequence.arrow");
@@ -113,6 +136,10 @@ class FlightResultIpcExportTest {
             }
             assertThat(actual).containsExactly("湖", null, "warehouse", "湖", "river", null, "harbor", "river");
         }
+        var decoded = ArrowBatchDecoder.decode(Files.readAllBytes(output), 8, WINDOW);
+        assertThat(decoded.columns().get(0).sqlType()).isEqualTo(java.sql.Types.VARCHAR);
+        assertThat(decoded.rows()).extracting(row -> row[0])
+                .containsExactly("湖", null, "warehouse", "湖", "river", null, "harbor", "river");
     }
 
     @Test
