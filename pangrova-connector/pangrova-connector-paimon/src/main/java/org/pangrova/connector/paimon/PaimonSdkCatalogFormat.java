@@ -359,7 +359,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                     var result = TypedRow.builder();
                     for (int i = 0; i < fields.size(); i++) {
                         var field = fields.get(i);
-                        result.putRaw(field.name(), PaimonRowExtractor.getValue(row, i, field.type()));
+                        result.put(field.name(), PaimonRowExtractor.getColumnValue(row, i, field.type()));
                     }
                     consumer.accept(result.build());
                 });

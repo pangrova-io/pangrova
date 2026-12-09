@@ -492,6 +492,75 @@ class PaimonReadPathIntegrationTest {
         });
     }
 
+    @Test
+    void sdkNestedRowsArraysAndMapsRetainTypedValues() throws Exception {
+        var id = Identifier.create(DATABASE, "nested_projection");
+        var detailType = DataTypes.ROW(DataTypes.FIELD(20, "label", DataTypes.STRING()),
+                DataTypes.FIELD(21, "payload", DataTypes.BYTES()));
+        var itemType = DataTypes.ROW(DataTypes.FIELD(22, "name", DataTypes.STRING()),
+                DataTypes.FIELD(23, "score", DataTypes.SMALLINT()));
+        catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                .column("detail", detailType).column("items", DataTypes.ARRAY(itemType))
+                .column("media", DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES()))
+                .primaryKey("id").option("bucket", "1").build(), false);
+        var table = catalog.getTable(id);
+        var converter = new org.pangrova.connector.paimon.write.PaimonRowConverter(table.rowType());
+        var initial = table.newBatchWriteBuilder();
+        try (var writer = initial.newWrite(); var commit = initial.newCommit()) {
+            var media = new java.util.LinkedHashMap<String, byte[]>();
+            media.put("depth", new byte[]{4, 5});
+            media.put("missing", null);
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 7L)
+                    .put("detail", new org.pangrova.types.value.ColumnValue.RowValue(
+                            List.of("rgb", new byte[]{1, 2, 3})))
+                    .putRaw("items", java.util.Arrays.asList(List.of("frame", 42), null))
+                    .putRaw("media", media).build()));
+            writer.write(converter.convert(TypedRow.builder().putLong("id", 9L).build()));
+            commit.commit(writer.prepareCommit());
+        }
+        var bound = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new SchemaTableName(DATABASE, id.getObjectName())));
+        var columns = metadata.getColumnHandles(SESSION, bound.handle());
+        var splits = splitManager.getSplits(TX, SESSION, bound.handle(), NO_FILTER, NO_CONSTRAINT);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!splits.isFinished()) {
+                for (var split : splits.getNextBatch(8)) {
+                    var source = pageSourceProvider.createPageSource(TX, SESSION, split, bound.handle(),
+                            List.of(columns.get("media"), columns.get("detail"), columns.get("items"),
+                                    columns.get("id")), NO_FILTER);
+                    try {
+                        assertThat(source.preferredFormat())
+                                .isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+                        assertThat(source.getNextNativePage()).isNull();
+                        rows.addAll(drainSource(source).stream().flatMap(page -> page.rows().stream()).toList());
+                    } finally {
+                        source.close();
+                    }
+                }
+            }
+        } finally {
+            splits.close();
+        }
+        rows.sort(java.util.Comparator.comparingLong(row -> row.getLong("id")));
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).getLong("id")).isEqualTo(7L);
+        var detail = (org.pangrova.types.value.ColumnValue.RowValue) rows.get(0).get("detail");
+        assertThat(detail.fields().get(0)).isEqualTo("rgb");
+        assertThat((byte[]) detail.fields().get(1)).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        var items = (org.pangrova.types.value.ColumnValue.ArrayValue) rows.get(0).get("items");
+        assertThat(items.elements()).isEqualTo(java.util.Arrays.asList(List.of("frame", 42), null));
+        var media = (org.pangrova.types.value.ColumnValue.MapValue) rows.get(0).get("media");
+        assertThat(media.entries()).hasSize(2);
+        assertThat((byte[]) media.entries().get("depth")).containsExactly((byte) 4, (byte) 5);
+        assertThat(media.entries().containsKey("missing")).isTrue();
+        assertThat(media.entries().get("missing")).isNull();
+        assertThat(rows.get(1).getLong("id")).isEqualTo(9L);
+        assertThat(rows.get(1).getRaw("detail")).isNull();
+        assertThat(rows.get(1).getRaw("items")).isNull();
+        assertThat(rows.get(1).getRaw("media")).isNull();
+    }
+
     private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection scalarProjection(String name)
             throws Exception {
         var id = Identifier.create(DATABASE, name);
