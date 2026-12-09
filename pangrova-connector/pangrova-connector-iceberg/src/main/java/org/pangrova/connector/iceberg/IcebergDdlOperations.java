@@ -102,7 +102,7 @@ final class IcebergDdlOperations {
         }
         UpdateSchema updateSchema;
         if (defaultValue != null) {
-            Literal<?> icebergDefault = toIcebergLiteral(defaultValue, icebergType);
+            Literal<?> icebergDefault = IcebergDefaultLiterals.convert(defaultValue, icebergType);
             updateSchema = icebergTable.updateSchema()
                     .addColumn(columnName, icebergType, icebergDefault);
             LOG.info("event=add_column_with_default table={}.{} column={} type={} default={}",
@@ -130,7 +130,7 @@ final class IcebergDdlOperations {
         }
         Table table = loadTable(catalog, handle);
         Type type = IcebergSchemaBuilder.declaredColumnType(column, structuralProperties);
-        Literal<?> defaultLiteral = defaultValue == null ? null : toIcebergLiteral(defaultValue, type);
+        Literal<?> defaultLiteral = defaultValue == null ? null : IcebergDefaultLiterals.convert(defaultValue, type);
         commitColumnChange(table, update -> {
             if (defaultLiteral == null) {
                 update.addColumn(column.name(), type);
@@ -147,16 +147,6 @@ final class IcebergDdlOperations {
             case DECIMAL, VARCHAR, ARRAY, MAP, STRUCT -> true;
             default -> false;
         };
-    }
-
-    /** Converts a raw coordinator literal without selecting a storage type. */
-    static Literal<?> toIcebergLiteral(Object value) {
-        return IcebergDefaultLiterals.raw(value);
-    }
-
-    /** Binds the literal to its exact official SDK primitive declaration. */
-    static Literal<?> toIcebergLiteral(Object value, Type targetType) {
-        return IcebergDefaultLiterals.convert(value, targetType);
     }
 
     static void dropColumn(Catalog catalog, IcebergTableHandle handle, String columnName) {

@@ -5,9 +5,11 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import ssl
 from threading import Thread
 from tempfile import TemporaryFile
-from time import sleep
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 from weakref import ref
@@ -21,14 +23,19 @@ from pangrova.dataset import (DatasetRangeCheckpoint, DatasetRangeExpired, Datas
                               DatasetSourceVersion, MaterializedDatasetManifest, SnapshotDatasetManifest)
 from pangrova.dataset_client import (get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range,
                                      get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status,
-                                     get_dataset_manifest, iter_dataset_batches, next_dataset_page,
+                                     get_dataset_manifest, iter_dataset_batches, next_dataset_page, iter_dataset_pages,
                                      export_dataset_range_arrow_ipc, export_snapshot_dataset_arrow_ipc,
                                      export_logical_dataset_range_arrow_ipc)
 
 
 class FixtureFlight(flight.FlightServerBase):
-    def __init__(self):
-        super().__init__(location="grpc://127.0.0.1:0")
+    def __init__(self, tls=None):
+        self.endpoint_protocol = "grpc" if tls is None else "grpc+tls"
+        self.endpoint_host = "127.0.0.1" if tls is None else "localhost"
+        if tls is None:
+            super().__init__(location="grpc://127.0.0.1:0")
+        else:
+            super().__init__(location="grpc+tls://127.0.0.1:0", tls_certificates=[tls])
         self.calls = 0
         self.rows = [0, 1, 2]
         self.extra_rows = []
@@ -58,8 +65,9 @@ class FixtureFlight(flight.FlightServerBase):
 
 
 class FixtureRest:
-    def __init__(self, flight_server):
+    def __init__(self, flight_server, tls=None):
         self.flight_server = flight_server
+        self.tls = tls
         self.events = []
         self.authorizations = []
         self.opened = 0
@@ -152,8 +160,8 @@ class FixtureRest:
                     owner.opened += 1
                     self._send(200, {"manifestSha256": body["manifestSha256"], "readId": "fixture-snapshot",
                                      "admissionDeadlineEpochMs": owner.read_expiry,
-                                     "resultEndpoint": {"host": "127.0.0.1", "port": owner.flight_server.port,
-                                                        "ticket": "fixture-range-ticket:0:3", "protocol": "grpc"}})
+                                     "resultEndpoint": {"host": owner.flight_server.endpoint_host, "port": owner.flight_server.port,
+                                                        "ticket": "fixture-range-ticket:0:3", "protocol": owner.flight_server.endpoint_protocol}})
                     return
                 if self.path == "/v1/training-datasets/next-page":
                     start, stop = body["start"], body["stop"]
@@ -176,8 +184,8 @@ class FixtureRest:
                 owner.opened += 1
                 ticket = f'fixture-range-ticket:{body["start"]}:{body["stop"]}'
                 read_id = f"fixture-read-{owner.opened}"
-                endpoint = {"host": "127.0.0.1", "port": owner.flight_server.port,
-                            "ticket": ticket, "protocol": "grpc"}
+                endpoint = {"host": owner.flight_server.endpoint_host, "port": owner.flight_server.port,
+                            "ticket": ticket, "protocol": owner.flight_server.endpoint_protocol}
                 owner.range_endpoints[read_id] = endpoint
                 self._send(200, {"range": dict(body) | owner.echo_changes, "readId": read_id,
                                  "expiresAtEpochMs": owner.read_expiry_overrides.get(owner.opened, owner.read_expiry),
@@ -192,6 +200,10 @@ class FixtureRest:
                     self._send(404, {"code": "NOT_FOUND"})
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls is not None:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            self.http.socket = context.wrap_socket(self.http.socket, server_side=True)
         self.thread = Thread(target=self.http.serve_forever)
         self.thread.start()
 
@@ -201,7 +213,11 @@ class FixtureRest:
         self.thread.join()
 
     def client(self, token=None):
-        return Client(f"http://127.0.0.1:{self.http.server_port}", token=token, allow_insecure=True)
+        if self.tls is None:
+            return Client(f"http://127.0.0.1:{self.http.server_port}", token=token, allow_insecure=True)
+        cert, _ = self.tls
+        return Client(f"https://localhost:{self.http.server_port}", token=token,
+                      ca_file=cert, flight_ca_file=cert)
 
 
 class DatasetClientTest(unittest.TestCase):
@@ -332,6 +348,85 @@ class DatasetClientTest(unittest.TestCase):
         self.assertEqual(self.flight_server.calls, 2)
         self.assertEqual(sum(event[1].startswith("/v1/query/fixture-snapshot/state")
                              for event in self.rest.events), 2)
+
+    def test_one_optional_deadline_spans_actual_tls_metadata_flight_and_ipc_pages(self):
+        cert_root = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = cert_root / "localhost-cert.pem", cert_root / "localhost-key.pem"
+        flight_server = FixtureFlight((cert.read_bytes(), key.read_bytes()))
+        flight_thread = Thread(target=flight_server.serve)
+        flight_thread.start()
+
+        def close_flight():
+            flight_server.shutdown()
+            flight_thread.join()
+
+        self.addCleanup(close_flight)
+        rest = FixtureRest(flight_server, (str(cert), str(key)))
+        self.addCleanup(rest.close)
+        flight_server.rows = list(range(6))
+        rest.manifest["splitRowCounts"] = {"all": 6}
+        rest.segments = [(0, 2, 40 * 1024 * 1024), (2, 4, 40 * 1024 * 1024),
+                         (4, 6, 40 * 1024 * 1024)]
+        with rest.client(token="ordinary-fixture") as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 0, 6, ("id",))
+        deadlines = []
+        cleanup_timeouts = []
+
+        def connect():
+            client = rest.client(token="ordinary-fixture")
+            real_request = client._request_json_at
+            real_result = client.open_result
+
+            def observe_timeout(kind, timeout):
+                self.assertIsNotNone(timeout)
+                self.assertGreater(timeout, 0)
+                deadlines.append((kind, monotonic() + timeout))
+
+            def observed_request(transport, method, path, **kwargs):
+                if method == "POST":
+                    observe_timeout(path, kwargs.get("timeout"))
+                elif method == "GET" and path.startswith("/v1/query/"):
+                    observe_timeout("terminal", kwargs.get("timeout"))
+                elif method == "DELETE":
+                    cleanup_timeouts.append(kwargs.get("timeout"))
+                return real_request(transport, method, path, **kwargs)
+
+            def observed_result(endpoint, *, timeout=None):
+                observe_timeout("Flight", timeout)
+                return real_result(endpoint, timeout=timeout)
+
+            client._request_json_at = observed_request
+            client.open_result = observed_result
+            return client
+
+        with TemporaryFile("w+b") as draft:
+            self.assertEqual(export_logical_dataset_range_arrow_ipc(connect, request, draft, timeout=20), 6)
+            self.assertFalse(draft.closed)
+            draft.seek(0)
+            with pa.ipc.open_stream(draft) as reader:
+                self.assertEqual(reader.read_all().to_pydict(), {"id": list(range(6))})
+        self.assertEqual(flight_server.calls, 3)
+        self.assertEqual([kind for kind, _ in deadlines],
+                         ["/v1/training-datasets/next-page", "/v1/training-datasets/open-range",
+                          "Flight", "terminal"] * 3)
+        absolute = [deadline for _, deadline in deadlines]
+        self.assertLess(max(absolute) - min(absolute), .2)
+        self.assertEqual(cleanup_timeouts, [None, None, None])
+        self.assertEqual([event[0] for event in rest.events],
+                         ["GET"] + ["POST", "POST", "GET", "DELETE"] * 3)
+
+        # Metadata discovery uses the same caller-selected total budget, but
+        # never opens a Flight stream or acquires a lease.
+        deadlines.clear()
+        pages = list(iter_dataset_pages(connect, request, timeout=20))
+        self.assertEqual([(page.request.start, page.request.stop) for page in pages],
+                         [(0, 2), (2, 4), (4, 6)])
+        self.assertEqual(len(deadlines), 3)
+        self.assertLess(max(deadline for _, deadline in deadlines) -
+                        min(deadline for _, deadline in deadlines), .2)
+        self.assertEqual(flight_server.calls, 3)
 
     def test_materialized_late_failed_or_cancelled_never_exposes_final_checkpoint(self):
         request = self._request()

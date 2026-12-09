@@ -207,6 +207,16 @@ Arrow schema and its metadata across the complete stream. The return count
 confirms the requested range, not application processing or checkpoint
 commit. Publish the caller-owned draft after success and file close.
 
+The Python Dataset page iterator, logical-range stream, framework batch
+iterator, and Arrow IPC exporters accept an optional `timeout` in seconds.
+For a logical range it is one monotonic budget across all pages, not a new
+timeout for each Client or Flight stream. It bounds metadata planning, read
+admission, Flight transfer and terminal observation in addition to the
+original per-read and retention limits. An admitted read still receives its
+ordinary cleanup when the budget expires; a caller-owned partial IPC draft
+is not successful and must not be published. Omitting `timeout` preserves the
+existing per-Client and per-read defaults.
+
 ## Ordered materialized range
 
 ```python

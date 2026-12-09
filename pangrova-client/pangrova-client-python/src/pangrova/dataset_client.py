@@ -11,7 +11,7 @@ from time import monotonic
 from typing import BinaryIO
 from urllib.parse import quote
 
-from .client import Client, QueryBatchStream
+from .client import Client, QueryBatchStream, _positive
 from .errors import ProtocolError
 from .models import ResultEndpoint, integer, object_value, text
 from .dataset import (
@@ -36,6 +36,19 @@ _MAX_PAGE_OBJECTS = 256
 _MAX_PAGE_BYTES = 64 * 1024 * 1024
 _MAX_BATCH_ROWS = 65_536
 _MAX_BATCH_BYTES = 64 * 1024 * 1024
+
+
+def _dataset_deadline(timeout: float | None) -> float | None:
+    return None if timeout is None else monotonic() + _positive(timeout, "Dataset timeout")
+
+
+def _remaining_timeout(deadline: float | None) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Dataset operation deadline exceeded")
+    return remaining
 
 
 def _component(value: str) -> str:
@@ -176,7 +189,7 @@ def get_materialized_dataset_manifest(client: Client, catalog: str, schema: str,
 
 @contextmanager
 def _open_dataset_query_stream(client: Client, read_id: str, endpoint_wire: dict,
-                               expires: datetime) -> Iterator[QueryBatchStream]:
+                               expires: datetime, operation_deadline: float | None) -> Iterator[QueryBatchStream]:
     """Use the existing admitted query authority for either Dataset read strategy."""
     _check_expiry(expires)
     endpoint = ResultEndpoint.from_wire(endpoint_wire)
@@ -189,28 +202,42 @@ def _open_dataset_query_stream(client: Client, read_id: str, endpoint_wire: dict
     query = client.resume_query({"query_id": read_id, "state": "RUNNING",
                                  "result_disposition": "STREAM", "result_endpoint": endpoint_wire})
     deadline = monotonic() + remaining
-    with client.open_result(endpoint, timeout=remaining) as flight:
+    if operation_deadline is not None:
+        deadline = min(deadline, operation_deadline)
+    flight_timeout = remaining if operation_deadline is None else _remaining_timeout(deadline)
+    with client.open_result(endpoint, timeout=flight_timeout) as flight:
         _check_expiry(expires)
+        _remaining_timeout(operation_deadline)
         with QueryBatchStream(query, flight, deadline, None) as stream:
             yield stream
 
 
 @contextmanager
-def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest) -> Iterator[QueryBatchStream]:
+def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest, *,
+                          timeout: float | None = None) -> Iterator[QueryBatchStream]:
     """Stream the full defined snapshot projection through an ordinary SQL query.
 
     No stable row count/order or ordinal resume is implied. The current ingress
     must confirm terminal query success after Flight EOF. No fabricated HA route
     ticket, automatic retry or fallback to a new snapshot is used.
     """
+    with _open_snapshot_dataset(client, manifest, _dataset_deadline(timeout)) as stream:
+        yield stream
+
+
+@contextmanager
+def _open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest,
+                           deadline: float | None) -> Iterator[QueryBatchStream]:
     _check_expiry(manifest.retention_until)
     path = _version_path(manifest.catalog, manifest.schema, manifest.name, manifest.version)
     _, response = client._request_json("POST", path + "/open-snapshot",
-                                      body={"manifestSha256": manifest.manifest_sha256})
+                                      body={"manifestSha256": manifest.manifest_sha256},
+                                      timeout=_remaining_timeout(deadline))
     read_id = text(response.get("readId"), "dataset read ID")
     close_path = "/v1/training-datasets/reads/" + _component(read_id)
     primary = None
     try:
+        _remaining_timeout(deadline)  # The original read ID is already owned for cleanup.
         if response.get("manifestSha256") != manifest.manifest_sha256:
             raise ProtocolError("Snapshot read receipt differs from the immutable manifest")
         try:
@@ -220,7 +247,7 @@ def open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest) -> 
             raise ProtocolError("Invalid snapshot read deadline") from exc
         if expires > manifest.retention_until:
             raise ProtocolError("Snapshot read deadline exceeds immutable retention")
-        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
+        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires, deadline) as stream:
             if tuple(stream.schema.names) != manifest.columns:
                 raise ProtocolError("Snapshot result schema differs from the defined projection")
             yield stream
@@ -257,16 +284,23 @@ class DatasetPage:
     object_count: int
 
 
-def next_dataset_page(client: Client, request: DatasetRangeRequest) -> DatasetPage:
+def next_dataset_page(client: Client, request: DatasetRangeRequest, *,
+                      timeout: float | None = None) -> DatasetPage:
     """Plan one bounded page in a logical shard without opening a read lease.
 
     The Coordinator chooses deterministic immutable manifest segment boundaries
     using full object sizes, count and admitted storage limits. No raw object
     URI, version identity or Flight ticket is part of this metadata exchange.
     """
+    return _next_dataset_page(client, request, _dataset_deadline(timeout))
+
+
+def _next_dataset_page(client: Client, request: DatasetRangeRequest, deadline: float | None) -> DatasetPage:
     body = _wire_range(request)
     _check_expiry(request.manifest.retention_until)
-    _, response = client._request_json("POST", "/v1/training-datasets/next-page", body=body)
+    _, response = client._request_json("POST", "/v1/training-datasets/next-page", body=body,
+                                      timeout=_remaining_timeout(deadline))
+    _remaining_timeout(deadline)
     if set(response) != {"range", "pageStop", "fullObjectBytes", "objectCount"}:
         raise ProtocolError("Dataset page planner returned invalid metadata fields")
     echo = object_value(response.get("range"), "dataset page request echo")
@@ -284,7 +318,7 @@ def next_dataset_page(client: Client, request: DatasetRangeRequest) -> DatasetPa
 
 
 def iter_dataset_pages(client_factory: Callable[[], Client],
-                       request: DatasetRangeRequest) -> Iterator[DatasetPage]:
+                       request: DatasetRangeRequest, *, timeout: float | None = None) -> Iterator[DatasetPage]:
     """Lazily plan bounded, contiguous pages of an immutable materialized range.
 
     Own only one authenticated metadata call at a time and release its Client
@@ -292,11 +326,15 @@ def iter_dataset_pages(client_factory: Callable[[], Client],
     describe storage work only; they do not acknowledge consumption, authorize
     reads, or guarantee the number of rows in a future Arrow batch. Open the
     planned ranges through open_dataset_range under current authorization.
+    Optional timeout is a single monotonic budget in seconds from first iteration.
     """
+    deadline = _dataset_deadline(timeout)
     position = request.start
     while position < request.stop:
+        _remaining_timeout(deadline)
         with client_factory() as client:
-            page = next_dataset_page(client, replace(request, start=position))
+            page = _next_dataset_page(client, replace(request, start=position), deadline)
+        _remaining_timeout(deadline)
         yield page
         position = page.request.stop
 
@@ -348,7 +386,8 @@ def _verified_page_batches(stream: QueryBatchStream, request: DatasetRangeReques
 
 
 @contextmanager
-def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator[DatasetRangeSession]:
+def open_dataset_range(client: Client, request: DatasetRangeRequest, *,
+                       timeout: float | None = None) -> Iterator[DatasetRangeSession]:
     """Open exactly one admitted page; own its receipt until idempotent close.
 
     Direct callers receive streaming bounded batches; the last one is not
@@ -357,15 +396,24 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator
     close/cancel intent; physical Worker drain
     remains the server's responsibility. No request or expired ticket is retried.
     """
+    with _open_dataset_range(client, request, _dataset_deadline(timeout)) as session:
+        yield session
+
+
+@contextmanager
+def _open_dataset_range(client: Client, request: DatasetRangeRequest,
+                        deadline: float | None) -> Iterator[DatasetRangeSession]:
     body = _wire_range(request)
     _check_expiry(request.manifest.retention_until)
-    _, response = client._request_json("POST", "/v1/training-datasets/open-range", body=body)
+    _, response = client._request_json("POST", "/v1/training-datasets/open-range", body=body,
+                                      timeout=_remaining_timeout(deadline))
     # Once an ID has been returned, release that exact read even if its other
     # receipt fields are malformed or the Flight stream cannot be opened.
     read_id = text(response.get("readId"), "dataset read ID")
     close_path = "/v1/training-datasets/reads/" + _component(read_id)
     primary = None
     try:
+        _remaining_timeout(deadline)  # The original read ID is already owned for cleanup.
         echo = object_value(response.get("range"), "dataset range echo")
         if echo != body or any(type(echo.get(field)) is not int for field in ("version", "epoch", "start", "stop")):
             raise ProtocolError("Dataset read receipt differs from the exact immutable range")
@@ -375,7 +423,7 @@ def open_dataset_range(client: Client, request: DatasetRangeRequest) -> Iterator
             raise ProtocolError("Invalid dataset read expiry") from exc
         if expires > request.manifest.retention_until:
             raise ProtocolError("Dataset read expiry exceeds immutable manifest retention")
-        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires) as stream:
+        with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires, deadline) as stream:
             if tuple(stream.schema.names) != request.columns:
                 raise ProtocolError("Dataset result schema differs from the exact projection")
             # Close the suspended generator before releasing its transport and
@@ -425,7 +473,8 @@ def _write_ipc_batches(ipc, output: BinaryIO, batches: Iterator[RecordBatch], sc
     return rows
 
 
-def export_dataset_range_arrow_ipc(client: Client, request: DatasetRangeRequest, output: BinaryIO) -> int:
+def export_dataset_range_arrow_ipc(client: Client, request: DatasetRangeRequest, output: BinaryIO, *,
+                                   timeout: float | None = None) -> int:
     """Stream one already planned exact materialized page into a caller-owned Arrow IPC draft.
 
     Successful return follows exact cardinality, terminal FINISHED and accepted
@@ -435,13 +484,15 @@ def export_dataset_range_arrow_ipc(client: Client, request: DatasetRangeRequest,
     from pyarrow import ipc
 
     _require_ipc_output(output)
-    with open_dataset_range(client, request) as session:
+    deadline = _dataset_deadline(timeout)
+    with _open_dataset_range(client, request, deadline) as session:
         rows = _write_ipc_batches(ipc, output, session.batches)
+    _remaining_timeout(deadline)
     return rows
 
 
 def export_snapshot_dataset_arrow_ipc(client: Client, manifest: SnapshotDatasetManifest,
-                                      output: BinaryIO) -> int:
+                                      output: BinaryIO, *, timeout: float | None = None) -> int:
     """Stream the full published snapshot projection into a caller-owned Arrow IPC draft.
 
     Returns only the row count observed after terminal FINISHED and accepted
@@ -451,8 +502,10 @@ def export_snapshot_dataset_arrow_ipc(client: Client, manifest: SnapshotDatasetM
     from pyarrow import ipc
 
     _require_ipc_output(output)
-    with open_snapshot_dataset(client, manifest) as stream:
+    deadline = _dataset_deadline(timeout)
+    with _open_snapshot_dataset(client, manifest, deadline) as stream:
         rows = _write_ipc_batches(ipc, output, stream, stream.schema)
+    _remaining_timeout(deadline)
     return rows
 
 
@@ -468,28 +521,45 @@ class DatasetClientReader:
     client_factory: Callable[[], Client]
 
     @contextmanager
-    def __call__(self, request: DatasetRangeRequest) -> Iterator[DatasetRangeSession]:
-        with self.client_factory() as client:
-            page = next_dataset_page(client, request)
-            with open_dataset_range(client, page.request) as session:
-                yield session
+    def __call__(self, request: DatasetRangeRequest, *, timeout: float | None = None) -> Iterator[DatasetRangeSession]:
+        with _open_planned_page(self.client_factory, request, _dataset_deadline(timeout)) as session:
+            yield session
+
 
 @contextmanager
-def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRangeRequest):
+def _open_planned_page(client_factory: Callable[[], Client], request: DatasetRangeRequest,
+                       deadline: float | None) -> Iterator[DatasetRangeSession]:
+    _remaining_timeout(deadline)
+    with client_factory() as client:
+        page = _next_dataset_page(client, request, deadline)
+        with _open_dataset_range(client, page.request, deadline) as session:
+            yield session
+
+
+@contextmanager
+def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRangeRequest, *,
+                       timeout: float | None = None):
     """Read a logical range as verified contiguous pages and Arrow batches.
 
     Each result is (start, stop, batch) in immutable global ordinal order
     with one exact Arrow schema across all pages. Consumers persist their own
     next ordinal after consuming a batch. No training topology, checkpoint
-    or automatic retry is managed here.
+    or automatic retry is managed here. Optional timeout covers every page's
+    metadata, admission, Flight and terminal observation under one monotonic
+    budget; the entered read still receives its ordinary cleanup on abandonment.
     """
-    reader = DatasetClientReader(client_factory)
+    with _iter_dataset_range(client_factory, request, _dataset_deadline(timeout)) as stream:
+        yield stream
 
+
+@contextmanager
+def _iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRangeRequest,
+                        deadline: float | None):
     def batches():
         position = request.start
         schema = None
         while position < request.stop:
-            with reader(replace(request, start=position)) as session:
+            with _open_planned_page(client_factory, replace(request, start=position), deadline) as session:
                 # Flight fixes the schema within a stream. Compare the first
                 # batch of each new nonempty admitted page, not every row or
                 # batch of the same page. Schema metadata holds no row buffers.
@@ -509,6 +579,7 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
                     position = end
                 if position != session.request.stop:
                     raise DatasetReadError("dataset page did not cover its exact range")
+            _remaining_timeout(deadline)
 
     stream = batches()
     primary = None
@@ -528,17 +599,19 @@ def iter_dataset_range(client_factory: Callable[[], Client], request: DatasetRan
 
 
 def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client], request: DatasetRangeRequest,
-                                           output: BinaryIO) -> int:
+                                           output: BinaryIO, *, timeout: float | None = None) -> int:
     """Stream one complete ordered logical range into a single caller-owned Arrow IPC draft.
 
     Each immutable page is planned, read and closed before the next is opened.
     Only a successful return confirms all requested rows and accepted read-close
     intent; the caller owns draft publication and any application checkpoint.
+    Optional timeout is one overall monotonic budget, not renewed per page.
     """
     from pyarrow import ipc
 
     _require_ipc_output(output)
-    with iter_dataset_range(client_factory, request) as stream:
+    deadline = _dataset_deadline(timeout)
+    with _iter_dataset_range(client_factory, request, deadline) as stream:
         def batches():
             for _, _, batch in stream:
                 try:
@@ -548,12 +621,14 @@ def export_logical_dataset_range_arrow_ipc(client_factory: Callable[[], Client],
 
         with closing(batches()) as payload:
             rows = _write_ipc_batches(ipc, output, payload)
+    _remaining_timeout(deadline)
     return rows
 
 
 @contextmanager
 def iter_dataset_batches(client_factory: Callable[[], Client],
-                         selection: SnapshotDatasetManifest | DatasetRangeRequest
+                         selection: SnapshotDatasetManifest | DatasetRangeRequest, *,
+                         timeout: float | None = None
                          ) -> Iterator[Iterator[tuple[int | None, int | None, RecordBatch]]]:
     """Supply Arrow batches to framework-owned consumers using the exact published read contract.
 
@@ -562,15 +637,16 @@ def iter_dataset_batches(client_factory: Callable[[], Client],
     Both paths use the existing per-read bounds, authenticated admission and close behavior.
     The consumer owns distribution, training, transformation and checkpoint persistence.
     """
+    deadline = _dataset_deadline(timeout)
     if isinstance(selection, DatasetRangeRequest):
-        with iter_dataset_range(client_factory, selection) as stream:
+        with _iter_dataset_range(client_factory, selection, deadline) as stream:
             yield stream
         return
     if not isinstance(selection, SnapshotDatasetManifest):
         raise ValueError("An exact snapshot manifest or explicit ordered Dataset range is required")
 
     with client_factory() as client:
-        with open_snapshot_dataset(client, selection) as stream:
+        with _open_snapshot_dataset(client, selection, deadline) as stream:
             def batches():
                 for batch in stream:
                     try:

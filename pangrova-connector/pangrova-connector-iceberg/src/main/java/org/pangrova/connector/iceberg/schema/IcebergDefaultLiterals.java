@@ -17,7 +17,7 @@ import java.util.UUID;
 public final class IcebergDefaultLiterals {
     private IcebergDefaultLiterals() {}
 
-    public static Literal<?> raw(Object value) {
+    private static Literal<?> raw(Object value) {
         if (value instanceof Number number) return numeric(number);
         if (value instanceof String text) return Literal.of(text);
         if (value instanceof Boolean flag) return Literal.of(flag);
