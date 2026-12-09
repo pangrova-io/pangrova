@@ -11,7 +11,9 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.RowKind;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.types.value.TypedRow;
@@ -201,6 +203,52 @@ class NativePaimonMorMergeE2ETest extends SqlE2ETestBase {
                             assertThat(row.getLong("id")).isEqualTo(1L);
                             assertThat(row.getRaw("a")).isEqualTo(expectedArray);
                             assertThat(row.getRaw("m")).isEqualTo(expectedMap);
+                        });
+            }
+        }
+    }
+
+    @Test
+    void rowCollectionRetractionsPreserveSdkFloatingFieldIdentity() throws Exception {
+        var options = new Options();
+        options.setString("warehouse", paimonWarehouse().toString());
+        try (var catalog = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            catalog.createDatabase(SCHEMA, true);
+            for (boolean doubles : new boolean[] {false, true}) {
+                String name = "mor_row_collection_" + UUID.randomUUID().toString().replace("-", "");
+                var id = Identifier.create(SCHEMA, name);
+                var scalar = doubles ? DataTypes.DOUBLE() : DataTypes.FLOAT();
+                var rowType = RowType.of(new DataType[] {scalar, DataTypes.BIGINT()},
+                        new String[] {"sample", "channel"});
+                var type = DataTypes.ARRAY(rowType);
+                catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.BIGINT())
+                        .column("a", type).column("b", type).primaryKey("id").option("bucket", "1")
+                        .option("file.format", "parquet").option("merge-engine", "aggregation")
+                        .option("fields.a.aggregate-function", "collect")
+                        .option("fields.b.aggregate-function", "nested_update")
+                        .option("aggregation.remove-record-on-delete", "true").build(), false);
+                var source = (FileStoreTable) catalog.getTable(id);
+                var minus = GenericRow.of(floatingValue(doubles, -0.0), 10L);
+                var plus = GenericRow.of(floatingValue(doubles, 0.0), 10L);
+                var one = GenericRow.of(floatingValue(doubles, 1.0), 20L);
+                var two = GenericRow.of(floatingValue(doubles, 2.0), 30L);
+                var original = new GenericArray(new Object[] {minus, plus, one, plus});
+                var retract = new GenericArray(new Object[] {plus});
+                var added = new GenericArray(new Object[] {two});
+                writeFloating(source, GenericRow.of(1L, original, original));
+                writeFloating(source, GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1L, retract, retract));
+                writeFloating(source, GenericRow.of(1L, added, added));
+                assertThat(source.newReadBuilder().newScan().plan().splits().stream().map(DataSplit.class::cast)
+                        .flatMap(split -> split.dataFiles().stream())).hasSize(3);
+                var minusValue = Map.of("sample", floatingValue(doubles, -0.0), "channel", 10L);
+                var plusValue = Map.of("sample", floatingValue(doubles, 0.0), "channel", 10L);
+                var firstValue = Map.of("sample", floatingValue(doubles, 1.0), "channel", 20L);
+                var secondValue = Map.of("sample", floatingValue(doubles, 2.0), "channel", 30L);
+                assertThat(sqlRunner.execute("SELECT id, a, b FROM " + CATALOG + "." + SCHEMA + "." + name))
+                        .singleElement().satisfies(row -> {
+                            assertThat(row.getLong("id")).isEqualTo(1L);
+                            assertThat(row.getRaw("a")).isEqualTo(List.of(minusValue, firstValue, plusValue, secondValue));
+                            assertThat(row.getRaw("b")).isEqualTo(List.of(minusValue, firstValue, secondValue));
                         });
             }
         }

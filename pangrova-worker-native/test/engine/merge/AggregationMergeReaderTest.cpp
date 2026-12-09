@@ -1242,6 +1242,79 @@ TEST_F(AggregationMergeReaderTest, CollectAndMergeMapPreserveSignedZeroLikeTheSd
   exercise.template operator()<double>();
 }
 
+TEST_F(AggregationMergeReaderTest, RowCollectAndUnkeyedNestedUpdateRefineSdkFloatingIdentity) {
+  const auto exercise = [&]<typename T>(bool deep) {
+    auto sampleType = ROW({"sample", "channel"}, {CppToType<T>::create(), BIGINT()});
+    auto elementType = deep ? ROW({"label", "detail"}, {BIGINT(), sampleType}) : sampleType;
+    auto type = ROW({"key", "seq", "a", "b", "_VALUE_KIND"},
+        {BIGINT(), BIGINT(), ARRAY(elementType), ARRAY(elementType), TINYINT()});
+    const auto offsets = [&](vector_size_t value) {
+      auto buffer = AlignedBuffer::allocate<vector_size_t>(1, pool_.get());
+      buffer->asMutable<vector_size_t>()[0] = value;
+      return buffer;
+    };
+    const auto version = [&](int64_t seq, int8_t kind, const std::vector<T>& samples,
+        const std::vector<int64_t>& channels) {
+      const auto rows = static_cast<vector_size_t>(samples.size());
+      auto fields = std::make_shared<RowVector>(pool_.get(), sampleType, nullptr, rows,
+          std::vector<VectorPtr>{makeFlatVector<T>(samples), makeFlatVector<int64_t>(channels)});
+      VectorPtr elements = fields;
+      if (deep) {
+        elements = std::make_shared<RowVector>(pool_.get(), elementType, nullptr, rows,
+            std::vector<VectorPtr>{makeFlatVector<int64_t>(std::vector<int64_t>(rows, 7)), fields});
+      }
+      auto indices = AlignedBuffer::allocate<vector_size_t>(rows, pool_.get());
+      for (vector_size_t index = 0; index < rows; ++index) indices->asMutable<vector_size_t>()[index] = index;
+      elements = BaseVector::wrapInDictionary(nullptr, indices, rows, elements);
+      auto a = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 1,
+          offsets(0), offsets(rows), elements);
+      auto b = std::make_shared<ArrayVector>(pool_.get(), type->childAt(3), nullptr, 1,
+          offsets(0), offsets(rows), elements);
+      return std::make_shared<RowVector>(pool_.get(), type, nullptr, 1, std::vector<VectorPtr>{
+          makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({seq}), a, b, makeFlatVector<int8_t>({kind})});
+    };
+    const T minusZero = static_cast<T>(-0.0);
+    std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(0, 0, {minusZero, T{0}, T{1}, T{0}}, {10, 10, 20, 10})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(1, 1, {T{0}}, {10})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(2, 0, {T{2}}, {30})}));
+    AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::COLLECT}, {3, AggFunction::NESTED_UPDATE}},
+        MergeDeletePolicy{false, true});
+    merger.initialize(std::move(readers));
+    auto result = drainAll(merger);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->size(), 1);
+    for (int col : {2, 3}) {
+      const auto* array = result->childAt(col)->as<ArrayVector>();
+      ASSERT_EQ(array->sizeAt(0), col == 2 ? 4 : 3);
+      const auto* rows = array->elements()->as<RowVector>();
+      if (deep) rows = rows->childAt(1)->as<RowVector>();
+      const auto* samples = rows->childAt(0)->asFlatVector<T>();
+      const auto* channels = rows->childAt(1)->asFlatVector<int64_t>();
+      auto offset = array->offsetAt(0);
+      EXPECT_EQ(samples->valueAt(offset), T{0});
+      EXPECT_TRUE(std::signbit(samples->valueAt(offset)));
+      EXPECT_EQ(channels->valueAt(offset), 10);
+      EXPECT_EQ(samples->valueAt(offset + 1), T{1});
+      EXPECT_EQ(channels->valueAt(offset + 1), 20);
+      if (col == 2) {
+        EXPECT_EQ(samples->valueAt(offset + 2), T{0});
+        EXPECT_FALSE(std::signbit(samples->valueAt(offset + 2)));
+        EXPECT_EQ(channels->valueAt(offset + 2), 10);
+      }
+      EXPECT_EQ(samples->valueAt(offset + array->sizeAt(0) - 1), T{2});
+      EXPECT_EQ(channels->valueAt(offset + array->sizeAt(0) - 1), 30);
+    }
+  };
+  for (bool deep : {false, true}) {
+    exercise.template operator()<float>(deep);
+    exercise.template operator()<double>(deep);
+  }
+}
+
 TEST_F(AggregationMergeReaderTest, CollectRetractsOneMatchingElementNotEveryDuplicate) {
   auto type = ROW({"key", "seq", "value", "_VALUE_KIND"},
       {BIGINT(), BIGINT(), ARRAY(BIGINT()), TINYINT()});

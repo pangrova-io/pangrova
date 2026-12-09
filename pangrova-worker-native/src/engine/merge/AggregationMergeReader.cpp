@@ -678,17 +678,56 @@ void validateDecimalAggregate(const facebook::velox::VectorPtr& value) {
   }
 }
 
+bool hasRowFloatingLeaf(const facebook::velox::TypePtr& type) {
+  using namespace facebook::velox;
+  if (type->equivalent(*REAL()) || type->equivalent(*DOUBLE())) return true;
+  if (!type->isRow()) return false;
+  const auto& fields = type->asRow().children();
+  return std::any_of(fields.begin(), fields.end(), hasRowFloatingLeaf);
+}
+
+// Refine an already equal ROW using the SDK's generated record equaliser
+// identity for floating leaves. The caller has performed the entire original
+// comparison first; non-floating fields, nested LIST/MAP and NULL retain it.
+bool sameRowFloatingLeaves(const facebook::velox::VectorPtr& first,
+    facebook::velox::vector_size_t firstRow, const facebook::velox::VectorPtr& second,
+    facebook::velox::vector_size_t secondRow) {
+  using namespace facebook::velox;
+  if (auto comparison = comparePersistedFloatingValues(first, firstRow, second, secondRow)) {
+    return *comparison == 0;
+  }
+  if (!first->type()->isRow() || !second->type()->isRow() ||
+      !first->type()->equivalent(*second->type())) {
+    return true;
+  }
+  DecodedVector left(*first);
+  DecodedVector right(*second);
+  // The original equality has already accounted for these NULL parents.
+  if (left.isNullAt(firstRow) || right.isNullAt(secondRow)) return true;
+  const auto* leftRow = left.base()->as<RowVector>();
+  const auto* rightRow = right.base()->as<RowVector>();
+  if (!leftRow || !rightRow || leftRow->childrenSize() != rightRow->childrenSize()) return true;
+  for (size_t child = 0; child < leftRow->childrenSize(); ++child) {
+    if (!sameRowFloatingLeaves(leftRow->childAt(child), left.index(firstRow),
+        rightRow->childAt(child), right.index(secondRow))) return false;
+  }
+  return true;
+}
+
 bool sameElement(const AggregateElementReference& first, const AggregateElementReference& second) {
   // Scalar COLLECT removal and MERGE_MAP key identity use the same
   // boxed FLOAT/DOUBLE representation as the SDK's persisted keys.
-  // The existing ROW/NESTED_UPDATE and other type comparisons are unchanged.
+  // The ordinary full ROW comparison is retained before checking its
+  // floating leaves for the same SDK record identity.
   auto comparison = comparePersistedFloatingValues(first.values, first.row, second.values, second.row);
   if (!comparison) {
     comparison = first.values->compare(second.values.get(), first.row, second.row,
         facebook::velox::CompareFlags{});
   }
   if (!comparison) throw std::invalid_argument("Paimon complex aggregate requires exact element equality");
-  return *comparison == 0;
+  if (*comparison != 0) return false;
+  return !first.values->type()->isRow() || !hasRowFloatingLeaf(first.values->type()) ||
+      sameRowFloatingLeaves(first.values, first.row, second.values, second.row);
 }
 
 facebook::velox::BufferPtr singleOffset(facebook::velox::memory::MemoryPool* pool,
