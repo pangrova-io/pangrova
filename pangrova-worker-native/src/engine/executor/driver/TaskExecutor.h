@@ -45,6 +45,7 @@ class ShuffleEgressExecutor;
 }  // namespace pangrova::shuffle
 
 namespace pangrova::capability { class FunctionCatalogPublication; }
+namespace pangrova::resource { class NativeMultipartJournalFactory; }
 
 namespace pangrova::executor {
 
@@ -210,6 +211,8 @@ struct TaskExecutorConfig {
   // directly from SerializedShuffleQueue, bypassing JNI pull path.
   // Set by Java via START_FLIGHT_SERVER command; reported back to coordinator.
   int flight_shuffle_port = 0;
+  // Process-local callback from the already issued task, never a serialized plan property.
+  std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
 };
 
 // Orchestrator: composes lifecycle, execution driver, and output routing.

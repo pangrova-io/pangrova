@@ -78,6 +78,7 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   context->max_object_store_write_bytes = static_cast<uint64_t>(
       std::max<int64_t>(0, config_.resource_limit.max_object_store_write_bytes));
   context->report_state = config_.artifact_report_state;
+  context->multipart_journals = config_.multipart_journals;
   context->storage_binding = config_.artifact_output_storage_binding;
   context->deadline_epoch_ms = config_.deadline_epoch_ms;
   context->max_threads = static_cast<uint32_t>(std::max<int32_t>(1, config_.resource_limit.max_threads));

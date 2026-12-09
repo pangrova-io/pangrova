@@ -326,4 +326,23 @@ void JniNativeMultipartJournal::recordAbort(const NativeMultipartUploadReceipt& 
   check(env);
 }
 
+JniNativeMultipartJournalFactory::JniNativeMultipartJournalFactory(JNIEnv* env, jobject callbacks) {
+  if (!env || !callbacks || env->GetJavaVM(&vm_) != JNI_OK) {
+    throw std::invalid_argument("Native multipart task requires its existing control callback");
+  }
+  callbacks_ = env->NewGlobalRef(callbacks);
+  check(env);
+  if (!callbacks_) throw std::runtime_error("Native multipart task callback could not be retained");
+}
+
+JniNativeMultipartJournalFactory::~JniNativeMultipartJournalFactory() {
+  AttachedEnv attached(vm_);
+  if (auto* env = attached.get()) env->DeleteGlobalRef(callbacks_);
+}
+
+std::unique_ptr<NativeMultipartJournal> JniNativeMultipartJournalFactory::create(uint32_t ordinal) const {
+  Call call(vm_);
+  return std::make_unique<JniNativeMultipartJournal>(call.env(), callbacks_, ordinal);
+}
+
 }  // namespace pangrova::jni

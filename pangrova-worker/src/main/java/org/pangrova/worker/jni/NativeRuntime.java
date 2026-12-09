@@ -140,6 +140,14 @@ public final class NativeRuntime {
         return nativeCreateTaskExecutorWithTraceContext0(taskRequestProto, traceId, spanId);
     }
 
+    /** Process-local control for an already admitted task, never serialized into its request. */
+    public static long nativeCreateTaskExecutorWithMultipartControl(
+            byte[] taskRequestProto, String traceId, String spanId, NativeMultipartCallbacks callbacks) {
+        requireInitialized();
+        return nativeCreateTaskExecutorWithMultipartControl0(taskRequestProto, traceId, spanId,
+                java.util.Objects.requireNonNull(callbacks, "callbacks"));
+    }
+
     public static void nativeStartTask(long executorHandle) {
         requireInitialized();
         nativeStartTask0(executorHandle);
@@ -300,6 +308,8 @@ public final class NativeRuntime {
     private static native long nativeCreateTaskExecutorWithTrace0(byte[] taskRequestProto, String traceId);
     private static native long nativeCreateTaskExecutorWithTraceContext0(byte[] taskRequestProto, String traceId,
             String spanId);
+    private static native long nativeCreateTaskExecutorWithMultipartControl0(
+            byte[] taskRequestProto, String traceId, String spanId, NativeMultipartCallbacks callbacks);
     private static native void nativeStartTask0(long executorHandle);
     private static native void nativeStartTaskWithReadiness0(
             long executorHandle, String traceId, Runnable onResultReady);

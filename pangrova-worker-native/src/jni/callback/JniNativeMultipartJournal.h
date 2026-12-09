@@ -46,4 +46,19 @@ class JniNativeMultipartJournal final : public resource::NativeMultipartJournal 
   } methods_{};
 };
 
+// Owns only the task's already-provisioned Java control callback until joined
+// Native teardown. Each object receives a separately scoped ordinal journal.
+class JniNativeMultipartJournalFactory final : public resource::NativeMultipartJournalFactory {
+ public:
+  JniNativeMultipartJournalFactory(JNIEnv* env, jobject callbacks);
+  ~JniNativeMultipartJournalFactory() override;
+  JniNativeMultipartJournalFactory(const JniNativeMultipartJournalFactory&) = delete;
+  JniNativeMultipartJournalFactory& operator=(const JniNativeMultipartJournalFactory&) = delete;
+  std::unique_ptr<resource::NativeMultipartJournal> create(uint32_t ordinal) const override;
+
+ private:
+  JavaVM* vm_ = nullptr;
+  jobject callbacks_ = nullptr;
+};
+
 }  // namespace pangrova::jni

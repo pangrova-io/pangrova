@@ -16,6 +16,7 @@
 #include "capabilities/capability/FunctionCatalogPublication.h"
 #include "jni/callback/GlobalEgressRegistry.h"
 #include "jni/callback/GlobalWriterRegistry.h"
+#include "jni/callback/JniNativeMultipartJournal.h"
 #include "command/flight/FlightServerRegistry.h"
 #include "command/NativeCommandDispatcher.h"
 #include "command/StatusSerializer.h"
@@ -147,7 +148,8 @@ std::shared_ptr<pangrova::executor::TaskExecutor> constructTaskExecutor(
 }
 
 int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
-                          const std::string& trace_id = {}, const std::string& span_id = {}) {
+                          const std::string& trace_id = {}, const std::string& span_id = {},
+                          jobject multipart_callbacks = nullptr) {
   auto& registry = HandleRegistry::instance();
   const auto handle = registry.reserveCreation(creationIdentity(request));
   try {
@@ -157,6 +159,9 @@ int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
     config.function_registry = config.function_catalog->registry();
     config.trace_id = trace_id;
     config.span_id = span_id;
+    if (multipart_callbacks) {
+      config.multipart_journals = std::make_shared<JniNativeMultipartJournalFactory>(env, multipart_callbacks);
+    }
     registry.attachCreation(handle, constructTaskExecutor(env, std::move(config)));
   } catch (...) {
     // All constructor locals have unwound before this exit is recorded. An
@@ -604,6 +609,23 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithTraceCont
   try {
     return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
                                            toString(env, traceId), toString(env, spanId));
+  } JNI_CATCH_AND_THROW(env)
+  return 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithMultipartControl0(
+    JNIEnv* env, jclass, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks) {
+  pangrova::jni::JniLocalFrameGuard frame(env, 8);
+  if (!frame.valid()) {
+    pangrova::jni::throwJniCallException(
+        env, "PushLocalFrame failed in nativeCreateTaskExecutorWithMultipartControl");
+    return 0;
+  }
+  try {
+    if (!callbacks) throw std::invalid_argument("Native multipart task control is absent");
+    return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
+                                           toString(env, traceId), toString(env, spanId), callbacks);
   } JNI_CATCH_AND_THROW(env)
   return 0;
 }

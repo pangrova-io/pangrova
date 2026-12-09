@@ -13,6 +13,8 @@ import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.common.concurrency.ThreadSafe;
 
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.jni.NativeMultipartCallbacks;
+import org.pangrova.generation.api.execution.GenerationMultipartControl;
 import org.pangrova.worker.exception.NativeRuntimeException;
 import org.pangrova.worker.exception.NativeOperationRetiredException;
 import org.slf4j.Logger;
@@ -112,6 +114,17 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     @Override
     public long createAdmittedTask(ValidatedTaskSubmission admission) {
+        return createWithTaskControl(admission, null);
+    }
+
+    /** Uses an existing task-local control provided by the Worker runtime composition. */
+    @org.pangrova.common.api.annotation.Internal
+    public long createAdmittedTaskWithMultipartControl(ValidatedTaskSubmission admission,
+            GenerationMultipartControl control) {
+        return createWithTaskControl(admission, new NativeMultipartCallbacks(control));
+    }
+
+    private long createWithTaskControl(ValidatedTaskSubmission admission, NativeMultipartCallbacks multipartCallbacks) {
         var envelope = admission.submission();
         var request = envelope.taskRequest();
         boolean hasCopyInput = envelope.copySourceRead() != null;
@@ -139,9 +152,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             var trace = request.getTraceContext();
             byte[] localBytes = local.toByteArray();
             owner.enteredNative = true;
-            owner.handle =
-                    NativeRuntime.nativeCreateTaskExecutorWithTraceContext(
-                            localBytes, trace.getTraceId(), trace.getSpanId());
+            owner.handle = multipartCallbacks == null
+                    ? NativeRuntime.nativeCreateTaskExecutorWithTraceContext(
+                            localBytes, trace.getTraceId(), trace.getSpanId())
+                    : NativeRuntime.nativeCreateTaskExecutorWithMultipartControl(
+                            localBytes, trace.getTraceId(), trace.getSpanId(), multipartCallbacks);
             if (owner.handle <= 0) {
                 throw new IllegalStateException("JNI creation returned no positive actual handle");
             }
