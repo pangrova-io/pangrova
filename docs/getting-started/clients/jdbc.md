@@ -233,8 +233,9 @@ Coordinator's domain code as data:
 
 Every code a driver can originate on its own behalf is one constant of
 `org.pangrova.common.client.enums.ClientFailureCode`, and the driver maps each constant to exactly one
-SQLSTATE family. A code that reaches the client from the Coordinator is relayed with its own value
-instead of being reclassified, because the driver cannot know the meaning of a domain code.
+SQLSTATE family. A code that reaches the client from the Coordinator resolves to the family declared by
+`org.pangrova.common.enums.PangrovaErrorCode`, the same catalog the Coordinator throws, so a rejected
+statement no longer reaches a caller as `HY000`.
 
 | `getSQLState()` | Family | Representative codes |
 |-----------------|--------|----------------------|
@@ -244,7 +245,23 @@ instead of being reclassified, because the driver cannot know the meaning of a d
 | `HY008` | The operation was cancelled | `QUERY_CANCELLED` |
 | `28000` | Authority for the call was refused | `TRANSPORT_UNAUTHORIZED`, `TRANSPORT_UNAUTHENTICATED` |
 | `HYT00` | A budget expired, raised as `java.sql.SQLTimeoutException` | `REQUEST_TIMEOUT`, `QUERY_STATUS_DEADLINE_EXCEEDED`, `TRANSPORT_TIMED_OUT`, `TRANSPORT_QUERY_DEADLINE_EXCEEDED` |
-| `HY000` | Everything else, including any relayed Coordinator domain code | `RESULT_UNAVAILABLE`, `RESULT_ROW_LIMIT_EXCEEDED`, `DATASET_RETENTION_EXPIRED`, `TRANSPORT_RESOURCE_EXHAUSTED`, `AI-0001` |
+| `HY000` | A driver condition with no standard class | `RESULT_UNAVAILABLE`, `RESULT_ROW_LIMIT_EXCEEDED`, `DATASET_RETENTION_EXPIRED`, `TRANSPORT_RESOURCE_EXHAUSTED` |
+
+The `errorCode()` still carries the Coordinator's own value, and `getSQLState()` reports its family:
+
+| `getSQLState()` | Coordinator condition | Representative domain codes |
+|-----------------|-----------------------|-----------------------------|
+| `42601` | The statement was rejected | `PARSER-0001`, `PLANNER-0001`, `DML-0001` |
+| `0A000` | The feature is not supported | `PARSER-0002`, `SUBSTRAIT-0001` |
+| `42501` | Privilege over an object was denied | `SECURITY-0002`, `TENANT-*`, `GOVERNANCE-*` |
+| `28000` | The supplied identity was not accepted | `SECURITY-0001`, `SECURITY-0006` |
+| `53000` | The cluster has no capacity right now | `THROTTLE-0001`..`THROTTLE-0003`, `RESOURCE-*` |
+| `58P01` | A backing service or definition is unavailable | `CONNECTOR-*`, `MATERIALIZATION-*`, `DYNATBL-*`, `AI-*` |
+| `58030` | Data could not be read or written | `FILE-*`, `NATIVE-*`, `COORDINATOR-*`, `WORKER-*` |
+| `08006`, `08P01` | The peer or its protocol failed | `TRANSPORT-*`, `PROTOCOL-*` |
+
+Each error category states its family deliberately in that catalog, and a repository test fails when a new
+category falls through to `HY000` without being declared, so the mapping cannot quietly regress.
 
 A driver-enforced `Statement.setQueryTimeout` and a Coordinator-confirmed cancellation are therefore
 distinguishable both by exception type (`SQLTimeoutException`) and by `errorCode()`, without reading the

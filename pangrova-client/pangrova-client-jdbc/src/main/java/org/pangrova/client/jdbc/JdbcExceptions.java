@@ -7,6 +7,7 @@ import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.transport.client.exception.TransportConnectionException;
 import org.pangrova.transport.client.exception.TransportException;
 
@@ -48,9 +49,11 @@ final class JdbcExceptions {
         if (code.isPresent()) {
             return build(code.orElseThrow(), message, failure.errorCode(), failure);
         }
-        // A Coordinator domain code identifies the failing channel only; its own meaning stays in the code.
-        String sqlState = failure instanceof PangrovaConnectionException ? SQLSTATE_CONNECTION
-                : failure instanceof PangrovaProtocolException ? SQLSTATE_PROTOCOL : SQLSTATE_GENERAL;
+        // A Coordinator domain code declares its own SQLSTATE family, which only the server can know.
+        Optional<String> declared = PangrovaErrorCode.find(failure.errorCode()).map(PangrovaErrorCode::sqlState);
+        String sqlState = declared.orElseGet(() ->
+                failure instanceof PangrovaConnectionException ? SQLSTATE_CONNECTION
+                        : failure instanceof PangrovaProtocolException ? SQLSTATE_PROTOCOL : SQLSTATE_GENERAL);
         return new PangrovaSQLException(message, sqlState, failure.errorCode(), null, failure);
     }
 

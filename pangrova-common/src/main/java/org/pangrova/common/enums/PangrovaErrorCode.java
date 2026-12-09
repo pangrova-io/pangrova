@@ -1,5 +1,11 @@
 package org.pangrova.common.enums;
 
+import java.util.Arrays;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+
 /**
  * Categorized error codes for the Pangrova exception hierarchy.
  * Format: CATEGORY-NNNN.
@@ -270,4 +276,89 @@ public enum PangrovaErrorCode {
     public String getDescription() {
         return description;
     }
+
+    /**
+     * The SQLSTATE family of this domain code.
+     *
+     * <p>The coordinator is the only component that knows what a code means, so the family is declared
+     * here rather than guessed by each client. A JDBC caller must not report a generic {@code HY000} for a
+     * syntax or privilege condition, because callers branch on the class to decide whether a retry could help.</p>
+     */
+    public String sqlState() {
+        return SQL_STATE_OVERRIDES.getOrDefault(name(), SQL_STATE_FAMILIES.getOrDefault(category(), SQL_STATE_GENERAL));
+    }
+
+    /** The {@code CATEGORY} part of the {@code CATEGORY-NNNN} wire value. */
+    public String category() {
+        int separator = code.indexOf('-');
+        return separator < 0 ? code : code.substring(0, separator);
+    }
+
+    /**
+     * Resolves a code reported by a server response, so a client can classify it without string matching.
+     *
+     * <p>The REST {@code error_code} field carries either the {@code CATEGORY-NNNN} value or the constant
+     * name depending on which layer reported the failure, so both spellings resolve to one entry.</p>
+     */
+    public static Optional<PangrovaErrorCode> find(String reported) {
+        if (reported == null) return Optional.empty();
+        PangrovaErrorCode byCode = BY_CODE.get(reported);
+        return Optional.ofNullable(byCode != null ? byCode : BY_NAME.get(reported));
+    }
+
+    private static final String SQL_STATE_GENERAL = "HY000";
+
+    /** Codes whose condition differs from the rest of their category, so the family is stated per code. */
+    private static final Map<String, String> SQL_STATE_OVERRIDES = Map.of(
+            "AUTHENTICATION_FAILED", "28000",
+            "TOKEN_EXPIRED", "28000",
+            "SUBSTRAIT_UNSUPPORTED_PLAN_NODE", "0A000",
+            "PARSER_UNSUPPORTED_FEATURE", "0A000");
+
+    private static final Map<String, String> SQL_STATE_FAMILIES = Map.ofEntries(
+            Map.entry("PARSER", "42601"),
+            Map.entry("PLANNER", "42601"),
+            Map.entry("SUBSTRAIT", "42601"),
+            Map.entry("VALIDATION", "22023"),
+            Map.entry("DML", "42601"),
+            Map.entry("FUNCTION", "42883"),
+            Map.entry("STATS", "42704"),
+            Map.entry("METADATA", "42P01"),
+            Map.entry("TABLE", "42P01"),
+            Map.entry("SEMANTIC", "42P01"),
+            Map.entry("INDEX", "42703"),
+            Map.entry("SECURITY", "42501"),
+            Map.entry("TENANT", "42501"),
+            Map.entry("GOVERNANCE", "42501"),
+            Map.entry("THROTTLE", "53000"),
+            Map.entry("RESOURCE", "53000"),
+            Map.entry("CACHE", "53000"),
+            Map.entry("CONFIG", "58P01"),
+            Map.entry("CONNECTOR", "58P01"),
+            Map.entry("FILE", "58030"),
+            Map.entry("MATERIALIZATION", "58P01"),
+            Map.entry("MATVIEW", "58P01"),
+            Map.entry("DYNATBL", "58P01"),
+            Map.entry("STREAMING", "58P01"),
+            Map.entry("STREAM", "58P01"),
+            Map.entry("AI", "58P01"),
+            Map.entry("NATIVE", "58030"),
+            Map.entry("COORDINATOR", "58030"),
+            Map.entry("WORKER", "58030"),
+            Map.entry("CLUSTER", "58030"),
+            Map.entry("EXCHANGE", "58030"),
+            Map.entry("TRANSPORT", "08006"),
+            Map.entry("PROTOCOL", "08P01"),
+            Map.entry("SPI", "58P01"),
+            Map.entry("RUNTIME", SQL_STATE_GENERAL),
+            Map.entry("OPS", SQL_STATE_GENERAL),
+            Map.entry("OBS", SQL_STATE_GENERAL),
+            Map.entry("RESILIENCE", SQL_STATE_GENERAL),
+            Map.entry("TEST", SQL_STATE_GENERAL));
+
+    private static final Map<String, PangrovaErrorCode> BY_CODE = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(PangrovaErrorCode::getCode, Function.identity()));
+
+    private static final Map<String, PangrovaErrorCode> BY_NAME = Arrays.stream(values())
+            .collect(Collectors.toUnmodifiableMap(Enum::name, Function.identity()));
 }

@@ -184,6 +184,39 @@ class JdbcExceptionClassificationTest {
         }
     }
 
+    /**
+     * A Coordinator domain code declares its own SQLSTATE family, so a rejected statement is not reported
+     * as a general error; callers branch on the class to decide whether retrying could ever help.
+     */
+    @Test
+    @DisplayName("A server syntax code reports SQL state 42601 rather than HY000")
+    void serverSyntaxCodeReportsSyntaxFamily() throws Exception {
+        com.sun.net.httpserver.HttpServer server =
+                com.sun.net.httpserver.HttpServer.create(
+                        new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/query/submit", exchange -> {
+            String body = "{\"error_code\":\"PARSER-0001\",\"error_type\":\"syntax\",\"message\":\"bad sql\"}";
+            byte[] bytes = body.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(400, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+        try {
+            PangrovaStatement stmt = createStatement("127.0.0.1", server.getAddress().getPort());
+            assertThatThrownBy(() -> stmt.executeQuery("SELECT 1"))
+                    .isInstanceOf(PangrovaSQLException.class)
+                    .satisfies(ex -> {
+                        PangrovaSQLException failure = (PangrovaSQLException) ex;
+                        assertThat(failure.getSQLState()).isEqualTo("42601");
+                        assertThat(failure.errorCode()).isEqualTo("PARSER-0001");
+                    });
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private com.sun.net.httpserver.HttpServer startServer(String queryId, String statusBody) throws Exception {
         com.sun.net.httpserver.HttpServer server =
                 com.sun.net.httpserver.HttpServer.create(
