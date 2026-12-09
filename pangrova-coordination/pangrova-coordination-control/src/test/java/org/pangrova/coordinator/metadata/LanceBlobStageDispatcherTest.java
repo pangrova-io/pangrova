@@ -327,10 +327,10 @@ class LanceBlobStageDispatcherTest {
                 HealthState.DECOMMISSIONING);
         var producer = URI.create("http://host-a:8080/v1/native-dataset/control");
         var next = URI.create("http://host-b:8080/v1/native-dataset/control");
-        assertThat(WorkerNativeDatasetControl.selectBlobObserver(List.of(initial, second, third, draining), producer))
+        assertThat(WorkerNativeDatasetControl.selectIndependentObserver(List.of(initial, second, third, draining), producer))
                 .isEqualTo(next);
-        assertThat(WorkerNativeDatasetControl.selectBlobObserver(List.of(second, third), producer)).isEqualTo(next);
-        assertThatThrownBy(() -> WorkerNativeDatasetControl.selectBlobObserver(List.of(initial, draining), producer))
+        assertThat(WorkerNativeDatasetControl.selectIndependentObserver(List.of(second, third), producer)).isEqualTo(next);
+        assertThatThrownBy(() -> WorkerNativeDatasetControl.selectIndependentObserver(List.of(initial, draining), producer))
                 .isInstanceOf(NativeDatasetWorkerUnavailableException.class);
     }
 

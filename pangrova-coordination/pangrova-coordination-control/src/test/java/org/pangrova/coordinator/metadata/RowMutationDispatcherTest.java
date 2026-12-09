@@ -27,6 +27,8 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
 import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec;
+import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
+import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
@@ -46,6 +48,8 @@ import org.pangrova.protocol.v2.LanceObservedSchemaField;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.ObserveRowDeletionRequest;
 import org.pangrova.protocol.v2.ObserveRowDeletionResult;
+import org.pangrova.protocol.v2.ObserveSchemaMutationRequest;
+import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.protocol.v2.PrepareRowDeleteRequest;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
@@ -126,7 +130,7 @@ class RowMutationDispatcherTest {
             URI independent = endpoint(observer);
             var issued = fixture.issue(original);
             var dispatcher = new RowMutationDispatcher(fixture.authority, fixture.sources, client);
-            var lease = new RowMutationDispatcher.Lease(OWNER, 1, issued.request().getDeadlineEpochMs(), () -> {});
+            var lease = new SourceMutationLease(OWNER, 1, issued.request().getDeadlineEpochMs(), () -> {});
             var first = dispatcher.complete(fixture.intent, issued, fixture.storage, fixture.location,
                     () -> lease, recorded -> {
                         assertThat(recorded).isEqualTo(original);
@@ -153,51 +157,77 @@ class RowMutationDispatcherTest {
     }
 
     @Test
-    void commonWriterPreservesSchemaMutationOutputOrderAndRecoversWithoutAnotherPut() throws Exception {
+    void schemaRenameUsesOriginalProducerAndIndependentObservationBeforeAdoptionAndRecovery() throws Exception {
         var fixture = new Fixture();
-        var row = fixture.issue(URI.create("http://127.0.0.1:1/v1/native-dataset/control"));
-        var base = fixture.intent.base();
-        var table = base.table();
-        var target = new SourceTableState(table.key(), table.tableId(), table.datasetUri(), table.generation(),
-                table.revision() + 1, table.version() + 1, table.rows(),
-                Sha256Digests.sha256().digest("renamed schema".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
-                new byte[]{2});
-        var intent = new SourceSchemaEvolutionIntent(fixture.intent.executionId(), base, target,
-                new SourceSchemaEvolutionIntent.RenameColumn(7, "label", "category"));
-        var original = row.request();
-        var request = PrepareSchemaEvolutionRequest.newBuilder().setCatalog(original.getCatalog())
-                .setSource(original.getSource()).setSecurity(original.getSecurity()).setDatasetUri(ROOT)
-                .setVersion(original.getVersion()).setManifestSha256(original.getManifestSha256())
-                .setExecutionId(original.getExecutionId()).setExecutionOwner(original.getExecutionOwner())
-                .setControlEpoch(original.getControlEpoch()).setDeadlineEpochMs(original.getDeadlineEpochMs())
-                .setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
-                .addAllColumnNames(List.of("label", "category"))
-                .setRenameField(LanceRenameField.newBuilder().setFieldId(7)
-                        .setSourceName("label").setTargetName("category")).build();
-        var candidate = fixture.result(original).getCandidate();
-        var result = PrepareSchemaEvolutionResult.newBuilder().setNewVersion(2).setSdkJoined(true)
-                .setManifestSha256(request.getManifestSha256()).setTransactionBytes(TRANSACTION)
-                .setCandidate(candidate).build();
-        NativeDatasetMutationCodec.requireCandidate(request, result);
-        var issuance = new SourcePrepareInvocation(intent.executionId(), row.reservation().fingerprint(),
-                row.invocation().invocationId(), 0, "", row.invocation().workerEndpoint(),
-                Sha256Digests.sha256().digest(request.toByteArray()));
-        var issued = new SourceSchemaMutationAuthority.Issued(row.reservation(), issuance, request,
-                Optional.of(result), false);
-        var authority = (SourceSchemaMutationAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[]{SourceSchemaMutationAuthority.class},
-                (proxy, method, args) -> fixture.applyAuthority(method.getName(), args));
-        var first = SourceMutationOutputWriter.schema(authority, intent, issued, fixture.storage,
-                fixture.location, () -> {}).stage();
-        assertThat(first.manifest().sha256()).isEqualTo(Sha256Digests.sha256Hex(MANIFEST.toByteArray()));
-        assertThat(first.transaction().sha256()).isEqualTo(Sha256Digests.sha256Hex(TRANSACTION.toByteArray()));
-        assertThat(fixture.writes).containsExactly(SourceMutationOutputKind.TRANSACTION,
-                SourceMutationOutputKind.MANIFEST);
-        var replay = SourceMutationOutputWriter.schema(authority, intent, issued, fixture.storage,
-                fixture.location, () -> {}).stage();
-        assertThat(replay).isEqualTo(first);
-        assertThat(fixture.writes).hasSize(2);
-        assertThat(fixture.reads).isEqualTo(4);
+        var calls = java.util.Collections.synchronizedList(new ArrayList<RuntimeCommandType>());
+        var producer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        var observer = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        producer.createContext("/v1/native-dataset/control", exchange -> {
+            try (exchange) {
+                var command = RuntimeCommand.parseFrom(exchange.getRequestBody().readAllBytes());
+                assertThat(command.getCommandType()).isEqualTo(
+                        RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION);
+                calls.add(command.getCommandType());
+                var request = command.getPayload().unpack(PrepareSchemaEvolutionRequest.class);
+                NativeDatasetMutationCodec.requireRequest(request);
+                send(exchange, fixture.schemaResult(request));
+            }
+        });
+        observer.createContext("/v1/native-dataset/control", exchange -> {
+            try (exchange) {
+                var command = RuntimeCommand.parseFrom(exchange.getRequestBody().readAllBytes());
+                assertThat(command.getCommandType()).isEqualTo(
+                        RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION);
+                calls.add(command.getCommandType());
+                var request = command.getPayload().unpack(ObserveSchemaMutationRequest.class);
+                NativeSchemaMutationObservationCodec.requireRequest(request);
+                assertThat(fixture.outputs.values()).hasSize(2).allMatch(
+                        recorded -> recorded.state() == CatalogWriteObjectState.VERIFIED);
+                send(exchange, fixture.schemaObserved(request));
+            }
+        });
+        producer.start();
+        observer.start();
+        try (var client = new NativeDatasetControlClient("fixture-credential")) {
+            URI original = endpoint(producer);
+            URI independent = endpoint(observer);
+            var issued = fixture.issueSchema(original);
+            var dispatcher = new SchemaMutationDispatcher(fixture.schemaAuthority, fixture.sources, client);
+            var checkpoints = new java.util.concurrent.atomic.AtomicInteger();
+            var lease = new SourceMutationLease(OWNER, 1, issued.request().getDeadlineEpochMs(),
+                    checkpoints::incrementAndGet);
+            var result = dispatcher.complete(fixture.schemaIntent, issued, fixture.storage, fixture.location,
+                    () -> lease, recorded -> {
+                        assertThat(recorded).isEqualTo(original);
+                        return independent;
+                    });
+            assertThat(result.table().rows()).isEqualTo(fixture.schemaIntent.base().table().rows());
+            assertThat(result.table().schemaSha256()).isEqualTo(fixture.schemaIntent.target().schemaSha256());
+            assertThat(fixture.writes).containsExactly(SourceMutationOutputKind.TRANSACTION,
+                    SourceMutationOutputKind.MANIFEST);
+            assertThat(fixture.reads).isEqualTo(2);
+            assertThat(checkpoints.get()).isGreaterThan(3);
+
+            var recovered = fixture.schemaAuthority.reopenSchemaMutation(fixture.schemaIntent).orElseThrow();
+            var successor = new SourceMutationLease(OWNER.toBuilder().setOwnerIncarnation("successor")
+                    .setFencingToken(2).build(), 2, issued.request().getDeadlineEpochMs(), checkpoints::incrementAndGet);
+            var second = dispatcher.complete(fixture.schemaIntent, recovered, fixture.storage, fixture.location,
+                    () -> successor, recorded -> {
+                        assertThat(recorded).isEqualTo(original);
+                        return independent;
+                    });
+            assertThat(second.reference().membershipId()).isEqualTo(result.reference().membershipId());
+            assertThat(second.table().schemaSha256()).isEqualTo(result.table().schemaSha256());
+            assertThat(fixture.writes).hasSize(2);
+            assertThat(fixture.reads).isEqualTo(4);
+            assertThat(fixture.adoptions).isEqualTo(2);
+            assertThat(calls).containsExactly(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION,
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION,
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION);
+        } finally {
+            producer.stop(0);
+            observer.stop(0);
+        }
     }
 
     private static URI endpoint(HttpServer server) {
@@ -227,8 +257,11 @@ class RowMutationDispatcherTest {
         final ExactReceipt data;
         final SourceExactClosureAuthority sources;
         final SourceRowDeletionAuthority authority;
+        final SourceSchemaMutationAuthority schemaAuthority;
         final ObjectStoreAccessor storage;
         SourceRowDeletionAuthority.Issued original;
+        SourceSchemaMutationAuthority.Issued schemaOriginal;
+        SourceSchemaEvolutionIntent schemaIntent;
 
         Fixture() {
             var deployment = new SourceCatalogDeployment("lake", "instance", 1);
@@ -252,6 +285,9 @@ class RowMutationDispatcherTest {
                     (proxy, method, args) -> applyAuthority(method.getName(), args));
             authority = (SourceRowDeletionAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
                     new Class<?>[]{SourceRowDeletionAuthority.class},
+                    (proxy, method, args) -> applyAuthority(method.getName(), args));
+            schemaAuthority = (SourceSchemaMutationAuthority) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{SourceSchemaMutationAuthority.class},
                     (proxy, method, args) -> applyAuthority(method.getName(), args));
             storage = (ObjectStoreAccessor) Proxy.newProxyInstance(getClass().getClassLoader(),
                     new Class<?>[]{ObjectStoreAccessor.class},
@@ -287,6 +323,55 @@ class RowMutationDispatcherTest {
                     "1".repeat(32), 0, "", worker, Sha256Digests.sha256().digest(request.toByteArray()));
             original = new SourceRowDeletionAuthority.Issued(reservation, invocation, request, Optional.empty(), true);
             return original;
+        }
+
+        SourceSchemaMutationAuthority.Issued issueSchema(URI worker) {
+            var row = issue(worker);
+            var base = intent.base();
+            var table = base.table();
+            var target = new SourceTableState(table.key(), table.tableId(), table.datasetUri(), table.generation(),
+                    table.revision() + 1, table.version() + 1, table.rows(),
+                    Sha256Digests.sha256().digest("renamed schema".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                    new byte[]{2});
+            schemaIntent = new SourceSchemaEvolutionIntent(intent.executionId(), base, target,
+                    new SourceSchemaEvolutionIntent.RenameColumn(7, "label", "category"));
+            var source = row.request();
+            var request = PrepareSchemaEvolutionRequest.newBuilder().setCatalog(source.getCatalog())
+                    .setSource(source.getSource()).setSecurity(source.getSecurity()).setDatasetUri(ROOT)
+                    .setVersion(source.getVersion()).setManifestSha256(source.getManifestSha256())
+                    .setExecutionId(source.getExecutionId()).setExecutionOwner(source.getExecutionOwner())
+                    .setControlEpoch(source.getControlEpoch()).setDeadlineEpochMs(source.getDeadlineEpochMs())
+                    .setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN)
+                    .addAllColumnNames(List.of("label", "category"))
+                    .setRenameField(LanceRenameField.newBuilder().setFieldId(7)
+                            .setSourceName("label").setTargetName("category")).build();
+            var invocation = new SourcePrepareInvocation(intent.executionId(), row.reservation().fingerprint(),
+                    row.invocation().invocationId(), 0, "", worker.toString(),
+                    Sha256Digests.sha256().digest(request.toByteArray()));
+            schemaOriginal = new SourceSchemaMutationAuthority.Issued(row.reservation(), invocation, request,
+                    Optional.empty(), true);
+            return schemaOriginal;
+        }
+
+        PrepareSchemaEvolutionResult schemaResult(PrepareSchemaEvolutionRequest request) {
+            var result = PrepareSchemaEvolutionResult.newBuilder().setNewVersion(2).setSdkJoined(true)
+                    .setManifestSha256(request.getManifestSha256()).setTransactionBytes(TRANSACTION)
+                    .setCandidate(result(original.request()).getCandidate()).build();
+            NativeDatasetMutationCodec.requireCandidate(request, result);
+            return result;
+        }
+
+        ObserveSchemaMutationResult schemaObserved(ObserveSchemaMutationRequest request) {
+            var base = manifest(1, 2, request.getPreparation().getSource().getExactReceipts().getManifest());
+            var originalField = base.getFields(0).toBuilder().setFieldId(7).build();
+            var candidate = manifest(2, 2, request.getCandidateManifest()).toBuilder()
+                    .setSchemaSha256(checksum(HexFormat.of().formatHex(schemaIntent.target().schemaSha256())))
+                    .setFields(0, originalField.toBuilder().setName("category")).build();
+            return ObserveSchemaMutationResult.newBuilder().setSdkJoined(true)
+                    .setJoinedResponseSha256(request.getJoinedResponseSha256())
+                    .setBase(base.toBuilder().setFields(0, originalField))
+                    .setCandidate(candidate).setTransaction(request.getCandidateTransaction())
+                    .setRenameField(request.getPreparation().getRenameField()).build();
         }
 
         PrepareRowDeleteResult result(PrepareRowDeleteRequest request) {
@@ -349,6 +434,28 @@ class RowMutationDispatcherTest {
                         HexFormat.of().parseHex(receipt.sha256()), SCHEMA, receipt.revision().sizeBytes(),
                         base.namingScheme(), CANDIDATE, base.acceptedOriginRevision(), base.exactRevisionScopeSha256());
                 return new SourceSnapshot(intent.target(), reference);
+            }
+            if (method.equals("joinSchemaMutation")) {
+                schemaOriginal = new SourceSchemaMutationAuthority.Issued(schemaOriginal.reservation(),
+                        schemaOriginal.invocation(), schemaOriginal.request(),
+                        Optional.of((PrepareSchemaEvolutionResult) args[2]));
+                return schemaOriginal;
+            }
+            if (method.equals("reopenSchemaMutation")) return Optional.ofNullable(schemaOriginal);
+            if (method.equals("adoptSchemaMutation")) {
+                var proof = (LanceSchemaEvolutionCandidateProof) args[2];
+                assertThat(proof.dataMembershipSha256()).isEqualTo(closure.dataMembershipSha256());
+                assertThat(proof.dataObjects()).isEqualTo(closure.dataObjects());
+                assertThat(proof.intent()).isEqualTo(schemaIntent);
+                adoptions++;
+                var base = schemaIntent.base().reference();
+                var receipt = proof.targetManifest();
+                var reference = new AcceptedSourceSnapshot(base.deployment(), base.tenant(), base.tableId(),
+                        base.generation(), ROOT, 2, schemaOriginal.reservation().manifestRelativePath(),
+                        HexFormat.of().parseHex(receipt.sha256()), schemaIntent.target().schemaSha256(),
+                        receipt.revision().sizeBytes(), base.namingScheme(), CANDIDATE, base.acceptedOriginRevision(),
+                        base.exactRevisionScopeSha256());
+                return new SourceSnapshot(schemaIntent.target(), reference);
             }
             var output = (SourceMutationOutput) args[2];
             var prior = outputs.get(output.kind());

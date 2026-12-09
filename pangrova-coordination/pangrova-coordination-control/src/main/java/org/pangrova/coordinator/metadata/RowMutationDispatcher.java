@@ -10,7 +10,6 @@ import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
-import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.ObserveRowDeletionResult;
 import org.pangrova.protocol.v2.PrepareRowDeleteResult;
 import org.pangrova.protocol.v2.RuntimeCommand;
@@ -35,10 +34,8 @@ final class RowMutationDispatcher {
         this.client = Objects.requireNonNull(client);
     }
 
-    record Lease(ExecutionOwnerIdentity owner, long epoch, long deadline, Runnable requireCurrent) {}
-
     SourceSnapshot complete(SourceRowDeletionIntent intent, SourceRowDeletionAuthority.Issued issued,
-            ObjectStoreAccessor storage, ObjectLocation location, Supplier<Lease> leases,
+            ObjectStoreAccessor storage, ObjectLocation location, Supplier<SourceMutationLease> leases,
             Function<URI, URI> observerEndpoint) throws IOException {
         var original = issued;
         if (original.joined().isEmpty()) {
@@ -63,7 +60,7 @@ final class RowMutationDispatcher {
     }
 
     private SourceRowDeletionAuthority.Issued prepare(SourceRowDeletionIntent intent,
-            SourceRowDeletionAuthority.Issued issued, Lease lease) throws IOException {
+            SourceRowDeletionAuthority.Issued issued, SourceMutationLease lease) throws IOException {
         lease.requireCurrent().run();
         var original = issued.request();
         if (!issued.firstDispatch() || !lease.owner().equals(original.getExecutionOwner())) {

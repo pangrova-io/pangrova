@@ -20,9 +20,6 @@ import org.pangrova.protocol.v2.LanceBlobReadResult;
 import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
-import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
-import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
-import org.pangrova.protocol.v2.PrepareSchemaEvolutionResult;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
@@ -722,7 +719,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
         var dispatch = blobStageDispatch(session, reservation);
         var publication = dispatch.dispatcher().completePublication(reservation, grant, dispatch.execution(),
-                this::endpoint, this::blobObserverEndpoint, dispatch.current());
+                this::endpoint, this::independentObservationEndpoint, dispatch.current());
         // Only the existing catalog CAS can establish a committed source. Public
         // managed Blob CREATE admission remains independently gated.
         return publication.isPresent()
@@ -792,7 +789,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, SourcePublicationReservation reservation) {
         var context = blobStageDispatch(session, reservation);
         return context.dispatcher().transferMembers(
-                reservation, context.execution(), this::blobObserverEndpoint, context.current());
+                reservation, context.execution(), this::independentObservationEndpoint, context.current());
     }
 
     /** Complete local retirement only after durable exact member readback. Not a snapshot acceptance. */
@@ -825,7 +822,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             ConnectorSession session, SourcePublicationReservation reservation) {
         var context = blobStageDispatch(session, reservation);
         return context.dispatcher().observeCandidate(
-                reservation, context.execution(), this::blobObserverEndpoint, context.current());
+                reservation, context.execution(), this::independentObservationEndpoint, context.current());
     }
 
     private record BlobStageDispatch(LanceBlobStageDispatcher dispatcher, LanceBlobStageDispatcher.Execution execution,
@@ -913,69 +910,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         try (var ignored = query.enterOperation()) {
             var authority = schemaMutationAuthority.orElseThrow();
             var original = issueSchemaMutation(session, change, intent, authorizationScope);
-            if (original.joined().isEmpty()) {
-                if (!original.firstDispatch()) {
-                    throw new IllegalStateException("Original SDK preparation outcome is unknown; no redispatch");
-                }
-                original = executeOriginalSchemaPreparation(authority, change, original);
-            }
-            var outputs = stageSchemaMutation(session, change, location, storage);
-            var fencer = dependencies.fencer().get();
-            var anchor = fencer.currentAnchor(change.executionId());
-            requireOwner(fencer, anchor, change.executionId());
-            var current = ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
-                    .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
-            long deadline = Math.min(deadline(), anchor.expiresAt().toEpochMilli());
-            var observation = NativeSchemaMutationObservationCodec.bind(original, outputs.manifest(),
-                    outputs.transaction(), current, dependencies.controlEpoch().getAsLong(), deadline);
-            var response = client.call(endpoint(),
-                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION, observation), deadline);
-            var result = response.getPayload().unpack(ObserveSchemaMutationResult.class);
-            var proof = NativeSchemaMutationObservationCodec.proof(change, original, observation, result,
-                    readReceiptAuthority.orElseThrow());
-            requireOwner(fencer, anchor, change.executionId());
-            return authority.adoptSchemaMutation(change, original, proof);
+            var dispatcher = new SchemaMutationDispatcher(authority, readReceiptAuthority.orElseThrow(), client);
+            return dispatcher.complete(change, original, storage, location,
+                    () -> mutationLease(query, change.executionId()), this::independentObservationEndpoint);
         }
-    }
-
-    private SourceSchemaMutationAuthority.Issued executeOriginalSchemaPreparation(
-            SourceSchemaMutationAuthority authority, SourceSchemaEvolutionIntent change,
-            SourceSchemaMutationAuthority.Issued issued) throws com.google.protobuf.InvalidProtocolBufferException {
-        var original = issued.request();
-        var anchor = dependencies.fencer().get().currentAnchor(change.executionId());
-        requireOwner(dependencies.fencer().get(), anchor, change.executionId());
-        if (!issued.firstDispatch() || issued.joined().isPresent()
-                || anchor.fencingToken() != original.getExecutionOwner().getFencingToken()
-                || !anchor.ownerId().equals(original.getExecutionOwner().getOwnerId())
-                || !anchor.ownerIncarnation().equals(original.getExecutionOwner().getOwnerIncarnation())) {
-            throw new IllegalStateException("Original schema preparation owner is no longer current");
-        }
-        var response = client.call(URI.create(issued.invocation().workerEndpoint()),
-                command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION, original),
-                original.getDeadlineEpochMs());
-        var result = response.getPayload().unpack(PrepareSchemaEvolutionResult.class);
-        NativeDatasetMutationCodec.requireCandidate(original, result);
-        return authority.joinSchemaMutation(change, issued, result);
-    }
-
-    /** Stage only the original durably joined candidate returned by the actual Native Worker. */
-    SourceMutationOutputWriter.Outputs stageSchemaMutation(ConnectorSession session,
-            SourceSchemaEvolutionIntent change,
-            org.pangrova.filesystem.api.object.ObjectLocation location,
-            org.pangrova.filesystem.api.object.ObjectStoreAccessor storage) throws java.io.IOException {
-        var query = session.getQueryAuthority().orElseThrow();
-        Runnable current = () -> {
-            if (query.isClosed() || !query.queryId().equals(change.executionId())) {
-                throw new IllegalStateException("Mutation output requires its current query owner");
-            }
-        };
-        current.run();
-        var authority = schemaMutationAuthority.orElseThrow();
-        var original = authority.reopenSchemaMutation(change).orElseThrow();
-        if (!security(session).equals(original.request().getSecurity())) {
-            throw new IllegalArgumentException("Mutation output session differs from original admission");
-        }
-        return SourceMutationOutputWriter.schema(authority, change, original, storage, location, current).stage();
     }
 
     /** Private hosted row publication; no connector or public SQL admission is registered here. */
@@ -1035,20 +973,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    private RowMutationDispatcher.Lease mutationLease(
+    private SourceMutationLease mutationLease(
             org.pangrova.connector.api.query.ConnectorQueryAuthority query, String executionId) {
         var fencer = dependencies.fencer().get();
         var anchor = fencer.currentAnchor(executionId);
         Runnable current = () -> {
             if (query.isClosed() || !query.queryId().equals(executionId)) {
-                throw new IllegalStateException("Row mutation requires its current query owner");
+                throw new IllegalStateException("Source mutation requires its current query owner");
             }
             requireOwner(fencer, anchor, executionId);
         };
         current.run();
         var owner = ExecutionOwnerIdentity.newBuilder().setOwnerId(anchor.ownerId())
                 .setOwnerIncarnation(anchor.ownerIncarnation()).setFencingToken(anchor.fencingToken()).build();
-        return new RowMutationDispatcher.Lease(owner, dependencies.controlEpoch().getAsLong(),
+        return new SourceMutationLease(owner, dependencies.controlEpoch().getAsLong(),
                 Math.min(deadline(), anchor.expiresAt().toEpochMilli()), current);
     }
 
@@ -1307,12 +1245,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         return workerEndpoint(worker);
     }
 
-    /** Original Blob stage mutations stay on the producer; exact reopens use another active process. */
-    private URI blobObserverEndpoint(URI producer) {
-        return selectBlobObserver(dependencies.workers().get(), producer);
+    /** Independent candidate observations use another active registered process. */
+    private URI independentObservationEndpoint(URI producer) {
+        return selectIndependentObserver(dependencies.workers().get(), producer);
     }
 
-    static URI selectBlobObserver(List<WorkerInfo> workers, URI producer) {
+    static URI selectIndependentObserver(List<WorkerInfo> workers, URI producer) {
         var original = workers.stream().filter(worker -> workerEndpoint(worker).equals(producer))
                 .map(WorkerInfo::workerExecutionIdentity).findFirst();
         return workers.stream()
