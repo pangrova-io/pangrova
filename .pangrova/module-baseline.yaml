@@ -1414,6 +1414,7 @@ artifacts:
     mainPackages:
       - org.pangrova.filesystem.oss.blob
       - org.pangrova.filesystem.oss.blob.exception
+      - org.pangrova.filesystem.oss.transfer
     pomDependencies:
       pangrova-common: compile
       pangrova-filesystem-api: compile

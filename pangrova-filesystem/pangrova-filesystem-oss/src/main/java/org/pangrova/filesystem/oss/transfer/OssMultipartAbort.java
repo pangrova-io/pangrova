@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.transfer;
 
 import com.aliyun.sdk.service.oss2.OSSClient;
 import com.aliyun.sdk.service.oss2.OperationOptions;
@@ -9,7 +9,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 
 /** Settles only an exact incomplete upload; never evidence of object absence or deletion. */
-final class OssMultipartAbort {
+public final class OssMultipartAbort {
     private static final OperationOptions ONCE = OperationOptions.newBuilder().retryMaxAttempts(1).build();
     private static final int NO_CONTENT = 204;
     private static final int NOT_FOUND = 404;
@@ -17,7 +17,7 @@ final class OssMultipartAbort {
 
     private OssMultipartAbort() { }
 
-    static void requireAbsent(OSSClient client, String bucket, String key, String uploadId) {
+    public static void requireAbsent(OSSClient client, String bucket, String key, String uploadId) {
         if (uploadId.isBlank() || uploadId.length() > MAX_UPLOAD_ID_CHARS
                 || uploadId.codePoints().anyMatch(Character::isISOControl)) {
             throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID, "Invalid OSS upload identity");

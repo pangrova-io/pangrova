@@ -1,4 +1,4 @@
-package org.pangrova.filesystem.oss.blob;
+package org.pangrova.filesystem.oss.transfer;
 
 import java.io.IOException;
 import java.util.concurrent.TimeoutException;
@@ -8,14 +8,14 @@ import com.aliyun.sdk.service.oss2.transport.RequestException;
 import com.aliyun.sdk.service.oss2.transport.ResponseException;
 
 /** Classifies only a genuine provider mutation whose original result may be unknown. */
-final class OssMutationOutcome {
+public final class OssMutationOutcome {
     private static final int MAX_CAUSE_DEPTH = 16;
     private static final int SERVER_ERROR = 500;
     private static final int SERVER_ERROR_END = 600;
 
     private OssMutationOutcome() {}
 
-    static boolean isAmbiguous(RuntimeException failure) {
+    public static boolean isAmbiguous(RuntimeException failure) {
         if (Thread.currentThread().isInterrupted()) return false;
         var service = ServiceException.asCause(failure);
         if (service != null) {
