@@ -18,10 +18,10 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.StructLike;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
@@ -45,7 +45,6 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.appendOnly;
-import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.checkProofBudget;
 import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.requireAppendOnly;
 import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.requireSnapshot;
 import static org.pangrova.connector.iceberg.IcebergMaterializationHistory.visitSnapshotsAfter;
@@ -548,14 +547,9 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
         PartitionSpec spec = table.spec();
         Map<PartitionChange, String> changes = new LinkedHashMap<>();
         var budget = SplitPlanningBudget.standard();
-        visitSnapshotsAfter(table, fromId, toId, source, budget, snapshot -> {
-            collectPartitions(table, spec, snapshot.addedDataFiles(table.io()), changes, source, budget);
-            collectPartitions(table, spec, snapshot.removedDataFiles(table.io()), changes, source, budget);
-            // A merge-on-read delete changes the rows of its partition without
-            // touching any data file, so delete-file partitions are changes too.
-            collectPartitions(table, spec, snapshot.addedDeleteFiles(table.io()), changes, source, budget);
-            collectPartitions(table, spec, snapshot.removedDeleteFiles(table.io()), changes, source, budget);
-        });
+        var entries = new IcebergMaterializationPartitionEntries(table, spec, source, budget);
+        visitSnapshotsAfter(table, fromId, toId, source, budget, snapshot ->
+                entries.visit(snapshot, partition -> collectPartition(table, spec, partition, changes, source)));
         // Keep the historical order for ordinary partitions, with a typed tie-breaker
         // so punctuation in values cannot collapse distinct legitimate partitions.
         return changes.entrySet().stream()
@@ -565,37 +559,25 @@ public final class IcebergMaterializationSourceProvider implements SourceProvide
                 .toList();
     }
 
-    private static void collectPartitions(Table table, PartitionSpec spec,
-            Iterable<? extends ContentFile<?>> files, Map<PartitionChange, String> changes,
-            SourceRef source, SplitPlanningBudget budget) {
+    private static void collectPartition(Table table, PartitionSpec spec, StructLike partition,
+            Map<PartitionChange, String> changes, SourceRef source) {
         Types.StructType partitionType = spec.partitionType();
-        for (ContentFile<?> file : files) {
-            checkProofBudget(budget);
-            if (file.specId() != spec.specId()) {
+        List<PartitionValue> values = new ArrayList<>(spec.fields().size());
+        for (int index = 0; index < spec.fields().size(); index++) {
+            PartitionField field = spec.fields().get(index);
+            String column = table.schema().findColumnName(field.sourceId());
+            if (column == null) {
                 throw new MaterializationSourceException(
                         MaterializationSourceFailureReason.SHAPE_MISMATCH,
-                        "Iceberg content file of " + source.canonicalName()
-                                + " uses partition spec " + file.specId()
-                                + " instead of " + spec.specId());
+                        "Iceberg partition field " + field.name() + " of "
+                                + source.canonicalName() + " has no source column");
             }
-            List<PartitionValue> values = new ArrayList<>(spec.fields().size());
-            for (int index = 0; index < spec.fields().size(); index++) {
-                PartitionField field = spec.fields().get(index);
-                String column = table.schema().findColumnName(field.sourceId());
-                if (column == null) {
-                    throw new MaterializationSourceException(
-                            MaterializationSourceFailureReason.SHAPE_MISMATCH,
-                            "Iceberg partition field " + field.name() + " of "
-                                    + source.canonicalName() + " has no source column");
-                }
-                Types.NestedField partitionField = partitionType.fields().get(index);
-                Object value = file.partition().get(index,
-                        partitionField.type().typeId().javaClass());
-                values.add(new PartitionValue(column, literal(partitionField, value, source)));
-            }
-            PartitionChange change = new PartitionChange(values);
-            changes.computeIfAbsent(change, item -> partitionFingerprint(List.of(item)));
+            Types.NestedField partitionField = partitionType.fields().get(index);
+            Object value = partition.get(index, partitionField.type().typeId().javaClass());
+            values.add(new PartitionValue(column, literal(partitionField, value, source)));
         }
+        PartitionChange change = new PartitionChange(values);
+        changes.computeIfAbsent(change, item -> partitionFingerprint(List.of(item)));
     }
 
     private static String literal(

@@ -6,11 +6,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.MetricsConfig;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionKey;
@@ -20,15 +26,24 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PartitionChange;
@@ -36,6 +51,7 @@ import org.pangrova.connector.api.materialization.PartitionValue;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 
 /** Real Parquet rows and official Iceberg snapshot scans, not Native execution qualification. */
@@ -129,6 +145,124 @@ class IcebergExactMaterializationRefreshTest {
             assertThat(provider.verify(from, to, plan).complete()).isFalse();
             provider.unpin(from);
             provider.unpin(to);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"1,1", "2,1000"})
+    void streamsOnlyOriginalChangedManifestsAndPreservesActualPartitionMembership(
+            int version, int mergeThreshold) throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            var spec = PartitionSpec.builderFor(SCHEMA).identity("region").build();
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), SCHEMA, spec,
+                    Map.of("format-version", Integer.toString(version),
+                            "commit.manifest.min-count-to-merge", Integer.toString(mergeThreshold)));
+            DataFile eu = write(table, List.of(new Row(1, "eu", 4)));
+            DataFile us = write(table, List.of(new Row(2, "us", 7), new Row(3, "us", 9)));
+            table.newFastAppend().appendFile(eu).commit();
+            table.newFastAppend().appendFile(us).commit();
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var from = pin(provider, table, table.currentSnapshot().snapshotId(), "before");
+            table.refresh();
+            table.newOverwrite().deleteFile(eu).addFile(write(table, List.of(new Row(1, "eu", 5)))).commit();
+            verifyChangedManifestStreams(table, version == 2);
+
+            if (version == 2) {
+                table.newRowDelta().addDeletes(positionDelete(table, us)).commit();
+            }
+            var to = pin(provider, table, table.currentSnapshot().snapshotId(), "target");
+            var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            var expected = version == 2 ? List.of(partition("eu"), partition("us")) : List.of(partition("eu"));
+            assertThat(plan.changedPartitions()).containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
+            var logicalRows = new ArrayList<Row>();
+            try (var records = IcebergGenerics.read(table).useSnapshot(table.currentSnapshot().snapshotId()).build()) {
+                for (var record : records) {
+                    logicalRows.add(new Row((Long) record.getField("id"), record.getField("region").toString(),
+                            (Long) record.getField("amount")));
+                }
+            }
+            var expectedRows = new ArrayList<>(List.of(new Row(1, "eu", 5), new Row(3, "us", 9)));
+            if (version == 1) expectedRows.add(new Row(2, "us", 7));
+            assertThat(logicalRows).containsExactlyInAnyOrderElementsOf(expectedRows);
+            provider.unpin(from);
+            provider.unpin(to);
+        }
+    }
+
+    private static DeleteFile positionDelete(Table table, DataFile file) throws IOException {
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+        PositionDeleteWriter<Record> writer = Parquet.writeDeletes(output).withSpec(table.spec())
+                .withPartition(file.partition()).metricsConfig(MetricsConfig.forPositionDelete()).buildPositionWriter();
+        try (writer) {
+            writer.write(PositionDelete.<Record>create().set(file.location(), 0));
+        }
+        return writer.toDeleteFile();
+    }
+
+    private static void verifyChangedManifestStreams(Table table, boolean separateUnchangedManifest) {
+        var snapshot = table.currentSnapshot();
+        var manifests = snapshot.allManifests(table.io());
+        Set<String> changed = manifests.stream().filter(manifest -> Long.valueOf(snapshot.snapshotId())
+                .equals(manifest.snapshotId())).map(org.apache.iceberg.ManifestFile::path)
+                .collect(java.util.stream.Collectors.toSet());
+        Set<String> unchanged = manifests.stream().filter(manifest -> !changed.contains(manifest.path()))
+                .map(org.apache.iceberg.ManifestFile::path).collect(java.util.stream.Collectors.toSet());
+        if (separateUnchangedManifest) assertThat(unchanged).isNotEmpty();
+        var io = new TrackingManifestIo(table.io());
+        var selected = new BaseTable(new StaticTableOperations(
+                ((HasTableOperations) table).operations().current(), io), table.name());
+        var observed = new ArrayList<String>();
+        new IcebergMaterializationPartitionEntries(selected, table.spec(), SOURCE, SplitPlanningBudget.standard())
+                .visit(snapshot, partition -> observed.add(partition.get(0, CharSequence.class).toString()));
+        // A merged manifest retains existing US entries, but only EU's add/delete are changes.
+        assertThat(observed).containsExactly("eu", "eu");
+        assertThat(io.opens.keySet()).containsAll(changed);
+        assertThat(unchanged.stream().filter(io.opens::containsKey).toList()).isEmpty();
+        assertThat(io.closed).isEqualTo(io.opens);
+    }
+
+    /** Real SDK reads are delegated, counting physical stream lifetime rather than metadata task objects. */
+    private static final class TrackingManifestIo implements FileIO {
+        private final FileIO delegate;
+        private final Map<String, Integer> opens = new HashMap<>();
+        private final Map<String, Integer> closed = new HashMap<>();
+
+        private TrackingManifestIo(FileIO delegate) { this.delegate = delegate; }
+
+        @Override public InputFile newInputFile(String path) {
+            var input = delegate.newInputFile(path);
+            return new InputFile() {
+                @Override public long getLength() { return input.getLength(); }
+                @Override public String location() { return input.location(); }
+                @Override public boolean exists() { return input.exists(); }
+                @Override public SeekableInputStream newStream() {
+                    var stream = input.newStream();
+                    opens.merge(path, 1, Integer::sum);
+                    return new SeekableInputStream() {
+                        private boolean released;
+                        @Override public long getPos() throws IOException { return stream.getPos(); }
+                        @Override public void seek(long position) throws IOException { stream.seek(position); }
+                        @Override public int read() throws IOException { return stream.read(); }
+                        @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                            return stream.read(buffer, offset, length);
+                        }
+                        @Override public void close() throws IOException {
+                            if (released) return;
+                            released = true;
+                            stream.close();
+                            closed.merge(path, 1, Integer::sum);
+                        }
+                    };
+                }
+            };
+        }
+        @Override public OutputFile newOutputFile(String path) {
+            throw new UnsupportedOperationException("Read-only manifest fixture");
+        }
+        @Override public void deleteFile(String path) {
+            throw new UnsupportedOperationException("Read-only manifest fixture");
         }
     }
 
