@@ -41,6 +41,7 @@ import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
 import javax.sql.DataSource;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.HashMap;
 import java.util.Map;
@@ -106,86 +107,32 @@ final class PaimonRetainedCompactionStageProbe {
                     .orElseThrow();
             var plan = planner.plan(admitted.run(), metadata.getTableIdentity(session, tableHandle).orElseThrow(),
                     budget, () -> {});
-            var page = planner.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
-            assertThat(page.groups()).hasSize(1);
-            assertThat(page.groups().get(0).inputFiles()).isGreaterThanOrEqualTo(2);
-            var issued = issuer.issue(page, worker == null ? Endpoint.local() : worker.endpoint());
-            assertThatThrownBy(() -> planner.stage(issued.page().attempts().get(0), () -> {}))
-                    .hasMessageContaining("independently issued Worker");
-            var expected = CompactionStageCodec.decodeTask(issued.request());
-            var request = issued.request();
-            var originalDeployment = recorded.admission().declaration();
-            var resources = new PaimonWorkerCompactionResources(originalDeployment,
-                    recorded.admission().key().tenant(), originalDeployment.properties(), authority::openIssuedStage, drafts,
-                    16_000_000, 128_000_000L, ignored -> stores.get());
-            assertThat(resources.supports(request, expected)).isTrue();
-            var originalStage = authority.openIssuedStage(request);
-            assertThat(originalStage.originalMembers(0, 1))
-                    .containsExactlyElementsOf(authority.originalMembers(recorded, 0, 1));
-            assertThatThrownBy(() -> originalStage.originalMembers(0,
-                    PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE + 1))
-                    .isInstanceOf(IllegalArgumentException.class);
-
-            CompactionStage.Receipt receipt;
-            byte[] compactDrain;
-            TaskReport report;
-            try (var backend = worker == null ? new WorkerCompactionTaskBackend(resources, 1, 1) : null) {
-                long handle;
-                if (worker == null) {
-                    handle = backend.create(request);
-                    backend.start(handle);
-                    assertThat(backend.awaitFinished(handle, LOCAL_STAGE_WAIT_MILLIS)).isTrue();
-                    report = TaskReport.parseFrom(backend.getTaskStatus(handle));
-                } else {
-                    handle = -1;
-                    report = worker.stage(request);
-                }
-                receipt = CompactionStageCodec.requireStageReport(request, report);
-                assertThat(receipt.outputFiles()).isOne();
-                assertThat(receipt.outputBytes()).isPositive();
-                assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
-                assertThatThrownBy(() -> authority.completedStages(recorded))
-                        .hasMessageContaining("sealed and drained page chain");
-                assertThatThrownBy(() -> authority.prepare(recorded, new PaimonSdkCatalogFormat()))
-                        .hasMessageContaining("sealed and drained page chain");
+            var staged = new ArrayList<SettledStage>();
+            var cursor = CompactionPlanPage.Cursor.start(plan);
+            while (true) {
+                var page = planner.nextPage(cursor, () -> {});
+                staged.add(stagePage(db, authority, recorded, planner, page, stores, drafts, worker, issuer));
                 assertThat(authority.published(recorded)).isEmpty();
-                assertThatThrownBy(() -> authority.openIssuedStage(request).beginStage())
-                        .hasMessageContaining("already started");
-                compactDrain = worker == null ? backend.release(handle).orElseThrow() : worker.drain(request);
-                var drain = CanonicalExecutionDrainReports.decode(compactDrain, request.getAttempt());
-                assertThat(drain.getExecutionDrainState()).isEqualTo(
-                        ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+                if (page.next().isEmpty()) break;
+                cursor = page.next().orElseThrow();
             }
-
-            // Persist the actual stage result and independently produced Worker backend drain.
-            // No test constructs a drain state or substitutes a successful stage for joined resources.
-            var event = issued.event();
-            var original = request.getAttempt();
-            var owner = original.getExecutionOwner();
-            var output = new TaskStateEvent.CompactionOutput(expected.attempt().attemptId(), receipt.outputInventorySha256(),
-                    receipt.receiptReference(), receipt.outputFiles(), receipt.outputBytes(), report.toByteArray());
-            var terminal = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
-                    owner.getOwnerId()), event.queryId(), event.taskId(), event.workerId(), "FINISHED", 0, 1,
-                    null, new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken(), output));
-            try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
-                journal.appendTaskEventSync(terminal);
-                journal.retainJoinedTaskDrain(event.queryId(), event.taskId(), owner.getOwnerIncarnation(),
-                        owner.getFencingToken(), Sha256Digests.sha256Hex(original.toByteArray()), compactDrain);
-            }
-            var settled = new JdbcCompactionPageAuthority(db).settleAfterDrains(issued.page(), List.of(receipt));
-            assertThat(settled.settled()).contains(List.of(receipt));
-            assertThatThrownBy(() -> originalStage.originalMembers(0, 1))
-                    .as("settling the original Worker must fence even a retained source membership read")
-                    .isInstanceOf(RuntimeException.class);
             var completed = authority.completedStages(recorded);
-            var recovered = completed.page(page);
-            assertThat(recovered.receipts()).containsExactly(receipt);
-            var outputs = completed.outputs(expected.attempt(), receipt);
-            assertThat(outputs).isNotEmpty();
-            assertThat(outputs.stream().mapToLong(row -> row.receipt().revision().sizeBytes()).sum())
-                    .isEqualTo(receipt.outputBytes());
-            var settlements = (CompactionMaintenance.SettlementSource) visitor -> visitor.accept(
-                    new CompactionMaintenance.Settlement(page, List.of(receipt)));
+            long expectedInput = 0;
+            long expectedOutput = 0;
+            for (var stage : staged) {
+                var settlement = stage.settlement();
+                var receipt = settlement.receipts().get(0);
+                var recovered = completed.page(settlement.page());
+                assertThat(recovered.receipts()).containsExactly(receipt);
+                var outputs = completed.outputs(stage.attempt(), receipt);
+                assertThat(outputs).isNotEmpty();
+                assertThat(outputs.stream().mapToLong(row -> row.receipt().revision().sizeBytes()).sum())
+                        .isEqualTo(receipt.outputBytes());
+                expectedInput += settlement.page().groups().get(0).inputFiles();
+                expectedOutput += receipt.outputFiles();
+            }
+            var settlements = (CompactionMaintenance.SettlementSource) visitor ->
+                    staged.forEach(stage -> visitor.accept(stage.settlement()));
             assertThatThrownBy(() -> planner.publish(plan, ignored -> {}, () -> {}))
                     .hasMessageContaining("incomplete or has no physical rewrite");
             assertThat(authority.published(recorded)).isEmpty();
@@ -200,14 +147,14 @@ final class PaimonRetainedCompactionStageProbe {
                 acknowledgement.requireInterruptedAfterRetention();
                 assertThat(authority.published(recorded)).isEmpty();
                 int beforeRecovery = coordinatorOpens.get();
-                recoverPrepared(db, recorded, execution, maintenanceLease, expected.catalog(),
+                recoverPrepared(db, recorded, execution, maintenanceLease, staged.get(0).catalog(),
                         drafts.resolveSibling("successor"));
                 assertThat(coordinatorOpens).hasValue(beforeRecovery);
                 publication = planner.publish(plan, settlements, () -> {});
                 assertThat(publication.alreadyPublished()).isTrue();
             }
-            assertThat(publication.inputFilesReplaced()).isEqualTo(page.groups().get(0).inputFiles());
-            assertThat(publication.outputFilesPublished()).isEqualTo(receipt.outputFiles());
+            assertThat(publication.inputFilesReplaced()).isEqualTo(expectedInput);
+            assertThat(publication.outputFilesPublished()).isEqualTo(expectedOutput);
             var reopenedTerminal = new JdbcTableControlMaintenanceStore(db)
                     .findRun(admitted.run().runId()).orElseThrow();
             assertThat(CompactionPublicationMetrics.fromDetails(reopenedTerminal.details()))
@@ -221,6 +168,87 @@ final class PaimonRetainedCompactionStageProbe {
         } finally {
             connector.shutdown();
         }
+    }
+
+    private record SettledStage(CompactionMaintenance.Settlement settlement,
+            CompactionStage.Attempt attempt, CatalogExecutionBinding catalog) {}
+
+    private static SettledStage stagePage(DataSource db, PaimonCompactionAuthority authority,
+            PaimonCompactionAuthority.Recorded recorded, CompactionMaintenance planner,
+            CompactionPlanPage page, Supplier<ObjectStoreAccessorProvider> stores, Path drafts,
+            PaimonIndependentCompactionWorker worker, Issuer issuer) throws Exception {
+        assertThat(page.groups()).hasSize(1);
+        assertThat(page.groups().get(0).inputFiles()).isGreaterThanOrEqualTo(2);
+        var issued = issuer.issue(page, worker == null ? Endpoint.local() : worker.endpoint());
+        assertThatThrownBy(() -> planner.stage(issued.page().attempts().get(0), () -> {}))
+                .hasMessageContaining("independently issued Worker");
+        var expected = CompactionStageCodec.decodeTask(issued.request());
+        var request = issued.request();
+        var originalDeployment = recorded.admission().declaration();
+        var resources = new PaimonWorkerCompactionResources(originalDeployment,
+                recorded.admission().key().tenant(), originalDeployment.properties(), authority::openIssuedStage, drafts,
+                16_000_000, 128_000_000L, ignored -> stores.get());
+        assertThat(resources.supports(request, expected)).isTrue();
+        var originalStage = authority.openIssuedStage(request);
+        assertThat(originalStage.originalMembers(0, 1))
+                .containsExactlyElementsOf(authority.originalMembers(recorded, 0, 1));
+        assertThatThrownBy(() -> originalStage.originalMembers(0,
+                PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE + 1))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        CompactionStage.Receipt receipt;
+        byte[] compactDrain;
+        TaskReport report;
+        try (var backend = worker == null ? new WorkerCompactionTaskBackend(resources, 1, 1) : null) {
+            long handle;
+            if (worker == null) {
+                handle = backend.create(request);
+                backend.start(handle);
+                assertThat(backend.awaitFinished(handle, LOCAL_STAGE_WAIT_MILLIS)).isTrue();
+                report = TaskReport.parseFrom(backend.getTaskStatus(handle));
+            } else {
+                handle = -1;
+                report = worker.stage(request);
+            }
+            receipt = CompactionStageCodec.requireStageReport(request, report);
+            assertThat(receipt.outputFiles()).isOne();
+            assertThat(receipt.outputBytes()).isPositive();
+            assertThat(report.getExecutionDrainState()).isEqualTo(ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED);
+            assertThatThrownBy(() -> authority.completedStages(recorded))
+                    .hasMessageContaining("sealed and drained page chain");
+            assertThatThrownBy(() -> authority.prepare(recorded, new PaimonSdkCatalogFormat()))
+                    .hasMessageContaining("sealed and drained page chain");
+            assertThat(authority.published(recorded)).isEmpty();
+            assertThatThrownBy(() -> authority.openIssuedStage(request).beginStage())
+                    .hasMessageContaining("already started");
+            compactDrain = worker == null ? backend.release(handle).orElseThrow() : worker.drain(request);
+            var drain = CanonicalExecutionDrainReports.decode(compactDrain, request.getAttempt());
+            assertThat(drain.getExecutionDrainState()).isEqualTo(
+                    ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED);
+        }
+
+        // Persist the actual stage result and independently produced Worker backend drain.
+        // No test constructs a drain state or substitutes a successful stage for joined resources.
+        var event = issued.event();
+        var original = request.getAttempt();
+        var owner = original.getExecutionOwner();
+        var output = new TaskStateEvent.CompactionOutput(expected.attempt().attemptId(), receipt.outputInventorySha256(),
+                receipt.receiptReference(), receipt.outputFiles(), receipt.outputBytes(), report.toByteArray());
+        var terminal = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), System.currentTimeMillis(),
+                owner.getOwnerId()), event.queryId(), event.taskId(), event.workerId(), "FINISHED", 0, 1,
+                null, new TaskStateEvent.ReportAuthority(owner.getOwnerIncarnation(), owner.getFencingToken(), output));
+        try (var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+            journal.appendTaskEventSync(terminal);
+            journal.retainJoinedTaskDrain(event.queryId(), event.taskId(), owner.getOwnerIncarnation(),
+                    owner.getFencingToken(), Sha256Digests.sha256Hex(original.toByteArray()), compactDrain);
+        }
+        var settled = new JdbcCompactionPageAuthority(db).settleAfterDrains(issued.page(), List.of(receipt));
+        assertThat(settled.settled()).contains(List.of(receipt));
+        assertThatThrownBy(() -> originalStage.originalMembers(0, 1))
+                .as("settling the original Worker must fence even a retained source membership read")
+                .isInstanceOf(RuntimeException.class);
+        return new SettledStage(new CompactionMaintenance.Settlement(page, List.of(receipt)),
+                expected.attempt(), expected.catalog());
     }
 
     /** Actual independently issued Worker proof is retained before a different real Coordinator claims recovery. */

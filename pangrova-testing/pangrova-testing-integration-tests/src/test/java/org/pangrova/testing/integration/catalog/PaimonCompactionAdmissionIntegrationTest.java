@@ -19,4 +19,12 @@ class PaimonCompactionAdmissionIntegrationTest {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         PaimonSdkSessionTests.exerciseCompactionAdmission(db, scratch, provider);
     }
+
+    @ParameterizedTest
+    @EnumSource(value = StorageType.class, names = {"S3", "OSS"})
+    void publishesExactCompactionAcrossIndependentlyDrainedPages(StorageType provider) throws Exception {
+        var db = MigratedPostgres.create();
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        PaimonSdkSessionTests.exercisePagedCompactionAdmission(db, scratch, provider);
+    }
 }

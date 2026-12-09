@@ -234,11 +234,23 @@ final class PaimonSdkSessionTests {
             Runnable afterFirstPublication) throws Exception {
         var objects = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(scratch.resolve("objects")));
         exerciseCompactionAdmission(db, scratch, objects, "https://fixture.invalid", "region", null,
-                afterFirstPublication);
+                afterFirstPublication, false);
+    }
+
+    static void exercisePagedCompactionAdmission(DataSource db, Path scratch, StorageType provider) throws Exception {
+        var objects = new PaimonSdkObjectStoreFixture(provider, Files.createDirectory(scratch.resolve("objects")));
+        exerciseCompactionAdmission(db, scratch, objects, "https://fixture.invalid", "region", null, () -> {}, true);
     }
 
     static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
             String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication) throws Exception {
+        exerciseCompactionAdmission(db, scratch, objects, endpoint, region, workerTrustMaterial,
+                afterFirstPublication, false);
+    }
+
+    private static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
+            String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication,
+            boolean multiplePartitions) throws Exception {
         var provider = objects.storageType();
         String warehouse = provider.name().toLowerCase(java.util.Locale.ROOT) + "://session-test/wh";
         String uri = warehouse + "/db/docs";
@@ -279,7 +291,7 @@ final class PaimonSdkSessionTests {
         var drafts = Files.createDirectory(scratch.resolve("drafts"));
         try (var http = new PaimonCatalogWireHarness(authority, intent.owner())) {
             PaimonCatalogAppendSession.append(plan, schema,
-                    List.<InternalRow>of(GenericRow.of(101L, BinaryString.fromString("west"))).iterator(),
+                    compactionRows(101L, multiplePartitions).iterator(),
                     authority.session(intent.owner()), location, objects::provider, drafts, LIMITS,
                     () -> http.transport(root.tableUuid()));
         }
@@ -303,7 +315,7 @@ final class PaimonSdkSessionTests {
         afterFirstPublication.run();
         inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen,
                 PaimonAcceptedRequestKind.APPEND), objects, seed,
-                resumed, schema, location, drafts, workerTrustMaterial);
+                resumed, schema, location, drafts, new CompactionFixture(workerTrustMaterial, multiplePartitions));
     }
 
     private static UUID currentRevision(DataSource db, UUID tableId) throws Exception {
@@ -317,11 +329,15 @@ final class PaimonSdkSessionTests {
         }
     }
 
+    private record CompactionFixture(Path workerTrustMaterial, boolean multiplePartitions) {}
+
     private static void inspectCompaction(DataSource db, SourceCatalogDeclaration declaration,
             PaimonAcceptedRequest original, PaimonSdkStorageProbe objects, PaimonInitialSchema seed,
             JdbcPaimonCatalogAuthority writer, TableSchema schema, ObjectLocation location, Path drafts,
-            Path workerTrustMaterial)
+            CompactionFixture fixture)
             throws Exception {
+        var workerTrustMaterial = fixture.workerTrustMaterial();
+        boolean multiplePartitions = fixture.multiplePartitions();
         var retained = original.accepted();
         var root = retained.root();
         var version = PaimonCompactionAuthority.version(retained).token();
@@ -397,7 +413,7 @@ final class PaimonSdkSessionTests {
                     nextIntent.fingerprint());
             try (var http = new PaimonCatalogWireHarness(writer, nextIntent.owner())) {
                 PaimonCatalogAppendSession.append(nextPlan, schema,
-                        List.<InternalRow>of(GenericRow.of(202L, BinaryString.fromString("west"))).iterator(),
+                        compactionRows(202L, multiplePartitions).iterator(),
                         writer.session(nextIntent.owner()), location, objects::provider, drafts, LIMITS,
                         () -> http.transport(root.tableUuid()));
             }
@@ -439,6 +455,7 @@ final class PaimonSdkSessionTests {
                 Math.multiplyExact((long) minimum, compactOptions.targetFileSize(false)));
         var budget = new CompactionPlan.Budget(1, 65_536, minimum, 16_000_000,
                 workingSet, 8, 16_000_000);
+        int expectedGroups = multiplePartitions ? 2 : 1;
         // Populate the actual SDK's default bounded compaction group without inventing
         // a format receipt or extending the serving CREATE option contract.
         for (int i = 2; i < minimum; i++) {
@@ -450,7 +467,7 @@ final class PaimonSdkSessionTests {
             var plan = new PaimonStagedObject.Plan(root, parent.revision(), parent.snapshotId(), intent.fingerprint());
             try (var http = new PaimonCatalogWireHarness(writer, intent.owner())) {
                 PaimonCatalogAppendSession.append(plan, schema,
-                        List.<InternalRow>of(GenericRow.of(300L + i, BinaryString.fromString("west"))).iterator(),
+                        compactionRows(300L + i, multiplePartitions).iterator(),
                         writer.session(intent.owner()), location, objects::provider, drafts, LIMITS,
                         () -> http.transport(root.tableUuid()));
             }
@@ -520,11 +537,13 @@ final class PaimonSdkSessionTests {
                     """)) {
                 q.setString(1, originalStage.admission().fingerprint());
                 try (var rows = q.executeQuery()) {
-                    assertThat(rows.next()).isTrue();
-                    assertThat(rows.getInt(1)).isPositive();
-                    assertThat(rows.getInt(2)).isOne();
-                    assertThat(rows.getLong(3)).isPositive();
-                    assertThat(rows.getTimestamp(4)).isNotNull();
+                    for (int group = 0; group < expectedGroups; group++) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getInt(1)).isPositive();
+                        assertThat(rows.getInt(2)).isOne();
+                        assertThat(rows.getLong(3)).isPositive();
+                        assertThat(rows.getTimestamp(4)).isNotNull();
+                    }
                     assertThat(rows.next()).isFalse();
                 }
             }
@@ -538,8 +557,8 @@ final class PaimonSdkSessionTests {
             var terminal = new JdbcTableControlMaintenanceStore(db).listRuns(table.tableId(), 1).get(0);
             assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
             var publishedCounts = CompactionPublicationMetrics.fromDetails(terminal.details()).orElseThrow();
-            assertThat(publishedCounts.outputFilesPublished()).isOne();
-            assertThat(publishedCounts.inputFilesReplaced()).isGreaterThanOrEqualTo(2);
+            assertThat(publishedCounts.outputFilesPublished()).isEqualTo(expectedGroups);
+            assertThat(publishedCounts.inputFilesReplaced()).isEqualTo((long) minimum * expectedGroups);
             // A later ordinary APPEND must inherit the exact compact owner, not
             // assume every accepted parent had an ordinary write receipt.
             var compactHead = new PaimonSnapshotCommitPolicy.Head(root.tableUuid(), root.branch(),
@@ -576,16 +595,27 @@ final class PaimonSdkSessionTests {
                 var values = new ArrayList<Long>();
                 try (var read = PaimonRetainedFileScan.open(accepted, members.iterator(), location, objects::provider,
                         expected -> assertThat(hold.restore()).isEqualTo(expected))) {
-                    assertThat(read.splits()).hasSize(1);
+                    assertThat(read.splits()).hasSize(expectedGroups);
                     for (var split : read.splits()) read.read(split, row -> values.add(row.getLong(0)));
                 }
                 var expectedRows = new ArrayList<Long>(List.of(101L, 202L));
                 for (int i = 2; i < minimum; i++) expectedRows.add(300L + i);
+                if (multiplePartitions) {
+                    var east = expectedRows.stream().map(value -> value + 10_000L).toList();
+                    expectedRows.addAll(east);
+                }
                 assertThat(values).containsExactlyInAnyOrderElementsOf(expectedRows);
             }
         } finally {
             leaseStore.release(leaseKey, stageLease.holderId(), stageLease.epoch());
         }
+    }
+
+    private static List<InternalRow> compactionRows(long value, boolean multiplePartitions) {
+        var west = GenericRow.of(value, BinaryString.fromString("west"));
+        return multiplePartitions
+                ? List.of(west, GenericRow.of(value + 10_000L, BinaryString.fromString("east")))
+                : List.of(west);
     }
 
     private static PaimonRetainedCompactionStageProbe.NoRewrite verifyNoRewrite(
