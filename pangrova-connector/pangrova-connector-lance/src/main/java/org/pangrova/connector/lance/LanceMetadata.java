@@ -32,6 +32,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -392,21 +393,31 @@ public final class LanceMetadata implements ConnectorMetadata {
         }
     }
 
-    /** Private proposal using the existing Native schema-only SPI; the catalog must still reserve it. */
-    SourceSchemaEvolutionIntent planPublishedNullableAddition(ConnectorSession session, ConnectorTableHandle table,
-            ConnectorTableMetadata.Column column, int proposedFieldId) {
+    /** Private metadata reservation only. Recover a stored proposal before any further Native schema request. */
+    SourceSchemaEvolutionIntent reservePublishedNullableAddition(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, OptionalInt proposedFieldId) {
         var selected = requireTable(session, table);
-        var accepted = store.get().loadSnapshot(selected);
-        var control = nativeControl();
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
+            var catalogStore = store.get();
+            var accepted = catalogStore.loadSnapshot(selected);
+            var previous = catalogStore.reopenSchemaEvolutionIntent(owner.queryId(), accepted);
+            if (previous.isPresent()) {
+                return LanceSchemaEvolutionPlan.requireRecoveredNullableAddition(previous.orElseThrow(), accepted,
+                        column, proposedFieldId);
+            }
+            int allocatedFieldId = proposedFieldId.orElseThrow(() ->
+                    new IllegalArgumentException("New nullable proposal requires its nominated persistent field"));
+            var control = nativeControl();
             var next = LanceSchemaEvolutionPlan.add(accepted.table(), column, Map.of());
             var baseObservation = control.inputSchema(session,
                     accepted.table().columns().stream().map(LanceColumn::metadata).toList());
-            var targetObservation = control.inputSchema(session,
-                    next.columns().stream().map(LanceColumn::metadata).toList());
-            return LanceSchemaEvolutionPlan.nullableAdditionIntent(owner.queryId(), accepted, column, proposedFieldId,
-                    baseObservation, targetObservation);
+            var targetObservation = control.inputSchema(session, next.columns().stream().map(LanceColumn::metadata)
+                    .toList());
+            var intent = LanceSchemaEvolutionPlan.nullableAdditionIntent(owner.queryId(), accepted, column,
+                    allocatedFieldId, baseObservation, targetObservation);
+            catalogStore.recordSchemaEvolutionIntent(intent);
+            return intent;
         }
     }
 

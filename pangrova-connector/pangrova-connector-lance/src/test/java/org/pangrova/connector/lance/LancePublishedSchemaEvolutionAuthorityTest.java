@@ -32,6 +32,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicInteger;
 import javax.sql.DataSource;
 
@@ -82,8 +83,21 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 java.nio.ByteBuffer.wrap(addition.arrowFieldSchema())).getFields().get(0);
         assertThat(field).isEqualTo(org.apache.arrow.vector.types.pojo.Field.nullable("quality",
                 new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true)));
-        fixture.catalog().recordSchemaEvolutionIntent(intent);
-        fixture.catalog().recordSchemaEvolutionIntent(intent);
+        assertThat(store.reopenSchemaEvolutionIntent(EXECUTION, accepted)).isEmpty();
+        store.recordSchemaEvolutionIntent(intent);
+        var original = fixture.owner().get();
+        assertThat(fixture.anchors().yield(original)).isTrue();
+        fixture.owner().set(fixture.anchors().tryAcquire(EXECUTION, "recovery", "process-2", LEASE).orElseThrow());
+        var reopenedStore = new LanceCatalogStore(fixture.catalog());
+        var current = reopenedStore.loadSnapshot(reopenedStore.load(CATALOG, TENANT, TABLE));
+        var recovered = reopenedStore.reopenSchemaEvolutionIntent(EXECUTION, current).orElseThrow();
+        // No new Native observation and no nominated ID are needed to reopen this exact original proposal.
+        var same = LanceSchemaEvolutionPlan.requireRecoveredNullableAddition(recovered, current, column,
+                OptionalInt.empty());
+        assertThat(same.fieldAllocationId()).isEqualTo(intent.fieldAllocationId());
+        assertThat(same.change()).isEqualTo(addition);
+        assertThat(same.target().payload()).containsExactly(intent.target().payload());
+        assertThat(same.target().schemaSha256()).containsExactly(intent.target().schemaSha256());
         assertThat(fixture.catalog().load(intent.base().table().key()).orElseThrow().version()).isOne();
         try (var connection = source.getConnection(); var query = connection.prepareStatement("""
                 SELECT field_id,field_arrow_schema,field_allocation_id FROM managed_source_mutation_intents

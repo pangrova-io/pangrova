@@ -1,6 +1,8 @@
 package org.pangrova.connector.lance;
 
 import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 
 import org.pangrova.connector.api.metadata.SourceTableKey;
 
@@ -112,6 +114,17 @@ final class LanceCatalogStore {
         var snapshot = authority.snapshot(state(selector));
         return new Snapshot(decode(snapshot.table()), snapshot.reference());
     }
+    Optional<SourceSchemaEvolutionIntent> reopenSchemaEvolutionIntent(String executionId, Snapshot snapshot) {
+        requireCatalog(snapshot.table().catalog());
+        return authority.reopenSchemaEvolutionIntent(executionId,
+                new SourceSnapshot(state(snapshot.table()), snapshot.reference()));
+    }
+
+    void recordSchemaEvolutionIntent(SourceSchemaEvolutionIntent intent) {
+        requireCatalog(intent.base().reference().deployment().catalog());
+        authority.recordSchemaEvolutionIntent(intent);
+    }
+
     Optional<Snapshot> accepted(
             LanceOutputHandle output, List<byte[]> fragments,
             DistributedWriteCommitContext context) {

@@ -16,6 +16,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 
 /** Ordered logical declarations shared by V0 DDL and future exact published schema intents. */
 final class LanceSchemaEvolutionPlan {
@@ -140,6 +141,23 @@ final class LanceSchemaEvolutionPlan {
         var change = new SourceSchemaEvolutionIntent.AddNullableColumn(fieldId, column.name(),
                 new Schema(List.of(added)).serializeAsMessage());
         return intent(executionId, accepted, change, targetObservation.physicalSchemaSha256(), next);
+    }
+
+    /** Validate recovery against the same requested logical declaration without querying another schema fingerprint. */
+    static SourceSchemaEvolutionIntent requireRecoveredNullableAddition(SourceSchemaEvolutionIntent original,
+            LanceCatalogStore.Snapshot accepted, ConnectorTableMetadata.Column column, OptionalInt proposedFieldId) {
+        if (!(original.change() instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition)
+                || !column.name().equals(addition.targetName())
+                || (proposedFieldId.isPresent() && proposedFieldId.getAsInt() != addition.fieldId())) {
+            throw new IllegalArgumentException("Nullable addition differs from its original durable proposal");
+        }
+        var expected = intent(original.executionId(), accepted, original.change(), original.target().schemaSha256(),
+                add(accepted.table(), column, Map.of()));
+        // Reconstruct only canonical logical metadata, never the Native field observation or allocated identity.
+        if (!MessageDigest.isEqual(expected.target().payload(), original.target().payload())) {
+            throw new IllegalArgumentException("Nullable logical target differs from its original durable proposal");
+        }
+        return original;
     }
 
     private static SourceSchemaEvolutionIntent intent(String executionId, LanceCatalogStore.Snapshot accepted,
