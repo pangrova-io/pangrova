@@ -5615,6 +5615,7 @@ artifacts:
       pangrova-filesystem-oss: runtime
       pangrova-filesystem-s3: runtime
       pangrova-function-api: compile
+      pangrova-generation-api: compile
       pangrova-indexing-api: compile
       pangrova-observability-api: compile
       pangrova-observability-instrumentation: compile
@@ -5642,6 +5643,7 @@ artifacts:
         - pangrova-file
         - pangrova-filesystem-api
         - pangrova-function-api
+        - pangrova-generation-api
         - pangrova-observability-api
         - pangrova-observability-instrumentation
         - pangrova-observability-noop
