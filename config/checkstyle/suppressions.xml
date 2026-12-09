@@ -15,6 +15,16 @@
 
     When adding a new suppression: include a comment explaining WHY the
     suppression exists and, where possible, when it can be removed.
+
+    Enforcement of this ledger: .pangrova/scripts/tests/checkstyle-boundaries-test.py
+    fails when a files= pattern reaches no tracked source (build-output patterns
+    excepted) or a checks= name is absent from checkstyle.xml. Both kinds of stale
+    entry read as an approved exception while suppressing nothing, and a renamed or
+    deleted class silently frees its name to be exempted again later.
+
+    Only FileLength, MethodLength, ParameterNumber and CyclomaticComplexity are
+    severity=warning in checkstyle.xml; every other check here is severity=error and
+    blocks the build, so those entries are load-bearing rather than cosmetic.
 -->
 <suppressions>
 
@@ -58,31 +68,31 @@
 
     <!-- Unit tests -->
     <suppress files="[\\/]src[\\/]test[\\/]java[\\/]"
-              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|JavadocVariable|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass"/>
+              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass"/>
 
     <!-- Integration E2E tests (pangrova-testing/pangrova-testing-integration-tests) -->
     <suppress files="[\\/]pangrova-testing-integration-tests[\\/]src[\\/]test[\\/]java[\\/]org[\\/]pangrova[\\/]testing[\\/]integration[\\/]e2e[\\/]"
-              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|JavadocVariable|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength|CyclomaticComplexity"/>
+              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength|CyclomaticComplexity"/>
 
     <!-- Activation smoke suite (pangrova-testing/pangrova-testing-integration-tests) -->
     <suppress files="[\\/]pangrova-testing-integration-tests[\\/]src[\\/]test[\\/]java[\\/]org[\\/]pangrova[\\/]testing[\\/]integration[\\/]smoke[\\/]"
-              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|JavadocVariable|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass"/>
+              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass"/>
 
     <!-- Benchmark tests (pangrova-testing/pangrova-testing-benchmark) -->
     <suppress files="[\\/]pangrova-testing-benchmark[\\/]"
-              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|JavadocVariable|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength"/>
+              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength"/>
 
     <!-- Chaos suite (pangrova-testing/pangrova-testing-integration-tests) -->
     <suppress files="[\\/]pangrova-testing-integration-tests[\\/]src[\\/](main|test)[\\/]java[\\/]org[\\/]pangrova[\\/]testing[\\/]integration[\\/]chaos[\\/]"
-              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|JavadocVariable|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength|CyclomaticComplexity"/>
+              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength|CyclomaticComplexity"/>
 
     <!-- Fuzzer tests (pangrova-testing/pangrova-testing-fuzzer) -->
     <suppress files="[\\/]pangrova-testing-fuzzer[\\/]"
-              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|JavadocVariable|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength|CyclomaticComplexity"/>
+              checks="BanThreadSleep|BanSystemOut|MagicNumber|MissingJavadocMethod|JavadocType|LineLength|AnonInnerLength|HideUtilityClassConstructor|FinalClass|MethodLength|CyclomaticComplexity"/>
 
     <!-- Shared test fixtures (pangrova-testing/pangrova-testing-kit) -->
     <suppress files="[\\/]pangrova-testing-kit[\\/]src[\\/]main[\\/]"
-              checks="MagicNumber|MissingJavadocMethod|JavadocType|JavadocVariable|HideUtilityClassConstructor|FinalClass"/>
+              checks="MagicNumber|MissingJavadocMethod|JavadocType|HideUtilityClassConstructor|FinalClass"/>
 
     <!--
         TCK base classes hold @Test methods and follow the JUnit
@@ -106,7 +116,7 @@
         grammar rule. These can be long and have high cyclomatic complexity by
         design; the grammar is the source of truth, not the visitor size.
     -->
-    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]core[\\/]"
+    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]build[\\/]"
               checks="MethodLength|CyclomaticComplexity|NestedIfDepth"/>
 
     <!--
@@ -114,15 +124,15 @@
         Keep generated-shaped dispatch layout and dense AST imports readable while
         continuing to enforce correctness, braces, Javadoc, and unused imports.
     -->
-    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]core[\\/]build[\\/]AstBuilder\.java$"
+    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]build[\\/]AstBuilder\.java$"
               checks="AnnotationLocation|LeftCurly|EmptyLineSeparator|LineLength|FileLength|AvoidStarImport"/>
 
     <!-- Grammar/AST dispatch and printer classes intentionally enumerate many node types. -->
-    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]core[\\/]format[\\/](AstPrinter|StatementPrinter)\.java$"
+    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]format[\\/](AstPrinter|StatementPrinter)\.java$"
               checks="FileLength|AvoidStarImport|LineLength|EmptyLineSeparator"/>
-    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]core[\\/]build[\\/]Ast(DdlDml|Expression|ExtendedDdl|Dml)Builder\.java$"
+    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]build[\\/]Ast(DdlDml|Expression|ExtendedDdl|Dml)Builder\.java$"
               checks="FileLength|AvoidStarImport|EmptyLineSeparator"/>
-    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]core[\\/]parse[\\/]AntlrSqlParser\.java$"
+    <suppress files="[\\/]pangrova-parser[\\/]src[\\/]main[\\/]java[\\/]org[\\/]pangrova[\\/]parser[\\/]syntax[\\/]AntlrSqlParser\.java$"
               checks="FileLength"/>
 
     <!-- Immutable AST aggregate constructors preserve the public parser model contract. -->
@@ -206,7 +216,6 @@
         covers @-tag lines, but an explicit per-file suppression is more reliable
         for files with many verbose imports (e.g. generated code that slipped through).
     -->
-    <suppress checks="LineLength" files="package-info\.java$"/>
 
     <!--
         SQL strings, Regex patterns, and long log format strings in production code
@@ -270,7 +279,6 @@
          The canonical structural limits are in checkstyle.xml. Remove each
          exception when its owning behavior is simplified; do not widen them
          solely to obtain a passing build. -->
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]coordinator[\\/]StreamConfig\.java$" checks="CyclomaticComplexity"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]protocol[\\/]rest[\\/]task[\\/]TaskStatusReport\.java$" checks="CyclomaticComplexity"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]testing[\\/]integration[\\/]e2e[\\/]runner[\\/]QueryError\.java$" checks="CyclomaticComplexity"/>
 
@@ -287,7 +295,6 @@
          handle constructors stay as they are, since the record is already the payload.
          ==================================================================== -->
     <suppress files="[\\/]org[\\/]pangrova[\\/]query[\\/]api[\\/]audit[\\/]QueryAuditRecord\.java$" checks="ParameterNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]protocol[\\/]rest[\\/]task[\\/]TaskStats\.java$" checks="ParameterNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]protocol[\\/]rest[\\/]task[\\/]TaskStatusReport\.java$" checks="ParameterNumber"/>
 
     <!-- ====================================================================
@@ -326,20 +333,12 @@
          ==================================================================== -->
     <suppress files="[\\/]org[\\/]pangrova[\\/]client[\\/]jdbc[\\/]JdbcConnectionParams\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]client[\\/]jdbc[\\/]JdbcUrlParser\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]http[\\/]endpoint[\\/]CoordinatorHealthResource\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]http[\\/]endpoint[\\/]StreamingResource\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]indexing[\\/]lifecycle[\\/]IndexLifecycleMetrics\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]governance[\\/]core[\\/]quality[\\/]GovernanceStatementHandler\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]indexing[\\/]build[\\/]IndexBuildCoordinator\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]observability[\\/]sdk[\\/]profiling[\\/]QueryFlameGraphGenerator\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]operations[\\/]scaling[\\/]PredictiveScalingPolicy\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]protocol[\\/]rest[\\/]config[\\/]ShuffleConfig\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]resilience[\\/]degradation[\\/]DegradationThresholds\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]common[\\/]value[\\/]MemoryPressure\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]maintenance[\\/]MaintenanceConfig\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]maintenance[\\/]CompactionPolicy\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]maintenance[\\/]SnapshotExpirationPolicy\.java$" checks="MagicNumber"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]pipeline[\\/]StreamingWriterConfig\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]testing[\\/]integration[\\/]e2e[\\/]generator[\\/]ConnectorGenerators\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]testing[\\/]integration[\\/]e2e[\\/]generator[\\/]DataGenerators\.java$" checks="MagicNumber"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]testing[\\/]integration[\\/]e2e[\\/]runner[\\/]QueryError\.java$" checks="MagicNumber"/>
@@ -363,33 +362,17 @@
          ==================================================================== -->
     <suppress files="[\\/]org[\\/]pangrova[\\/]connector[\\/]iceberg[\\/]fs[\\/]IcebergFileSystemAccessor\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]connector[\\/]paimon[\\/]fs[\\/]PaimonFileSystemAccessor\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]http[\\/]endpoint[\\/]CoordinatorTaskResource\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]http[\\/]endpoint[\\/]SplitResource\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]http[\\/]endpoint[\\/]StreamingResource\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]indexing[\\/]lifecycle[\\/]IndexLifecycleMetrics\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]scheduler[\\/]admission[\\/]FairScheduler\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]task[\\/]TaskStateMachine\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]coordinator[\\/]worker[\\/]WorkerHealthScheduler\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]governance[\\/]core[\\/]quality[\\/]GovernanceStatementHandler\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]indexing[\\/]serde[\\/]TypeSerializerRegistry\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]metadata[\\/]catalog[\\/]registry[\\/]CatalogHealthMonitor\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]metadata[\\/]event[\\/]MetadataEventDispatcher\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]metadata[\\/]exception[\\/]MetadataResolutionException\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]metadata[\\/]exception[\\/]MetadataSyncException\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]metadata[\\/]object[\\/]TableMetadataSerializer\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]metadata[\\/]service[\\/]QueryLifecycleReport\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]observability[\\/]sdk[\\/]metrics[\\/]CacheStatsSnapshot\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]operations[\\/]scaling[\\/]EmergencyThreshold\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]operations[\\/]scaling[\\/]PredictiveScalingPolicy\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]operations[\\/]scaling[\\/]ScalingPolicy\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]planner[\\/]cache[\\/]SecurityPolicyChangeListener\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]common[\\/]value[\\/]MemoryPressure\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]worker[\\/]resource[\\/]ResourceMonitor\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]maintenance[\\/]MaintenanceConfig\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]maintenance[\\/]CompactionPolicy\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]maintenance[\\/]SnapshotExpirationPolicy\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]streaming[\\/]watermark[\\/]WatermarkTracker\.java$" checks="MissingJavadocMethod"/>
     <suppress files="[\\/]org[\\/]pangrova[\\/]worker[\\/]exchange[\\/]transport[\\/]TransportClientPool\.java$" checks="MissingJavadocMethod"/>
-    <suppress files="[\\/]org[\\/]pangrova[\\/]worker[\\/]result[\\/]BatchRejectedException\.java$" checks="MissingJavadocMethod"/>
 
 </suppressions>
