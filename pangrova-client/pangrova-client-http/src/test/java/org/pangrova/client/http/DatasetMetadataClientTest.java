@@ -7,6 +7,7 @@ import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.exception.PangrovaClientException;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
@@ -201,8 +202,12 @@ class DatasetMetadataClientTest {
                 .coordinatorPort(server.getAddress().getPort()).requestTimeout(Duration.ofMillis(300)).build()) {
             assertThatThrownBy(() -> rest.trainingDatasets().versionStatus(ID))
                     .isInstanceOf(PangrovaConnectionException.class)
-                    .satisfies(error -> assertThat(((PangrovaConnectionException) error).errorCode())
-                            .startsWith("DATASET_METADATA_REQUEST_"));
+                    .satisfies(error -> {
+                        var failure = (PangrovaConnectionException) error;
+                        assertThat(failure.errorCode()).isEqualTo(ClientFailureCode.REQUEST_TIMEOUT.code());
+                        assertThat(failure.failureCode()).contains(ClientFailureCode.REQUEST_TIMEOUT);
+                        assertThat(failure.getMessage()).contains("Dataset metadata request");
+                    });
             assertThat(received.await(1, TimeUnit.SECONDS)).isTrue();
             assertThat(calls).hasValue(1);
         } finally {

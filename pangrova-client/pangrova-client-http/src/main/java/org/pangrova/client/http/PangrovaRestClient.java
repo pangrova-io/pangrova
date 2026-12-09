@@ -24,6 +24,7 @@ import org.pangrova.common.client.query.SqlSessionRevisionResponse;
 import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.client.enums.CancelOutcome;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -40,6 +41,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -63,6 +66,10 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     private static final long RECOVERY_INTERVAL_MS = 1_000;
     private static final String OWNER_UNAVAILABLE = "QUERY_OWNER_UNAVAILABLE";
     private static final String RECOVERY_PENDING = "QUERY_RECOVERY_PENDING";
+    /** Connection conditions where the addressed endpoint, not the request, is the suspect. */
+    private static final Set<ClientFailureCode> FAILOVER_ELIGIBLE = Set.of(ClientFailureCode.CONNECTION_TIMEOUT,
+            ClientFailureCode.REQUEST_TIMEOUT, ClientFailureCode.CONNECTION_REFUSED,
+            ClientFailureCode.DNS_RESOLUTION_FAILED, ClientFailureCode.CONNECTION_FAILED);
 
     private final PangrovaRestClientConfig config;
     private final java.util.concurrent.ConcurrentMap<String,
@@ -494,7 +501,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                     }
                     ThreadSleeper.sleepQuietly(RECOVERY_INTERVAL_MS);
                     if (Thread.currentThread().isInterrupted()) {
-                        throw new PangrovaConnectionException("CONNECTION_INTERRUPTED",
+                        throw new PangrovaConnectionException(
+                                ClientFailureCode.CONNECTION_INTERRUPTED.code(),
                                 "Interrupted waiting for query retirement queryId=" + receipt.queryId(), failure);
                     }
                 }
@@ -539,7 +547,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             try {
                 return executor.execute(routing.bind(selected, request));
             } catch (PangrovaConnectionException failure) {
-                if (queryDeadlineOwnsTimeout(failure.errorCode(), remaining, config.requestTimeout(),
+                if (queryDeadlineOwnsTimeout(failure.failureCode(), remaining, config.requestTimeout(),
                         httpOwner.client().connectTimeout())) {
                     throw statusDeadline(failure);
                 }
@@ -599,22 +607,20 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     }
 
     /** A request deadline also bounds establishment of a fresh HTTP connection. */
-    static boolean queryDeadlineOwnsTimeout(String errorCode, long remainingMillis, Duration requestTimeout,
-            java.util.Optional<Duration> connectionTimeout) {
+    static boolean queryDeadlineOwnsTimeout(Optional<ClientFailureCode> code, long remainingMillis,
+            Duration requestTimeout, Optional<Duration> connectionTimeout) {
         if (remainingMillis == Long.MAX_VALUE) return false;
         Duration remaining = Duration.ofMillis(remainingMillis);
         if (remaining.compareTo(requestTimeout) > 0) return false;
-        return "REQUEST_TIMEOUT".equals(errorCode)
-                || ("CONNECTION_TIMEOUT".equals(errorCode)
+        ClientFailureCode failure = code.orElse(null);
+        return failure == ClientFailureCode.REQUEST_TIMEOUT
+                || (failure == ClientFailureCode.CONNECTION_TIMEOUT
                     && connectionTimeout.map(limit -> remaining.compareTo(limit) <= 0).orElse(true));
     }
 
     private static boolean canFailOver(PangrovaClientException failure) {
-        return failure instanceof PangrovaConnectionException && switch (failure.errorCode()) {
-            case "CONNECTION_TIMEOUT", "REQUEST_TIMEOUT", "CONNECTION_REFUSED",
-                    "DNS_RESOLUTION_FAILED", "CONNECTION_FAILED" -> true;
-            default -> false;
-        };
+        return failure instanceof PangrovaConnectionException
+                && failure.failureCode().filter(FAILOVER_ELIGIBLE::contains).isPresent();
     }
 
     // ---- internal HTTP helpers ----

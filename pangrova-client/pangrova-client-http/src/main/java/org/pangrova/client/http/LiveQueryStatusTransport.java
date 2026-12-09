@@ -2,6 +2,7 @@ package org.pangrova.client.http;
 
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.client.http.enums.HttpExchangePurpose;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.QueryStatusResponse;
@@ -72,7 +73,7 @@ final class LiveQueryStatusTransport {
     }
 
     static PangrovaConnectionException statusDeadline(String queryId, Throwable cause) {
-        return new PangrovaConnectionException("QUERY_STATUS_DEADLINE_EXCEEDED",
+        return new PangrovaConnectionException(ClientFailureCode.QUERY_STATUS_DEADLINE_EXCEEDED.code(),
                 "Query deadline exceeded waiting for state queryId=" + queryId, cause);
     }
 

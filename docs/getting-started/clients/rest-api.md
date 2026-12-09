@@ -480,9 +480,15 @@ carrying `error_code` as `errorCode()`. An Iceberg REST catalog error body
 `errorCode()` is the published `type`, such as `NoSuchTableException` or
 `NotAuthorizedException`, so a caller classifies on the catalog contract instead
 of the status alone. A catalog body missing `type` or `message` is malformed and
-raises `PangrovaProtocolException` with `HTTP_<status>`. An expired per-request
-deadline is always reported as the operation's `*_REQUEST_TIMEOUT` code, never
-as the generic `*_REQUEST_FAILED`.
+raises `PangrovaProtocolException` with `HTTP_<status>`. A failure the client detects on its own side
+carries a code from the shared client failure catalog on every HTTP channel, retried control request and
+bounded file, Dataset and diagnostic transfer alike: `REQUEST_TIMEOUT` when a per-request deadline expires,
+`CONNECTION_TIMEOUT` when a connection does not establish, `CONNECTION_REFUSED`, `DNS_RESOLUTION_FAILED`,
+`INTERRUPTED`, `CONNECTION_INTERRUPTED` and `CONNECTION_FAILED`. The channel is named in the message, for
+example `Dataset read request deadline expired`, rather than being invented as a code the catalog cannot
+resolve, so a caller branches on one taxonomy no matter which SDK method it called. The JDBC driver reports
+the timeout codes as `SQLTimeoutException` (SQLSTATE `HYT00`) and treats the connection codes as the
+endpoint's fault.
 
 ### Authentication Headers
 

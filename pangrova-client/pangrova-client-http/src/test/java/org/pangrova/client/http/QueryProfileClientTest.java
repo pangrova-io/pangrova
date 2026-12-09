@@ -9,6 +9,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.client.http.enums.QueryProfileSource;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.exception.PangrovaClientException;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
@@ -282,8 +283,12 @@ class QueryProfileClientTest {
                 .coordinatorPort(delayed.getAddress().getPort()).requestTimeout(Duration.ofMillis(600)).build()) {
             assertThatThrownBy(() -> rest.queryDiagnostics().profile(ID, QueryProfileSource.CURRENT_COORDINATOR))
                     .isInstanceOf(PangrovaConnectionException.class)
-                    .satisfies(error -> assertThat(((PangrovaConnectionException) error).errorCode())
-                            .isEqualTo("QUERY_DIAGNOSTICS_REQUEST_TIMEOUT"));
+                    .satisfies(error -> {
+                        var failure = (PangrovaConnectionException) error;
+                        assertThat(failure.errorCode()).isEqualTo(ClientFailureCode.REQUEST_TIMEOUT.code());
+                        assertThat(failure.failureCode()).contains(ClientFailureCode.REQUEST_TIMEOUT);
+                        assertThat(failure.getMessage()).contains("Query diagnostics request");
+                    });
             assertThat(latch.await(1, TimeUnit.SECONDS)).isTrue();
             assertThat(calls).hasValue(3);
         } finally {
