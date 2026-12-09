@@ -375,10 +375,15 @@ final class LeafStageDispatcher {
                 throw new IllegalStateException(
                         "Exact durable partition window is not claimable by the current execution owner");
             }
+            Map<String, DurableStageRuntime.PreparedTask> tasks = new HashMap<>();
             var candidates = prepared.stream().filter(DurableStageRuntime.PreparedTask.class::isInstance)
                     .map(DurableStageRuntime.PreparedTask.class::cast)
-                    .map(task -> new StagePartitionDispatcher.Candidate(task.request(), task.worker())).toList();
-            var issued = partitions.dispatchCohort(candidates).iterator();
+                    .map(task -> {
+                        tasks.put(task.request().taskRequest().getAttempt().getTaskId(), task);
+                        return new StagePartitionDispatcher.Candidate(task.request(), task.worker());
+                    }).toList();
+            var issued = partitions.dispatchCohort(candidates, bound -> input.durable().registerBeforeSend(
+                    tasks.get(bound.taskRequest().getAttempt().getTaskId()), bound)).iterator();
             for (var partition : prepared) {
                 if (partition instanceof DurableStageRuntime.PreparedTask task) {
                     var dispatch = issued.next();

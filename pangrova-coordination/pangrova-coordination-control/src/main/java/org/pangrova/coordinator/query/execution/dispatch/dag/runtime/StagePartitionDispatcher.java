@@ -76,7 +76,8 @@ public final class StagePartitionDispatcher {
                         allocate.apply(candidate.request()), "Original SDK allocation is missing")));
     }
 
-    private List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend) {
+    /** Attaches existing task-local control after durable issuance and before the first network call for each task. */
+    public List<Issued> dispatchCohort(List<Candidate> candidates, Consumer<SubmitTaskRequest> beforeSend) {
         return dispatchCohort(candidates, beforeSend,
                 candidate -> canceller.issuanceFact(candidate.request(), candidate.worker()));
     }

@@ -775,6 +775,7 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         return new DurableStageRuntime(stages.prepareExecution(key, current), new DurableStageRuntime.Dependencies(
                 stages, workers,
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty()), () -> 9, Duration.ofMinutes(2),
+                (task, issued) -> { throw new AssertionError("Winner replay must not issue a Worker"); },
                 (task, acknowledgement) -> { throw new AssertionError("Winner replay must not dispatch a Worker"); },
                 ModelAuthorityFixtures.artifacts().exchanges(dataSource),
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(), tracker::placementLoad));

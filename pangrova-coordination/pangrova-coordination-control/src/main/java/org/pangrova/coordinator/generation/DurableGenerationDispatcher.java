@@ -13,7 +13,13 @@ import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.scheduler.placement.WorkerCapabilityMatcher;
 import org.pangrova.coordinator.worker.WorkerManager;
+import org.pangrova.generation.api.execution.GenerationMultipartControl;
 import org.pangrova.generation.api.page.GenerationLease;
+import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime.PreparedTask;
+import org.pangrova.persistence.generation.api.execution.GenerationMultipartJournal;
+import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
+import org.pangrova.protocol.v2.TabularOutputCohort;
+import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,6 +32,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -53,6 +60,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
     private final GenerationPollLifecycle pollLifecycle = new GenerationPollLifecycle();
 
     private final GenerationJobStore store;
+    private final GenerationMultipartJournal multipartJournal;
     private final Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator;
     private final TaskScheduler scheduler;
     private final WorkerManager workerManager;
@@ -85,6 +93,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             GenerationExecutionOwnership executionOwnership,
             org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore stages,
             org.pangrova.persistence.generation.api.exchange.GenerationStageExchangeStore exchanges,
+            GenerationMultipartJournal multipartJournal,
             org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchEngine dagEngine,
             Consumer<org.pangrova.generation.api.job.GenerationJob> snapshotValidator) {}
 
@@ -108,6 +117,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         Objects.requireNonNull(settings, "settings must not be null");
         this.store = Objects.requireNonNull(
                 dependencies.store(), "store must not be null");
+        this.multipartJournal = Objects.requireNonNull(dependencies.multipartJournal(), "multipartJournal");
         this.snapshotValidator = Objects.requireNonNull(
                 dependencies.snapshotValidator(), "snapshotValidator must not be null");
         this.scheduler = Objects.requireNonNull(
@@ -144,7 +154,8 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         var runtime = new org.pangrova.coordinator.query.execution.dispatch.dag.control
                 .DurableStageRuntime.Dependencies(
                 dependencies.stages(), workerManager, scheduler, epochSupplier, leaseDuration,
-                this::registerGraphAttempt, dependencies.exchanges(), traceContexts, taskTracker::placementLoad);
+                this::registerGraphBeforeSend, this::attachGraphAcknowledgement,
+                dependencies.exchanges(), traceContexts, taskTracker::placementLoad);
         this.graphs = new org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs(
                 new org.pangrova.coordinator.generation.runtime.DurableGenerationGraphs.Dependencies(
                         store, runtime, dependencies.dagEngine(), retryBackoff), clock);
@@ -298,16 +309,57 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
                 && worker.availableMemoryBytes() - requestedMemory >= reserved;
     }
 
-    private void registerGraphAttempt(
-            org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime.PreparedTask task,
-            java.util.concurrent.CompletableFuture<DispatchResult> acknowledgement) {
-        String taskId = task.request().taskRequest().getAttempt().getTaskId();
-        var attempt = new ActiveAttempt(task.lease(), task.worker(), task.lease().expiresAt(),
-                task.request().taskRequest().getResourceGrant().getNativeMemoryBytes());
+    private void registerGraphBeforeSend(PreparedTask task, SubmitTaskRequest bound) {
+        var identity = bound.taskRequest().getAttempt();
+        String taskId = identity.getTaskId();
+        var attempt = graphAttempt(task, identity);
+        if (supportsMultipartControl(bound)) {
+            attempt.multipart = new GenerationMultipartTaskControl(multipartJournal, task.evidence(),
+                    () -> active.get(taskId) == attempt ? attempt.confirmedLease() : null, clock);
+        }
         if (active.putIfAbsent(taskId, attempt) != null) {
             throw new IllegalStateException("Duplicate exact durable graph task identity");
         }
+    }
+
+    private void attachGraphAcknowledgement(PreparedTask task,
+            java.util.concurrent.CompletableFuture<DispatchResult> acknowledgement) {
+        String taskId = task.request().taskRequest().getAttempt().getTaskId();
+        // A deadline failure can precede entry into transport. Keep the same
+        // committed lease for ordinary drain/retry, but without a multipart control.
+        var attempt = active.computeIfAbsent(taskId, ignored -> graphAttempt(task, null));
+        if (attempt.prepared != task) {
+            throw new IllegalStateException("Duplicate exact durable graph task identity");
+        }
+        // The prepared evidence is needed during submission only. Release the
+        // graph snapshot once the acknowledgement belongs to this active attempt.
+        attempt.prepared = null;
         acknowledgement.whenComplete((result, failure) -> onDispatchSettled(taskId, result, failure));
+    }
+
+    private static ActiveAttempt graphAttempt(PreparedTask task, TaskAttemptId boundIdentity) {
+        return new ActiveAttempt(task.lease(), task.worker(), task.lease().expiresAt(),
+                task.request().taskRequest().getResourceGrant().getNativeMemoryBytes(), task, boundIdentity);
+    }
+
+    private static boolean supportsMultipartControl(SubmitTaskRequest bound) {
+        return bound.taskRequest().getOperatorBindingsList().stream()
+                .filter(binding -> binding.hasOutputArtifact())
+                .map(binding -> binding.getOutputArtifact())
+                .filter(output -> output.getTabularOutputCohort()
+                        == TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
+                .anyMatch(output -> output.hasStorageAuthority()
+                        && ArtifactStorageAuthorityContract.qualifiedVersionProvider(output.getStorageAuthority())
+                                .isPresent()
+                        && output.getStorageAuthority().getExactRevisionScopeSha256().size() == 32);
+    }
+
+    /** Internal task control for an already-issued canonical attempt. No capability is exposed to a client. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<GenerationMultipartControl> multipartControl(TaskAttemptId issued) {
+        var attempt = active.get(issued.getTaskId());
+        return attempt != null && issued.equals(attempt.boundIdentity)
+                ? Optional.ofNullable(attempt.multipart) : Optional.empty();
     }
 
     private void dispatch(GenerationLease lease, Instant now) {
@@ -615,6 +667,9 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         private final GenerationLease lease;
         private final WorkerInfo worker;
         private final long memoryGrantBytes;
+        private PreparedTask prepared;
+        private final TaskAttemptId boundIdentity;
+        private GenerationMultipartControl multipart;
         private volatile Instant expiresAt;
         private volatile boolean acknowledged;
         private volatile boolean cancelling;
@@ -623,10 +678,21 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         private ActiveAttempt(
                 GenerationLease lease, WorkerInfo worker, Instant expiresAt,
                 long memoryGrantBytes) {
+            this(lease, worker, expiresAt, memoryGrantBytes, null, null);
+        }
+
+        private ActiveAttempt(GenerationLease lease, WorkerInfo worker, Instant expiresAt,
+                long memoryGrantBytes, PreparedTask prepared, TaskAttemptId boundIdentity) {
             this.lease = lease;
             this.worker = worker;
             this.expiresAt = expiresAt;
             this.memoryGrantBytes = memoryGrantBytes;
+            this.prepared = prepared;
+            this.boundIdentity = boundIdentity;
+        }
+
+        private GenerationLease confirmedLease() {
+            return lease.withConfirmedExpiry(expiresAt);
         }
     }
 }

@@ -652,6 +652,7 @@ final class QueryBootstrap {
                         artifactStores.stages(
                                 metadataDataSource),
                         artifactStores.exchanges(metadataDataSource),
+                        artifactStores.multipart(metadataDataSource),
                         queryDispatcher.dagEngine(), this::validateArtifactSnapshot),
                 new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                         config.artifactDispatchLease(), config.artifactDispatchRetryDelay(),
