@@ -2755,7 +2755,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 new org.pangrova.coordinator.query.execution.dispatch.task.file.RemoveStageTask(
                         fileAccess, fileClient, fileClient));
         if (featureAccessControl != null) {
-            var aiStores = org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores.jdbc(
+            var aiStores = org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores.jdbc(
                     stateStoreDataSource, ModelAuthorityFixtures.artifacts().builds(stateStoreDataSource));
             var exports = new org.pangrova.coordinator.feature.DurableFeatureExportService(
                     aiStores.catalogExports(),

@@ -69,7 +69,7 @@ import org.pangrova.protocol.v2.TaskState;
 import com.google.protobuf.ByteString;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.metadata.testinfra.GenerationAuthorityFixtures;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -151,7 +151,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         GenerationAuthorityFixtures.provision(ds, tenant, "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
         var jobs = artifacts.builds(ds);
-        var lifecycle = AiInfrastructureStores.trainingDatasets(ds, jobs, artifacts.authority(),
+        var lifecycle = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         var intent = new Intent("alice", scope);
         byte[] schema = trainingSchema().toByteArray();
@@ -598,7 +598,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         GenerationAuthorityFixtures.provision(ds, id.tenantId(), "alice", scope);
         var artifacts = ModelAuthorityFixtures.artifacts();
         var jobs = artifacts.builds(ds);
-        var lifecycle = AiInfrastructureStores.trainingDatasets(ds, jobs, artifacts.authority(),
+        var lifecycle = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         var intent = new Intent("alice", scope);
         byte[] schema = trainingSchema().toByteArray();
@@ -811,7 +811,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
             assertThat(indexed.ranges()).containsExactly(new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
                     .IndexedRange(expected.get(0), 2, 3), new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore
                     .IndexedRange(expected.get(1), 0, 4));
-            var reopened = AiInfrastructureStores.trainingDatasets(ds, jobs, artifacts.authority(),
+            var reopened = DataCatalogStores.trainingDatasets(ds, jobs, artifacts.authority(),
                     new JdbcExecutionTransactionFence());
             var pageOne = reopened.indexedPage(key, manifest, intent, 2, 7, 8, 2, Instant.now());
             assertThat(pageOne.stop()).isEqualTo(3);
@@ -925,7 +925,7 @@ class TrainingDatasetPublicationLifecycleIntegrationTest extends ContainerTestBa
         assertThat(page).singleElement().satisfies(receipt -> assertThat(receipt.s3VersionId()).isEqualTo("version-one"));
         // Lost delete reply: reopening the database returns the same bounded page without rebuilding the seal.
         var artifacts = ModelAuthorityFixtures.artifacts();
-        var restarted = AiInfrastructureStores.trainingDatasets(ds, artifacts.builds(ds), artifacts.authority(),
+        var restarted = DataCatalogStores.trainingDatasets(ds, artifacts.builds(ds), artifacts.authority(),
                 new JdbcExecutionTransactionFence());
         assertThat(restarted.artifactReclaimCandidates(key, 1, expired, Optional.empty())).isEqualTo(page);
         assertThat(restarted.recordArtifactReclaimed(key, page.get(0), expired)).isTrue();

@@ -965,8 +965,8 @@ publication routing and generic immutable read binding live in `pangrova-generat
 branch; query-side retrieval planning selects the capability and handles permitted exact-plan
 fallback. Task-local materialization still verifies the exact source object coverage and checksum.
 
-AI Control owns the catalog export request and transaction adapter, exposed by
-`ai.control.assembly.AiInfrastructureStores` as a catalog-export port. Process assembly supplies
+AI Control owns the catalog export request; the persistence transaction adapter is exposed by
+`persistence.ai.postgresql.controlplane.DataCatalogStores` as a catalog-export port. Process assembly supplies
 the real job-submission transaction provider explicitly; the AI factory has no default Metadata
 lookup. It inserts the generic build and Feature View/Training Dataset association on one
 connection, and rolls back both on failure. Generic job/stage/exchange ports currently belong to

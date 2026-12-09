@@ -82,8 +82,8 @@ with the real `JdbcCurrentDirectRoleReader`, then explicitly passes it to
 the managed-source and generated-write consumers. The instance factory supplies that adapter to build, stage, exchange,
 publication and generated-submission stores; it has no static current-authority
 singleton, default model provider or mutable global injection point.
-AI Control's catalog-export adapter receives `GenerationJobSubmissionTransactions`
-explicitly from `ai.control.assembly.AiInfrastructureStores`, whose caller supplies
+The persistence catalog-export adapter receives `GenerationJobSubmissionTransactions`
+explicitly through `persistence.ai.postgresql.controlplane.DataCatalogStores`, whose caller supplies
 the real job store with its injected authority. AI Control no longer imports Metadata runtime or its test-jar;
 cross-domain authority tests belong to Testing Integration. Its build insertion and catalog association remain on
 one connection; an authority failure rolls back the whole export transaction.

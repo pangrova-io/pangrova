@@ -6,7 +6,7 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.coordinator.feature.TrainingDatasetRetentionMaintenance;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.generation.api.publication.GenerationManifest;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 
@@ -55,7 +55,7 @@ final class DatasetRetentionPollOracle {
         assertThat(acknowledged).hasSize(4);
         assertThat(digests(db)).isEqualTo(8);
         var stores = ModelAuthorityFixtures.artifacts();
-        var restarted = AiInfrastructureStores.trainingDatasets(db, stores.builds(db), stores.authority(),
+        var restarted = DataCatalogStores.trainingDatasets(db, stores.builds(db), stores.authority(),
                 new JdbcExecutionTransactionFence());
         assertThat(poll(restarted, jobs, manifest, expired, storage)).isFalse();
         assertThat(digests(db)).isEqualTo(8);
