@@ -20,6 +20,7 @@
 #include <future>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,6 +52,7 @@
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/arrow/Bridge.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace pangrova::lance::test {
 namespace {
@@ -440,6 +442,45 @@ TEST_F(LanceBatchReaderTest, ReadsVectorPayloadWithStableDimension) {
   EXPECT_FLOAT_EQ(elements->valueAt(1), 0.1f);
   EXPECT_FLOAT_EQ(elements->valueAt(2), 0.2f);
   EXPECT_FLOAT_EQ(elements->valueAt(3), 0.3f);
+}
+
+TEST_F(LanceBatchReaderTest, ExactSdkTemporalProjectionKeepsNestedMicroseconds) {
+  using facebook::velox::test::VectorMaker;
+  const auto path = (tmpDir_ / "precise-media-clock.lance").string();
+  VectorMaker maker(pool_.get());
+  auto ids = maker.flatVector<int64_t>({1, 2, 3, 4, 5});
+  auto millis = maker.flatVectorNullable<int64_t>(
+      {0, 1, 45'296'123, 86'399'999, std::nullopt}, TIME());
+  auto micros = maker.flatVectorNullable<int64_t>(
+      {1, 1001, 45'296'123'456, 86'399'999'999, std::nullopt}, TIME_MICRO_UTC());
+  const std::vector<vector_size_t> offsets{0, 1, 2, 3, 4};
+  auto clock = maker.rowVector({"ms", "us", "samples"},
+      {millis, micros, maker.arrayVector(offsets, micros)});
+  auto input = maker.rowVector({"id", "clock"}, {ids, clock});
+  const auto storedType = std::dynamic_pointer_cast<const RowType>(input->type());
+  const auto config = createConfig(path, "precise-media-clock", storedType);
+  LanceBatchWriter writer(pool_, storedType, config);
+  writer.writeBatch(input);
+  const auto fragment = writer.finish();
+  ASSERT_EQ(commitFragment(config, fragment), 1);
+
+  // The independently reopened exact SDK snapshot retains the declared scalar
+  // and nested list temporal types, including sub-millisecond values and NULL.
+  auto expected = maker.rowVector({"clock", "id"}, {clock, ids});
+  const auto projection = std::dynamic_pointer_cast<const RowType>(expected->type());
+  PartitionedTestDatasetReader reader(pool_.get(), projection, path, 1, {"clock", "id"});
+  vector_size_t seen = 0;
+  while (auto batch = reader.next(2)) {
+    ASSERT_GT(batch->size(), 0);
+    ASSERT_LE(batch->size(), 2);
+    ASSERT_EQ(*batch->type(), *projection);
+    for (vector_size_t row = 0; row < batch->size(); ++row) {
+      ASSERT_LT(seen, expected->size());
+      EXPECT_TRUE(expected->equalValueAt(batch.get(), seen, row)) << "row " << seen;
+      ++seen;
+    }
+  }
+  EXPECT_EQ(seen, expected->size());
 }
 
 // ---------------------------------------------------------------------------

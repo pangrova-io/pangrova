@@ -3,6 +3,7 @@ package org.pangrova.connector.lance;
 import org.pangrova.types.enums.VectorElementType;
 import org.pangrova.types.ArrayType;
 import org.pangrova.types.MapType;
+import org.pangrova.types.NullOnlyType;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 import org.pangrova.types.RowField;
@@ -80,6 +81,7 @@ public record LanceColumn(String name, PangrovaType type, TypeSignature signatur
                     Math.toIntExact(parameters.get(1).longValue()));
             case "VARCHAR" -> new VarcharType(Math.toIntExact(parameters.get(0).longValue()));
             case "CHAR" -> new CharType(Math.toIntExact(parameters.get(0).longValue()));
+            case "NULL_ONLY" -> NullOnlyType.INSTANCE;
             case "REAL" -> RealType.INSTANCE;
             case "INTERVAL_DAY_TIME" -> IntervalDayTimeType.INSTANCE;
             case "INTERVAL_YEAR_MONTH" -> IntervalYearMonthType.INSTANCE;
