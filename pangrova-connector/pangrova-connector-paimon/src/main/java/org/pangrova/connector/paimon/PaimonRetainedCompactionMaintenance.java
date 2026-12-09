@@ -26,6 +26,7 @@ import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -104,6 +105,30 @@ final class PaimonRetainedCompactionMaintenance implements CompactionMaintenance
             return session.nextPage(cursor, checkpoint);
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot reopen retained Paimon compaction page", failure);
+        }
+    }
+
+    @Override
+    public synchronized Optional<PlanPageSource> planPages(CompactionPlan plan, Runnable checkpoint) {
+        requirePlan(plan);
+        return Optional.of(visitor -> visitOriginalPlan(plan, visitor, checkpoint));
+    }
+
+    private synchronized void visitOriginalPlan(CompactionPlan plan, Consumer<CompactionPlanPage> visitor,
+            Runnable checkpoint) {
+        requirePlan(plan);
+        try (var session = open(original(), plan.budget(), checkpoint)) {
+            var cursor = CompactionPlanPage.Cursor.start(plan);
+            while (true) {
+                checkpoint.run();
+                var page = session.nextPage(cursor, checkpoint);
+                visitor.accept(page);
+                checkpoint.run();
+                if (page.next().isEmpty()) return;
+                cursor = page.next().orElseThrow();
+            }
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Cannot traverse original retained Paimon compaction plan", failure);
         }
     }
 

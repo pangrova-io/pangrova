@@ -1,6 +1,7 @@
 package org.pangrova.table.api.maintenance;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 
@@ -18,6 +19,25 @@ public interface CompactionPageAuthority {
 
     /** Reads exact durable state for this cursor, including an earlier terminal acknowledgement. */
     Optional<State> load(CompactionPlanPage.Cursor cursor);
+
+    /**
+     * Optional metadata-only preparation under the original run. No physical
+     * attempt may be created until the complete provider plan is sealed.
+     */
+    default Optional<PlanPreparation> planPreparation(CompactionPlan plan) {
+        return Optional.empty();
+    }
+
+    interface PlanPreparation {
+        /** The complete original cursor chain ends at its exact terminal page. */
+        boolean sealed();
+
+        /** Appends or observes an identical original metadata page, without issuing it. */
+        void append(CompactionPlanPage page);
+
+        /** Reads one exact page only from the sealed original plan. */
+        CompactionPlanPage page(CompactionPlanPage.Cursor cursor);
+    }
 
     /**
      * Atomically persists this exact page and its one attempt per group before any Worker's stage starts.

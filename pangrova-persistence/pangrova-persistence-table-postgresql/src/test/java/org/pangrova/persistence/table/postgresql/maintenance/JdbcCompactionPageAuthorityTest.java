@@ -13,6 +13,7 @@ import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
@@ -20,6 +21,7 @@ import javax.sql.DataSource;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.SQLException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.time.Instant;
 import java.util.List;
@@ -90,6 +92,44 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
         var conflict = new CompactionPlanPage(page.cursor(), List.of(group), Optional.empty());
         assertThrows(TableControlException.class, () -> authority.issue(conflict));
         assertEquals(state, authority.load(page.cursor()).orElseThrow());
+    }
+
+    @Test
+    void terminalRunRetiresOnlyUnissuedPreparedMetadata() throws Exception {
+        verifyPreparedRetirement(dataSource);
+    }
+
+    static void verifyPreparedRetirement(DataSource dataSource) throws SQLException {
+        var authority = new JdbcCompactionPageAuthority(dataSource);
+        var cursor = createPage(dataSource).cursor();
+        var plan = cursor.plan();
+        var scope = new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), OptionalInt.empty());
+        var next = new CompactionPlanPage.Cursor(plan, 1, Optional.of("next"));
+        var first = new CompactionPlanPage(cursor, List.of(new CompactionPlan.Group(
+                0, scope, "d".repeat(64), "inventory-0", 1, 10, 10)), Optional.of(next));
+        var last = new CompactionPlanPage(next, List.of(new CompactionPlan.Group(
+                1, scope, "e".repeat(64), "inventory-1", 1, 10, 10)), Optional.empty());
+        var preparation = authority.planPreparation(plan).orElseThrow();
+        preparation.append(first);
+        preparation.append(last);
+        assertTrue(preparation.sealed());
+        var issued = authority.issue(first);
+        assertEquals(first, issued.issued().page());
+        var history = new JdbcTableControlMaintenanceStore(dataSource);
+        var running = history.findRun(plan.run().runId()).orElseThrow();
+        history.applyTerminalTransition(new MaintenanceRunTransition(running,
+                running.finished(MaintenanceRunState.FAILED, running.versionBefore(),
+                        Map.of("reason", "ordinary pre-stage termination"), Instant.now())));
+        assertEquals(issued, new JdbcCompactionPageAuthority(dataSource).load(cursor).orElseThrow());
+        try (var conn = dataSource.getConnection(); var query = conn.prepareStatement("""
+                SELECT count(*) FROM compaction_prepared_plan_pages WHERE run_id=?
+                """)) {
+            query.setObject(1, plan.run().runId());
+            try (var rows = query.executeQuery()) {
+                assertTrue(rows.next());
+                assertEquals(0, rows.getLong(1));
+            }
+        }
     }
 
     @Test

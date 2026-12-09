@@ -27,6 +27,7 @@ public final class CompactionPageExecution {
     private final CompactionPageAuthority authority;
     private final DeferredStageExecutor stages;
     private final LongSupplier monotonicNanos;
+    private final boolean prepareBeforeIssue;
 
     public CompactionPageExecution(CompactionMaintenance connector, CompactionPageAuthority authority,
             StageExecutor stages) {
@@ -35,15 +36,16 @@ public final class CompactionPageExecution {
 
     public CompactionPageExecution(CompactionMaintenance connector, CompactionPageAuthority authority,
             StageExecutor stages, LongSupplier monotonicNanos) {
-        this(connector, authority, synchronous(stages), monotonicNanos);
+        this(connector, authority, synchronous(stages), monotonicNanos, false);
     }
 
     private CompactionPageExecution(CompactionMaintenance connector, CompactionPageAuthority authority,
-            DeferredStageExecutor stages, LongSupplier monotonicNanos) {
+            DeferredStageExecutor stages, LongSupplier monotonicNanos, boolean prepareBeforeIssue) {
         this.connector = Objects.requireNonNull(connector, "connector");
         this.authority = Objects.requireNonNull(authority, "maintenance authority");
         this.stages = Objects.requireNonNull(stages, "stage executor");
         this.monotonicNanos = Objects.requireNonNull(monotonicNanos, "monotonic clock");
+        this.prepareBeforeIssue = prepareBeforeIssue;
     }
 
     private static DeferredStageExecutor synchronous(StageExecutor stages) {
@@ -54,7 +56,7 @@ public final class CompactionPageExecution {
     /** Internal Worker execution candidate. The scheduler must use advanceAvailable to yield on pending work. */
     public static CompactionPageExecution withDeferredStages(CompactionMaintenance connector,
             CompactionPageAuthority authority, DeferredStageExecutor stages) {
-        return new CompactionPageExecution(connector, authority, stages, System::nanoTime);
+        return new CompactionPageExecution(connector, authority, stages, System::nanoTime, true);
     }
 
     /**
@@ -81,7 +83,7 @@ public final class CompactionPageExecution {
         Objects.requireNonNull(requested, "requested cursor");
         Objects.requireNonNull(requireAuthority, "authority fence").run();
         var state = authority.load(requested).orElseGet(() -> issue(requested,
-                prepared.orElseGet(() -> connector.nextPage(requested, requireAuthority)), requireAuthority));
+                prepared.orElseGet(() -> plannedPage(requested, requireAuthority)), requireAuthority));
         var issued = state.issued();
         requireCursor(requested, issued.page());
         if (prepared.isPresent() && !prepared.orElseThrow().equals(issued.page())) {
@@ -267,6 +269,29 @@ public final class CompactionPageExecution {
                 throw new IllegalArgumentException("Invalid number of completed compaction pages");
             }
         }
+    }
+
+    private CompactionPlanPage plannedPage(CompactionPlanPage.Cursor requested, Runnable requireAuthority) {
+        if (prepareBeforeIssue) {
+            var preparation = authority.planPreparation(requested.plan());
+            var source = preparation.isPresent() ? connector.planPages(requested.plan(), requireAuthority)
+                    : Optional.<CompactionMaintenance.PlanPageSource>empty();
+            if (preparation.isPresent() && source.isPresent()) {
+                var plan = preparation.orElseThrow();
+                if (!plan.sealed()) {
+                    source.orElseThrow().visit(page -> {
+                        requireAuthority.run();
+                        plan.append(page);
+                    });
+                    requireAuthority.run();
+                    if (!plan.sealed()) {
+                        throw new IllegalStateException("Compaction original metadata preparation is incomplete");
+                    }
+                }
+                return plan.page(requested);
+            }
+        }
+        return connector.nextPage(requested, requireAuthority);
     }
 
     private CompactionPageAuthority.State issue(CompactionPlanPage.Cursor requested,

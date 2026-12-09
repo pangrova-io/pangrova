@@ -1,6 +1,7 @@
 package org.pangrova.persistence.table.postgresql.maintenance;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
@@ -120,6 +121,11 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
     }
 
     @Override
+    public Optional<PlanPreparation> planPreparation(CompactionPlan plan) {
+        return Optional.of(new JdbcCompactionPreparedPlan(dataSource, plan));
+    }
+
+    @Override
     public State issue(CompactionPlanPage page) {
         UUID runId = page.cursor().plan().run().runId();
         long pageOrdinal = page.cursor().ordinal();
@@ -138,6 +144,7 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
                     return state;
                 }
                 requireSettledPredecessor(conn, runId, page.cursor());
+                boolean prepared = JdbcCompactionPreparedPlan.requireIssuance(conn, page);
                 insertPage(conn, page);
                 List<CompactionStage.Attempt> attempts = new ArrayList<>(page.groups().size());
                 for (var group : page.groups()) {
@@ -146,6 +153,7 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
                     insertAttempt(conn, runId, pageOrdinal, attempt);
                     attempts.add(attempt);
                 }
+                if (prepared) JdbcCompactionPreparedPlan.consume(conn, page);
                 conn.commit();
                 var immutableAttempts = List.copyOf(attempts);
                 return new State(new Issued(page, immutableAttempts), Optional.empty());

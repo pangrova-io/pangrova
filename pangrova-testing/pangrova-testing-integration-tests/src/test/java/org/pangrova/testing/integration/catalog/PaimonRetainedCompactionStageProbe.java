@@ -8,6 +8,7 @@ import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.coordination.api.lease.LeaseEntry;
+import org.pangrova.coordinator.query.statement.CompactionPageExecution;
 import org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
@@ -49,6 +50,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -85,7 +87,7 @@ final class PaimonRetainedCompactionStageProbe {
         assertThat(location.revisionScopeSha256()).isEqualTo(root.scope().namespaceId());
         var config = new HashMap<>(admitted.declaration().properties());
         config.put("temp-dir", drafts.toString());
-        var coordinatorOpens = new java.util.concurrent.atomic.AtomicInteger();
+        var coordinatorOpens = new AtomicInteger();
         var acknowledgement = new PaimonCommitAcknowledgementFixture(db, worker != null);
         var connector = coordinator(acknowledgement.source(), admitted, config, () -> {
             coordinatorOpens.incrementAndGet();
@@ -109,13 +111,15 @@ final class PaimonRetainedCompactionStageProbe {
                     budget, () -> {});
             var staged = new ArrayList<SettledStage>();
             var cursor = CompactionPlanPage.Cursor.start(plan);
+            prepareOriginalPrefix(db, planner, plan);
             while (true) {
-                var page = planner.nextPage(cursor, () -> {});
+                var page = issuePreparedPage(db, planner, plan, cursor, coordinatorOpens);
                 staged.add(stagePage(db, authority, recorded, planner, page, stores, drafts, worker, issuer));
                 assertThat(authority.published(recorded)).isEmpty();
                 if (page.next().isEmpty()) break;
                 cursor = page.next().orElseThrow();
             }
+            requireAllPreparedPagesConsumed(db, plan);
             var completed = authority.completedStages(recorded);
             long expectedInput = 0;
             long expectedInputBytes = 0;
@@ -178,6 +182,52 @@ final class PaimonRetainedCompactionStageProbe {
 
     private record SettledStage(CompactionMaintenance.Settlement settlement,
             CompactionStage.Attempt attempt, CatalogExecutionBinding catalog) {}
+
+    private static CompactionPlanPage issuePreparedPage(DataSource db, CompactionMaintenance planner,
+            CompactionPlan plan, CompactionPlanPage.Cursor cursor, AtomicInteger coordinatorOpens) {
+        var pages = new JdbcCompactionPageAuthority(db);
+        boolean sealed = pages.planPreparation(plan).orElseThrow().sealed();
+        int beforePlanning = coordinatorOpens.get();
+        // A pending scheduler visit has no Worker result yet. The existing
+        // fixture issues and drains the real original Worker next.
+        var pending = CompactionPageExecution.withDeferredStages(planner, pages,
+                (issued, checkpoint) -> Optional.empty());
+        assertThat(pending.advanceAvailable(cursor, () -> {})).isEmpty();
+        assertThat(coordinatorOpens).hasValue(beforePlanning + (sealed ? 0 : 1));
+        assertThat(pages.planPreparation(plan).orElseThrow().sealed()).isTrue();
+        return pages.load(cursor).orElseThrow().issued().page();
+    }
+
+    private static void prepareOriginalPrefix(DataSource db, CompactionMaintenance planner, CompactionPlan plan) {
+        var authority = new JdbcCompactionPageAuthority(db);
+        var preparation = authority.planPreparation(plan).orElseThrow();
+        var pause = new IllegalStateException("ordinary interruption after durable metadata prefix");
+        try {
+            planner.planPages(plan, () -> {}).orElseThrow().visit(page -> {
+                preparation.append(page);
+                if (page.next().isPresent()) throw pause;
+            });
+            assertThat(preparation.sealed()).isTrue();
+        } catch (IllegalStateException interrupted) {
+            if (interrupted != pause) throw interrupted;
+            assertThat(preparation.sealed()).isFalse();
+        }
+        assertThat(authority.load(CompactionPlanPage.Cursor.start(plan))).isEmpty();
+    }
+
+    private static void requireAllPreparedPagesConsumed(DataSource db, CompactionPlan plan) throws Exception {
+        var authority = new JdbcCompactionPageAuthority(db);
+        assertThat(authority.planPreparation(plan).orElseThrow().sealed()).isTrue();
+        try (var conn = db.getConnection(); var query = conn.prepareStatement("""
+                SELECT count(*) FROM compaction_prepared_plan_pages WHERE run_id=?
+                """)) {
+            query.setObject(1, plan.run().runId());
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isZero();
+            }
+        }
+    }
 
     private static long originalDataBytes(PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded) {
