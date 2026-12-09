@@ -22,8 +22,10 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"]) as c
 ```
 
 `Client.submit` supports positional value parameters using the Pangrova SQL
-lexer and typed literals. It does **not** create a server-side prepared
-statement. A result stream can only be opened once; successfully reaching
+lexer and typed literals. Use `SqlArray("VARCHAR", ["label", None])` for an
+explicitly typed ordinary array, including nested arrays and empty arrays.
+`datetime.time` binds as a microsecond-precision SQL TIME. The SDK does
+**not** create a server-side prepared statement. A result stream can only be opened once; successfully reaching
 Flight EOF is followed by a Coordinator terminal check. An abandoned iterator
 does not claim a query succeeded. Use `query.cancel()` then
 `query.wait("DRAINED")` when physical release evidence is needed. A managed

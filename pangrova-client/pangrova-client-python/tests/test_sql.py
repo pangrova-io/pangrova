@@ -1,8 +1,9 @@
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from uuid import UUID
 
+from pangrova import SqlArray
 from pangrova._sql import bind_parameters
 
 
@@ -14,6 +15,39 @@ class SqlParameterTest(unittest.TestCase):
             UUID("12345678-1234-5678-1234-567812345678"), b"\x00\xff",
         ])
         self.assertEqual(rendered, "SELECT  NULL ,  TRUE ,  -7 ,  1.25 ,  3.10 ,  'O''Reilly' ,  DATE '2026-01-02' ,  TIMESTAMP '2026-01-02 03:04:05' ,  UUID '12345678-1234-5678-1234-567812345678' ,  X'00ff' ")
+
+    def test_explicit_typed_arrays_preserve_cells_empty_null_and_snapshot(self):
+        labels = ["lake", None, "river "]
+        values = SqlArray("VARCHAR", labels)
+        labels[0] = "changed"
+        nested_source = [[10, None, 20], None, []]
+        nested = SqlArray("ARRAY(BIGINT)", nested_source)
+        nested_source[0][0] = 99
+        self.assertEqual(values.values, ("lake", None, "river "))
+        self.assertEqual(nested.values, ((10, None, 20), None, ()))
+        self.assertEqual(bind_parameters("SELECT ?, ?, ?, ?", [
+            values, SqlArray("BIGINT", [4294967296, None]), SqlArray("VARCHAR", []), nested,
+        ]), "SELECT  ARRAY[CAST('lake' AS VARCHAR),CAST(NULL AS VARCHAR),CAST('river ' AS VARCHAR)] , "
+             " ARRAY[CAST(4294967296 AS BIGINT),CAST(NULL AS BIGINT)] , "
+             " CAST(ARRAY[] AS ARRAY(VARCHAR)) , "
+             " ARRAY[ARRAY[CAST(10 AS BIGINT),CAST(NULL AS BIGINT),CAST(20 AS BIGINT)],"
+             "CAST(NULL AS ARRAY(BIGINT)),CAST(ARRAY[] AS ARRAY(BIGINT))] ")
+
+    def test_typed_media_decimal_time_uuid_and_float_arrays(self):
+        rendered = bind_parameters("SELECT ?, ?, ?, ?, ?, ?", [
+            SqlArray("VARBINARY", [b"\x00\x01\xff", None, b"", b"\x0f"]),
+            SqlArray("DECIMAL(10,2)", [Decimal("1.25"), None]),
+            time(12, 30, 0, 123456), SqlArray("TIME", [time(12, 30, 0, 123456), None]),
+            SqlArray("UUID", [UUID("00112233-4455-6677-8899-aabbccddeeff"), None]),
+            SqlArray("FLOAT", [1.25, None]),
+        ])
+        self.assertEqual(rendered, "SELECT  ARRAY[CAST(X'0001ff' AS VARBINARY),CAST(NULL AS VARBINARY),"
+                         "CAST(X'' AS VARBINARY),CAST(X'0f' AS VARBINARY)] , "
+                         " ARRAY[CAST(1.25 AS DECIMAL(10,2)),CAST(NULL AS DECIMAL(10,2))] , "
+                         " TIME '12:30:00.123456' , "
+                         " ARRAY[CAST(TIME '12:30:00.123456' AS TIME),CAST(NULL AS TIME)] , "
+                         " ARRAY[CAST(UUID '00112233-4455-6677-8899-aabbccddeeff' AS UUID),CAST(NULL AS UUID)] , "
+                         " ARRAY[CAST(1.25 AS FLOAT),CAST(NULL AS FLOAT)] ")
 
     def test_exact_decimal_and_wide_integer_use_server_decimal_grammar(self):
         values = [

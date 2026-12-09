@@ -1,10 +1,12 @@
 """Encode positional value parameters using the Pangrova SQL lexer."""
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from math import isfinite
 from uuid import UUID
 from collections.abc import Sequence
+
+from .sql_types import SqlArray
 
 
 # The server's INTEGER literal is signed BIGINT. Its exact DECIMAL contract
@@ -48,6 +50,8 @@ def _literal(value: object) -> str:
     kind = type(value)
     if value is None:
         return "NULL"
+    if kind is SqlArray:
+        return value._render(_literal)
     if kind is bool:
         return "TRUE" if value else "FALSE"
     if kind is int:
@@ -66,6 +70,10 @@ def _literal(value: object) -> str:
         return _quoted(value)
     if kind is date:
         return "DATE " + _quoted(value.isoformat())
+    if kind is time:
+        if value.utcoffset() is not None:
+            raise TypeError("Timezone-aware time parameters are not supported by the current TIME binding")
+        return "TIME " + _quoted(value.isoformat())
     if kind is datetime:
         if value.utcoffset() is not None:
             raise TypeError("Timezone-aware datetime parameters are not supported by the current timestamp binding")
