@@ -27,7 +27,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.TreeMap;
 
 /**
  * Ordinary catalog SDK compaction. This observes one SDK commit; it is not the
@@ -201,50 +200,45 @@ final class PaimonCompaction {
         if (raw.isPresent()) {
             return compactPostponedRaw(table, before, raw.orElseThrow(), commitUser, tempDir, controlled);
         }
-        var buckets = PostponeUtils.getLevel0Buckets(table, before.id());
-        if (buckets.isEmpty()) return noWork(0, Optional.empty());
-        var layouts = new TreeMap<Integer, List<PostponeUtils.CompactBucket>>();
-        for (var bucket : buckets) {
-            layouts.computeIfAbsent(bucket.totalBuckets(), ignored -> new ArrayList<>()).add(bucket);
-        }
         var ignoreEmpty = Options.fromMap(table.options())
                 .getOptional(CoreOptions.SNAPSHOT_IGNORE_EMPTY_COMMIT).orElse(true);
         var messages = new ArrayList<CommitMessage>();
         var commitTable = table.copy(Map.of(CoreOptions.COMMIT_LAST_SAFE_SNAPSHOT.key(),
                 Long.toString(before.id())));
-        boolean noDataChange;
-        // Each layout has its own official SDK fixed-bucket view, but all
-        // descriptors are published by one original postpone table commit.
         int writerWindow = Math.max(1, table.coreOptions().writeMaxWritersToSpill());
+        int planned = 0;
+        // Finish the bounded exact metadata sort before any writer opens, then release each
+        // writer window. The original resolved layout travels with each physical bucket.
+        try (var groups = PaimonCompactionBucketPlan.openResolvedPostpone(table, before, tempDir)) {
+            var key = groups.next();
+            while (key != null) {
+                int total = key.totalBuckets();
+                var rewrite = PostponeUtils.tableForPostponeRewrite(table, total, before.id());
+                do {
+                    try (var io = new IOManagerImpl(tempDir);
+                         var writer = rewrite.newWrite(commitUser).withIgnorePreviousFiles(false)) {
+                        writer.withIOManager(io);
+                        int opened = 0;
+                        while (key != null && key.totalBuckets() == total && opened < writerWindow) {
+                            writer.compact(key.partition(), key.bucket(), true);
+                            planned = Math.incrementExact(planned);
+                            opened++;
+                            key = groups.next();
+                        }
+                        messages.addAll(writer.prepareCommit());
+                    }
+                } while (key != null && key.totalBuckets() == total);
+            }
+        }
+        if (planned == 0) return noWork(0, Optional.empty());
+        // The metadata plan and writer windows are closed; one original postpone table commit
+        // publishes the prepared effects for every fixed-bucket layout atomically.
+        boolean noDataChange = messages.stream().allMatch(
+                message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
         try (var commit = openCompactionCommit(commitTable, commitUser, ignoreEmpty)) {
-            for (var layout : layouts.entrySet()) {
-                var rewrite = PostponeUtils.tableForPostponeRewrite(table, layout.getKey(), before.id());
-                preparePostponedLayout(rewrite, layout.getValue(), commitUser, tempDir, writerWindow, messages);
-            }
-            noDataChange = messages.stream().allMatch(
-                    message -> message instanceof CommitMessageImpl impl && impl.isEmpty());
-            publish(commit, messages, before, buckets.size(), noDataChange, controlled);
+            publish(commit, messages, before, planned, noDataChange, controlled);
         }
-        return observeAcknowledged(table, before, commitUser, buckets.size(), noDataChange, controlled);
-    }
-
-    /** Release the SDK writer and spill context between independent windows of one resolved layout. */
-    private static void preparePostponedLayout(FileStoreTable rewrite, List<PostponeUtils.CompactBucket> buckets,
-            String commitUser, String tempDir, int writerWindow, List<CommitMessage> messages) throws Exception {
-        int first = 0;
-        while (first < buckets.size()) {
-            int end = first + Math.min(writerWindow, buckets.size() - first);
-            try (var io = new IOManagerImpl(tempDir);
-                 var writer = rewrite.newWrite(commitUser).withIgnorePreviousFiles(false)) {
-                writer.withIOManager(io);
-                for (int index = first; index < end; index++) {
-                    var bucket = buckets.get(index);
-                    writer.compact(bucket.partition(), bucket.bucket(), true);
-                }
-                messages.addAll(writer.prepareCommit());
-            }
-            first = end;
-        }
+        return observeAcknowledged(table, before, commitUser, planned, noDataChange, controlled);
     }
 
     private static Result compactPostponedRaw(FileStoreTable table, Snapshot before,

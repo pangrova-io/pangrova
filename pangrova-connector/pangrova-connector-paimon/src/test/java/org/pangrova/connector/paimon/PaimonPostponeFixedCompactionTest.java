@@ -19,7 +19,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -58,11 +60,11 @@ class PaimonPostponeFixedCompactionTest {
                     .option(CoreOptions.POSTPONE_BATCH_WRITE_FIXED_BUCKET.key(), "true")
                     .option(CoreOptions.WRITE_MAX_WRITERS_TO_SPILL.key(), "1")
                     .option("compaction.min.file-num", "2").build(), false);
-            exerciseWriterWindows(catalog);
+            exerciseWriterWindows(catalog, warehouse);
         }
     }
 
-    private static void exerciseWriterWindows(Catalog catalog) throws Exception {
+    private static void exerciseWriterWindows(Catalog catalog, Path scratch) throws Exception {
         Map<Long, String> expected = new HashMap<>();
         for (long id = 1; id <= 6; id++) {
             String region = "region-" + id;
@@ -74,9 +76,14 @@ class PaimonPostponeFixedCompactionTest {
         var current = reload(catalog);
         var parent = current.latestSnapshot().orElseThrow();
         assertThat(current.coreOptions().writeMaxWritersToSpill()).isEqualTo(1);
-        assertThat(PostponeUtils.getLevel0Buckets(current, parent.id()))
-                .extracting(PostponeUtils.CompactBucket::totalBuckets)
+        var officialGroups = PostponeUtils.getLevel0Buckets(current, parent.id());
+        assertThat(officialGroups).extracting(PostponeUtils.CompactBucket::totalBuckets)
                 .containsExactlyInAnyOrder(2, 2, 2, 3, 3, 3);
+        var ordered = plannedGroups(current, parent, scratch);
+        assertThat(ordered).containsExactlyInAnyOrderElementsOf(officialGroups);
+        assertThat(ordered).extracting(PostponeUtils.CompactBucket::totalBuckets)
+                .containsExactly(2, 2, 2, 3, 3, 3);
+        assertThat(plannedGroups(reload(catalog), parent, scratch)).isEqualTo(ordered);
         assertThat(PostponeUtils.getPostponeRowCounts(current, parent.id())).isEmpty();
         assertThat(rows(current)).isEqualTo(expected);
 
@@ -96,8 +103,14 @@ class PaimonPostponeFixedCompactionTest {
         assertThat(PostponeUtils.getKnownNumBuckets(after, compacted.id()).values())
                 .containsExactlyInAnyOrder(2, 2, 2, 3, 3, 3);
 
+        assertThat(plannedGroups(after, compacted, scratch))
+                .containsExactlyInAnyOrderElementsOf(PostponeUtils.getLevel0Buckets(after, compacted.id()));
         append(after, 7, "later", "later", 3);
-        var later = reload(catalog).latestSnapshot().orElseThrow();
+        var laterHead = reload(catalog);
+        var later = laterHead.latestSnapshot().orElseThrow();
+        var laterOfficial = PostponeUtils.getLevel0Buckets(laterHead, later.id());
+        assertThat(laterOfficial).hasSize(1);
+        assertThat(plannedGroups(laterHead, later, scratch)).containsExactlyInAnyOrderElementsOf(laterOfficial);
         var replay = new PaimonMetadata(catalog, "postpone_fixture", new PaimonSplitRegistry())
                 .executeCompaction(null, Map.of("arg0", "db.postpone_fixed"), run).get(0);
         assertThat(replay.getLong("committed_snapshot_id")).isEqualTo(compacted.id());
@@ -105,6 +118,18 @@ class PaimonPostponeFixedCompactionTest {
         assertThat(replay.getLong("files_compacted")).isEqualTo(result.getLong("files_compacted"));
         assertThat(replay.getLong("files_produced")).isEqualTo(result.getLong("files_produced"));
         assertThat(reload(catalog).latestSnapshot().orElseThrow().uuid()).isEqualTo(later.uuid());
+    }
+
+    private static List<PostponeUtils.CompactBucket> plannedGroups(FileStoreTable table,
+            org.apache.paimon.Snapshot source, Path scratch) throws Exception {
+        var result = new ArrayList<PostponeUtils.CompactBucket>();
+        try (var plan = PaimonCompactionBucketPlan.openResolvedPostpone(table, source, scratch.toString())) {
+            for (var group = plan.next(); group != null; group = plan.next()) {
+                result.add(new PostponeUtils.CompactBucket(group.partition().copy(), group.bucket(),
+                        group.totalBuckets()));
+            }
+        }
+        return result;
     }
 
     private static void exercise(Catalog catalog) throws Exception {
