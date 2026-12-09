@@ -9,10 +9,12 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.parquet.Parquet;
+import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.LongPredicate;
 import java.util.function.ObjLongConsumer;
 
@@ -32,13 +34,33 @@ final class IcebergCompactionRows {
     /** Stream one already selected whole file and the caller's exact delete mask. */
     static Transfer transfer(Table table, FileScanTask task, LongPredicate deletedPositions,
             IcebergRollingDataFiles output, Runnable checkpoint) {
+        return transferTo(table, task, deletedPositions, output::write, checkpoint);
+    }
+
+    /**
+     * Read the existing SDK-selected position-delete/DV union for this physical file exactly once.
+     * Duplicate position deletes contribute one logical removed row, not one row per delete record.
+     */
+    static Transfer readExactDeleteEffect(Table table, FileScanTask task, Consumer<Record> survivor,
+            Runnable checkpoint) {
+        var index = IcebergPositionDeletes.load(table, task);
+        long deleted = index.isEmpty() ? 0 : index.cardinality();
+        var result = transferTo(table, task, index::isDeleted, survivor, checkpoint);
+        if (result.physicalRows() - result.survivingRows() != deleted) {
+            throw new IllegalStateException("Iceberg compaction rows differ from the SDK position-delete coverage");
+        }
+        return result;
+    }
+
+    private static Transfer transferTo(Table table, FileScanTask task, LongPredicate deletedPositions,
+            Consumer<Record> survivor, Runnable checkpoint) {
         if (task.file().format() != FileFormat.PARQUET || task.start() != 0
                 || task.length() != task.file().fileSizeInBytes() || task.file().recordCount() < 0) {
             throw new IllegalArgumentException("Iceberg row transfer requires its original whole Parquet file");
         }
         long[] surviving = {0};
         long physical = scan(table, table.schema(), task, deletedPositions, (row, position) -> {
-            output.write(row);
+            survivor.accept(row);
             surviving[0] = Math.incrementExact(surviving[0]);
         }, true, checkpoint);
         if (physical != task.file().recordCount()) {

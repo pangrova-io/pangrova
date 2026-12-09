@@ -407,10 +407,11 @@ public final class IcebergCompactionExecutor {
         }
         Schema schema = table.schema();
         List<Record> rows = new ArrayList<>();
+        long surviving = 0;
         for (FileScanTask task : tasks) {
             rejectEqualityDeletes(task);
-            var deletedPositions = deletedPositions(table, task);
-            rows.addAll(readSurvivingRows(table, schema, task, deletedPositions));
+            var transfer = IcebergCompactionRows.readExactDeleteEffect(table, task, rows::add, () -> {});
+            surviving = Math.addExact(surviving, transfer.survivingRows());
             oldDataFiles.add(task.file());
             task.deletes().forEach(oldDeleteFiles::add);
         }
@@ -420,8 +421,10 @@ public final class IcebergCompactionExecutor {
         SortOrder order = table.sortOrder() == null ? SortOrder.unsorted() : table.sortOrder();
         sortBySortOrder(rows, order, schema);
         FileScanTask sample = tasks.get(0);
-        newDataFiles.addAll(writeDataFiles(table, schema, sample.spec(),
-                sample.file().partition(), rows, targetFileSizeBytes, order, stagedPathPrefix));
+        var files = writeDataFiles(table, schema, sample.spec(),
+                sample.file().partition(), rows, targetFileSizeBytes, order, stagedPathPrefix);
+        IcebergCompactionRows.requireFinalizedRows(files, surviving);
+        newDataFiles.addAll(files);
     }
 
     /** Full-file unsorted Parquet groups need no row buffering, including when they have position deletes. */
@@ -442,8 +445,7 @@ public final class IcebergCompactionExecutor {
             long surviving = 0;
             for (var task : tasks) {
                 rejectEqualityDeletes(task);
-                var transfer = IcebergCompactionRows.transfer(table, task, deletedPositions(table, task),
-                        output, () -> {});
+                var transfer = IcebergCompactionRows.readExactDeleteEffect(table, task, output::write, () -> {});
                 surviving = Math.addExact(surviving, transfer.survivingRows());
                 oldDataFiles.add(task.file());
                 oldDeleteFiles.addAll(task.deletes());
