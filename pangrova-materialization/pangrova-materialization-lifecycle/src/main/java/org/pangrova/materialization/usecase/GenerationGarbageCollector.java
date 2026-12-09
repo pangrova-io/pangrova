@@ -1,6 +1,7 @@
 package org.pangrova.materialization.usecase;
 
 import org.pangrova.materialization.api.enums.GcState;
+import org.pangrova.materialization.enums.GenerationGcOutcome;
 
 import java.time.Instant;
 import java.util.Optional;
@@ -97,9 +98,9 @@ public final class GenerationGarbageCollector {
         return new GcReport(examined, collected, skipped, failed, expiredQueryPins, visited, pages, exhausted);
     }
 
-    private Outcome collect(Generation generation, Instant now) {
+    private GenerationGcOutcome collect(Generation generation, Instant now) {
         if (!generation.state().canTransitionTo(GenerationState.COLLECTED)) {
-            return Outcome.SKIPPED;
+            return GenerationGcOutcome.SKIPPED;
         }
         GcLedgerEntry entry = GcLedgerEntry.pending(generation.id(),
                 "state=" + stateName(generation.state())
@@ -111,14 +112,12 @@ public final class GenerationGarbageCollector {
             boolean collectedNow = repository.collectGeneration(generation, entry,
                     event(generation, now),
                     () -> store.drop(generation.object(), generation.physicalTable()));
-            return collectedNow ? Outcome.COLLECTED : Outcome.SKIPPED;
+            return collectedNow ? GenerationGcOutcome.COLLECTED : GenerationGcOutcome.SKIPPED;
         } catch (RuntimeException failure) {
             markFailed(entry, failure);
-            return Outcome.FAILED;
+            return GenerationGcOutcome.FAILED;
         }
     }
-
-    private enum Outcome { COLLECTED, SKIPPED, FAILED }
 
     private void markFailed(GcLedgerEntry entry, RuntimeException failure) {
         try {
