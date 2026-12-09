@@ -161,7 +161,7 @@ class QueryOwnerRoutingTest {
         server.createContext("/v1/query/q/cancel", exchange -> {
             methods.add(exchange.getRequestMethod());
             reply(exchange, 404, """
-                    {"query_id":"q","cancelled":false,"outcome":"REST_NOT_FOUND"}
+                    {"query_id":"q","cancelled":false,"outcome":"NOT_FOUND"}
                     """);
         });
         server.createContext("/v1/query/q/receipt-recovery", exchange -> {
