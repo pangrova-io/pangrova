@@ -107,11 +107,21 @@ class LocalOriginalStorage final : public pangrova::resource::ScopedArtifactStor
     versions_.emplace(original.version(), std::move(payload));
     return original;
   }
-  void readOriginalVersionRange(const pangrova::resource::ArtifactObjectRevision& original,
-      uint64_t offset, uint64_t count, char* output) override {
-    const auto& payload = versions_.at(original.version());
-    require(offset <= payload.size() && count <= payload.size() - offset, "local exact immutable range");
-    std::copy_n(payload.data() + offset, count, output);
+  class Reader final : public pangrova::resource::ScopedObjectVersionReader {
+   public:
+    explicit Reader(const std::string& payload) : payload_(payload) {}
+    void readRange(uint64_t offset, uint64_t count, char* output,
+        const pangrova::resource::ScopedRangeReadContext&) const override {
+      require(offset <= payload_.size() && count <= payload_.size() - offset, "local exact immutable range");
+      std::copy_n(payload_.data() + offset, count, output);
+    }
+   private:
+    const std::string& payload_;
+  };
+
+  std::unique_ptr<pangrova::resource::ScopedObjectVersionReader> openOriginalVersion(
+      const pangrova::resource::ArtifactObjectRevision& original) override {
+    return std::make_unique<Reader>(versions_.at(original.version()));
   }
  private:
   std::unordered_map<std::string, std::string> versions_;

@@ -56,16 +56,28 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
   const std::vector<std::pair<uint64_t, uint64_t>>& reads() const { return reads_; }
   const std::string& observed() const { return observed_; }
   int calls() const { return calls_; }
+  int opens() const { return opens_; }
 
  private:
-  void readOriginalVersionRange(const ArtifactObjectRevision& original,
-      uint64_t offset, uint64_t count, char* destination) override {
+  class Reader final : public ScopedObjectVersionReader {
+   public:
+    explicit Reader(RecordingArtifactStorage& owner) : owner_(owner) {}
+    void readRange(uint64_t offset, uint64_t count, char* destination,
+        const ScopedRangeReadContext&) const override {
+      owner_.reads_.emplace_back(offset, count);
+      std::copy_n(owner_.observed_.data() + offset, count, destination);
+    }
+   private:
+    RecordingArtifactStorage& owner_;
+  };
+
+  std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(const ArtifactObjectRevision& original) override {
     if (original.version() != "recorded-original" || original.uri() != originalUri_
         || original.size() != observed_.size()) {
       throw std::logic_error("Recording test requires the original write receipt");
     }
-    reads_.emplace_back(offset, count);
-    std::copy_n(observed_.data() + offset, count, destination);
+    ++opens_;
+    return std::make_unique<Reader>(*this);
   }
 
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
@@ -85,6 +97,7 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
   std::string originalUri_;
   std::vector<std::pair<uint64_t, uint64_t>> reads_;
   int calls_ = 0;
+  int opens_ = 0;
 };
 
 TEST(ArtifactObjectDraftTest, TransfersOnePreparedIdentityThroughTheCommonScopedSpi) {
@@ -138,6 +151,7 @@ TEST(ArtifactObjectDraftTest, ReadsOriginalProviderVersionWithBoundedCommonBudge
           output.append(part);
         }, [] {});
     EXPECT_EQ(output, bytes);
+    EXPECT_EQ(storage.opens(), 1);
     EXPECT_EQ(storage.reads().size(), (bytes.size() + window.size() - 1) / window.size());
     uint64_t offset = 0;
     for (const auto& [start, count] : storage.reads()) {

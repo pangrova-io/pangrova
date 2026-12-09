@@ -455,15 +455,31 @@ class DiskArtifactStorage final : public ScopedArtifactStorage {
   ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::OSS; }
   uint64_t calls() const noexcept { return calls_; }
   uint64_t bytes() const noexcept { return bytes_; }
+  uint64_t opens() const noexcept { return opens_; }
+  uint64_t activeReaders() const noexcept { return activeReaders_; }
 
  private:
-  void readOriginalVersionRange(const ArtifactObjectRevision& original, uint64_t offset,
-      uint64_t count, char* destination) override {
+  class Reader final : public ScopedObjectVersionReader {
+   public:
+    explicit Reader(DiskArtifactStorage& owner) : owner_(owner) {
+      ++owner_.activeReaders_;
+    }
+    ~Reader() override { --owner_.activeReaders_; }
+    void readRange(uint64_t offset, uint64_t count, char* destination,
+        const ScopedRangeReadContext&) const override {
+      const auto returned = localRange(owner_.input_, offset, {destination, static_cast<size_t>(count)});
+      require(returned.size() == count, "Actual local artifact range differs from requested count");
+      ++owner_.calls_;
+      owner_.bytes_ += count;
+    }
+   private:
+    DiskArtifactStorage& owner_;
+  };
+
+  std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(const ArtifactObjectRevision& original) override {
     require(original.version() == "disk-fixture-v1", "Native artifact changed its original fixture version");
-    const auto returned = localRange(input_, offset, {destination, static_cast<size_t>(count)});
-    require(returned.size() == count, "Actual local artifact range differs from requested count");
-    ++calls_;
-    bytes_ += count;
+    ++opens_;
+    return std::make_unique<Reader>(*this);
   }
 
   ArtifactObjectRevision putPreparedVersion(std::istream&, const ArtifactObjectDraft&,
@@ -474,6 +490,8 @@ class DiskArtifactStorage final : public ScopedArtifactStorage {
   std::ifstream input_;
   uint64_t calls_ = 0;
   uint64_t bytes_ = 0;
+  uint64_t opens_ = 0;
+  uint64_t activeReaders_ = 0;
 };
 
 void scopedArtifactMaterialization(const std::filesystem::path& path,
@@ -488,7 +506,8 @@ void scopedArtifactMaterialization(const std::filesystem::path& path,
     require(static_cast<bool>(output), "Cannot open private Native artifact output");
     storage.copyVersionedFile(original, scratch, *budget, [&](std::string_view chunk) {
       require(budget->activeReads() == 1 && budget->requestedBytes() == identity.size
-          && chunk.size() <= scratch.size(), "Native artifact lost its whole-file owner or bounded window");
+          && storage.activeReaders() == 1 && chunk.size() <= scratch.size(),
+          "Native artifact lost its original reader, whole-file owner or bounded window");
       output.write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
       require(static_cast<bool>(output), "Native private artifact write failed");
     }, [] {});
@@ -496,14 +515,15 @@ void scopedArtifactMaterialization(const std::filesystem::path& path,
     require(static_cast<bool>(output), "Native private artifact flush failed");
   }
   const auto count = budget->snapshot();
-  require(storage.bytes() == identity.size && count.requested_bytes == identity.size
+  require(storage.opens() == 1 && storage.activeReaders() == 0
+      && storage.bytes() == identity.size && count.requested_bytes == identity.size
       && count.returned_bytes == identity.size && count.payload_calls == storage.calls()
       && count.failed_calls == 0 && budget->activeReads() == 0,
       "Native scoped materialization did not account for its real joined reads");
   std::ifstream observed(restored, std::ios::binary);
   require(inspectFileContent(observed, scratch) == identity, "Native private artifact differs from the real input");
-  std::cout << "PASS scoped Native artifact whole-file reservation through " << storage.calls()
-            << " bounded disk ranges and private output" << '\n';
+  std::cout << "PASS scoped Native artifact one retained reader through " << storage.calls()
+            << " bounded disk ranges, whole-file reservation and private output" << '\n';
 }
 
 void boundedLargeFile(const std::filesystem::path& path) {

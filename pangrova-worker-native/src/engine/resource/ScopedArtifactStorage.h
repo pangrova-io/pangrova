@@ -12,6 +12,7 @@
 #include "engine/resource/ArtifactObjectDraft.h"
 #include "engine/resource/ArtifactObjectRevision.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/ScopedObjectVersionReader.h"
 #include "engine/resource/TaskBudgetFileRanges.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
@@ -55,7 +56,8 @@ class ScopedArtifactStorage {
       throw std::invalid_argument("Invalid scoped artifact version range");
     }
     requireExactReadRange(original.size(), offset, count);
-    readOriginalVersionRange(original, offset, count, destination);
+    auto reader = requireOriginalReader(original);
+    reader->readRange(offset, count, destination);
   }
 
   // Materialize a retained original version to caller-owned private output.
@@ -68,9 +70,15 @@ class ScopedArtifactStorage {
     if (original.provider() != provider() || scratch.empty() || scratch.size() > kExactReadRangeBytes) {
       throw std::invalid_argument("Invalid scoped artifact materialization");
     }
+    // Open lazily after whole-file budget admission and its first entered
+    // operation. One immutable provider reader survives every joined window
+    // and caller consumption, rather than rebuilding it per range.
+    std::unique_ptr<ScopedObjectVersionReader> reader;
     copyAdmittedFileRanges({original.sha256(), original.size()}, scratch, budget,
         [&](uint64_t offset, std::span<char> window) -> std::string_view {
-          readVersionRange(original, offset, window.size(), window.data());
+          requireExactReadRange(original.size(), offset, window.size());
+          if (!reader) reader = requireOriginalReader(original);
+          reader->readRange(offset, window.size(), window.data());
           return {window.data(), window.size()};
         }, consume, checkpoint);
   }
@@ -78,11 +86,18 @@ class ScopedArtifactStorage {
  protected:
   ScopedArtifactStorage() = default;
 
-  virtual void readOriginalVersionRange(const ArtifactObjectRevision& original,
-      uint64_t offset, uint64_t count, char* destination) = 0;
+  virtual std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(
+      const ArtifactObjectRevision& original) = 0;
 
   virtual ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool* pool) = 0;
+
+ private:
+  std::unique_ptr<ScopedObjectVersionReader> requireOriginalReader(const ArtifactObjectRevision& original) {
+    auto reader = openOriginalVersion(original);
+    if (!reader) throw std::logic_error("Scoped artifact has no original version reader");
+    return reader;
+  }
 };
 
 // The public artifact receipt admits both S3 and OSS providers when the

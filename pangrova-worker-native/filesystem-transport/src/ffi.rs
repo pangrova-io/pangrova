@@ -176,6 +176,24 @@ pub unsafe extern "C" fn pangrova_fs_artifact_put_versioned(
     })
 }
 
+/// Retain one exact artifact reader over the original scoped provider session.
+/// The returned handle owns its runtime and provider client, not caller memory.
+#[no_mangle]
+pub unsafe extern "C" fn pangrova_fs_artifact_version_reader_open(
+    storage: *const PangrovaFsS3Storage, uri: *const std::ffi::c_char,
+    version: *const std::ffi::c_char, object_size: u64,
+) -> *mut PangrovaFsVersionReader {
+    guard(ptr::null_mut(), || {
+        let Some(storage) = (unsafe { storage.as_ref() }) else { return ptr::null_mut(); };
+        let (Ok(uri), Ok(version)) = (unsafe { text(uri) }, unsafe { text(version) }) else { return ptr::null_mut(); };
+        let runtime = storage.runtime();
+        match runtime.block_on(storage.open_exact_version_reader(uri, version, object_size)) {
+            Ok(reader) => Box::into_raw(Box::new(PangrovaFsVersionReader::from_exact(reader, runtime))),
+            Err(_) => ptr::null_mut(),
+        }
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pangrova_fs_artifact_read_version_range(
     storage: *const PangrovaFsS3Storage, uri: *const std::ffi::c_char,

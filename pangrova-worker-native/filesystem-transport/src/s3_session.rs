@@ -62,6 +62,8 @@ impl S3Session {
         Ok((store.clone(), client.clone(), path))
     }
 
+    pub(crate) fn runtime(&self) -> Arc<Runtime> { self.runtime.clone() }
+
     pub async fn open_exact_version_reader(&self, uri: &str, version: &str, size: u64)
             -> Result<ExactVersionReader, String> {
         let (store, client, path) = self.transport(uri)?;

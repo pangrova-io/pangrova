@@ -24,10 +24,9 @@ class OssScopedArtifactStorage final : public ScopedArtifactStorage {
   ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::OSS; }
 
  private:
-  void readOriginalVersionRange(const ArtifactObjectRevision& original,
-      uint64_t offset, uint64_t count, char* destination) override {
-    const auto reader = session_->openVersion(original.uri(), original.version(), original.size());
-    reader->readRange(offset, count, destination);
+  std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(
+      const ArtifactObjectRevision& original) override {
+    return session_->openVersion(original.uri(), original.version(), original.size());
   }
 
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,

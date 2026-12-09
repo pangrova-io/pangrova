@@ -99,7 +99,7 @@ fn empty_buffer() -> LanceCBuffer {
     LanceCBuffer { data: ptr::null_mut(), len: 0, capacity: 0 }
 }
 
-fn artifact_server(listener: TcpListener) -> thread::JoinHandle<()> {
+fn artifact_server(listener: TcpListener, ranges: Vec<(usize, usize)>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut first = accept(&listener);
         let (header, payload) = request(&mut first);
@@ -108,12 +108,16 @@ fn artifact_server(listener: TcpListener) -> thread::JoinHandle<()> {
         assert_eq!(payload, b"abcd");
         write!(first, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nETag: \"etag\"\r\nx-amz-version-id: ack-version\r\nConnection: close\r\n\r\n").unwrap();
         drop(first);
-        let mut second = accept(&listener);
-        let (header, _) = request(&mut second);
-        assert!(header.starts_with("GET /test-bucket/warehouse/dataset/object?"));
-        assert!(header.contains("versionId=ack-version"));
-        assert!(header.to_ascii_lowercase().contains("range: bytes=1-2"));
-        write!(second, "HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/4\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"etag\"\r\nx-amz-version-id: ack-version\r\nConnection: close\r\n\r\nbc").unwrap();
+        for (offset, count) in ranges {
+            let mut next = accept(&listener);
+            let (header, _) = request(&mut next);
+            assert!(header.starts_with("GET /test-bucket/warehouse/dataset/object?"));
+            assert!(header.contains("versionId=ack-version"));
+            let last = offset + count - 1;
+            assert!(header.to_ascii_lowercase().contains(&format!("range: bytes={offset}-{last}")));
+            write!(next, "HTTP/1.1 206 Partial Content\r\nContent-Length: {count}\r\nContent-Range: bytes {offset}-{last}/4\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\nETag: \"etag\"\r\nx-amz-version-id: ack-version\r\nConnection: close\r\n\r\n").unwrap();
+            next.write_all(&payload[offset..offset + count]).unwrap();
+        }
     })
 
 }
@@ -123,7 +127,7 @@ fn modern_sdk_preserves_original_conditional_create_and_versioned_range() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let storage = fixture_storage(&listener);
-    let server = artifact_server(listener);
+    let server = artifact_server(listener, vec![(1, 2)]);
     let uri = CString::new("s3://test-bucket/warehouse/dataset/object").unwrap();
     let releases = Arc::new(AtomicUsize::new(0));
     let mut allocation = Box::new(Allocation { bytes: b"abcd".to_vec(), releases: releases.clone() });
@@ -158,7 +162,7 @@ fn shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt() {
     let wire = fixture_binding(&listener);
     let storage = unsafe { crate::modern_storage_ffi::pangrova_fs_s3_open(wire.as_ptr(), wire.len()) };
     assert!(!storage.is_null());
-    let server = artifact_server(listener);
+    let server = artifact_server(listener, vec![(0, 2), (2, 2)]);
     let uri = CString::new("s3://test-bucket/warehouse/dataset/object").unwrap();
     let releases = Arc::new(AtomicUsize::new(0));
     let mut allocation = Box::new(Allocation { bytes: b"abcd".to_vec(), releases: releases.clone() });
@@ -176,13 +180,19 @@ fn shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt() {
     let version = CString::new(unsafe { slice::from_raw_parts(receipt.data, receipt.len) }).unwrap();
     assert_eq!(version.to_bytes(), b"ack-version");
     unsafe { pangrova_fs_buffer_free(receipt); }
-    let mut range = PangrovaFsBuffer::empty();
+    // The immutable reader owns the original provider session/runtime after
+    // the write owner closes. Read two exact ranges into the same caller buffer.
+    let reader = unsafe { pangrova_fs_artifact_version_reader_open(storage, uri.as_ptr(),
+        version.as_ptr(), 4) };
+    assert!(!reader.is_null());
+    unsafe { pangrova_fs_s3_close(storage); }
+    let mut scratch = [0u8; 2];
     unsafe {
-        assert_eq!(pangrova_fs_artifact_read_version_range(storage, uri.as_ptr(),
-            version.as_ptr(), 4, 1, 2, &mut range), 0);
-        assert_eq!(slice::from_raw_parts(range.data, range.len), b"bc");
-        pangrova_fs_buffer_free(range);
-        pangrova_fs_s3_close(storage);
+        assert_eq!(pangrova_fs_version_reader_read(reader, 0, scratch.as_mut_ptr(), scratch.len(), 3000), 0);
+        assert_eq!(&scratch, b"ab");
+        assert_eq!(pangrova_fs_version_reader_read(reader, 2, scratch.as_mut_ptr(), scratch.len(), 3000), 0);
+        assert_eq!(&scratch, b"cd");
+        pangrova_fs_version_reader_close(reader);
     }
     server.join().unwrap();
 }

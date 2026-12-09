@@ -201,7 +201,7 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     public void unpin(PinnedSource pinned) {
         requireSource(pinned.source());
         FileStoreTable table = load(pinned.source());
-        long snapshotId = parseToken(pinned.snapshot().snapshotToken(), pinned.source(), table);
+        long snapshotId = parseReleaseToken(pinned.snapshot().snapshotToken(), pinned.source(), table);
         String tag = tagName(pinned.pinOwner(), snapshotId);
         var existing = table.tagManager().get(tag);
         if (existing.isEmpty()) {
@@ -296,19 +296,43 @@ public final class PaimonMaterializationSourceProvider implements SourceProvider
     }
 
     private static long parseToken(String token, SourceRef source, FileStoreTable table) {
+        long id = tokenSnapshotId(token, source);
+        if (exactToken(token)) {
+            requirePhysicalToken(table, exactSnapshot(table, id), token);
+        }
+        return id;
+    }
+
+    private static long parseReleaseToken(String token, SourceRef source, FileStoreTable table) {
+        long id = tokenSnapshotId(token, source);
+        if (exactToken(token)) {
+            try {
+                requirePhysicalToken(table,
+                        org.pangrova.connector.paimon.scan.PaimonReadSchema.readSnapshot(table, id), token);
+            } catch (java.io.FileNotFoundException expired) {
+                // Official SDK snapshot expiration can remove the ordinary snapshot while
+                // the tag retains its original metadata and data. Release still requires
+                // the exact embedded tag identity before deleting any existing hold.
+            }
+        }
+        return id;
+    }
+
+    private static long tokenSnapshotId(String token, SourceRef source) {
         if (!exactToken(token)) {
             return parseSnapshotToken(token, source);
         }
         int separator = token.indexOf(':', EXACT_TOKEN_PREFIX.length());
-        if (separator < 0) {
+        if (separator < 0 || !Sha256Digests.isSha256Hex(token.substring(separator + 1))) {
             throw unavailable("Invalid Paimon exact materialization token");
         }
-        long id = parseSnapshotToken(token.substring(EXACT_TOKEN_PREFIX.length(), separator), source);
-        Snapshot snapshot = exactSnapshot(table, id);
+        return parseSnapshotToken(token.substring(EXACT_TOKEN_PREFIX.length(), separator), source);
+    }
+
+    private static void requirePhysicalToken(FileStoreTable table, Snapshot snapshot, String token) {
         if (!exactToken(table, snapshot).equals(token)) {
             throw unavailable("Paimon physical materialization snapshot identity changed");
         }
-        return id;
     }
 
     @Override

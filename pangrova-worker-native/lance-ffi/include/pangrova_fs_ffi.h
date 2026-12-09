@@ -66,6 +66,12 @@ void pangrova_fs_buffer_free(PangrovaFsBuffer buffer);
 int32_t pangrova_fs_artifact_put_versioned(const PangrovaFsS3Storage* storage,
     const char* uri, const uint8_t* sha256, PangrovaFsNativePayload payload,
     PangrovaFsBuffer* out_version);
+/* Reopen the original version once, then read directly into caller-owned
+ * bounded windows with pangrova_fs_version_reader_read. The reader owns its
+ * provider session/runtime until all entered reads join and it is closed. */
+PangrovaFsVersionReader* pangrova_fs_artifact_version_reader_open(
+    const PangrovaFsS3Storage* storage, const char* uri, const char* version,
+    uint64_t object_size);
 int32_t pangrova_fs_artifact_read_version_range(const PangrovaFsS3Storage* storage,
     const char* uri, const char* version, uint64_t object_size, uint64_t offset,
     uint64_t length, PangrovaFsBuffer* out_buffer);

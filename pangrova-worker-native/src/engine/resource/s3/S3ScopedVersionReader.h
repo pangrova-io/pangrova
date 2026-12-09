@@ -4,6 +4,8 @@
 #include <string>
 
 #include "engine/resource/ScopedObjectVersionReader.h"
+#include "engine/resource/ArtifactObjectRevision.h"
+#include "pangrova_fs_ffi.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
 namespace pangrova::resource {
@@ -13,5 +15,10 @@ namespace pangrova::resource {
 std::unique_ptr<ScopedObjectVersionReader> openScopedS3SourceReader(
     const protocol::v2::DataSplit& selected,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
+
+// The artifact route already has its exact scoped provider receipt. It
+// shares the same direct bounded reader without inventing a source split.
+std::unique_ptr<ScopedObjectVersionReader> openScopedS3ArtifactReader(
+    const PangrovaFsS3Storage* storage, const ArtifactObjectRevision& original);
 
 }  // namespace pangrova::resource

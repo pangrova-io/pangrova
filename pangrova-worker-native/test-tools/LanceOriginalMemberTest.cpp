@@ -54,14 +54,23 @@ class LocalVersion final : public ScopedArtifactStorage {
     copyExactFileContent(source, draft.content(), scratch, [&](std::string_view s) { content.append(s); });
     return {provider_, uri_, "local-version-1", draft.content().size, draft.content().sha256};
   }
-  void readOriginalVersionRange(const ArtifactObjectRevision& rev, uint64_t offset, uint64_t count,
-      char* dst) override {
+  class Reader final : public ScopedObjectVersionReader {
+   public:
+    explicit Reader(LocalVersion& owner) : owner_(owner) {}
+    void readRange(uint64_t offset, uint64_t count, char* dst, const ScopedRangeReadContext&) const override {
+      require(offset == owner_.nextOffset && offset <= owner_.content.size() && count <= 4096 &&
+          count <= owner_.content.size() - offset, "bounded contiguous read");
+      std::copy_n(owner_.content.data() + offset, count, dst);
+      owner_.nextOffset += count;
+      ++owner_.reads;
+    }
+   private:
+    LocalVersion& owner_;
+  };
+
+  std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(const ArtifactObjectRevision& rev) override {
     require(rev.uri() == uri_ && rev.version() == "local-version-1", "must reopen original version");
-    require(offset == nextOffset && offset <= content.size() && count <= 4096 &&
-        count <= content.size() - offset, "bounded contiguous read");
-    std::copy_n(content.data() + offset, count, dst);
-    nextOffset += count;
-    ++reads;
+    return std::make_unique<Reader>(*this);
   }
   ArtifactObjectProvider provider_;
   std::string uri_;

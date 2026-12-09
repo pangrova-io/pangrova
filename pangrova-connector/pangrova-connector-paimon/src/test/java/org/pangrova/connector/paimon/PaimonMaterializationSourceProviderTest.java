@@ -6,12 +6,15 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -193,6 +196,57 @@ class PaimonMaterializationSourceProviderTest {
             assertThat(provider.resolveExactSnapshot(peer).sourceIdentity()).isEqualTo(beforeRead.sourceIdentity());
             provider.unpin(peer);
             assertThat(holds(catalog)).isEmpty();
+        }
+    }
+
+    @Test
+    void expiredSnapshotTagCanBeReleasedAfterCatalogRestart() throws Exception {
+        verifyReleaseAfterSnapshotExpiry(this::catalog);
+    }
+
+    /** Real SDK expiration and tagged original retention, shared with the JDBC catalog integration. */
+    static void verifyReleaseAfterSnapshotExpiry(Supplier<Catalog> catalogs) throws Exception {
+        PinnedSource original;
+        PinnedSource peer;
+        String originalTag;
+        String peerTag;
+        try (Catalog catalog = catalogs.get()) {
+            createTable(catalog, false);
+            commit(catalog, 1);
+            var provider = new PaimonMaterializationSourceProvider("lake", catalog);
+            var selected = exactSelection(catalog);
+            long oldSnapshot = selected.snapshotId().orElseThrow();
+            var observed = provider.describeExactSelected(SOURCE, "t1", selected, POLICY);
+            original = provider.pin(SOURCE, "t1", observed, "expired-release");
+            assertThat(holds(catalog)).hasSize(1);
+            originalTag = holds(catalog).get(0);
+            peer = provider.pin(SOURCE, "t1", observed, "peer-retention");
+            peerTag = holds(catalog).stream().filter(tag -> !tag.equals(originalTag)).findFirst().orElseThrow();
+            commit(catalog, 2);
+            commit(catalog, 3);
+            var table = (FileStoreTable) catalog.getTable(Identifier.create("db", "items"));
+            assertThat(table.newExpireSnapshots().config(ExpireConfig.builder()
+                    .snapshotRetainMin(1).snapshotRetainMax(1).snapshotMaxDeletes(100).build()).expire())
+                    .isEqualTo(2);
+            table.snapshotManager().invalidateCache();
+            assertThat(table.snapshotManager().snapshotExists(oldSnapshot)).isFalse();
+            assertThat(holds(catalog)).containsExactlyInAnyOrder(originalTag, peerTag);
+            assertThat(rows(table.copy(Map.of(CoreOptions.SCAN_TAG_NAME.key(), originalTag))))
+                    .containsExactly(new Row(1, "val-1"));
+        }
+        try (Catalog reopened = catalogs.get()) {
+            var provider = new PaimonMaterializationSourceProvider("lake", reopened);
+            provider.unpin(original);
+            provider.unpin(original);
+            assertThat(holds(reopened)).containsExactly(peerTag);
+            var table = (FileStoreTable) reopened.getTable(Identifier.create("db", "items"));
+            assertThat(rows(table.copy(Map.of(CoreOptions.SCAN_TAG_NAME.key(), peerTag))))
+                    .containsExactly(new Row(1, "val-1"));
+            provider.unpin(peer);
+            provider.unpin(peer);
+            assertThat(holds(reopened)).isEmpty();
+            assertThat(rows(table)).containsExactlyInAnyOrder(
+                    new Row(1, "val-1"), new Row(2, "val-2"), new Row(3, "val-3"));
         }
     }
 

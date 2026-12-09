@@ -1,7 +1,7 @@
 #include "engine/resource/s3/S3ScopedArtifactStorage.h"
 #include "engine/resource/PreparedArtifactPayload.h"
+#include "engine/resource/s3/S3ScopedVersionReader.h"
 
-#include <algorithm>
 #include <istream>
 #include <stdexcept>
 #include <utility>
@@ -34,10 +34,12 @@ class S3ScopedArtifactStorage final : public ScopedArtifactStorage {
   explicit S3ScopedArtifactStorage(const std::string& binding) : storage_(openStorage(binding)) {}
 
   ArtifactObjectProvider provider() const noexcept override { return ArtifactObjectProvider::S3; }
-  void readOriginalVersionRange(const ArtifactObjectRevision& object,
-      uint64_t offset, uint64_t count, char* destination) override;
-
  private:
+  std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(
+      const ArtifactObjectRevision& object) override {
+    return openScopedS3ArtifactReader(storage_.get(), object);
+  }
+
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool* pool) override;
 
@@ -65,18 +67,6 @@ ArtifactObjectRevision S3ScopedArtifactStorage::putPreparedVersion(
   }
   return ArtifactObjectRevision(provider(), uri,
       {reinterpret_cast<const char*>(receipt.value.data), receipt.value.len}, size, sha256);
-}
-
-void S3ScopedArtifactStorage::readOriginalVersionRange(const ArtifactObjectRevision& object,
-    uint64_t offset, uint64_t count, char* destination) {
-  const auto object_size = object.size();
-  ReturnedBytes range;
-  if (pangrova_fs_artifact_read_version_range(storage_.get(), object.uri().c_str(),
-          object.version().c_str(), object_size, offset, count, &range.value) != 0 ||
-      !range.value.data || range.value.len != count) {
-    throw std::runtime_error("Exact artifact version range is unconfirmed");
-  }
-  std::copy_n(range.value.data, count, destination);
 }
 
 }  // namespace
