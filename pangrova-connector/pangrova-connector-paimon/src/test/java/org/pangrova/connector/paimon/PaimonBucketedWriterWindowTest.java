@@ -6,6 +6,8 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.BinaryRowWriter;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.Path;
@@ -18,6 +20,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.paimon.index.PaimonSnapshotAwareMetadata;
 
+import java.nio.file.Files;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -36,6 +39,43 @@ class PaimonBucketedWriterWindowTest {
         try (var catalog = new FileSystemCatalog(new LocalFileIO(),
                 new Path(directory.resolve("ordinary-warehouse").toString()))) {
             verifyOrdinaryWriterWindows(catalog, directory);
+        }
+    }
+
+    @Test
+    void originalSdkPartitionValuesSurviveRealBoundedSortSpill() throws Exception {
+        var spill = directory.resolve("bucket-sort");
+        Files.createDirectories(spill);
+        var options = CoreOptions.fromMap(Map.of(CoreOptions.SORT_SPILL_BUFFER_SIZE.key(), "128 kb",
+                CoreOptions.PAGE_SIZE.key(), "32 kb", CoreOptions.LOCAL_SORT_MAX_NUM_FILE_HANDLES.key(), "4",
+                CoreOptions.WRITE_BUFFER_MAX_DISK_SIZE.key(), "16 mb"));
+        Set<String> expected = new HashSet<>();
+        try (var plan = new PaimonCompactionBucketPlan(2, options, spill.toString())) {
+            for (int i = 0; i < 10_000; i++) {
+                int key = i * 31 % 1_000;
+                int bucket = i * 13 % 7;
+                var partition = new BinaryRow(2);
+                var writer = new BinaryRowWriter(partition);
+                writer.writeString(0, BinaryString.fromString("region-" + key));
+                writer.writeInt(1, key % 365);
+                writer.complete();
+                plan.add(partition, bucket);
+                expected.add("region-" + key + ":" + key % 365 + ":" + bucket);
+            }
+            plan.finish();
+            try (var files = Files.walk(spill)) {
+                assertThat(files.filter(Files::isRegularFile).count()).isPositive();
+            }
+            Set<String> observed = new HashSet<>();
+            for (var group = plan.next(); group != null; group = plan.next()) {
+                var partition = group.partition();
+                assertThat(observed.add(partition.getString(0) + ":" + partition.getInt(1)
+                        + ":" + group.bucket())).isTrue();
+            }
+            assertThat(observed).hasSize(7_000).isEqualTo(expected);
+        }
+        try (var files = Files.walk(spill)) {
+            assertThat(files.filter(Files::isRegularFile).count()).isZero();
         }
     }
 

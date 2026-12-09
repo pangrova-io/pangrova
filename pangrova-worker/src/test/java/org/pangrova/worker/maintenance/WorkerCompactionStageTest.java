@@ -30,7 +30,10 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.OptionalInt;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -172,6 +175,90 @@ class WorkerCompactionStageTest {
             allowClose.set(true);
         }
         assertThat(deploymentCloses).hasValue(1);
+    }
+
+    @Test
+    void cancelledQueuedStageReleasesItsSlotForTheNextOrdinaryStage() throws Exception {
+        var firstInput = Files.writeString(root.resolve("first-source"), "first");
+        var cancelledInput = Files.writeString(root.resolve("queued-source"), "queued");
+        var nextInput = Files.writeString(root.resolve("next-source"), "next");
+        var firstRequest = request(work(firstInput));
+        var cancelledRequest = request(work(cancelledInput));
+        var nextRequest = request(work(nextInput));
+        var firstEntered = new CountDownLatch(1);
+        var finishFirst = new CountDownLatch(1);
+        var opened = new AtomicInteger();
+        var closed = new AtomicInteger();
+        var resources = new CompactionWorkerResources() {
+            @Override public boolean supports(TaskRequest admission, CompactionStageCodec.Work selected) {
+                return selected.equals(CompactionStageCodec.decodeTask(admission));
+            }
+            @Override public Lease open(TaskRequest admission, CompactionStageCodec.Work selected) {
+                opened.incrementAndGet();
+                return new Lease() {
+                    @Override public void requireActive() { }
+                    @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
+                        active.run();
+                        if (admission.equals(firstRequest)) {
+                            firstEntered.countDown();
+                            try {
+                                assertThat(finishFirst.await(5, TimeUnit.SECONDS)).isTrue();
+                            } catch (InterruptedException interrupted) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(interrupted);
+                            }
+                        }
+                        var source = Path.of(selected.attempt().plan().table().location());
+                        var target = root.resolve(admission.getAttempt().getQueryOrJobId());
+                        try {
+                            Files.copy(source, target);
+                            active.run();
+                            return new CompactionStage.Receipt(attempt.identity(),
+                                    Sha256Digests.sha256Hex(Files.readAllBytes(target)), target.toString(),
+                                    1, Files.size(target));
+                        } catch (IOException failure) {
+                            throw new UncheckedIOException(failure);
+                        }
+                    }
+                    @Override public void close() { closed.incrementAndGet(); }
+                };
+            }
+        };
+        try (var backend = new WorkerCompactionTaskBackend(resources, 1, 1)) {
+            long first = backend.create(firstRequest);
+            backend.start(first);
+            long successor;
+            try {
+                assertThat(firstEntered.await(5, TimeUnit.SECONDS)).isTrue();
+                long queued = backend.create(cancelledRequest);
+                backend.start(queued);
+                backend.cancel(queued);
+                assertThat(backend.awaitFinished(queued, 1000)).isTrue();
+                var receipt = org.pangrova.protocol.task.CanonicalExecutionDrainReports.decode(
+                        backend.release(queued).orElseThrow(), cancelledRequest.getAttempt());
+                assertThat(receipt.getState()).isEqualTo(org.pangrova.protocol.v2.TaskState.TASK_STATE_CANCELLED);
+                assertThat(opened).hasValue(1);
+                // The original running stage still owns the worker thread.
+                // Its cancelled queued successor no longer consumes the exact queue slot.
+                successor = backend.create(nextRequest);
+                backend.start(successor);
+            } finally {
+                finishFirst.countDown();
+            }
+            assertThat(backend.awaitFinished(first, 5000)).isTrue();
+            assertThat(backend.awaitFinished(successor, 5000)).isTrue();
+            for (var entry : java.util.Map.of(first, firstRequest, successor, nextRequest).entrySet()) {
+                var report = org.pangrova.protocol.v2.TaskReport.parseFrom(backend.getTaskStatus(entry.getKey()));
+                assertThat(CompactionStageCodec.requireStageReport(entry.getValue(), report).outputBytes())
+                        .isPositive();
+                assertThat(backend.release(entry.getKey())).isPresent();
+            }
+        }
+        assertThat(opened).hasValue(2);
+        assertThat(closed).hasValue(2);
+        assertThat(Files.readString(root.resolve(firstRequest.getAttempt().getQueryOrJobId()))).isEqualTo("first");
+        assertThat(Files.readString(root.resolve(nextRequest.getAttempt().getQueryOrJobId()))).isEqualTo("next");
+        assertThat(root.resolve(cancelledRequest.getAttempt().getQueryOrJobId())).doesNotExist();
     }
 
     @Test
