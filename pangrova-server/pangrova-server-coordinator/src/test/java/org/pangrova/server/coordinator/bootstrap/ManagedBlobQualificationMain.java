@@ -50,7 +50,6 @@ public final class ManagedBlobQualificationMain {
     public static final String SCHEMA = "default";
     public static final String TABLE = "retained_media";
     public static final int MEDIA_BYTES = 128 * 1024;
-    public static final byte MEDIA_VALUE = 7;
     private static final Duration TIMEOUT = Duration.ofMinutes(3);
     private static final long MIB = 1024L * 1024;
     private static final NativeOriginalInputLimits LIMITS = new NativeOriginalInputLimits(4, MIB, 4 * MIB, 4);
@@ -63,7 +62,8 @@ public final class ManagedBlobQualificationMain {
         }
     }
 
-    public record Receipt(String executionId, String fingerprint, String readOwner, long readBytes, String readSha256) {}
+    public record Receipt(String executionId, String fingerprint, String readOwner, long readBytes, String readSha256,
+            List<ManagedBlobRetainedQualification.RangeRead> ranges) {}
 
     private ManagedBlobQualificationMain() {}
 
@@ -118,7 +118,7 @@ public final class ManagedBlobQualificationMain {
         Path staging = directory.resolve("receipt.staging");
         var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint());
         JsonMapperFactory.shared().writeValue(staging.toFile(), new Receipt(queryId, entry.commitFingerprint(),
-                read.owner(), read.payload().bytes(), read.payload().sha256()));
+                read.owner(), read.payload().bytes(), read.payload().sha256(), read.payload().ranges()));
         Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
@@ -249,11 +249,17 @@ public final class ManagedBlobQualificationMain {
 
     /** Real binary SQL literal above the released SDK's 64 KiB inline cutoff, under parser limits. */
     static String insertSql() {
-        byte[] media = new byte[MEDIA_BYTES];
-        java.util.Arrays.fill(media, MEDIA_VALUE);
+        byte[] media = mediaBytes();
         return "INSERT INTO " + CATALOG + "." + SCHEMA + "." + TABLE
                 + " SELECT CAST(1 AS BIGINT), ROW(data => X'" + HexFormat.of().formatHex(media)
                 + "', uri => CAST(NULL AS VARCHAR))";
+    }
+
+    /** Ordinary synthetic media with nonuniform bytes, so every requested offset is observable. */
+    public static byte[] mediaBytes() {
+        byte[] media = new byte[MEDIA_BYTES];
+        new java.util.Random(5963L).nextBytes(media);
+        return media;
     }
 
     private static void await(java.util.function.BooleanSupplier ready, String operation) throws InterruptedException {

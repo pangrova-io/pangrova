@@ -106,10 +106,13 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(entry.commitFingerprint()).isEqualTo(receipt.fingerprint());
         assertThat(entry.publication().publishedVersion()).isOne();
         assertThat(receipt.readBytes()).isEqualTo(ManagedBlobQualificationMain.MEDIA_BYTES);
-        byte[] expected = new byte[ManagedBlobQualificationMain.MEDIA_BYTES];
-        java.util.Arrays.fill(expected, ManagedBlobQualificationMain.MEDIA_VALUE);
+        byte[] expected = ManagedBlobQualificationMain.mediaBytes();
         assertThat(receipt.readSha256()).isEqualTo(HexFormat.of().formatHex(
                 Sha256Digests.sha256().digest(expected)));
+        final int window = 32 * 1024;
+        assertThat(receipt.ranges()).containsExactly(
+                range(expected, expected.length - window - 17, window + 17),
+                range(expected, window - 13, 2 * window + 31));
         verifyReleasedRead(db, receipt);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT h.visible_version,h.row_count,p.state,b.member_count,b.candidate_observation_bytes,
@@ -202,9 +205,15 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
+    private static ManagedBlobRetainedQualification.RangeRead range(byte[] media, int offset, int length) {
+        var digest = Sha256Digests.sha256();
+        digest.update(media, offset, length);
+        return new ManagedBlobRetainedQualification.RangeRead(offset, length,
+                HexFormat.of().formatHex(digest.digest()));
+    }
+
     private static byte[] expectedMediaRows() {
-        byte[] media = new byte[ManagedBlobQualificationMain.MEDIA_BYTES];
-        java.util.Arrays.fill(media, ManagedBlobQualificationMain.MEDIA_VALUE);
+        byte[] media = ManagedBlobQualificationMain.mediaBytes();
         var digest = Sha256Digests.sha256();
         digest.update("pangrova.lance.managed-blob.rows.v1\0".getBytes(StandardCharsets.UTF_8));
         digest.update(ByteBuffer.allocate(Long.BYTES).putLong(1).array());

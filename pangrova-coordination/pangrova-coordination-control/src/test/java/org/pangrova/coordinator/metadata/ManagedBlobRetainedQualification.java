@@ -16,13 +16,20 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.security.DigestOutputStream;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.OptionalLong;
 
 /** Test-only ordinary read of the fixture's first SDK-stable row, after its snapshot hold. */
 public final class ManagedBlobRetainedQualification {
     private static final int WINDOW_BYTES = 32 * 1024;
 
-    public record Read(long bytes, String sha256) {}
+    public record RangeRead(long offset, long bytes, String sha256) {}
+
+    public record Read(long bytes, String sha256, List<RangeRead> ranges) {
+        public Read {
+            ranges = List.copyOf(ranges);
+        }
+    }
 
     private ManagedBlobRetainedQualification() {}
 
@@ -55,6 +62,17 @@ public final class ManagedBlobRetainedQualification {
         // (first allocated stable ID 0). Native descriptor planning independently verifies that ID.
         var cell = worker.openRetainedBlobCell(session, key, owner, snapshot, descriptor, 0, 0, fieldId);
         if (cell.isNull()) throw new IllegalStateException("Published fixture Blob is null");
+        // These deliberately non-aligned, out-of-order media windows exercise
+        // the ordinary exact seek/read path in the separately packaged Native SDK.
+        // The fixture's full media remains 4 windows, above the inline cutoff.
+        if (cell.size() != 4L * WINDOW_BYTES) {
+            throw new IllegalStateException("Retained media fixture has a different original size");
+        }
+        long tailOffset = cell.size() - WINDOW_BYTES - 17;
+        var tail = digestRange(cell, session, tailOffset, WINDOW_BYTES + 17);
+        long middleOffset = WINDOW_BYTES - 13;
+        var middle = readResumedRange(cell, session, middleOffset, 2L * WINDOW_BYTES + 31, 4099);
+
         var digest = Sha256Digests.sha256();
         long prefixSize = Math.min(cell.size(), WINDOW_BYTES);
         if (cell.transfer(session, 0, prefixSize, WINDOW_BYTES, OutputStream.nullOutputStream()) != prefixSize) {
@@ -72,7 +90,38 @@ public final class ManagedBlobRetainedQualification {
             copied = stream.transferTo(sink);
             if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
         }
-        return new Read(copied, HexFormat.of().formatHex(digest.digest()));
+        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle));
+    }
+
+    private static RangeRead digestRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+            long offset, long bytes) throws IOException {
+        var digest = Sha256Digests.sha256();
+        long copied;
+        try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            copied = cell.transfer(session, offset, bytes, WINDOW_BYTES, sink);
+        }
+        if (copied != bytes) throw new IllegalStateException("Retained seek range extent differs");
+        return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
+    }
+
+    private static RangeRead readResumedRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,
+            long offset, long bytes, int resume) throws IOException {
+        var digest = Sha256Digests.sha256();
+        long copied;
+        try (var sink = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            // Close after a partial application read and reopen precisely the
+            // remaining original interval; there is no implicit full-media replay.
+            try (var stream = cell.openStream(session, offset, bytes, WINDOW_BYTES)) {
+                byte[] prefix = stream.readNBytes(resume);
+                if (prefix.length != resume) throw new IllegalStateException("Retained seek prefix differs");
+                sink.write(prefix);
+            }
+            try (var remainder = cell.openStream(session, offset + resume, bytes - resume, WINDOW_BYTES)) {
+                copied = resume + remainder.transferTo(sink);
+            }
+        }
+        if (copied != bytes) throw new IllegalStateException("Retained seek resumed extent differs");
+        return new RangeRead(offset, copied, HexFormat.of().formatHex(digest.digest()));
     }
 
     private static Checksum checksum(byte[] digest) {
