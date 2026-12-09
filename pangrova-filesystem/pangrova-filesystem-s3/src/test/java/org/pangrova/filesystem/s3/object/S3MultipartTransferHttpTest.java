@@ -1,6 +1,5 @@
 package org.pangrova.filesystem.s3.object;
 
-import org.pangrova.testing.testkit.file.S3UploadWire;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
@@ -14,6 +13,8 @@ import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
+import org.pangrova.testing.testkit.file.S3UploadWire;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -59,12 +60,12 @@ class S3MultipartTransferHttpTest {
         String endpoint = "http://127.0.0.1:" + server.getAddress().getPort();
         var profile = new StorageProfile("multipart", StorageType.S3, "bucket", "root", endpoint, "us-east-1",
                 Map.of(), Map.of("path-style-access", "true"));
-        var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(endpoint), true,
+        var builder = S3ClientRoutes.syncBuilder(profile.region(), URI.create(endpoint), true,
                 StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "secret")));
         ObjectStoreS3ClientPolicy.configure(builder);
         builder.overrideConfiguration(config -> config.retryStrategy(
                 software.amazon.awssdk.retries.StandardRetryStrategy.builder().maxAttempts(3).build()));
-        client = S3SdkClients.openSync(builder, profile);
+        client = S3ClientRoutes.openSync(builder, profile);
         storage = S3ObjectStoreAccessor.forScopedClient(client, profile);
         location = new ObjectLocation(profile, "root");
     }

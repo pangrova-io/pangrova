@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import org.pangrova.filesystem.s3.transfer.S3ReservedEncryption;
 
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
@@ -343,7 +344,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     static boolean qualifiesConditionalCreate(org.pangrova.filesystem.api.profile.StorageProfile profile,
             java.util.Set<String> qualifiedEndpoints) {
         if (profile.type() != StorageType.S3) return false;
-        return S3SdkClients.isStandardAwsRoute(profile) || qualifiedEndpoints.contains(profile.endpoint());
+        return S3ClientRoutes.isStandardAwsRoute(profile) || qualifiedEndpoints.contains(profile.endpoint());
     }
 
     @Override

@@ -7,7 +7,7 @@ import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorageFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import org.pangrova.filesystem.s3.transfer.S3ReservedEncryption;
 
 import java.util.Map;
@@ -38,7 +38,7 @@ public final class S3BlobStorageFactory implements ManagedBlobStorageFactory {
         String endpoint = settings.endpoint() == null ? "" : settings.endpoint().toASCIIString();
         var profile = new StorageProfile(EXACT_MANAGED_SCOPE, StorageType.S3, settings.bucket(),
                 settings.prefix(), endpoint, settings.region(), Map.of(), options);
-        if (!S3SdkClients.isStandardAwsRoute(profile) || !S3ReservedEncryption.qualifiesManaged(profile)) {
+        if (!S3ClientRoutes.isStandardAwsRoute(profile) || !S3ReservedEncryption.qualifiesManaged(profile)) {
             return Optional.empty();
         }
         return Optional.of(new ObjectLocation(profile, settings.prefix()));

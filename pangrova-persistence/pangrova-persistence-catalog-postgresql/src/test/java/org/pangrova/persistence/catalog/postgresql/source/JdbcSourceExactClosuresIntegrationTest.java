@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -13,36 +14,34 @@ import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
-import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
-import org.pangrova.protocol.catalog.SourceExactClosureAck;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
-import org.pangrova.protocol.catalog.SourceMutationOutput;
 import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
+import org.pangrova.protocol.catalog.SourceExactClosureAck;
+import org.pangrova.protocol.catalog.SourceMutationOutput;
+import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.protocol.v2.LanceObservedMutationManifest;
 import org.pangrova.protocol.v2.LanceObservedMutationMember;
 import org.pangrova.protocol.v2.LanceObservedSchemaField;
-import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
-import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
-import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
-import org.pangrova.filesystem.s3.object.ObjectStoreS3ClientPolicy;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
-import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.protocol.v2.ObserveSchemaMutationResult;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
 import java.sql.Connection;
 import java.time.Instant;
@@ -61,6 +60,7 @@ import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
  * Real temporary PostgreSQL lifecycle tests. The bounded receipt strings are explicitly protocol
  * fixtures, not actual remote provider confirmations or a qualified Native producer.
  */
+@Isolated
 class JdbcSourceExactClosuresIntegrationTest {
     private static final String ROOT = "s3://bucket/warehouse/table.lance";
     private static final String SCOPE = "56aaf95b6811e83b88dbb1dad273dca29b8f865825ea433be3049c6b9a46804c";
@@ -269,7 +269,8 @@ class JdbcSourceExactClosuresIntegrationTest {
     /** Actual PostgreSQL and AWS SDK HTTPS fixture; Native manifest bytes only are contract fixtures. */
     static void assertSchemaMutationV259(javax.sql.DataSource source) throws Exception {
         var directory = java.nio.file.Files.createTempDirectory("mutation-outputs");
-        try (var provider = new S3VersionedMultipartFixture(directory, "bucket", "")) {
+        try (var provider = new S3VersionedMultipartFixture(directory, "bucket", "");
+                var ignored = provider.trustInIsolatedJvm()) {
             assertSchemaMutationV263(source, provider);
         }
     }
@@ -390,8 +391,8 @@ class JdbcSourceExactClosuresIntegrationTest {
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
 
         var outputs = new ArrayList<ExactReceipt>();
-        try (var client = mutationProviderClient(provider, location)) {
-            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+        try (var clientOwner = mutationProvider()) {
+            var storage = clientOwner.accessor(location.profile());
             for (var kind : List.of(SourceMutationOutputKind.TRANSACTION, SourceMutationOutputKind.MANIFEST)) {
                 var output = SourceMutationOutput.expected(joined, kind);
                 var bytes = kind == SourceMutationOutputKind.MANIFEST ? manifestBytes : transactionBytes;
@@ -414,8 +415,8 @@ class JdbcSourceExactClosuresIntegrationTest {
         var recovered = catalog.reopenSchemaMutation(intent).orElseThrow();
         assertThat(recovered.request()).isEqualTo(request);
         assertThat(recovered.joined()).contains(result);
-        try (var client = mutationProviderClient(provider, location)) {
-            var storage = S3ObjectStoreAccessor.forScopedClient(client, location.profile());
+        try (var clientOwner = mutationProvider()) {
+            var storage = clientOwner.accessor(location.profile());
             for (var kind : SourceMutationOutputKind.values()) {
                 var output = SourceMutationOutput.expected(recovered, kind);
                 var exact = ReservedObjectTransfer.recoverAcknowledged(storage, location, output.relativePath(),
@@ -476,18 +477,14 @@ class JdbcSourceExactClosuresIntegrationTest {
         }
     }
 
-    private static software.amazon.awssdk.services.s3.S3Client mutationProviderClient(
-            S3VersionedMultipartFixture provider, ObjectLocation location) {
-        var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
-        var sdk = S3SdkClients.syncBuilder("us-east-1", java.net.URI.create(provider.endpoint()), true, credentials);
-        ObjectStoreS3ClientPolicy.configure(sdk);
-        sdk.httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(provider::trustManagers));
-        return S3SdkClients.openSync(sdk, location.profile());
+    private static S3ObjectStoreAccessorProvider mutationProvider() {
+        return new S3ObjectStoreAccessorProvider(
+                StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")));
     }
 
     private static ReservedObjectTransfer.Verified outputTransfer(JdbcManagedSourceCatalog catalog,
             SourceSchemaEvolutionIntent intent, SourceSchemaMutationAuthority.Issued issued,
-            SourceMutationOutput output, S3ObjectStoreAccessor storage, ObjectLocation location,
+            SourceMutationOutput output, ObjectStoreAccessor storage, ObjectLocation location,
             com.google.protobuf.ByteString bytes) throws Exception {
         assertThat(ReservedObjectTransfer.preflight(storage, location, output.relativePath(),
                 output.target().sizeBytes(), output.sha256()).target()).isEqualTo(output.target());

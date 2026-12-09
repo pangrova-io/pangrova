@@ -2,21 +2,19 @@ package org.pangrova.testing.integration.control.file;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Isolated;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
-import org.pangrova.filesystem.s3.object.ObjectStoreS3ClientPolicy;
-import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
-import org.pangrova.filesystem.s3.object.S3SdkClients;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.testing.testkit.security.TestJvmTrustStore;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
-import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 
 import java.io.ByteArrayOutputStream;
-import java.net.URI;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
@@ -24,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Real official SDK range requests over a synthetic 100 GiB sparse file, not a whole-object throughput test. */
+@Isolated
 class SparseExactRangeSdkIntegrationTest {
     @TempDir Path directory;
 
@@ -33,11 +32,11 @@ class SparseExactRangeSdkIntegrationTest {
             var location = location(fixture, StorageType.S3, "us-west-1");
             var profile = location.profile();
             var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
-            var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()), true, credentials);
-            ObjectStoreS3ClientPolicy.configure(builder);
-            builder.httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(fixture::trustManagers));
-            try (var client = S3SdkClients.openSync(builder, profile)) {
-                verify(fixture, location, S3ObjectStoreAccessor.forScopedClient(client, profile), "AWS4-HMAC-SHA256");
+            Path trust = directory.resolve("s3-range-trust.jks");
+            fixture.writeTrustStore(trust, "fixture".toCharArray());
+            try (var ignored = TestJvmTrustStore.install(trust, "fixture");
+                    var owner = new S3ObjectStoreAccessorProvider(credentials)) {
+                verify(fixture, location, owner.accessor(profile), "AWS4-HMAC-SHA256");
             }
         }
     }

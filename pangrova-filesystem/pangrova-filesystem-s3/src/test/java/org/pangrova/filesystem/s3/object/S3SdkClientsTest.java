@@ -4,6 +4,7 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 
 import java.net.InetSocketAddress;
@@ -69,14 +70,14 @@ class S3SdkClientsTest {
     @Test
     void actualBorrowedClientMustMatchDeclaredBucketAddressing() {
         var profile = profile("https://storage.example.test");
-        try (var mismatched = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()),
+        try (var mismatched = S3ClientRoutes.syncBuilder(profile.region(), URI.create(profile.endpoint()),
                 false, AnonymousCredentialsProvider.create()).build()) {
-            assertThatThrownBy(() -> S3SdkClients.requireRoute(mismatched, profile))
+            assertThatThrownBy(() -> S3ClientRoutes.requireRoute(mismatched, profile))
                     .hasMessageContaining("bucket addressing differs");
         }
-        try (var matched = S3SdkClients.openSync(S3SdkClients.syncBuilder(profile.region(),
+        try (var matched = S3ClientRoutes.openSync(S3ClientRoutes.syncBuilder(profile.region(),
                 URI.create(profile.endpoint()), true, AnonymousCredentialsProvider.create()), profile)) {
-            S3SdkClients.requireRoute(matched, profile);
+            S3ClientRoutes.requireRoute(matched, profile);
         }
     }
 
@@ -107,22 +108,22 @@ class S3SdkClientsTest {
     public static final class AmbientProbe {
         public static void main(String[] ignored) {
             var implicit = profile("");
-            try (var client = S3SdkClients.syncBuilder(implicit.region(), null, true,
+            try (var client = S3ClientRoutes.syncBuilder(implicit.region(), null, true,
                     AnonymousCredentialsProvider.create()).build()) {
                 assertThat(client.serviceClientConfiguration().endpointOverride())
                         .contains(URI.create("http://ambient.invalid"));
-                assertThatThrownBy(() -> S3SdkClients.requireRoute(client, implicit))
+                assertThatThrownBy(() -> S3ClientRoutes.requireRoute(client, implicit))
                         .hasMessageContaining("endpoint or region differs");
             }
-            assertThatThrownBy(() -> S3SdkClients.openSync(S3SdkClients.syncBuilder(
+            assertThatThrownBy(() -> S3ClientRoutes.openSync(S3ClientRoutes.syncBuilder(
                     implicit.region(), null, true, AnonymousCredentialsProvider.create()), implicit))
                     .hasMessageContaining("endpoint or region differs");
             System.out.println("undeclared-override-rejected");
             var explicit = profile("https://storage.example.test");
-            try (var client = S3SdkClients.openSync(S3SdkClients.syncBuilder(
+            try (var client = S3ClientRoutes.openSync(S3ClientRoutes.syncBuilder(
                     explicit.region(), URI.create(explicit.endpoint()), true, AnonymousCredentialsProvider.create()),
                     explicit)) {
-                S3SdkClients.requireRoute(client, explicit);
+                S3ClientRoutes.requireRoute(client, explicit);
             }
             System.out.println("explicit-route-preserved");
         }
